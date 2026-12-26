@@ -20,17 +20,22 @@
 //! * [`scene`] — Bevy `Image`/`TextureAtlasLayout` construction, camera and
 //!   sprite spawning, optional native bounded capture driver that writes only
 //!   through a guard-created capture artifact/temp.
-//! * `pack` (native only) — explicit `LocalClassicPack` loader/resolver with
-//!   lazy bounded caches. WASM hosts have no asset transport in this bounded
-//!   stage; pure placement/visual/prepared/scene types still compile.
+//! * [`pack`] — dual-target explicit Classic pack loader/resolver with lazy
+//!   bounded caches over `P: ClassicPackReader`, plus the staged
+//!   [`ClassicBrowserPackPlan`] driver. Native hosts use `LocalClassicPack`
+//!   through `ClassicFrameResolver::open`; browser hosts derive the exact
+//!   bounded requests from Rust, stage immutable bytes into
+//!   `MemoryClassicPack`, seal and build the same [`PreparedClassicScene`].
+//!   The generic resolver and plan compile on native and WASM and perform no
+//!   filesystem, network or ambient-host access themselves.
 //!
 //! Unsupported boundaries in this probe (explicit, not silently approximated):
 //! other visuals/variants, other classes/loadouts/equipment beyond the empty
 //! Sorceress default, full animation playback/skill ticks/movement/collision/
 //! projection systems, areas with border blending, runtime path-network floor
-//! override, UI/widgets/cards/mana, audio, browser asset transport and full
-//! browser lifecycle. No tight-gear golden value is clamped or replaced by a
-//! colored rectangle.
+//! override, UI/widgets/cards/mana, audio, browser fetch/network transport and
+//! full browser lifecycle. No tight-gear golden value is clamped or replaced by
+//! a colored rectangle.
 
 pub mod capture;
 pub mod placement;
@@ -38,7 +43,6 @@ pub mod prepared;
 pub mod scene;
 pub mod visual;
 
-#[cfg(not(target_arch = "wasm32"))]
 pub mod pack;
 
 pub use capture::{
@@ -73,7 +77,8 @@ pub use visual::{
 };
 
 #[cfg(not(target_arch = "wasm32"))]
+pub use pack::prepare_classic_probe_scene;
 pub use pack::{
-    ClassicFrameResolver, ClassicResolverStats, prepare_classic_probe_scene,
+    ClassicBrowserPackPhase, ClassicBrowserPackPlan, ClassicFrameResolver, ClassicResolverStats,
     prepare_classic_probe_scene_from_pack,
 };
