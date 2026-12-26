@@ -452,12 +452,17 @@ pub(crate) fn browser_diagnostic_with_limit(raw: &str, max_chars: usize) -> Stri
     // A quoted token or path may open in the head or the dropped middle and
     // continue into the tail, so a head or raw-tail containing quote/path
     // context makes any retained tail unsafe. Check the RAW tail (before
-    // whitespace alignment), not only the aligned suffix.
-    let head_has_quote_context = head.contains('"') || head.contains('\'');
+    // whitespace alignment), not only the aligned suffix, and treat path
+    // characters in the head (not only quotes) as unsafe context: a path
+    // starting in the head can continue through the evicted middle into a
+    // filename-only suffix.
+    let head_has_unsafe_context = head
+        .chars()
+        .any(|c| matches!(c, '/' | '\\' | '"' | '\'' | '~'));
     let raw_tail_unsafe = tail_raw
         .chars()
         .any(|c| matches!(c, '/' | '\\' | '"' | '\'' | '~'));
-    let tail_safe = !head_has_quote_context
+    let tail_safe = !head_has_unsafe_context
         && !raw_tail_unsafe
         && !dropped_middle_unsafe
         && !tail_aligned.is_empty()

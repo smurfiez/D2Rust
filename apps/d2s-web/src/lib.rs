@@ -62,11 +62,11 @@ pub fn status() -> &'static str {
 ///
 /// Every browser reachable `ClassicSceneError` display, promise rejection and
 /// status update routes through this export. It preserves the typed error
-/// text and validated relative asset paths, redacts long hex digests and
-/// path/URI-shaped untrusted tokens (quoted or unquoted absolute POSIX,
-/// Windows drive/UNC and `file:`/network URIs, including paths containing
-/// spaces), replaces control characters and bounds the length so raw
-/// provenance values can never be echoed to the page.
+/// text and only explicitly allowlisted MIME media values, and redacts long
+/// hex digests and path/URI-shaped untrusted tokens (quoted or unquoted
+/// absolute and relative asset paths, Windows drive/UNC and `file:`/network
+/// URIs, including paths containing spaces), replaces control characters and
+/// bounds the length so raw provenance values can never be echoed to the page.
 pub fn scene_error(error: &d2s_bevy::ClassicSceneError) -> String {
     protocol::scene_error_display(error)
 }
@@ -758,7 +758,8 @@ mod tests {
             ("text/html; charset=utf-8", "text/html; charset=utf-8"),
             ("image/png", "image/png"),
             ("application/octet-stream", "application/octet-stream"),
-            // Safe keyed MIME/relative values are preserved.
+            // Safe keyed MIME values are preserved; relative asset paths are
+            // redacted like any other path-shaped token.
             ("CONTENT=application/json", "CONTENT=application/json"),
             ("path=sprites/monsters/fallen1.json", "path=<redacted-path>"),
             ("key=/home/other/secret.json", "key=<redacted-path>"),
@@ -925,6 +926,46 @@ mod tests {
             assert!(!bounded.contains("smurf"), "leaked: {bounded}");
             assert!(bounded.ends_with("..."), "marker: {bounded}");
             assert!(bounded.chars().count() <= 512);
+        }
+        // Over-window path context that STARTS in the head and continues
+        // through the evicted middle (so the head holds only path characters,
+        // not a quote, and the tail ring holds only the filename) must also
+        // drop the tail.
+        for prefix in ["/Users/smurf/private", "C:\\Users\\smurf\\private"] {
+            for offset in [7920usize, 7926, 7936] {
+                let input = format!(
+                    "{}{}{} CONTROLLED-TAIL.json",
+                    "x".repeat(offset),
+                    prefix,
+                    "B".repeat(234)
+                );
+                let bounded = browser_diagnostic(&input);
+                assert!(
+                    !bounded.contains("CONTROLLED-TAIL"),
+                    "head-path leak at offset {offset}: {bounded}"
+                );
+                assert!(!bounded.contains("smurf"), "leak at {offset}: {bounded}");
+                assert!(bounded.ends_with("..."), "marker: {bounded}");
+                assert!(bounded.chars().count() <= 512);
+            }
+        }
+        // Same shape through the public scene-error boundary (35-char typed
+        // prefix shifts the offsets).
+        {
+            let message = format!(
+                "{}{}{} CONTROLLED-TAIL.json",
+                "x".repeat(7885),
+                "/Users/smurf/private",
+                "B".repeat(234)
+            );
+            let error = d2s_bevy::ClassicSceneError::InvalidPreparedScene { reason: message };
+            let out = scene_error(&error);
+            assert!(!out.contains("CONTROLLED-TAIL"), "leaked: {out}");
+            assert!(!out.contains("smurf"), "leaked: {out}");
+            assert!(
+                out.starts_with("prepared classic scene is invalid: "),
+                "typed prefix: {out}"
+            );
         }
         // MIME parsing whitelist parity unaffected by U+FEFF/U+0085 trim.
         assert_eq!(

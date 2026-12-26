@@ -383,10 +383,13 @@
         // and continue into the tail, so a head or RAW tail containing
         // quote/path context makes any retained tail unsafe (check the raw
         // tail before whitespace alignment, not only the aligned suffix).
-        const headHasQuoteContext = /["']/.test(head);
+        // Path characters in the head (not only quotes) count, because a path
+        // starting in the head can continue through the evicted middle into a
+        // filename-only suffix.
+        const headHasUnsafeContext = /[\/\\"'~]/.test(head);
         const rawTailUnsafe = /[\/\\"'~]/.test(tailRaw);
         const tailSafe =
-          !headHasQuoteContext &&
+          !headHasUnsafeContext &&
           !rawTailUnsafe &&
           !droppedMiddleUnsafe &&
           tailAligned !== "" &&
