@@ -4,7 +4,11 @@ The project distinguishes compilation, semantic validation and complete platform
 
 ## Gate 0 baseline
 
-Run from repository root:
+## Validation entry point
+
+Use `tools/validate-workspace.sh` from any directory in this checkout. It performs the locked debug/release workspace tests, Clippy, host tests, asset policies, native and WASM releases, exact `wasm-bindgen` 0.2.130 CLI verification and bindgen output. Set `D2S_REFERENCE_ROOT` to the local parent of `d2survivors-web` to also run the real content normalization plus fixture verification. Without it the script emits an explicit skip notice and does not pretend that semantic-reference checks ran.
+
+The following baseline is the equivalent manual version:
 
 ```bash
 cargo fmt --all -- --check

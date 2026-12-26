@@ -35,6 +35,13 @@ No copyrighted game bundle, sprite, texture, audio, model, CASC/MPQ archive or O
 The workspace currently contains only foundation binaries; this is not a playable application.
 
 ```bash
+# Complete integration validation (including the real semantic-content checks)
+D2S_REFERENCE_ROOT=/Users/smurf/games tools/validate-workspace.sh
+
+# Or run only the baseline (warns that real semantic checks are skipped)
+tools/validate-workspace.sh
+
+# Or invoke individual checks
 cargo test --workspace --locked
 cargo test --workspace --release --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
