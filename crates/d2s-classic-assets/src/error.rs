@@ -701,6 +701,18 @@ pub enum ClassicAssetError {
     MissingRequiredContent {
         path: AssetRelPath,
     },
+    /// A staged source path was supplied without being requested first.
+    UnexpectedSource {
+        path: AssetRelPath,
+    },
+    /// A staged source path was supplied more than once.
+    DuplicateSource {
+        path: AssetRelPath,
+    },
+    /// A staged source path was supplied after the pack was sealed.
+    SourceAfterSeal {
+        path: AssetRelPath,
+    },
     MissingHash {
         path: AssetRelPath,
     },
@@ -774,6 +786,15 @@ impl fmt::Display for ClassicAssetError {
             Self::Manifest(error) => write!(f, "manifest error: {error}"),
             Self::MissingRequiredContent { path } => {
                 write!(f, "required classic asset is missing: {path}")
+            }
+            Self::UnexpectedSource { path } => {
+                write!(f, "staged source {path} was not requested")
+            }
+            Self::DuplicateSource { path } => {
+                write!(f, "staged source {path} was supplied more than once")
+            }
+            Self::SourceAfterSeal { path } => {
+                write!(f, "staged source {path} cannot be supplied after seal")
             }
             Self::MissingHash { path } => {
                 write!(f, "provenance has no manifest hash for {path}")
