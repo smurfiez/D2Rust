@@ -193,9 +193,8 @@ use crate::monster::{
 use crate::movement::{HERO_SPEED_UNITS_PER_SECOND, MotionEligibility};
 use crate::opening::OpeningSkill;
 use crate::pickups::{
-    ExperienceGemStore, ExperienceProgress, GemId, HERO_PICKUP_RADIUS_UNITS, Levelled,
-    MAX_SUPPORTED_LEVEL, PickupError, PickupFrame, PickupStepResult, XP_FOR_LEVEL_1,
-    XP_FOR_LEVEL_2,
+    ExperienceGemStore, ExperienceProgress, GemId, HERO_PICKUP_RADIUS_UNITS, MAX_SUPPORTED_LEVEL,
+    PickupError, PickupFrame, PickupStepResult, XP_FOR_LEVEL_1, XP_FOR_LEVEL_2,
 };
 use crate::projectiles::{
     DamageRecord, JitterSpec, PROJECTILE_SCHEMA_VERSION, Projectile, ProjectileError,
@@ -2141,7 +2140,7 @@ fn hero_max_half_for_level(profile_max_life: u32, level: u32) -> Result<u32, Nor
 }
 
 /// Apply the source `gainLevelLife` per-level gain to the world-owned hero health after the
-/// pickup phase produced its ordered [`Levelled`] events.
+/// pickup phase produced its ordered [`crate::pickups::Levelled`] events.
 ///
 /// `gainLevelLife` runs once inside `Game.gainXp`'s per-level callback and adds
 /// `SORCERESS_LEVEL_LIFE_HALF` to both current and maximum life, preserving any prior damage
@@ -2406,6 +2405,7 @@ impl<'de> Deserialize<'de> for NormalWorldSnapshot {
 #[cfg(test)]
 mod level_life_unit_tests {
     use super::*;
+    use crate::pickups::Levelled;
 
     fn progress(level: u32, total_xp: u64, pending: u32) -> ExperienceProgress {
         ExperienceProgress::from_parts(level, total_xp, pending).expect("valid progress")
