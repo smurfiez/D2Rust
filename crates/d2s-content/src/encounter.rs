@@ -297,7 +297,10 @@ impl ExactRational {
             });
         }
         let common = gcd_u64(numerator.unsigned_abs(), denominator);
-        let reduced_num = numerator / common as i64;
+        // GCD is >= 1 and divides |numerator|, so the reduced numerator is
+        // bounded by |numerator| <= 2^63 and fits i64 even at i64::MIN.
+        // Divide in i128 because a common factor of 2^63 does not fit i64.
+        let reduced_num = (i128::from(numerator) / i128::from(common)) as i64;
         let reduced_den = denominator / common;
         let decimal = decimal_from_ratio(reduced_num, reduced_den)?;
         Ok(Self {

@@ -927,6 +927,48 @@ fn rejects_nested_nightmare_duplicate_and_malformed_source_json() {
 }
 
 #[test]
+fn exact_rational_reduces_i64_min_and_adjacent_extremes_without_sign_wrap() {
+    // Regression: common factor 2^63 used to wrap negative and turn
+    // i64::MIN / 2^63 into positive 1 instead of exact -1.
+    let min_over_two63 = ExactRational::from_ratio(i64::MIN, 1u64 << 63).unwrap();
+    assert_eq!(min_over_two63.numerator(), -1);
+    assert_eq!(min_over_two63.denominator(), 1);
+    assert_eq!(min_over_two63.as_str(), "-1");
+    assert_eq!(min_over_two63.fraction_string(), "-1");
+
+    // Adjacent minimum and maximum signs/values with small common factors.
+    let min_over_two62 = ExactRational::from_ratio(i64::MIN, 1u64 << 62).unwrap();
+    assert_eq!(min_over_two62.as_str(), "-2");
+    assert_eq!(min_over_two62.fraction_string(), "-2");
+    let min_over_two = ExactRational::from_ratio(i64::MIN, 2).unwrap();
+    assert_eq!(min_over_two.as_str(), "-4611686018427387904");
+    assert_eq!(min_over_two.fraction_string(), "-4611686018427387904");
+    let min_plus_one = ExactRational::from_ratio(i64::MIN + 1, 1).unwrap();
+    assert_eq!(min_plus_one.as_str(), "-9223372036854775807");
+    let min_plus_one_over_two = ExactRational::from_ratio(i64::MIN + 1, 2).unwrap();
+    assert_eq!(min_plus_one_over_two.as_str(), "-4611686018427387903.5");
+    assert_eq!(
+        min_plus_one_over_two.fraction_string(),
+        "-9223372036854775807/2"
+    );
+    let max_over_two = ExactRational::from_ratio(i64::MAX, 2).unwrap();
+    assert_eq!(max_over_two.as_str(), "4611686018427387903.5");
+    assert_eq!(max_over_two.fraction_string(), "9223372036854775807/2");
+
+    // Exact rational ordering remains sign-correct at the reduced minimum.
+    let negative_two = ExactRational::from_ratio(-2, 1).unwrap();
+    let negative_one = min_over_two63;
+    let zero = ExactRational::from_ratio(0, 1).unwrap();
+    let positive_half = ExactRational::from_ratio(1, 2).unwrap();
+    assert!(negative_two < negative_one);
+    assert!(negative_one < zero);
+    assert!(zero < positive_half);
+    assert!(min_over_two < negative_one);
+    assert!(min_over_two < positive_half);
+    assert_eq!(negative_one, ExactRational::from_ratio(-1, 1).unwrap());
+}
+
+#[test]
 fn exact_rational_parsing_and_rejections() {
     assert_eq!(ExactRational::from_ratio(9, 2).unwrap().as_str(), "4.5");
     assert_eq!(
