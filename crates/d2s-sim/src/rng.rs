@@ -20,6 +20,10 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+use serde::{Deserialize, Serialize};
+
+use crate::ids::MAX_SAFE_INTEGER;
+
 /// Item save-id stream salt (`ID_SALT` in `/src/game/simRandom.ts`, `1924845` / `0x1d5eed`).
 pub const ITEM_ID_SALT: u32 = 0x001d_5eed;
 
@@ -85,7 +89,8 @@ pub const fn mix32(mut h: u32) -> u32 {
 }
 
 /// Wrapping 32-bit mulberry32 generator with seed, state and draw bookkeeping.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SimRandom {
     seed: u32,
     state: u32,
@@ -192,7 +197,8 @@ pub struct StreamSnapshot {
 /// (`0xd152c60c` for run seed `0x12345678`). The source's own derived seed (`0xe3adfca2`) is not
 /// the final light seed. Later `draw_shattered_light` calls only advance the evidence source; no
 /// gameplay rule in this prototype consumes them.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RngStreams {
     run_seed: u32,
     gameplay: SimRandom,
@@ -338,6 +344,17 @@ impl RngStreams {
     /// Validate that a restored stream set preserves the required salt derivations from its
     /// original run seed. States/draw counts/begun maps are preserved as saved.
     pub fn validate_saved(&self) -> Result<(), RngError> {
+        for (stream, draws) in [
+            (StreamId::Gameplay, self.gameplay.draw_count()),
+            (StreamId::ItemIds, self.item_ids.draw_count()),
+            (StreamId::ShatteredLight, self.shattered_light.draw_count()),
+        ] {
+            if draws > MAX_SAFE_INTEGER {
+                return Err(RngError::CounterOutOfBounds {
+                    stream: stream.name(),
+                });
+            }
+        }
         if self.gameplay.seed() != self.run_seed {
             return Err(RngError::SeedMismatch {
                 stream: StreamId::Gameplay.name(),
@@ -408,6 +425,8 @@ impl CosmeticRng {
 pub enum RngError {
     /// A saved named stream's seed does not match its required derivation from the run seed/salt.
     SeedMismatch { stream: &'static str },
+    /// A saved named stream counter exceeds the exact safe-integer bound.
+    CounterOutOfBounds { stream: &'static str },
 }
 
 impl fmt::Display for RngError {
@@ -417,6 +436,12 @@ impl fmt::Display for RngError {
                 write!(
                     f,
                     "saved RNG stream {stream} seed does not match its derivation"
+                )
+            }
+            RngError::CounterOutOfBounds { stream } => {
+                write!(
+                    f,
+                    "saved RNG stream {stream} draw counter exceeds the exact safe-integer bound"
                 )
             }
         }

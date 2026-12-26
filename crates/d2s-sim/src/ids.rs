@@ -1,207 +1,53 @@
-//! Stable identities, ticks and safe integer bounds.
+//! Simulation identities, canonical model identity/time aliases and local numeric helpers.
 //!
-//! Gate 1 stand-in module: these primitives are listed in `docs/INTERFACES.md` as model-owned
-//! (`Tick`, `CommandId`, `SessionId`, `GenerationId`, seed primitives). They live here only until
-//! `d2s-model` publishes its canonical types; `d2s-sim` should then import those types instead of
-//! redefining them. See the delivery report for the exact API requested from `d2s-model`.
+//! The canonical identities and time primitives (`Tick`, `SessionId`, `GenerationId`,
+//! `CommandId`, `MAX_SAFE_INTEGER`, `TickDuration`, `NumericError`) are owned by `d2s-model`
+//! and re-exported here unchanged. This module only adds simulation-local identities
+//! (`RunSeed`, `FoeId`, `PickupId`, `TimerId`), the pinned 30 Hz/integer time-unit metadata,
+//! and canonical decimal parsing helpers for external text encodings.
 
 use std::fmt;
 
-/// Largest exact integer accepted for externally represented identity/counter fields.
+use serde::{Deserialize, Serialize};
+
+pub use d2s_model::{
+    CommandId, GenerationId, MAX_SAFE_INTEGER, NumericError, SessionId, Tick, TickDuration,
+};
+
+/// Initial authoritative generation for a fresh run.
 ///
-/// Mirrors the JavaScript safe-integer boundary referenced by `docs/CONTENT-IMPORT.md`:
-/// `Number.MAX_SAFE_INTEGER` (`2^53 - 1`). Values above this are rejected rather than rounded.
-pub const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
+/// The model deliberately accepts every `u32` generation value including zero, so the
+/// simulation chooses zero as its documented initial lifecycle generation rather than treating
+/// a valid model value as an error. A later authoritative lifecycle transition advances by
+/// exactly one via `GenerationId::checked_next`.
+pub const INITIAL_GENERATION: GenerationId = GenerationId::new(0);
 
 /// Authoritative fixed simulation rate, from `/src/game/config.ts` (`TICK = 1/30`).
 pub const TICKS_PER_SECOND: u32 = 30;
 
-/// Integer authoritative time units per tick.
+/// Canonical rational one-tick duration metadata (`1/30` second), owned by `d2s-model`.
 ///
-/// One tick is 1000 units, so one second is 30,000 units. The unit is a documented numeric rule
-/// for this prototype and is intentionally not floating-point seconds. Per-mechanic precision is
-/// recorded in `docs/DETERMINISM.md`; this crate documents its own `TimeUnit` choice.
+/// This rational is presentation/test metadata for the tick rate. It is deliberately distinct
+/// from [`TIME_UNITS_PER_TICK`], the integer sub-tick units used by synthetic cooldown rules.
+pub const TICK_DURATION: TickDuration = TickDuration::TICK;
+
+/// Integer authoritative time units per tick used by the synthetic cooldown rule.
+///
+/// One tick is 1000 integer units, so one second is 30,000 units. This is a documented
+/// simulation-local numeric rule for the synthetic prototype, not a conversion of the rational
+/// `1/30` `TickDuration` and not an estimate/rounding of floating seconds.
 pub const TIME_UNITS_PER_TICK: i64 = 1_000;
 
 /// Integer authoritative time units per second (`TICKS_PER_SECOND * TIME_UNITS_PER_TICK`).
 pub const TIME_UNITS_PER_SECOND: i64 = 30_000;
 
-/// The host-visible rational tick duration, for presentation/tests only.
-///
-/// Authoritative systems act on [`Tick`] and integer time units; they never add `1/30` to a float.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct TickDuration {
-    pub ticks_per_second: u32,
-    pub time_units_per_tick: u32,
-}
-
-impl TickDuration {
-    /// Exact 30 Hz metadata constant (matching the model API's `TickDuration::TICK`).
-    pub const TICK: TickDuration = TickDuration {
-        ticks_per_second: TICKS_PER_SECOND,
-        time_units_per_tick: TIME_UNITS_PER_TICK as u32,
-    };
-}
-
-/// Fixed 30 Hz tick duration metadata.
-pub const TICK_DURATION: TickDuration = TickDuration {
-    ticks_per_second: TICKS_PER_SECOND,
-    time_units_per_tick: TIME_UNITS_PER_TICK as u32,
-};
-
-/// A post-step boundary. `Tick(0)` is initial construction; successful step `N` ends at `N / 30 s`.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[repr(transparent)]
-pub struct Tick(u64);
-
-impl Tick {
-    /// Initial construction/keyframe boundary (alias matching the model API's `INITIAL`).
-    pub const INITIAL: Tick = Tick(0);
-    /// First gameplay step boundary (alias matching the model API's `FIRST`).
-    pub const FIRST: Tick = Tick(1);
-    /// Initial construction/keyframe boundary.
-    pub const ZERO: Tick = Tick(0);
-
-    /// Build a tick from a safe integer.
-    pub fn new(raw: u64) -> Result<Tick, SafeIntegerError> {
-        if raw > MAX_SAFE_INTEGER {
-            Err(SafeIntegerError::OutOfBounds)
-        } else {
-            Ok(Tick(raw))
-        }
-    }
-
-    /// Internal unchecked constructor for compile-time constants already known in bounds.
-    pub(crate) const fn from_raw(raw: u64) -> Tick {
-        Tick(raw)
-    }
-
-    /// Raw tick number.
-    pub const fn get(self) -> u64 {
-        self.0
-    }
-
-    /// Next boundary, or a typed overflow rather than wrapping.
-    pub fn checked_next(self) -> Result<Tick, TickOverflow> {
-        if self.0 >= MAX_SAFE_INTEGER {
-            Err(TickOverflow)
-        } else {
-            Ok(Tick(self.0 + 1))
-        }
-    }
-
-    /// Add a non-negative number of ticks, returning a typed overflow.
-    pub fn checked_add(self, ticks: u64) -> Result<Tick, TickOverflow> {
-        let raw = self.0.checked_add(ticks).ok_or(TickOverflow)?;
-        if raw > MAX_SAFE_INTEGER {
-            Err(TickOverflow)
-        } else {
-            Ok(Tick(raw))
-        }
-    }
-
-    /// Safe-integer text encoding: decimal digits only, bounded by [`MAX_SAFE_INTEGER`].
-    pub fn parse_safe_integer(text: &str) -> Result<Tick, SafeIntegerError> {
-        parse_safe_integer(text).map(Tick)
-    }
-
-    /// Exact integral seconds metadata for tests/presentation only; never used by authoritative
-    /// systems (`docs/DETERMINISM.md`). The authoritative value is the integer tick number.
-    pub fn as_seconds_metadata(self) -> f64 {
-        self.0 as f64 / TICKS_PER_SECOND as f64
-    }
-
-    /// Integer time units at this boundary (`tick * 1000`), for deterministic scheduling if a
-    /// mechanic needs sub-tick units.
-    pub fn time_units(self) -> Result<i64, TickOverflow> {
-        let units = self
-            .0
-            .checked_mul(TIME_UNITS_PER_TICK as u64)
-            .ok_or(TickOverflow)?;
-        i64::try_from(units).map_err(|_| TickOverflow)
-    }
-}
-
-impl fmt::Display for Tick {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.0)
-    }
-}
-
-/// Typed tick/counter overflow.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TickOverflow;
-
-impl fmt::Display for TickOverflow {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("tick/time counter overflow")
-    }
-}
-
-impl std::error::Error for TickOverflow {}
-
-/// Stable command identity, unique within a session.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[repr(transparent)]
-pub struct CommandId(u64);
-
-impl CommandId {
-    /// Build a command id from a value.
-    pub fn new(raw: u64) -> Result<CommandId, SafeIntegerError> {
-        if raw > MAX_SAFE_INTEGER {
-            Err(SafeIntegerError::OutOfBounds)
-        } else {
-            Ok(CommandId(raw))
-        }
-    }
-
-    pub const fn get(self) -> u64 {
-        self.0
-    }
-}
-
-/// Session identity for a command stream. A fresh game allocates a fresh id; resumable loads
-/// preserve the saved id (controller-owned lifecycle metadata).
-#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[repr(transparent)]
-pub struct SessionId(u64);
-
-impl SessionId {
-    pub fn new(raw: u64) -> Result<SessionId, SafeIntegerError> {
-        if raw > MAX_SAFE_INTEGER {
-            Err(SafeIntegerError::OutOfBounds)
-        } else {
-            Ok(SessionId(raw))
-        }
-    }
-
-    pub const fn get(self) -> u64 {
-        self.0
-    }
-}
-
-/// Authority-owned presentation lifecycle generation. Incremented only by authoritative lifecycle
-/// transitions, never by a renderer reset.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[repr(transparent)]
-pub struct GenerationId(u32);
-
-impl GenerationId {
-    /// Initial generation for a newly constructed world/act.
-    pub const INITIAL: GenerationId = GenerationId(1);
-
-    pub const fn new(raw: u32) -> GenerationId {
-        GenerationId(raw)
-    }
-
-    pub const fn get(self) -> u32 {
-        self.0
-    }
-
-    /// Next generation, or typed overflow rather than wrapping.
-    pub fn checked_next(self) -> Result<GenerationId, TickOverflow> {
-        self.0.checked_add(1).map(GenerationId).ok_or(TickOverflow)
-    }
+/// Checked tick addition with the canonical safe-integer bound; overflow never wraps.
+pub fn tick_checked_add(tick: Tick, ticks: u64) -> Result<Tick, NumericError> {
+    let raw = tick
+        .get()
+        .checked_add(ticks)
+        .ok_or(NumericError::Overflow)?;
+    Tick::new(raw)
 }
 
 /// Run seed input (`u32`, matching the reference's wrapping 32-bit seed domain).
@@ -228,8 +74,9 @@ impl RunSeed {
 }
 
 /// Stable local foe identity within the synthetic encounter.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[repr(transparent)]
+#[serde(transparent)]
 pub struct FoeId(u32);
 
 impl FoeId {
@@ -243,8 +90,9 @@ impl FoeId {
 }
 
 /// Stable local pickup identity within the synthetic encounter.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[repr(transparent)]
+#[serde(transparent)]
 pub struct PickupId(u32);
 
 impl PickupId {
@@ -258,8 +106,9 @@ impl PickupId {
 }
 
 /// Timer identity, monotonically allocated and never reused.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[repr(transparent)]
+#[serde(transparent)]
 pub struct TimerId(u64);
 
 impl TimerId {
@@ -272,7 +121,7 @@ impl TimerId {
     }
 }
 
-/// Safe-integer validation errors for external text encodings and bounds.
+/// Safe-integer validation errors for external decimal text encodings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SafeIntegerError {
     Empty,
@@ -322,57 +171,80 @@ pub fn parse_safe_integer(text: &str) -> Result<u64, SafeIntegerError> {
     }
 }
 
+/// Parse a canonical [`Tick`] from external decimal text, preserving the safe-integer rules.
+pub fn parse_tick_decimal(text: &str) -> Result<Tick, SafeIntegerError> {
+    let raw = parse_safe_integer(text)?;
+    Tick::new(raw).map_err(|_| SafeIntegerError::OutOfBounds)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
+    fn canonical_model_aliases_are_the_exact_types() {
+        // The exported aliases are re-exports of the canonical model types, not local mirrors.
+        let tick: Tick = d2s_model::Tick::INITIAL;
+        assert!(tick.is_initial());
+        let session: SessionId = d2s_model::SessionId::new(7).unwrap();
+        assert_eq!(session.get(), 7);
+        let generation: GenerationId = d2s_model::GenerationId::new(0);
+        assert_eq!(generation.get(), 0);
+        let command: CommandId = d2s_model::CommandId::new(9).unwrap();
+        assert_eq!(command.get(), 9);
+        assert_eq!(MAX_SAFE_INTEGER, d2s_model::MAX_SAFE_INTEGER);
+        assert_eq!(TICK_DURATION, d2s_model::TickDuration::TICK);
+    }
+
+    #[test]
     fn ticks_are_safe_integers_and_do_not_wrap() {
         let t0 = Tick::new(0).unwrap();
-        assert_eq!(t0, Tick::ZERO);
+        assert_eq!(t0, Tick::INITIAL);
         assert_eq!(Tick::new(1).unwrap().get(), 1);
         assert_eq!(Tick::new(MAX_SAFE_INTEGER).unwrap().get(), MAX_SAFE_INTEGER);
         assert_eq!(
             Tick::new(MAX_SAFE_INTEGER + 1),
-            Err(SafeIntegerError::OutOfBounds)
+            Err(NumericError::AboveMaxSafeInteger)
         );
         assert_eq!(
             Tick::new(MAX_SAFE_INTEGER).unwrap().checked_next(),
-            Err(TickOverflow)
+            Err(NumericError::Overflow)
+        );
+        assert_eq!(
+            tick_checked_add(Tick::new(30).unwrap(), 0).unwrap().get(),
+            30
+        );
+        assert_eq!(
+            tick_checked_add(Tick::new(MAX_SAFE_INTEGER).unwrap(), 1),
+            Err(NumericError::AboveMaxSafeInteger)
+        );
+        assert_eq!(tick_checked_add(Tick::INITIAL, 1).unwrap().get(), 1);
+        assert_eq!(tick_checked_add(Tick::FIRST, 0).unwrap().get(), 1);
+        assert_eq!(
+            tick_checked_add(Tick::INITIAL, u64::MAX),
+            Err(NumericError::AboveMaxSafeInteger)
         );
     }
 
     #[test]
     fn non_integer_and_out_of_bounds_identities_are_rejected() {
-        assert_eq!(Tick::parse_safe_integer("0").unwrap(), Tick::ZERO);
+        assert_eq!(parse_tick_decimal("0").unwrap(), Tick::INITIAL);
+        assert_eq!(parse_tick_decimal("1").unwrap().get(), 1);
         assert_eq!(
-            Tick::parse_safe_integer("1").unwrap(),
-            Tick::new(1).unwrap()
-        );
-        assert_eq!(
-            Tick::parse_safe_integer("9007199254740991").unwrap().get(),
+            parse_tick_decimal("9007199254740991").unwrap().get(),
             MAX_SAFE_INTEGER
         );
         for text in ["1.0", "1.5", "1e3", "0x10", "+1", " 1", "1 ", "abc", "00"] {
             assert!(
-                matches!(
-                    Tick::parse_safe_integer(text),
-                    Err(SafeIntegerError::NonInteger)
-                ),
+                matches!(parse_tick_decimal(text), Err(SafeIntegerError::NonInteger)),
                 "{text:?} should be rejected as non-integer"
             );
         }
+        assert_eq!(parse_tick_decimal("-1"), Err(SafeIntegerError::Negative));
+        assert_eq!(parse_tick_decimal("-1.5"), Err(SafeIntegerError::Negative));
+        assert_eq!(parse_tick_decimal(""), Err(SafeIntegerError::Empty));
         assert_eq!(
-            Tick::parse_safe_integer("-1"),
-            Err(SafeIntegerError::Negative)
-        );
-        assert_eq!(
-            Tick::parse_safe_integer("-1.5"),
-            Err(SafeIntegerError::Negative)
-        );
-        assert_eq!(Tick::parse_safe_integer(""), Err(SafeIntegerError::Empty));
-        assert_eq!(
-            Tick::parse_safe_integer("9007199254740992"),
+            parse_tick_decimal("9007199254740992"),
             Err(SafeIntegerError::OutOfBounds)
         );
         assert_eq!(
@@ -390,11 +262,42 @@ mod tests {
     }
 
     #[test]
-    fn tick_duration_is_metadata_and_integer_units_are_exact() {
-        assert_eq!(TICK_DURATION.ticks_per_second, 30);
+    fn tick_duration_metadata_and_integer_units_are_distinct_and_exact() {
+        // Rational presentation metadata is the canonical model type: exactly 1/30 second.
+        assert_eq!(TICK_DURATION.numerator_seconds(), 1);
+        assert_eq!(TICK_DURATION.denominator_seconds(), 30);
+        assert_eq!(TICK_DURATION.seconds_f64(), 1.0 / 30.0);
+        assert_eq!(TICK_DURATION, TickDuration::new());
+
+        // Synthetic cooldown integer units are a separate documented numeric rule.
+        assert_eq!(TICKS_PER_SECOND, 30);
         assert_eq!(TIME_UNITS_PER_TICK, 1_000);
         assert_eq!(TIME_UNITS_PER_SECOND, 30_000);
-        assert_eq!(Tick::new(30).unwrap().time_units().unwrap(), 30_000);
-        assert_eq!(Tick::new(1).unwrap().as_seconds_metadata(), 1.0 / 30.0);
+        assert_eq!(
+            i64::from(TICKS_PER_SECOND) * TIME_UNITS_PER_TICK,
+            TIME_UNITS_PER_SECOND
+        );
+        // 30 ticks is exactly 1 second in rational metadata without f64 accumulation.
+        assert_eq!(
+            (
+                TICK_DURATION.numerator_seconds() * u64::from(TICKS_PER_SECOND),
+                TICK_DURATION.denominator_seconds()
+            ),
+            (30, 30)
+        );
+    }
+
+    #[test]
+    fn initial_generation_is_intentional_and_zero_is_a_valid_model_value() {
+        assert_eq!(INITIAL_GENERATION, GenerationId::new(0));
+        assert_eq!(GenerationId::new(0).checked_next().unwrap().get(), 1);
+        assert_eq!(
+            GenerationId::new(u32::MAX).checked_next(),
+            Err(NumericError::Overflow)
+        );
+        // A save/controller using any valid u32 generation value (including zero) is preserved,
+        // not rejected by a sim-local non-zero rule.
+        assert_eq!(GenerationId::new(0).get(), 0);
+        assert_eq!(GenerationId::new(7).get(), 7);
     }
 }

@@ -21,6 +21,8 @@
 
 use std::fmt;
 
+use serde::{Deserialize, Serialize};
+
 /// Cooldown arithmetic errors (typed, never silent wrapping).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CooldownError {
@@ -48,8 +50,9 @@ impl fmt::Display for CooldownError {
 impl std::error::Error for CooldownError {}
 
 /// Remaining cooldown in integer time units. `<= 0` means the action is ready to try casting.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[repr(transparent)]
+#[serde(transparent)]
 pub struct Cooldown {
     remaining_units: i64,
 }

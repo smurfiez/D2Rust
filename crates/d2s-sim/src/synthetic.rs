@@ -14,7 +14,9 @@
 
 use std::fmt;
 
-use crate::ids::{FoeId, PickupId, TIME_UNITS_PER_TICK, Tick};
+use serde::{Deserialize, Serialize};
+
+use crate::ids::{FoeId, PickupId, TIME_UNITS_PER_TICK, Tick, tick_checked_add};
 
 /// Synthetic test starting health for a default hero. Not a game rule.
 pub const SYNTHETIC_TEST_HERO_HEALTH: u32 = 100;
@@ -93,7 +95,8 @@ impl fmt::Display for ScenarioError {
 impl std::error::Error for ScenarioError {}
 
 /// Bounded health state used by the synthetic hero/foes.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Health {
     current: u32,
     max: u32,
@@ -127,10 +130,22 @@ impl Health {
         self.current -= applied;
         applied
     }
+
+    /// Validate invariants required after loading saved health state.
+    pub(crate) fn validate_saved(&self) -> Result<(), &'static str> {
+        if self.max == 0 {
+            return Err("saved health maximum must be positive");
+        }
+        if self.current > self.max {
+            return Err("saved health current exceeds maximum");
+        }
+        Ok(())
+    }
 }
 
 /// Synthetic numeric rules. See module docs: all defaults are synthetic test amounts.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SyntheticRules {
     pub cast_damage: u32,
     pub cast_range: u32,
@@ -184,7 +199,7 @@ impl SyntheticRules {
 }
 
 /// Typed synthetic pickups collected in the pickups phase before the end-of-tick offer phase.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PickupEffect {
     AddCurrency(u32),
     AddXp(u32),
@@ -199,7 +214,8 @@ pub struct SyntheticFoe {
 }
 
 /// Runtime foe state, ordered by [`FoeId`] in `Game`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FoeState {
     pub id: FoeId,
     pub health: Health,
@@ -214,7 +230,8 @@ impl FoeState {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SyntheticPickup {
     pub id: PickupId,
     pub collect_tick: Tick,
@@ -222,7 +239,7 @@ pub struct SyntheticPickup {
 }
 
 /// Synthetic timer payload used by the Game timer phase.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GameTimer {
     /// Record a deterministic trace tag when fired.
     Record(u32),
@@ -305,7 +322,7 @@ impl SyntheticScenario {
             if !pickup_ids.insert(pickup.id) {
                 return Err(ScenarioError::DuplicatePickupId(pickup.id));
             }
-            if pickup.collect_tick < Tick::from_raw(1) {
+            if pickup.collect_tick < Tick::FIRST {
                 return Err(ScenarioError::PickupTickBeforeGameplay(pickup.id));
             }
             let amount = match pickup.effect {
@@ -316,7 +333,7 @@ impl SyntheticScenario {
             }
         }
         for timer in &self.timers {
-            if timer.due_tick < Tick::from_raw(1) {
+            if timer.due_tick < Tick::FIRST {
                 return Err(ScenarioError::TimerTickBeforeGameplay);
             }
             match &timer.effect {
@@ -328,9 +345,7 @@ impl SyntheticScenario {
             }
             // Check due tick + delay overflow where a delay is present.
             if let GameTimer::ScheduleDeferred { delay_ticks, .. } = timer.effect {
-                timer
-                    .due_tick
-                    .checked_add(u64::from(delay_ticks))
+                tick_checked_add(timer.due_tick, u64::from(delay_ticks))
                     .map_err(|_| ScenarioError::TickOverflow)?;
             }
         }

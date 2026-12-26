@@ -15,6 +15,8 @@
 //! gameplay draws for those three one-element candidate lists; skipping the draws would shift the
 //! RNG stream relative to the reference.
 
+use serde::{Deserialize, Serialize};
+
 use crate::ids::TICKS_PER_SECOND;
 use crate::rng::SimRandom;
 
@@ -22,7 +24,7 @@ use crate::rng::SimRandom;
 pub const SORCERESS_TREE_COUNT: usize = 3;
 
 /// The three tier-1 Sorceress skills offered by the opening first pick (Normal).
-#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum OpeningSkill {
     FireBolt,
     ChargedBolt,
@@ -73,7 +75,8 @@ pub const SORCERESS_OPENING_CANDIDATES: [OpeningTreeCandidates; SORCERESS_TREE_C
 ];
 
 /// A card in the opening hand. Level 1 matches `{ type: 'skill', id, level: 1 }` in the reference.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Card {
     pub skill: OpeningSkill,
     pub level: u8,

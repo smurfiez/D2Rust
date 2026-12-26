@@ -40,7 +40,9 @@
 use std::fmt;
 use std::marker::PhantomData;
 
-use crate::ids::{Tick, TickOverflow, TimerId};
+use serde::{Deserialize, Serialize};
+
+use crate::ids::{MAX_SAFE_INTEGER, NumericError, Tick, TimerId};
 
 /// Typed timer bookkeeping errors; overflow never wraps or reuses an id.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,8 +52,8 @@ pub enum TimerError {
     SequenceOverflow,
 }
 
-impl From<TickOverflow> for TimerError {
-    fn from(_: TickOverflow) -> TimerError {
+impl From<NumericError> for TimerError {
+    fn from(_: NumericError) -> TimerError {
         TimerError::TickOverflow
     }
 }
@@ -69,7 +71,8 @@ impl fmt::Display for TimerError {
 impl std::error::Error for TimerError {}
 
 /// A scheduled timer entry.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TimerEntry<A> {
     pub id: TimerId,
     pub due: Tick,
@@ -81,7 +84,8 @@ pub struct TimerEntry<A> {
 
 /// Deterministic timer queue kept in insertion order (`seq` ascending), with a cached earliest
 /// active deadline for `has_due`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TimerQueue<A> {
     active: Vec<TimerEntry<A>>,
     deferred: Vec<TimerEntry<A>>,
@@ -133,6 +137,51 @@ impl<A: Clone> TimerQueue<A> {
     /// Earliest due tick among active entries (excluding deferred entries), if any.
     pub fn earliest_active_due(&self) -> Option<Tick> {
         self.min_active_due
+    }
+
+    /// Validate invariants required after loading saved timer state.
+    ///
+    /// A resumable save is only taken between ticks, so no deferred entries may exist. Active
+    /// entries must be in insertion (`seq`) order with monotonic ids below the next counters,
+    /// ids/sequences unique, and the cached earliest deadline must match the active entries.
+    pub(crate) fn validate_saved(&self) -> Result<(), &'static str> {
+        if !self.deferred.is_empty() {
+            return Err("saved timer queue has deferred entries outside a timer phase");
+        }
+        if self.next_seq != self.next_id {
+            return Err("saved timer queue id and sequence counters disagree");
+        }
+        if self.next_seq > MAX_SAFE_INTEGER {
+            return Err("saved timer queue counters exceed the exact safe-integer bound");
+        }
+        let mut previous_seq: Option<u64> = None;
+        let mut previous_id: Option<u64> = None;
+        let mut min_due: Option<Tick> = None;
+        for entry in &self.active {
+            if entry.seq >= self.next_seq {
+                return Err("saved timer insertion sequence is not below the next counter");
+            }
+            if entry.id.get() >= self.next_id {
+                return Err("saved timer id is not below the next counter");
+            }
+            if let Some(previous) = previous_seq
+                && entry.seq <= previous
+            {
+                return Err("saved timer queue is not in strictly ascending insertion order");
+            }
+            if let Some(previous) = previous_id
+                && entry.id.get() <= previous
+            {
+                return Err("saved timer ids are not in strictly ascending order");
+            }
+            previous_seq = Some(entry.seq);
+            previous_id = Some(entry.id.get());
+            note_due(&mut min_due, entry.due);
+        }
+        if min_due != self.min_active_due {
+            return Err("saved timer queue earliest due metadata disagrees with active entries");
+        }
+        Ok(())
     }
 
     /// Enter the ordinary tick phase where scheduling targets the active queue.
