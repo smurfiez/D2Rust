@@ -1670,8 +1670,9 @@ fn real_wiki_corrigendum_attacks(root_path: &Path) {
         },
     )
     .unwrap_or_else(|error| panic!("unaltered pinned import failed: {error:?}"));
+    let baseline_manifest = baseline.content_manifest().unwrap();
     assert_eq!(
-        baseline.content_manifest().unwrap().content_hash().as_str(),
+        baseline_manifest.content_hash().as_str(),
         EXPECTED_CONTENT_HASH
     );
     assert_eq!(
@@ -1687,45 +1688,49 @@ fn real_wiki_corrigendum_attacks(root_path: &Path) {
             .1
             .clone()
     };
-    let fire_uri = files
-        .iter()
-        .find(|(uri, _)| uri.ends_with("skills/sorceress/fire-bolt/index.html"))
-        .unwrap()
-        .0
-        .clone();
-    let index_uri = files
-        .iter()
-        .find(|(uri, _)| uri.ends_with("skills/sorceress/index.html"))
-        .unwrap()
-        .0
-        .clone();
+    let uri_for = |suffix: &str| -> String {
+        files
+            .iter()
+            .find(|(uri, _)| uri.ends_with(suffix))
+            .unwrap_or_else(|| panic!("missing source ending with {suffix}"))
+            .0
+            .clone()
+    };
+    let fire_uri = uri_for("skills/sorceress/fire-bolt/index.html");
+    let index_uri = uri_for("skills/sorceress/index.html");
+    let attributes_uri = uri_for("wiki/attributes/index.html");
+
+    let mutated_input =
+        |mutated_uri: &str, mutated_bytes: &[u8]| -> (String, MemoryInputProvider) {
+            let mut provider = MemoryInputProvider::new();
+            for (uri, bytes) in &files {
+                if uri == mutated_uri {
+                    provider.insert_wiki_html(uri, mutated_bytes.to_vec());
+                } else {
+                    provider.insert_wiki_html(uri, bytes.clone());
+                }
+            }
+            let mut value = fixture_value.clone();
+            for spec in value["sources"].as_array_mut().unwrap() {
+                if spec["uri"].as_str().unwrap() == mutated_uri {
+                    // Update the declared length/sha256 so source verification
+                    // passes and the extractor (not hash prevalidation) rejects
+                    // the conflicting structure.
+                    spec["sha256"] = json!(sha256_hex(mutated_bytes));
+                    spec["bytes"] = json!(mutated_bytes.len());
+                }
+            }
+            (serde_json::to_string(&value).unwrap(), provider)
+        };
 
     let run_attack = |name: &str,
                       mutated_uri: &str,
                       mutated_bytes: Vec<u8>,
-                      expected_fragment: &str,
+                      expected_phrase: &str,
                       expected_label: &str| {
         let mutated_sha = sha256_hex(&mutated_bytes);
         let mutated_len = mutated_bytes.len();
-        let mut provider = MemoryInputProvider::new();
-        for (uri, bytes) in &files {
-            if uri == mutated_uri {
-                provider.insert_wiki_html(uri, mutated_bytes.clone());
-            } else {
-                provider.insert_wiki_html(uri, bytes.clone());
-            }
-        }
-        let mut value = fixture_value.clone();
-        for spec in value["sources"].as_array_mut().unwrap() {
-            if spec["uri"].as_str().unwrap() == mutated_uri {
-                // Update the declared length/sha256 so source verification
-                // passes and the extractor (not hash prevalidation) rejects
-                // the conflicting structure.
-                spec["sha256"] = json!(mutated_sha);
-                spec["bytes"] = json!(mutated_len);
-            }
-        }
-        let input_text = serde_json::to_string(&value).unwrap();
+        let (input_text, provider) = mutated_input(mutated_uri, &mutated_bytes);
         let error = match import_content_text(
             &input_text,
             &provider,
@@ -1742,16 +1747,12 @@ fn real_wiki_corrigendum_attacks(root_path: &Path) {
         assert_eq!(
             error.code(),
             "EXTRACTOR_LAYOUT_UNSUPPORTED",
-            "{name}: expected extraction ambiguity error, got {error:?}"
+            "{name}: expected extraction error, got {error:?}"
         );
         let message = error.to_string();
         assert!(
-            message.contains("expected exactly one"),
-            "{name}: missing exact-one ambiguity phrasing: {message}"
-        );
-        assert!(
-            message.contains(expected_fragment),
-            "{name}: missing scope phrase {expected_fragment:?}: {message}"
+            message.contains(expected_phrase),
+            "{name}: missing phrase {expected_phrase:?}: {message}"
         );
         assert!(
             message.contains(expected_label),
@@ -1783,8 +1784,53 @@ fn real_wiki_corrigendum_attacks(root_path: &Path) {
         );
     };
 
+    // Positive mutation: comments containing closing-tag text are ignored like
+    // the DOM, and nested formatting (<b>) plus extra spaces inside an English
+    // cell keep the same complete English value. Records must stay identical.
+    let run_positive = |name: &str, mutated_uri: &str, mutated_bytes: Vec<u8>| {
+        let mutated_sha = sha256_hex(&mutated_bytes);
+        let mutated_len = mutated_bytes.len();
+        let (input_text, provider) = mutated_input(mutated_uri, &mutated_bytes);
+        let imported = import_content_text(
+            &input_text,
+            &provider,
+            ImportOptions {
+                require_build_match: true,
+            },
+        )
+        .unwrap_or_else(|error| panic!("{name}: expected accepted pinned mutation: {error:?}"));
+        let manifest = imported.content_manifest().unwrap();
+        for id in ["sorceress.initial_mana", "sorceress.opening_skills"] {
+            assert_eq!(
+                manifest.record(id).unwrap().data(),
+                baseline_manifest.record(id).unwrap().data(),
+                "{name}: record data changed"
+            );
+            assert_eq!(
+                manifest.record(id).unwrap().record_hash(),
+                baseline_manifest.record(id).unwrap().record_hash(),
+                "{name}: record hash changed"
+            );
+        }
+        assert_ne!(
+            manifest.content_hash(),
+            baseline_manifest.content_hash(),
+            "{name}: source bytes changed so content hash must change"
+        );
+        let parsed = ContentManifest::parse_json(&imported.to_canonical_json_line().unwrap())
+            .expect("round-trip accepted manifest");
+        assert_eq!(&parsed, manifest);
+        println!(
+            "real-wiki Sorceress accepted mutation {name}: uri={mutated_uri} mutated_bytes={mutated_len} mutated_sha256={mutated_sha} content_hash={} records=identical",
+            manifest.content_hash()
+        );
+    };
+
     let fire_html = String::from_utf8(bytes_for("skills/sorceress/fire-bolt/index.html")).unwrap();
-    // 1. Second contradictory Cold Skills hero facts list inside wiki-hero.
+    let index_html = String::from_utf8(bytes_for("skills/sorceress/index.html")).unwrap();
+    let attributes_html = String::from_utf8(bytes_for("wiki/attributes/index.html")).unwrap();
+
+    // ——— Earlier balanced-hierarchy attacks (must keep rejecting) ———
     let hero_attack = replace_exactly_one(
         &fire_html,
         "</dl></div></div><section id=\"what\">",
@@ -1795,10 +1841,9 @@ fn real_wiki_corrigendum_attacks(root_path: &Path) {
         "hero-second-cold-facts-list",
         &fire_uri,
         hero_attack.into_bytes(),
-        "dl.wiki-facts list inside div.wiki-hero",
+        "expected exactly one dl.wiki-facts list inside div.wiki-hero",
         "wiki.fire-bolt",
     );
-    // 2. Second #what facts list stating a contradictory 22-damage Fire Bolt.
     let what_attack = replace_exactly_one(
         &fire_html,
         "</dl></section><section id=\"notes\">",
@@ -1809,27 +1854,206 @@ fn real_wiki_corrigendum_attacks(root_path: &Path) {
         "what-second-22-damage-list",
         &fire_uri,
         what_attack.into_bytes(),
-        "dl.wiki-facts list inside section#what",
+        "expected exactly one dl.wiki-facts list inside section#what",
         "wiki.fire-bolt",
     );
-    // 3. Second Cold Skills h3 inside the Fire tree.
-    let index_html = String::from_utf8(bytes_for("skills/sorceress/index.html")).unwrap();
     let anchor = "<div class=\"wiki-tree\"><h3><span data-in=\"en\">Fire Skills</span>";
     assert_eq!(index_html.matches(anchor).count(), 1, "fire tree anchor");
     let anchor_pos = index_html.find(anchor).unwrap();
-    let h3_end = index_html[anchor_pos..]
+    let h3_close_start = index_html[anchor_pos..]
         .find("</h3>")
         .expect("fire heading close")
-        + anchor_pos
-        + "</h3>".len();
-    let mut heading_attack = index_html.clone();
-    heading_attack.insert_str(h3_end, "<h3><span data-in=\"en\">Cold Skills</span></h3>");
+        + anchor_pos;
+    let mut sibling_heading = index_html.clone();
+    sibling_heading.insert_str(
+        h3_close_start + "</h3>".len(),
+        "<h3><span data-in=\"en\">Cold Skills</span></h3>",
+    );
     run_attack(
         "fire-tree-second-cold-heading",
         &index_uri,
-        heading_attack.into_bytes(),
-        "h3 heading inside wiki-tree block",
+        sibling_heading.into_bytes(),
+        "expected exactly one h3 heading inside wiki-tree block",
         "wiki.sorceress-skills",
+    );
+
+    // ——— DeepSeek scope-truncation attacks ———
+    // 1) #what containing a nested <section> around the old list, then a
+    // second contradictory list before the outer close.
+    let what_head = "<section id=\"what\"><h2><span data-in=\"en\">What it does</span><span data-in=\"ko\" lang=\"ko\">효과</span></h2><dl class=\"wiki-facts\">";
+    let nested_head = "<section id=\"what\"><h2><span data-in=\"en\">What it does</span><span data-in=\"ko\" lang=\"ko\">효과</span></h2><section><dl class=\"wiki-facts\">";
+    let stage1 = replace_exactly_one(&fire_html, what_head, nested_head, "nested what head");
+    let nested_section_attack = replace_exactly_one(
+        &stage1,
+        "</dl></section><section id=\"notes\">",
+        &format!("</dl></section>{WHAT_22_LIST}</section><section id=\"notes\">"),
+        "nested what tail",
+    );
+    run_attack(
+        "what-nested-section-second-22-list",
+        &fire_uri,
+        nested_section_attack.into_bytes(),
+        "expected exactly one dl.wiki-facts list inside section#what",
+        "wiki.fire-bolt",
+    );
+    // 2) comment `<!-- </section> -->` must not close #what early.
+    let comment_section_attack = replace_exactly_one(
+        &fire_html,
+        "</dl></section><section id=\"notes\">",
+        &format!("</dl><!-- </section> -->{WHAT_22_LIST}</section><section id=\"notes\">"),
+        "comment what close",
+    );
+    run_attack(
+        "what-comment-close-second-22-list",
+        &fire_uri,
+        comment_section_attack.into_bytes(),
+        "expected exactly one dl.wiki-facts list inside section#what",
+        "wiki.fire-bolt",
+    );
+    // 3) comment `<!-- </div> -->` must not close hero early.
+    let hero_comment_attack = replace_exactly_one(
+        &fire_html,
+        "</dl></div></div><section id=\"what\">",
+        &format!("</dl></div><!-- </div> -->{HERO_COLD_LIST}</div><section id=\"what\">"),
+        "comment hero close",
+    );
+    run_attack(
+        "hero-comment-close-second-cold-list",
+        &fire_uri,
+        hero_comment_attack.into_bytes(),
+        "expected exactly one dl.wiki-facts list inside div.wiki-hero",
+        "wiki.fire-bolt",
+    );
+    // 4) nested <h3> inside the Fire tree heading.
+    let mut nested_heading = index_html.clone();
+    nested_heading.insert_str(
+        h3_close_start,
+        "<h3><span data-in=\"en\">Cold Skills</span></h3>",
+    );
+    run_attack(
+        "fire-tree-nested-h3",
+        &index_uri,
+        nested_heading.into_bytes(),
+        "expected exactly one h3 heading inside wiki-tree block",
+        "wiki.sorceress-skills",
+    );
+
+    // ——— English first-match cell attacks ———
+    // 5) duplicate contradictory English damage sentence at row[1].
+    let row1_damage_attack = replace_exactly_one(
+        &fire_html,
+        "<td><span data-in=\"en\">Fires 1 bolt at the nearest monsters for 21 damage.</span>",
+        "<td><span data-in=\"en\">Fires 1 bolt at the nearest monsters for 21 damage.</span><span data-in=\"en\">Fires 1 bolt at the nearest monsters for 22 damage.</span>",
+        "row1 duplicate damage",
+    );
+    run_attack(
+        "row1-duplicate-english-damage",
+        &fire_uri,
+        row1_damage_attack.into_bytes(),
+        "must contain exactly one English value",
+        "wiki.fire-bolt",
+    );
+    // 6a) duplicate level number: bare 1 plus an English 2.
+    let level_attack = replace_exactly_one(
+        &fire_html,
+        "<tr><td>1</td><td><span data-in=\"en\">Fires 1 bolt",
+        "<tr><td>1<span data-in=\"en\">2</span></td><td><span data-in=\"en\">Fires 1 bolt",
+        "row level bare plus english",
+    );
+    run_attack(
+        "level-cell-bare-plus-english-number",
+        &fire_uri,
+        level_attack.into_bytes(),
+        "has text outside its English value",
+        "wiki.fire-bolt",
+    );
+    // 6b) duplicate level number: two English numbers in the level cell.
+    let level_two_attack = replace_exactly_one(
+        &fire_html,
+        "<tr><td>1</td><td><span data-in=\"en\">Fires 1 bolt",
+        "<tr><td><span data-in=\"en\">1</span><span data-in=\"en\">2</span></td><td><span data-in=\"en\">Fires 1 bolt",
+        "row level two english",
+    );
+    run_attack(
+        "level-cell-two-english-numbers",
+        &fire_uri,
+        level_two_attack.into_bytes(),
+        "must contain exactly one numeric value",
+        "wiki.fire-bolt",
+    );
+    // 7) duplicate Recharge header label.
+    let recharge_header_attack = replace_exactly_one(
+        &fire_html,
+        "<th><span data-in=\"en\">Recharge</span><span data-in=\"ko\" lang=\"ko\">재사용 대기</span></th>",
+        "<th><span data-in=\"en\">Recharge</span><span data-in=\"en\">Recharge</span><span data-in=\"ko\" lang=\"ko\">재사용 대기</span></th>",
+        "recharge header duplicate",
+    );
+    run_attack(
+        "recharge-header-duplicate-english-label",
+        &fire_uri,
+        recharge_header_attack.into_bytes(),
+        "must contain exactly one English label",
+        "wiki.fire-bolt",
+    );
+    // 8) duplicate English unit span in the Recharge cell.
+    let recharge_cell_attack = replace_exactly_one(
+        &fire_html,
+        "<td>0.85<span data-in=\"en\">s</span><span data-in=\"ko\" lang=\"ko\">초</span></td>",
+        "<td>0.85<span data-in=\"en\">s</span><span data-in=\"en\">s</span><span data-in=\"ko\" lang=\"ko\">초</span></td>",
+        "recharge cell duplicate unit",
+    );
+    run_attack(
+        "recharge-cell-duplicate-english-unit",
+        &fire_uri,
+        recharge_cell_attack.into_bytes(),
+        "recharge cell English unit span must be",
+        "wiki.fire-bolt",
+    );
+    // 9) duplicate English values in the class attributes energy cell (the
+    // class.initial_mana record's own English-cell extraction path).
+    let attribute_energy_attack = replace_exactly_one(
+        &attributes_html,
+        "<tr><td><span data-in=\"en\">Sorceress</span><span data-in=\"ko\" lang=\"ko\">원소술사</span></td><td>10</td><td>25</td><td>10</td><td>35</td>",
+        "<tr><td><span data-in=\"en\">Sorceress</span><span data-in=\"ko\" lang=\"ko\">원소술사</span></td><td>10</td><td>25</td><td>10</td><td><span data-in=\"en\">35</span><span data-in=\"en\">36</span></td>",
+        "attributes energy duplicate",
+    );
+    run_attack(
+        "class-attributes-duplicate-english-energy",
+        &attributes_uri,
+        attribute_energy_attack.into_bytes(),
+        "must contain exactly one numeric value",
+        "wiki.attributes",
+    );
+
+    // ——— Positive mutations: comments ignored, formatting highlights/spaces
+    // still match the same complete English grammar ———
+    let comment_only_fire = replace_exactly_one(
+        &fire_html,
+        "</dl></div></div><section id=\"what\">",
+        "</dl></div><!-- </div> --></div><section id=\"what\">",
+        "positive hero comment",
+    );
+    let comment_only_fire = replace_exactly_one(
+        &comment_only_fire,
+        "</dl></section><section id=\"notes\">",
+        "</dl><!-- </section> --></section><section id=\"notes\">",
+        "positive what comment",
+    );
+    run_positive(
+        "comments-with-closing-tags-are-ignored",
+        &fire_uri,
+        comment_only_fire.into_bytes(),
+    );
+    let highlight_fire = replace_exactly_one(
+        &fire_html,
+        "<td><span data-in=\"en\">Fires 1 bolt at the nearest monsters for 21 damage.</span>",
+        "<td><span data-in=\"en\">Fires 1 bolt at the nearest monsters for  <b>21</b>   damage.</span>",
+        "positive formatting highlight",
+    );
+    run_positive(
+        "english-cell-formatting-highlight-and-spaces",
+        &fire_uri,
+        highlight_fire.into_bytes(),
     );
 }
 
@@ -1850,4 +2074,391 @@ fn optional_real_wiki_duplicate_scoped_attacks_fail_at_extraction() {
         root_path.display()
     );
     real_wiki_corrigendum_attacks(&root_path);
+}
+
+// ——— Consolidated corrigendum: strict English-cell grammar and bounded
+// structural tree regressions (synthetic) ———
+
+const SYNTH_WHAT_HEAD: &str = "<section id=\"what\"><h2><span data-in=\"en\">What it does</span></h2><dl class=\"wiki-facts\">";
+const SYNTH_WHAT_END: &str = "</dl></section>\n<section id=\"notes\">";
+const SYNTH_HERO_END: &str = "</dl></div></div>\n<section id=\"what\">";
+const SYNTH_FIRE_HEADING: &str =
+    "<div class=\"wiki-tree\"><h3><span data-in=\"en\">Fire Skills</span></h3>";
+
+#[test]
+fn duplicate_english_cell_values_fail_explicitly() {
+    let fixture = SyntheticFixture::new();
+    let baseline = import_fixture(&fixture).expect("baseline synthetic import");
+    assert_eq!(
+        baseline.content_manifest().unwrap().records().len(),
+        2,
+        "baseline must be valid"
+    );
+
+    // 1. Duplicate contradictory English damage sentence at row[1] (added as
+    // a second English span after the valid one).
+    let mut fixture = SyntheticFixture::new();
+    fixture.fire = replace_exactly_one(
+        &fixture.fire,
+        "<td><span data-in=\"en\">Fires 1 bolt at the nearest monsters for 21 damage.</span>",
+        "<td><span data-in=\"en\">Fires 1 bolt at the nearest monsters for 21 damage.</span><span data-in=\"en\">Fires 1 bolt at the nearest monsters for 22 damage.</span>",
+        "synthetic row1 duplicate damage span",
+    );
+    let error = expect_code(import_fixture(&fixture), "EXTRACTOR_LAYOUT_UNSUPPORTED");
+    assert!(
+        error
+            .to_string()
+            .contains("level 1 damage statement cell must contain exactly one English value, found 2 English values"),
+        "unexpected message: {error}"
+    );
+
+    // 2. Duplicate contradictory bare English text after the statement span.
+    let mut fixture = SyntheticFixture::new();
+    fixture.fire = replace_exactly_one(
+        &fixture.fire,
+        "<td><span data-in=\"en\">Fires 1 bolt at the nearest monsters for 21 damage.</span>",
+        "<td><span data-in=\"en\">Fires 1 bolt at the nearest monsters for 21 damage.</span> Fires 1 bolt at the nearest monsters for 22 damage.",
+        "synthetic row1 bare contradictory text",
+    );
+    let error = expect_code(import_fixture(&fixture), "EXTRACTOR_LAYOUT_UNSUPPORTED");
+    assert!(
+        error
+            .to_string()
+            .contains("level 1 damage statement cell has text outside its English value"),
+        "unexpected message: {error}"
+    );
+
+    // 3. Duplicate contradictory text inside the same English span.
+    let mut fixture = SyntheticFixture::new();
+    fixture.fire = replace_exactly_one(
+        &fixture.fire,
+        "<td><span data-in=\"en\">Fires 1 bolt at the nearest monsters for 21 damage.</span>",
+        "<td><span data-in=\"en\">Fires 1 bolt at the nearest monsters for 21 damage. Fires 1 bolt at the nearest monsters for 22 damage.</span>",
+        "synthetic row1 same-span duplicate text",
+    );
+    expect_code(import_fixture(&fixture), "EXTRACTOR_VALUE_MISMATCH");
+
+    // 4a. Duplicate level number: bare 1 plus an English 2.
+    let mut fixture = SyntheticFixture::new();
+    fixture.fire = replace_exactly_one(
+        &fixture.fire,
+        "<tr><td>1</td><td><span data-in=\"en\">Fires 1 bolt",
+        "<tr><td>1<span data-in=\"en\">2</span></td><td><span data-in=\"en\">Fires 1 bolt",
+        "synthetic level bare plus english",
+    );
+    let error = expect_code(import_fixture(&fixture), "EXTRACTOR_LAYOUT_UNSUPPORTED");
+    assert!(
+        error
+            .to_string()
+            .contains("level number cell has text outside its English value"),
+        "unexpected message: {error}"
+    );
+
+    // 4b. Duplicate level number: two English numbers in the level cell.
+    let mut fixture = SyntheticFixture::new();
+    fixture.fire = replace_exactly_one(
+        &fixture.fire,
+        "<tr><td>1</td><td><span data-in=\"en\">Fires 1 bolt",
+        "<tr><td><span data-in=\"en\">1</span><span data-in=\"en\">2</span></td><td><span data-in=\"en\">Fires 1 bolt",
+        "synthetic level two english",
+    );
+    let error = expect_code(import_fixture(&fixture), "EXTRACTOR_LAYOUT_UNSUPPORTED");
+    assert!(
+        error.to_string().contains(
+            "level number cell must contain exactly one numeric value, found 2 English values"
+        ),
+        "unexpected message: {error}"
+    );
+
+    // 5. Duplicate Recharge header label inside the same header cell.
+    let mut fixture = SyntheticFixture::new();
+    fixture.fire = replace_exactly_one(
+        &fixture.fire,
+        "<th><span data-in=\"en\">Recharge</span></th>",
+        "<th><span data-in=\"en\">Recharge</span><span data-in=\"en\">Recharge</span></th>",
+        "synthetic duplicate Reacharge header label",
+    );
+    let error = expect_code(import_fixture(&fixture), "EXTRACTOR_LAYOUT_UNSUPPORTED");
+    assert!(
+        error
+            .to_string()
+            .contains("level table header cell 2 (recharge) must contain exactly one English label, found 2 English values"),
+        "unexpected message: {error}"
+    );
+
+    // 6. Duplicate English unit span in the Recharge cell.
+    let mut fixture = SyntheticFixture::new();
+    fixture.fire = replace_exactly_one(
+        &fixture.fire,
+        "<td>0.85<span data-in=\"en\">s</span><span data-in=\"ko\" lang=\"ko\">초</span></td>",
+        "<td>0.85<span data-in=\"en\">s</span><span data-in=\"en\">s</span><span data-in=\"ko\" lang=\"ko\">초</span></td>",
+        "synthetic duplicate recharge unit",
+    );
+    let error = expect_code(import_fixture(&fixture), "EXTRACTOR_LAYOUT_UNSUPPORTED");
+    assert!(
+        error
+            .to_string()
+            .contains("recharge cell English unit span must be [\"s\"], got [\"s\", \"s\"]"),
+        "unexpected message: {error}"
+    );
+
+    // 7. Duplicate English energy value in the class attributes row
+    // (class.initial_mana English-cell path).
+    let mut fixture = SyntheticFixture::new();
+    fixture.attributes = replace_exactly_one(
+        &fixture.attributes,
+        "<tr><td><span data-in=\"en\">Sorceress</span></td><td>10</td><td>25</td><td>10</td><td>35</td></tr>",
+        "<tr><td><span data-in=\"en\">Sorceress</span></td><td>10</td><td>25</td><td>10</td><td><span data-in=\"en\">35</span><span data-in=\"en\">36</span></td></tr>",
+        "synthetic attributes duplicate energy",
+    );
+    let error = expect_code(import_fixture(&fixture), "EXTRACTOR_LAYOUT_UNSUPPORTED");
+    assert!(
+        error
+            .to_string()
+            .contains("energy cell must contain exactly one numeric value, found 2 English values"),
+        "unexpected message: {error}"
+    );
+
+    // 8. Duplicate English class name in a class row cell.
+    let mut fixture = SyntheticFixture::new();
+    fixture.attributes = replace_exactly_one(
+        &fixture.attributes,
+        "<tr><td><span data-in=\"en\">Sorceress</span></td><td>10</td>",
+        "<tr><td><span data-in=\"en\">Sorceress</span><span data-in=\"en\">Amazon</span></td><td>10</td>",
+        "synthetic attributes duplicate class name",
+    );
+    let error = expect_code(import_fixture(&fixture), "EXTRACTOR_LAYOUT_UNSUPPORTED");
+    assert!(
+        error.to_string().contains(
+            "class name cell must contain exactly one English value, found 2 English values"
+        ),
+        "unexpected message: {error}"
+    );
+}
+
+#[test]
+fn nested_section_comment_and_nested_h3_attacks_fail_explicitly_without_manifest() {
+    // 1. #what with a nested <section> around the old list, then a second
+    // contradictory 22-damage list before the outer </section>.
+    let mut fixture = SyntheticFixture::new();
+    let stage1 = replace_exactly_one(
+        &fixture.fire,
+        SYNTH_WHAT_HEAD,
+        "<section id=\"what\"><h2><span data-in=\"en\">What it does</span></h2><section><dl class=\"wiki-facts\">",
+        "synthetic nested what head",
+    );
+    fixture.fire = replace_exactly_one(
+        &stage1,
+        SYNTH_WHAT_END,
+        &format!("</dl></section>{WHAT_22_LIST}</section>\n<section id=\"notes\">"),
+        "synthetic nested what tail",
+    );
+    let error = expect_code(import_fixture(&fixture), "EXTRACTOR_LAYOUT_UNSUPPORTED");
+    assert!(
+        error
+            .to_string()
+            .contains("expected exactly one dl.wiki-facts list inside section#what, found 2"),
+        "unexpected message: {error}"
+    );
+
+    // 2. Comment `<!-- </section> -->` must not close #what early and hide a
+    // second contradictory facts list.
+    let mut fixture = SyntheticFixture::new();
+    fixture.fire = replace_exactly_one(
+        &fixture.fire,
+        SYNTH_WHAT_END,
+        &format!("</dl><!-- </section> -->{WHAT_22_LIST}</section>\n<section id=\"notes\">"),
+        "synthetic comment what close",
+    );
+    let error = expect_code(import_fixture(&fixture), "EXTRACTOR_LAYOUT_UNSUPPORTED");
+    assert!(
+        error
+            .to_string()
+            .contains("expected exactly one dl.wiki-facts list inside section#what, found 2"),
+        "unexpected message: {error}"
+    );
+
+    // 3. Comment `<!-- </div> -->` must not close hero early and hide a
+    // second Cold Skills facts list.
+    let mut fixture = SyntheticFixture::new();
+    fixture.fire = replace_exactly_one(
+        &fixture.fire,
+        SYNTH_HERO_END,
+        &format!("</dl></div><!-- </div> -->{HERO_COLD_LIST}</div>\n<section id=\"what\">"),
+        "synthetic comment hero close",
+    );
+    let error = expect_code(import_fixture(&fixture), "EXTRACTOR_LAYOUT_UNSUPPORTED");
+    assert!(
+        error
+            .to_string()
+            .contains("expected exactly one dl.wiki-facts list inside div.wiki-hero, found 2"),
+        "unexpected message: {error}"
+    );
+
+    // 4. Nested <h3> heading inside the Fire tree heading.
+    let mut fixture = SyntheticFixture::new();
+    fixture.index = replace_exactly_one(
+        &fixture.index,
+        SYNTH_FIRE_HEADING,
+        "<div class=\"wiki-tree\"><h3><span data-in=\"en\">Fire Skills</span><h3><span data-in=\"en\">Cold Skills</span></h3></h3>",
+        "synthetic nested h3",
+    );
+    let error = expect_code(import_fixture(&fixture), "EXTRACTOR_LAYOUT_UNSUPPORTED");
+    assert!(
+        error
+            .to_string()
+            .contains("expected exactly one h3 heading inside wiki-tree block, found 2"),
+        "unexpected message: {error}"
+    );
+
+    // 5. Malformed structural HTML is an explicit extraction error:
+    //    (a) unclosed section
+    let mut fixture = SyntheticFixture::new();
+    fixture.fire = replace_exactly_one(
+        &fixture.fire,
+        SYNTH_WHAT_END,
+        "</dl>\n<section id=\"notes\">",
+        "synthetic unclosed section",
+    );
+    let error = expect_code(import_fixture(&fixture), "EXTRACTOR_LAYOUT_UNSUPPORTED");
+    assert!(
+        error.to_string().contains("malformed HTML"),
+        "unexpected message: {error}"
+    );
+
+    //    (b) mismatched closing tag
+    let mut fixture = SyntheticFixture::new();
+    fixture.fire = replace_exactly_one(
+        &fixture.fire,
+        SYNTH_WHAT_END,
+        "</dl></div>\n<section id=\"notes\">",
+        "synthetic mismatched close",
+    );
+    let error = expect_code(import_fixture(&fixture), "EXTRACTOR_LAYOUT_UNSUPPORTED");
+    assert!(
+        error.to_string().contains("malformed HTML")
+            && error.to_string().contains("mismatched closing tag"),
+        "unexpected message: {error}"
+    );
+
+    //    (c) unterminated HTML comment
+    let mut fixture = SyntheticFixture::new();
+    fixture.fire = replace_exactly_one(
+        &fixture.fire,
+        "</article></body></html>",
+        "<!-- unterminated comment</article></body></html>",
+        "synthetic unterminated comment",
+    );
+    let error = expect_code(import_fixture(&fixture), "EXTRACTOR_LAYOUT_UNSUPPORTED");
+    assert!(
+        error.to_string().contains("malformed HTML")
+            && error.to_string().contains("unterminated HTML comment"),
+        "unexpected message: {error}"
+    );
+
+    //    (d) unterminated attribute quote
+    let mut fixture = SyntheticFixture::new();
+    fixture.fire = replace_exactly_one(
+        &fixture.fire,
+        SYNTH_WHAT_HEAD,
+        "<section id=\"what\"><h2><span data-in=\"en\">What it does</span></h2><dl class=\"wiki-facts>",
+        "synthetic unterminated quote",
+    );
+    let error = expect_code(import_fixture(&fixture), "EXTRACTOR_LAYOUT_UNSUPPORTED");
+    assert!(
+        error.to_string().contains("malformed HTML"),
+        "unexpected message: {error}"
+    );
+
+    //    (e) stray closing tag
+    let mut fixture = SyntheticFixture::new();
+    fixture.fire = replace_exactly_one(
+        &fixture.fire,
+        SYNTH_HERO_END,
+        "</dl></div></div></div>\n<section id=\"what\">",
+        "synthetic stray close",
+    );
+    let error = expect_code(import_fixture(&fixture), "EXTRACTOR_LAYOUT_UNSUPPORTED");
+    assert!(
+        error.to_string().contains("malformed HTML"),
+        "unexpected message: {error}"
+    );
+}
+
+#[test]
+fn comments_and_formatting_highlights_keep_valid_cells_unchanged() {
+    let baseline = import_fixture(&SyntheticFixture::new()).unwrap();
+    let baseline_manifest = baseline.content_manifest().unwrap();
+
+    // Comments containing closing-tag text are ignored like the DOM; with no
+    // extra conflicting facts list the import still succeeds with identical
+    // record data and record hashes.
+    let mut fixture = SyntheticFixture::new();
+    let stage1 = replace_exactly_one(
+        &fixture.fire,
+        SYNTH_HERO_END,
+        "</dl></div><!-- </div> --></div>\n<section id=\"what\">",
+        "positive hero comment",
+    );
+    fixture.fire = replace_exactly_one(
+        &stage1,
+        SYNTH_WHAT_END,
+        "</dl><!-- </section> --></section>\n<section id=\"notes\">",
+        "positive what comment",
+    );
+    let imported = import_fixture(&fixture).expect("comment-only mutation must be accepted");
+    let manifest = imported.content_manifest().unwrap();
+    for id in ["sorceress.initial_mana", "sorceress.opening_skills"] {
+        assert_eq!(
+            manifest.record(id).unwrap().data(),
+            baseline_manifest.record(id).unwrap().data()
+        );
+        assert_eq!(
+            manifest.record(id).unwrap().record_hash(),
+            baseline_manifest.record(id).unwrap().record_hash()
+        );
+    }
+    assert_ne!(manifest.content_hash(), baseline_manifest.content_hash());
+    assert_eq!(
+        &ContentManifest::parse_json(&imported.to_canonical_json_line().unwrap()).unwrap(),
+        manifest
+    );
+
+    // Nested formatting tags and extra spaces inside an English cell keep
+    // the same complete normalized English value.
+    let mut fixture = SyntheticFixture::new();
+    fixture.fire = replace_exactly_one(
+        &fixture.fire,
+        "<td><span data-in=\"en\">Fires 1 bolt at the nearest monsters for 21 damage.</span>",
+        "<td><span data-in=\"en\">Fires 1 bolt at the nearest monsters for   <b>21</b>   damage.</span>",
+        "positive formatting highlight",
+    );
+    let imported = import_fixture(&fixture).expect("formatting highlight must be accepted");
+    let manifest = imported.content_manifest().unwrap();
+    for id in ["sorceress.initial_mana", "sorceress.opening_skills"] {
+        assert_eq!(
+            manifest.record(id).unwrap().data(),
+            baseline_manifest.record(id).unwrap().data()
+        );
+        assert_eq!(
+            manifest.record(id).unwrap().record_hash(),
+            baseline_manifest.record(id).unwrap().record_hash()
+        );
+    }
+
+    // A plain wrapper span around the English value keeps one English value.
+    let mut fixture = SyntheticFixture::new();
+    fixture.fire = replace_exactly_one(
+        &fixture.fire,
+        "<td><span data-in=\"en\">Fires 1 bolt at the nearest monsters for 21 damage.</span>",
+        "<td><span class=\"hl\"><span data-in=\"en\">Fires 1 bolt at the nearest monsters for 21 damage.</span></span>",
+        "positive wrapper span",
+    );
+    let imported = import_fixture(&fixture).expect("plain wrapper span must be accepted");
+    assert_eq!(
+        imported.content_manifest().unwrap().records()[1]
+            .data()
+            .record_type(),
+        RecordType::ClassOpeningSkills
+    );
 }

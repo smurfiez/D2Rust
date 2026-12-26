@@ -380,201 +380,540 @@ pub(crate) fn parse_section_tables(
     Ok(tables)
 }
 
-/// Raw HTML inner content of every table cell in every table of a wiki
-/// section. Only the new narrow Sorceress extractors use this; the four
-/// Gate 0 extractors keep the exact English-cell `parse_section_tables`
-/// behaviour above.
-pub(crate) fn parse_section_raw_tables(
-    html: &str,
-    section_id: &str,
-    label: &str,
-) -> Result<Vec<Vec<Vec<String>>>, ContentError> {
-    let section = find_section(html, section_id, label)?;
-    let mut tables = Vec::new();
-    let mut position = 0;
-    while let Some((_start, tag_end)) = find_single_named_open(section, "table", position) {
-        let Some((close_start, close_end)) = find_closing_tag(section, "table", tag_end) else {
-            position = tag_end;
-            continue;
-        };
-        let rows = parse_raw_rows(&section[tag_end..close_start]);
-        if !rows.is_empty() {
-            tables.push(rows);
+// ---------------------------------------------------------------------------
+// Bounded structural HTML tree for the narrow new Sorceress extractors.
+//
+// The accepted grammar is the strictly well-nested, comment-ignoring markup
+// of the pinned wiki pages: elements open and close in matching order, raw
+// text elements (`script`/`style`) are opaque and skipped, standard HTML void
+// elements and explicit `/>` elements are empty, comments `<!-- ... -->` and
+// declarations `<!...>` are ignored (never trusted as markup or text), and
+// attribute values may contain `>` inside single or double quotes. Anything
+// else (unterminated comment/tag/quote, mismatched or unclosed tags, nested
+// same-name structural headings where callers require exactly one) is an
+// explicit unsupported-layout error. This is not a browser HTML parser and
+// makes no general HTML-security claim; it is a bounded lexical tree for the
+// pinned wiki evidence and its negative probes.
+// ---------------------------------------------------------------------------
+
+/// One parsed HTML node: either an element or a raw text segment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HtmlNode<'a> {
+    tag: String,
+    open_tag: &'a str,
+    inner: &'a str,
+    text: &'a str,
+    children: Vec<HtmlNode<'a>>,
+}
+
+impl<'a> HtmlNode<'a> {
+    pub(crate) fn tag_name(&self) -> &str {
+        &self.tag
+    }
+
+    pub(crate) fn is_text(&self) -> bool {
+        self.tag == "#text"
+    }
+
+    pub(crate) fn is_element(&self, name: &str) -> bool {
+        self.tag == name
+    }
+
+    pub(crate) fn attr(&self, name: &str) -> Option<String> {
+        if self.is_text() || self.tag == "#root" {
+            return None;
         }
-        position = close_end;
+        tag_attr_value(self.open_tag, name)
     }
-    if tables.is_empty() {
-        return Err(wiki_error(
-            "WIKI_TABLE_NOT_FOUND",
-            format!("{label}: no tables found in section #{section_id}"),
-        ));
+
+    pub(crate) fn has_class(&self, token: &str) -> bool {
+        self.attr("class")
+            .is_some_and(|value| value.split_whitespace().any(|part| part == token))
     }
-    Ok(tables)
-}
 
-/// Return the raw inner HTML of the single `<section id=...>` block.
-pub(crate) fn section_html<'a>(
-    html: &'a str,
-    section_id: &str,
-    label: &str,
-) -> Result<&'a str, ContentError> {
-    find_section(html, section_id, label)
-}
+    pub(crate) fn inner_html(&self) -> &'a str {
+        self.inner
+    }
 
-/// Whether the page contains a `<section id=...>` opening tag.
-pub(crate) fn section_present(html: &str, section_id: &str) -> bool {
-    let mut position = 0;
-    while let Some((start, tag_end)) = find_single_named_open(html, "section", position) {
-        let tag = &html[start..tag_end];
-        if tag_has_id(tag, "section", section_id) {
-            return true;
+    pub(crate) fn text(&self) -> &'a str {
+        self.text
+    }
+
+    pub(crate) fn children(&self) -> &[HtmlNode<'a>] {
+        &self.children
+    }
+
+    /// Direct element children in document order (text nodes excluded).
+    pub(crate) fn child_elements(&self) -> Vec<&HtmlNode<'a>> {
+        self.children
+            .iter()
+            .filter(|child| !child.is_text())
+            .collect()
+    }
+
+    fn collect_descendants<'b>(&'b self, name: &str, out: &mut Vec<&'b HtmlNode<'a>>) {
+        for child in &self.children {
+            if child.is_element(name) {
+                out.push(child);
+            }
+            child.collect_descendants(name, out);
         }
-        position = tag_end;
     }
-    false
-}
 
-/// Raw inner HTML of the single `<article>` block (the page's content,
-/// excluding navigation and site footer).
-pub(crate) fn article_html<'a>(html: &'a str, label: &str) -> Result<&'a str, ContentError> {
-    let mut position = 0;
-    let mut found: Option<(usize, usize)> = None;
-    while let Some((start, tag_end)) = find_single_named_open(html, "article", position) {
-        if found.is_some() {
-            return Err(wiki_error(
-                "EXTRACTOR_LAYOUT_UNSUPPORTED",
-                format!("{label}: multiple article blocks found"),
-            ));
-        }
-        found = Some((start, tag_end));
-        position = tag_end;
+    /// All descendant elements with the given lowercase tag name, in
+    /// document order (self excluded).
+    pub(crate) fn descendants_named<'b>(&'b self, name: &str) -> Vec<&'b HtmlNode<'a>> {
+        let mut out = Vec::new();
+        self.collect_descendants(name, &mut out);
+        out
     }
-    let Some((_start, tag_end)) = found else {
-        return Err(wiki_error(
-            "EXTRACTOR_LAYOUT_UNSUPPORTED",
-            format!("{label}: article block was not found"),
-        ));
-    };
-    let Some((close_start, _close_end)) = find_closing_tag(html, "article", tag_end) else {
-        return Err(wiki_error(
-            "EXTRACTOR_LAYOUT_UNSUPPORTED",
-            format!("{label}: article block has no closing tag"),
-        ));
-    };
-    Ok(&html[tag_end..close_start])
 }
 
-/// All English (`data-in="en"`) span texts inside a fragment, in document
-/// order, using the same tag stripping and whitespace collapsing as
-/// `cell_text`/`normalize_text`.
-pub(crate) fn english_span_texts(fragment: &str) -> Vec<String> {
-    let mut texts = Vec::new();
-    let mut position = 0;
-    while let Some((start, tag_end)) = find_single_named_open(fragment, "span", position) {
-        let tag = &fragment[start..tag_end];
-        if tag_has_attr(tag, "data-in=\"en\"")
-            && let Some((close_start, close_end)) = find_closing_tag(fragment, "span", tag_end)
-        {
-            texts.push(collapse_js_whitespace(&strip_tags(
-                &fragment[tag_end..close_start],
-            )));
-            position = close_end;
-            continue;
-        }
-        position = tag_end;
+fn html_parse_error(label: &str, detail: impl Into<String>) -> ContentError {
+    ContentError::Unsupported {
+        code: "EXTRACTOR_LAYOUT_UNSUPPORTED",
+        detail: format!("{label}: malformed HTML: {}", detail.into()),
     }
-    texts
 }
 
-/// Collapsed plain text of an arbitrary HTML fragment (tag stripping plus
-/// entity decoding), matching the whitespace rules used by the extractors.
-pub(crate) fn collapsed_plain_text(fragment: &str) -> String {
-    collapse_js_whitespace(&strip_tags(fragment))
-}
-
-/// Every non-overlapping `<tag ...>...</tag>` block in a fragment, returning
-/// the raw opening tag and the raw inner HTML. Only valid where `tag` does
-/// not nest inside itself (for example `dl`, `dt`, `dd`, `li`, `a`).
-pub(crate) fn element_blocks_with_open(fragment: &str, tag: &str) -> Vec<(String, String)> {
-    let mut blocks = Vec::new();
-    let mut position = 0;
-    while let Some((start, tag_end)) = find_single_named_open(fragment, tag, position) {
-        let open = fragment[start..tag_end].to_owned();
-        let Some((close_start, close_end)) = find_closing_tag(fragment, tag, tag_end) else {
-            position = tag_end;
-            continue;
-        };
-        blocks.push((open, fragment[tag_end..close_start].to_owned()));
-        position = close_end;
+fn find_ascii_case_insensitive(haystack: &str, needle: &str, from: usize) -> Option<usize> {
+    let needle_lower = needle.to_ascii_lowercase();
+    let haystack_lower = haystack.to_ascii_lowercase();
+    if from > haystack_lower.len() {
+        return None;
     }
-    blocks
+    haystack_lower[from..]
+        .find(&needle_lower)
+        .map(|offset| from + offset)
 }
 
-/// Byte ranges `(tag_start, tag_end)` of every opening `<tag ...>` occurrence.
-pub(crate) fn open_tag_ranges(fragment: &str, tag: &str) -> Vec<(usize, usize)> {
-    let mut ranges = Vec::new();
-    let mut position = 0;
-    while let Some((start, tag_end)) = find_single_named_open(fragment, tag, position) {
-        ranges.push((start, tag_end));
-        position = tag_end;
+fn is_void_element(name: &str) -> bool {
+    matches!(
+        name,
+        "area"
+            | "base"
+            | "br"
+            | "col"
+            | "embed"
+            | "hr"
+            | "img"
+            | "input"
+            | "link"
+            | "meta"
+            | "param"
+            | "source"
+            | "track"
+            | "wbr"
+    )
+}
+
+fn is_tag_name_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b':' | b'_' | b'.')
+}
+
+struct ParseFrame<'a> {
+    name: String,
+    open_start: usize,
+    open_end: usize,
+    children: Vec<HtmlNode<'a>>,
+}
+
+fn flush_text<'a>(stack: &mut [ParseFrame<'a>], fragment: &'a str, start: usize, end: usize) {
+    if end > start
+        && let Some(top) = stack.last_mut()
+    {
+        top.children.push(HtmlNode {
+            tag: "#text".to_owned(),
+            open_tag: "",
+            inner: "",
+            text: &fragment[start..end],
+            children: Vec::new(),
+        });
     }
-    ranges
 }
 
-/// Inner HTML of an element whose opening tag ends at `tag_end`, plus the
-/// end offset after its closing tag. The first closing tag after `tag_end`
-/// must belong to this element (no same-tag nesting).
-pub(crate) fn element_inner_from<'a>(
+/// Parse one HTML fragment into a strictly balanced, comment-ignoring tree.
+/// See the block comment above for the accepted grammar.
+pub(crate) fn parse_html_tree<'a>(
     fragment: &'a str,
-    tag: &str,
-    tag_end: usize,
-) -> Option<(&'a str, usize)> {
-    let (close_start, close_end) = find_closing_tag(fragment, tag, tag_end)?;
-    Some((&fragment[tag_end..close_start], close_end))
-}
-
-/// Inner HTML of an element whose opening tag ends at `tag_end`, tracking
-/// nested same-name tags so an element such as `div` that contains other
-/// `div`s still runs to its own matching closing tag. Returns the inner HTML
-/// and the end offset after the matching closing tag, or `None` when the
-/// element is not closed. Self-closing forms do not occur in the pinned wiki
-/// pages and are treated as openings.
-pub(crate) fn nested_element_inner_from<'a>(
-    fragment: &'a str,
-    tag: &str,
-    tag_end: usize,
-) -> Option<(&'a str, usize)> {
-    let mut depth = 1usize;
-    let mut position = tag_end;
-    loop {
-        let next_open = find_single_named_open(fragment, tag, position);
-        let next_close = find_closing_tag(fragment, tag, position);
-        match (next_open, next_close) {
-            (Some((open_start, open_end)), Some((close_start, close_end))) => {
-                if open_start < close_start {
-                    depth += 1;
-                    position = open_end;
-                } else {
-                    depth -= 1;
-                    if depth == 0 {
-                        return Some((&fragment[tag_end..close_start], close_end));
+    label: &str,
+) -> Result<HtmlNode<'a>, ContentError> {
+    const MAX_DEPTH: usize = 256;
+    let bytes = fragment.as_bytes();
+    let len = bytes.len();
+    let mut stack: Vec<ParseFrame<'a>> = vec![ParseFrame {
+        name: "#root".to_owned(),
+        open_start: 0,
+        open_end: 0,
+        children: Vec::new(),
+    }];
+    let mut i = 0usize;
+    let mut text_start = 0usize;
+    while i < len {
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        let lt = i;
+        // Comment: ignored like the HTML DOM, never trusted as markup/text.
+        if fragment[lt..].starts_with("<!--") {
+            let Some(close) = fragment[lt + 4..].find("-->") else {
+                return Err(html_parse_error(label, "unterminated HTML comment"));
+            };
+            flush_text(&mut stack, fragment, text_start, lt);
+            i = lt + 4 + close + 3;
+            text_start = i;
+            continue;
+        }
+        // Declaration/doctype or processing instruction: ignored.
+        if fragment[lt..].starts_with("<!") || fragment[lt..].starts_with("<?") {
+            let mut k = lt + 2;
+            let mut quote: Option<u8> = None;
+            let mut found = None;
+            while k < len {
+                let c = bytes[k];
+                if let Some(q) = quote {
+                    if c == q {
+                        quote = None;
                     }
-                    position = close_end;
+                } else if c == b'"' || c == b'\'' {
+                    quote = Some(c);
+                } else if c == b'>' {
+                    found = Some(k + 1);
+                    break;
                 }
+                k += 1;
             }
-            (Some((_open_start, open_end)), None) => {
-                depth += 1;
-                position = open_end;
-            }
-            (None, Some((close_start, close_end))) => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some((&fragment[tag_end..close_start], close_end));
-                }
-                position = close_end;
-            }
-            (None, None) => return None,
+            let Some(end) = found else {
+                return Err(html_parse_error(
+                    label,
+                    "unterminated HTML declaration/processing instruction",
+                ));
+            };
+            flush_text(&mut stack, fragment, text_start, lt);
+            i = end;
+            text_start = i;
+            continue;
         }
+        // Closing tag.
+        if fragment[lt..].starts_with("</") {
+            let mut k = lt + 2;
+            let name_start = k;
+            while k < len && is_tag_name_byte(bytes[k]) {
+                k += 1;
+            }
+            if k == name_start || !bytes[name_start].is_ascii_alphabetic() {
+                return Err(html_parse_error(
+                    label,
+                    format!("malformed closing tag at byte {lt}"),
+                ));
+            }
+            let name = fragment[name_start..k].to_ascii_lowercase();
+            while k < len && bytes[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            if k >= len || bytes[k] != b'>' {
+                return Err(html_parse_error(
+                    label,
+                    format!("malformed closing tag </{name}> at byte {lt}"),
+                ));
+            }
+            let close_end = k + 1;
+            flush_text(&mut stack, fragment, text_start, lt);
+            if stack.len() <= 1 {
+                return Err(html_parse_error(
+                    label,
+                    format!("unexpected closing tag </{name}> at byte {lt}"),
+                ));
+            }
+            let frame = stack.pop().expect("stack length checked above");
+            if frame.name != name {
+                return Err(html_parse_error(
+                    label,
+                    format!(
+                        "mismatched closing tag </{name}> at byte {lt} closes <{}> opened at byte {}",
+                        frame.name, frame.open_start
+                    ),
+                ));
+            }
+            let node = HtmlNode {
+                tag: frame.name,
+                open_tag: &fragment[frame.open_start..frame.open_end],
+                inner: &fragment[frame.open_end..lt],
+                text: "",
+                children: frame.children,
+            };
+            stack
+                .last_mut()
+                .expect("root frame always present")
+                .children
+                .push(node);
+            i = close_end;
+            text_start = i;
+            continue;
+        }
+        // Opening tag: `<` immediately followed by an ASCII letter.
+        if lt + 1 < len && bytes[lt + 1].is_ascii_alphabetic() {
+            let mut k = lt + 1;
+            while k < len && is_tag_name_byte(bytes[k]) {
+                k += 1;
+            }
+            let name = fragment[lt + 1..k].to_ascii_lowercase();
+            let mut quote: Option<u8> = None;
+            let mut found = None;
+            while k < len {
+                let c = bytes[k];
+                if let Some(q) = quote {
+                    if c == q {
+                        quote = None;
+                    }
+                } else if c == b'"' || c == b'\'' {
+                    quote = Some(c);
+                } else if c == b'<' {
+                    return Err(html_parse_error(
+                        label,
+                        format!("unexpected '<' inside opening tag <{name}> at byte {lt}"),
+                    ));
+                } else if c == b'>' {
+                    found = Some(k + 1);
+                    break;
+                }
+                k += 1;
+            }
+            let Some(tag_end) = found else {
+                return Err(html_parse_error(
+                    label,
+                    format!("unterminated opening tag <{name}> at byte {lt}"),
+                ));
+            };
+            let raw = &fragment[lt..tag_end];
+            let trimmed = raw[..raw.len() - 1].trim_end();
+            let self_closing = trimmed.ends_with('/');
+            flush_text(&mut stack, fragment, text_start, lt);
+            // Raw text elements: skip their whole body as opaque text.
+            if !self_closing && (name == "script" || name == "style") {
+                let close_needle = format!("</{name}");
+                let mut search_from = tag_end;
+                let mut found_close = None;
+                while let Some(offset) =
+                    find_ascii_case_insensitive(fragment, &close_needle, search_from)
+                {
+                    let after_name = offset + close_needle.len();
+                    let next = bytes.get(after_name).copied();
+                    let boundary = next.is_none_or(|byte| !is_tag_name_byte(byte));
+                    if !boundary {
+                        search_from = after_name;
+                        continue;
+                    }
+                    let mut p = after_name;
+                    while p < len && bytes[p].is_ascii_whitespace() {
+                        p += 1;
+                    }
+                    if p < len && bytes[p] == b'>' {
+                        found_close = Some(p + 1);
+                        break;
+                    }
+                    search_from = after_name;
+                }
+                let Some(close_end) = found_close else {
+                    return Err(html_parse_error(
+                        label,
+                        format!("unterminated raw text element <{name}> at byte {lt}"),
+                    ));
+                };
+                i = close_end;
+                text_start = i;
+                continue;
+            }
+            if is_void_element(&name) || self_closing {
+                stack
+                    .last_mut()
+                    .expect("root frame always present")
+                    .children
+                    .push(HtmlNode {
+                        tag: name,
+                        open_tag: raw,
+                        inner: "",
+                        text: "",
+                        children: Vec::new(),
+                    });
+            } else {
+                if stack.len() >= MAX_DEPTH {
+                    return Err(html_parse_error(
+                        label,
+                        format!("element nesting depth exceeds {MAX_DEPTH} at byte {lt}"),
+                    ));
+                }
+                stack.push(ParseFrame {
+                    name,
+                    open_start: lt,
+                    open_end: tag_end,
+                    children: Vec::new(),
+                });
+            }
+            i = tag_end;
+            text_start = i;
+            continue;
+        }
+        // A literal `<` that does not start a tag/comment/declaration is text.
+        i += 1;
+    }
+    flush_text(&mut stack, fragment, text_start, len);
+    if stack.len() != 1 {
+        let top = stack.last().expect("root frame always present");
+        return Err(html_parse_error(
+            label,
+            format!(
+                "unclosed element <{}> opened at byte {}",
+                top.name, top.open_start
+            ),
+        ));
+    }
+    let root = stack.pop().expect("root frame always present");
+    Ok(HtmlNode {
+        tag: root.name,
+        open_tag: "",
+        inner: fragment,
+        text: "",
+        children: root.children,
+    })
+}
+
+/// Value of an attribute on an opening tag string, case-insensitive name
+/// match with a token boundary before the attribute name.
+pub(crate) fn tag_attr_value(open_tag: &str, attr: &str) -> Option<String> {
+    let lower = open_tag.to_ascii_lowercase();
+    let pattern = format!("{}=\"", attr.to_ascii_lowercase());
+    let mut search_from = 0;
+    while let Some(offset) = lower[search_from..].find(&pattern) {
+        let index = search_from + offset;
+        let boundary_ok = index == 0
+            || (!open_tag.as_bytes()[index - 1].is_ascii_alphanumeric()
+                && open_tag.as_bytes()[index - 1] != b'_'
+                && open_tag.as_bytes()[index - 1] != b'-');
+        if boundary_ok {
+            let start = index + pattern.len();
+            let end = open_tag[start..].find('"')?;
+            return Some(open_tag[start..start + end].to_owned());
+        }
+        search_from = index + 1;
+    }
+    None
+}
+
+/// The single `<article>` subtree of a page, excluding navigation and site
+/// footer. Missing or multiple article blocks are explicit errors.
+pub(crate) fn article_node<'a, 'b>(
+    root: &'b HtmlNode<'a>,
+    label: &str,
+) -> Result<&'b HtmlNode<'a>, ContentError> {
+    let mut articles = root.descendants_named("article");
+    match articles.len() {
+        1 => Ok(articles.remove(0)),
+        0 => Err(ContentError::Unsupported {
+            code: "EXTRACTOR_LAYOUT_UNSUPPORTED",
+            detail: format!("{label}: article block was not found"),
+        }),
+        count => Err(ContentError::Unsupported {
+            code: "EXTRACTOR_LAYOUT_UNSUPPORTED",
+            detail: format!("{label}: {count} article blocks found; expected exactly one"),
+        }),
+    }
+}
+
+/// The single `<section id="...">` subtree anywhere in a document. Nested
+/// sections are balanced inside their parent; comments are ignored; a nested
+/// section with the same id is an explicit ambiguity error.
+pub(crate) fn section_node<'a, 'b>(
+    root: &'b HtmlNode<'a>,
+    section_id: &str,
+    label: &str,
+) -> Result<&'b HtmlNode<'a>, ContentError> {
+    let sections: Vec<&HtmlNode<'a>> = root
+        .descendants_named("section")
+        .into_iter()
+        .filter(|node| node.attr("id").as_deref() == Some(section_id))
+        .collect();
+    match sections.len() {
+        1 => Ok(sections[0]),
+        0 => Err(wiki_error(
+            "WIKI_SECTION_NOT_FOUND",
+            format!("{label}: section #{section_id} was not found; page layout is unsupported"),
+        )),
+        _ => Err(wiki_error(
+            "WIKI_SECTION_AMBIGUOUS",
+            format!("{label}: duplicate section #{section_id}"),
+        )),
+    }
+}
+
+fn render_all_text(node: &HtmlNode<'_>, out: &mut String) {
+    if node.is_text() {
+        out.push_str(&decode_entities(node.text));
+        return;
+    }
+    for child in &node.children {
+        render_all_text(child, out);
+    }
+}
+
+fn render_english_node(
+    node: &HtmlNode<'_>,
+    out: &mut String,
+    english_spans: &mut Vec<String>,
+    other_spans: &mut Vec<(String, String)>,
+) {
+    if node.is_text() {
+        out.push_str(&decode_entities(node.text));
+        return;
+    }
+    if node.tag == "span"
+        && let Some(language) = node.attr("data-in")
+    {
+        let normalized = language.trim().to_ascii_lowercase();
+        if normalized == "en" {
+            let mut inner = String::new();
+            for child in &node.children {
+                render_english_node(child, &mut inner, english_spans, other_spans);
+            }
+            let collapsed = collapse_js_whitespace(&inner);
+            english_spans.push(collapsed);
+            out.push_str(&inner);
+            return;
+        }
+        let mut all = String::new();
+        render_all_text(node, &mut all);
+        other_spans.push((normalized, collapse_js_whitespace(&all)));
+        return;
+    }
+    for child in &node.children {
+        render_english_node(child, out, english_spans, other_spans);
+    }
+}
+
+/// Complete normalized English view of a node: English (`data-in="en"`)
+/// spans contribute their text (including legitimate nested formatting
+/// markup), spans marked for another language are omitted from the view and
+/// recorded separately, comments/script bodies never contribute, and bare
+/// text outside spans is kept. Every English span that contributes is listed
+/// in document order so callers can reject multiple applicable English
+/// values instead of trusting the first one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct EnglishRender {
+    pub text: String,
+    pub english_spans: Vec<String>,
+    pub other_spans: Vec<(String, String)>,
+}
+
+pub(crate) fn render_english(node: &HtmlNode<'_>) -> EnglishRender {
+    let mut out = String::new();
+    let mut english_spans = Vec::new();
+    let mut other_spans = Vec::new();
+    render_english_node(node, &mut out, &mut english_spans, &mut other_spans);
+    EnglishRender {
+        text: collapse_js_whitespace(&out),
+        english_spans,
+        other_spans,
     }
 }
 

@@ -102,12 +102,35 @@
 //! policy, an `f64` policy, a rounding rule or tick conversion (`ceil`
 //! cooldown ticks etc.) for gameplay; those remain separate Game-level
 //! decisions to be made from these sourced decimals.
+//!
+//! ## Accepted HTML evidence grammar and unsupported forms
+//!
+//! The extractors read hash-verified pinned wiki pages through the bounded
+//! strict tree parser in `wiki.rs` (`parse_html_tree`), never by regex
+//! first-match or DOM guessing. Accepted markup is the strictly well-nested
+//! structure of the pinned pages: matching open/close tags, comments
+//! `<!-- ... -->` and declarations ignored exactly as non-content (closing
+//! tags inside comments never close a scope), raw `script`/`style` bodies
+//! opaque, standard HTML void and explicit `/>` elements empty, and `>` inside
+//! quoted attribute values allowed. Section/hero/tree scopes are balanced to
+//! their own closing tag; facts lists, level tables, headers and cells must be
+//! structurally unique in their scope; cells are judged by their complete
+//! normalized English view (other-language spans excluded, English spans
+//! nested formatting allowed), never by the first English fragment. Multiple
+//! applicable English values, nested `<h3>` headings, multiple facts lists or
+//! malformed/unclosed/mismatched/comment-unterminated markup fail explicitly
+//! with `EXTRACTOR_LAYOUT_UNSUPPORTED` before any manifest can be verified.
+//! Browser HTML error recovery (implicit closes for `p`/`li`/table cells),
+//! `<template>`/foreign-content semantics and other future layouts are
+//! explicitly unsupported rather than approximated; a future page layout
+//! needs its own evidenced extractor change. This is not a general HTML
+//! parser or a general HTML-security claim.
 
 use serde_json::{Map, Value};
 
 use crate::canonical::{check_exact_keys, require_field};
 use crate::error::ContentError;
-use crate::importer::{find_class_row, parse_integer_cell, require_unique_sentence};
+use crate::importer::require_unique_sentence;
 use crate::manifest::ContentManifest;
 use crate::records::{RecordData, RecordSpec};
 use crate::types::{
@@ -115,9 +138,7 @@ use crate::types::{
     parse_safe_uint,
 };
 use crate::wiki::{
-    article_html, collapsed_plain_text, element_blocks_with_open, element_inner_from,
-    english_span_texts, nested_element_inner_from, normalize_text, open_tag_ranges,
-    parse_section_raw_tables, parse_section_tables, section_html, section_present,
+    HtmlNode, article_node, normalize_text, parse_html_tree, render_english, section_node,
 };
 
 /// The only class in this narrow evidence scope.
@@ -1839,88 +1860,180 @@ impl ContentManifest {
 }
 
 // ——— Extraction from hash-verified wiki pages ———
+//
+// The new extractors use the bounded strict tree parser in `wiki.rs`:
+// comments are ignored like the DOM (never trusted as markup or text),
+// section/div/tree/span scopes are balanced to their own closing tag, and
+// cells are judged by their complete normalized English view (never their
+// first English text fragment). Malformed HTML, mismatched/unclosed tags,
+// nested same-name structural headings or multiple applicable English
+// values are explicit unsupported-layout errors.
 
+#[derive(Debug, Clone, Copy)]
 struct WikiSource<'a> {
     id: &'a str,
     html: &'a str,
 }
 
 impl<'a> WikiSource<'a> {
-    fn article(&self) -> Result<&'a str, ContentError> {
-        article_html(self.html, self.id)
+    fn parse(&self) -> Result<HtmlNode<'a>, ContentError> {
+        parse_html_tree(self.html, self.id)
     }
 }
 
-struct WikiFact {
-    label: String,
-    value: String,
+/// One cell's complete normalized English view plus every English span that
+/// contributed to it (document order) and any spans marked for other
+/// languages. No extraction path trusts the first English span on its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EnglishCell {
+    text: String,
+    english_spans: Vec<String>,
+    other_spans: Vec<(String, String)>,
 }
 
-fn parse_facts_dl(
-    dl_inner: &str,
+fn parse_english_cell(node: &HtmlNode<'_>) -> EnglishCell {
+    let rendered = render_english(node);
+    EnglishCell {
+        text: rendered.text,
+        english_spans: rendered.english_spans,
+        other_spans: rendered.other_spans,
+    }
+}
+
+fn layout_error(label: &str, context: &str, detail: impl Into<String>) -> ContentError {
+    unsupported(
+        "EXTRACTOR_LAYOUT_UNSUPPORTED",
+        format!("{label} ({context}): {}", detail.into()),
+    )
+}
+
+/// Require a single-English-value cell: exactly one English span, no bare
+/// text outside it (the whole English view equals that one span).
+fn require_single_english_cell(
+    cell: &EnglishCell,
     label: &str,
     context: &str,
-) -> Result<Vec<WikiFact>, ContentError> {
-    let mut facts = Vec::new();
-    for (_open, inner) in element_blocks_with_open(dl_inner, "div") {
-        let dts = element_blocks_with_open(&inner, "dt");
-        let dds = element_blocks_with_open(&inner, "dd");
-        if dts.len() != 1 || dds.len() != 1 {
-            return Err(unsupported(
-                "EXTRACTOR_LAYOUT_UNSUPPORTED",
+    description: &str,
+) -> Result<(), ContentError> {
+    if cell.english_spans.len() != 1 {
+        return Err(layout_error(
+            label,
+            context,
+            format!(
+                "{description} must contain exactly one English value, found {} English values",
+                cell.english_spans.len()
+            ),
+        ));
+    }
+    if cell.text != cell.english_spans[0] {
+        return Err(layout_error(
+            label,
+            context,
+            format!(
+                "{description} has text outside its English value: English view {:?} differs from English span {:?}",
+                cell.text, cell.english_spans[0]
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Validate a cell against an exact full-English-view grammar with allowed
+/// counts of English spans (e.g. the hero Skill cell is the two-fragment
+/// `Sorceress · <tree>` grammar; single-value cells allow exactly one; bare
+/// numeric cells allow zero or one).
+fn require_english_cell_grammar(
+    cell: &EnglishCell,
+    label: &str,
+    context: &str,
+    description: &str,
+    expected: &str,
+    allowed_span_counts: &[usize],
+) -> Result<(), ContentError> {
+    if !allowed_span_counts.contains(&cell.english_spans.len()) {
+        return Err(layout_error(
+            label,
+            context,
+            format!(
+                "{description} must contain one valid English value form (allowed English value counts {allowed_span_counts:?}), found {} English values; English view {:?}",
+                cell.english_spans.len(),
+                cell.text
+            ),
+        ));
+    }
+    if cell.text != expected {
+        return Err(unsupported(
+            "EXTRACTOR_VALUE_MISMATCH",
+            format!(
+                "{label} ({context}): {description} English text {:?} must be exactly {expected:?}",
+                cell.text
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Parse a canonical non-negative safe-integer cell: bare digits or exactly
+/// one English span whose text is the whole view. Multiple English values,
+/// mixed bare/English text, signs, fractions, leading zeros, NaN/Infinity or
+/// unsafe integers are explicit extraction errors.
+fn parse_canonical_uint_cell(
+    cell: &EnglishCell,
+    label: &str,
+    context: &str,
+    description: &str,
+) -> Result<u64, ContentError> {
+    match cell.english_spans.len() {
+        0 => {}
+        1 => {
+            if cell.text != cell.english_spans[0] {
+                return Err(layout_error(
+                    label,
+                    context,
+                    format!(
+                        "{description} has text outside its English value: English view {:?} differs from English span {:?}",
+                        cell.text, cell.english_spans[0]
+                    ),
+                ));
+            }
+        }
+        count => {
+            return Err(layout_error(
+                label,
+                context,
                 format!(
-                    "{label} ({context}): fact row must contain exactly one dt and one dd, got {} dt and {} dd",
-                    dts.len(),
-                    dds.len()
+                    "{description} must contain exactly one numeric value, found {count} English values (English view {:?})",
+                    cell.text
                 ),
             ));
         }
-        let dt_texts = english_span_texts(&dts[0].1);
-        let dt_text = if dt_texts.is_empty() {
-            collapsed_plain_text(&dts[0].1)
-        } else {
-            dt_texts.join(" ")
-        };
-        let dd_texts = english_span_texts(&dds[0].1);
-        let dd_text = if dd_texts.is_empty() {
-            collapsed_plain_text(&dds[0].1)
-        } else {
-            dd_texts.join(" ")
-        };
-        facts.push(WikiFact {
-            label: dt_text,
-            value: dd_text,
-        });
     }
-    if facts.is_empty() {
-        return Err(unsupported(
-            "EXTRACTOR_LAYOUT_UNSUPPORTED",
-            format!("{label} ({context}): fact list contains no rows"),
+    let text = cell.text.as_str();
+    if text.is_empty()
+        || !text.bytes().all(|byte| byte.is_ascii_digit())
+        || (text.len() > 1 && text.starts_with('0'))
+    {
+        return Err(layout_error(
+            label,
+            context,
+            format!("{description} English text {text:?} is not a canonical non-negative integer"),
         ));
     }
-    Ok(facts)
-}
-
-fn unique_fact<'a>(
-    facts: &'a [WikiFact],
-    wanted: &str,
-    label: &str,
-    context: &str,
-    missing_code: &'static str,
-    duplicate_code: &'static str,
-) -> Result<&'a str, ContentError> {
-    let mut found: Vec<&WikiFact> = facts.iter().filter(|fact| fact.label == wanted).collect();
-    match found.len() {
-        1 => Ok(found.remove(0).value.as_str()),
-        0 => Err(unsupported(
-            missing_code,
-            format!("{label} ({context}): expected fact {wanted:?} was not found"),
-        )),
-        count => Err(unsupported(
-            duplicate_code,
-            format!("{label} ({context}): expected fact {wanted:?} found {count} times"),
-        )),
+    let value: u64 = text.parse().map_err(|_| {
+        layout_error(
+            label,
+            context,
+            format!("{description} number {text:?} is out of range"),
+        )
+    })?;
+    if value > MAX_SAFE_INTEGER {
+        return Err(layout_error(
+            label,
+            context,
+            format!("{description} number {value} exceeds the safe-integer range"),
+        ));
     }
+    Ok(value)
 }
 
 /// Select exactly one candidate from a scoped wiki structure. Missing or
@@ -1948,6 +2061,103 @@ fn exactly_one<T>(
     }
 }
 
+struct WikiFact {
+    label: EnglishCell,
+    value: EnglishCell,
+}
+
+fn parse_facts_dl(
+    dl_node: &HtmlNode<'_>,
+    label: &str,
+    context: &str,
+) -> Result<Vec<WikiFact>, ContentError> {
+    let mut facts = Vec::new();
+    for child in dl_node.child_elements() {
+        if !child.is_element("div") {
+            return Err(layout_error(
+                label,
+                context,
+                format!(
+                    "dl.wiki-facts must contain only div fact rows, found <{}>",
+                    child.tag_name()
+                ),
+            ));
+        }
+        let cells = child.child_elements();
+        let tags: Vec<&str> = cells.iter().map(|cell| cell.tag_name()).collect();
+        if tags != ["dt", "dd"] {
+            return Err(layout_error(
+                label,
+                context,
+                format!(
+                    "fact row must contain exactly one dt and one dd in order, found {} direct child element(s) {:?}",
+                    cells.len(),
+                    tags
+                ),
+            ));
+        }
+        facts.push(WikiFact {
+            label: parse_english_cell(cells[0]),
+            value: parse_english_cell(cells[1]),
+        });
+    }
+    if facts.is_empty() {
+        return Err(layout_error(
+            label,
+            context,
+            "fact list contains no div fact rows",
+        ));
+    }
+    Ok(facts)
+}
+
+fn unique_fact<'a>(
+    facts: &'a [WikiFact],
+    wanted: &str,
+    label: &str,
+    context: &str,
+    missing_code: &'static str,
+    duplicate_code: &'static str,
+) -> Result<&'a WikiFact, ContentError> {
+    let mut found: Vec<&WikiFact> = facts
+        .iter()
+        .filter(|fact| fact.label.text == wanted)
+        .collect();
+    match found.len() {
+        1 => {
+            let fact = found.remove(0);
+            if fact.label.english_spans.len() != 1 {
+                return Err(layout_error(
+                    label,
+                    context,
+                    format!(
+                        "fact label {wanted:?} must contain exactly one English value, found {} English values (English view {:?})",
+                        fact.label.english_spans.len(),
+                        fact.label.text
+                    ),
+                ));
+            }
+            Ok(fact)
+        }
+        0 => Err(unsupported(
+            missing_code,
+            format!("{label} ({context}): expected fact {wanted:?} was not found"),
+        )),
+        count => Err(unsupported(
+            duplicate_code,
+            format!("{label} ({context}): expected fact {wanted:?} found {count} times"),
+        )),
+    }
+}
+
+fn source_has_section(html: &str, section_id: &str, label: &str) -> Result<bool, ContentError> {
+    let root = parse_html_tree(html, label)?;
+    Ok(root
+        .descendants_named("section")
+        .iter()
+        .any(|node| node.attr("id").as_deref() == Some(section_id)))
+}
+
 fn class_mana_source_role<'a>(
     sources: &'a [WikiSource<'a>],
     record_id: &str,
@@ -1964,8 +2174,8 @@ fn class_mana_source_role<'a>(
     let mut attributes = Vec::new();
     let mut stats = Vec::new();
     for source in sources {
-        let is_attributes = section_present(source.html, "classes");
-        let is_stats = section_present(source.html, "life-and-mana");
+        let is_attributes = source_has_section(source.html, "classes", source.id)?;
+        let is_stats = source_has_section(source.html, "life-and-mana", source.id)?;
         match (is_attributes, is_stats) {
             (true, false) => attributes.push(*source),
             (false, true) => stats.push(*source),
@@ -1981,16 +2191,7 @@ fn class_mana_source_role<'a>(
         }
     }
     match (attributes.len(), stats.len()) {
-        (1, 1) => Ok((
-            WikiSource {
-                id: attributes[0].id,
-                html: attributes[0].html,
-            },
-            WikiSource {
-                id: stats[0].id,
-                html: stats[0].html,
-            },
-        )),
+        (1, 1) => Ok((attributes[0], stats[0])),
         (attributes_count, stats_count) => Err(unsupported(
             if attributes_count == 0 || stats_count == 0 {
                 "EXTRACTOR_SOURCE_ROLE_MISSING"
@@ -2004,13 +2205,166 @@ fn class_mana_source_role<'a>(
     }
 }
 
-impl<'a> Clone for WikiSource<'a> {
-    fn clone(&self) -> Self {
-        *self
+fn table_rows<'a, 'b>(
+    table: &'b HtmlNode<'a>,
+    label: &str,
+    context: &str,
+) -> Result<Vec<&'b HtmlNode<'a>>, ContentError> {
+    let mut rows = Vec::new();
+    for child in table.child_elements() {
+        match child.tag_name() {
+            "thead" | "tbody" | "tfoot" => {
+                for grand in child.child_elements() {
+                    if !grand.is_element("tr") {
+                        return Err(layout_error(
+                            label,
+                            context,
+                            format!(
+                                "table section must contain only tr rows, found <{}>",
+                                grand.tag_name()
+                            ),
+                        ));
+                    }
+                    rows.push(grand);
+                }
+            }
+            "tr" => rows.push(child),
+            other => {
+                return Err(layout_error(
+                    label,
+                    context,
+                    format!("unexpected element <{other}> directly inside table"),
+                ));
+            }
+        }
     }
+    Ok(rows)
 }
 
-impl<'a> Copy for WikiSource<'a> {}
+fn row_cells<'a, 'b>(
+    row: &'b HtmlNode<'a>,
+    label: &str,
+    context: &str,
+) -> Result<Vec<&'b HtmlNode<'a>>, ContentError> {
+    let mut cells = Vec::new();
+    for child in row.child_elements() {
+        if !(child.is_element("th") || child.is_element("td")) {
+            return Err(layout_error(
+                label,
+                context,
+                format!(
+                    "table row must contain only th/td cells, found <{}>",
+                    child.tag_name()
+                ),
+            ));
+        }
+        cells.push(child);
+    }
+    Ok(cells)
+}
+
+fn find_class_row<'a, 'b>(
+    tables: &[&'b HtmlNode<'a>],
+    header_prefix: &[&str],
+    class_id: &str,
+    label: &str,
+    context: &str,
+) -> Result<Vec<&'b HtmlNode<'a>>, ContentError> {
+    let mut matches: Option<Vec<Vec<&'b HtmlNode<'a>>>> = None;
+    for table in tables {
+        let rows = table_rows(table, label, context)?;
+        let Some(header_row) = rows.first() else {
+            continue;
+        };
+        let header_cells = row_cells(header_row, label, context)?;
+        if header_cells.len() < header_prefix.len() {
+            continue;
+        }
+        let mut head_ok = true;
+        for (index, expected) in header_prefix.iter().enumerate() {
+            let cell = parse_english_cell(header_cells[index]);
+            if cell.english_spans.len() > 1 {
+                return Err(layout_error(
+                    label,
+                    context,
+                    format!(
+                        "class table header cell {index} must contain exactly one English label, found {} English values (English view {:?})",
+                        cell.english_spans.len(),
+                        cell.text
+                    ),
+                ));
+            }
+            if cell.english_spans.len() != 1
+                || cell.text != cell.english_spans[0]
+                || cell.text.to_lowercase() != expected.to_lowercase()
+            {
+                head_ok = false;
+                break;
+            }
+        }
+        if !head_ok {
+            continue;
+        }
+        let mut found = Vec::new();
+        for row in rows.iter().skip(1) {
+            let cells = row_cells(row, label, context)?;
+            if cells.is_empty() {
+                continue;
+            }
+            let class_cell = parse_english_cell(cells[0]);
+            if class_cell.english_spans.len() > 1 {
+                return Err(layout_error(
+                    label,
+                    context,
+                    format!(
+                        "class name cell must contain exactly one English value, found {} English values (English view {:?})",
+                        class_cell.english_spans.len(),
+                        class_cell.text
+                    ),
+                ));
+            }
+            if class_cell.english_spans.len() == 1 && class_cell.text != class_cell.english_spans[0]
+            {
+                return Err(layout_error(
+                    label,
+                    context,
+                    format!(
+                        "class name cell has text outside its English value: English view {:?} differs from English span {:?}",
+                        class_cell.text, class_cell.english_spans[0]
+                    ),
+                ));
+            }
+            if class_cell.text.to_lowercase() == class_id {
+                found.push(cells);
+            }
+        }
+        if !found.is_empty() {
+            if matches.is_some() {
+                return Err(unsupported(
+                    "EXTRACTOR_ROW_AMBIGUOUS",
+                    format!("{label} ({context}): multiple rows found for {class_id}"),
+                ));
+            }
+            matches = Some(found);
+        }
+    }
+    let Some(mut matches) = matches else {
+        return Err(unsupported(
+            "EXTRACTOR_ROW_NOT_FOUND",
+            format!("{label} ({context}): no class row found for {class_id}"),
+        ));
+    };
+    if matches.len() != 1 {
+        return Err(unsupported(
+            "EXTRACTOR_ROW_AMBIGUOUS",
+            format!(
+                "{label} ({context}): expected one row for {class_id}, found {}",
+                matches.len()
+            ),
+        ));
+    }
+    Ok(matches.remove(0))
+}
 
 /// Extract and verify the class-scoped initial mana rule from the
 /// hash-verified attributes and stats wiki pages.
@@ -2040,26 +2394,29 @@ pub(crate) fn extract_class_mana(
         .collect();
     let (attributes_src, stats_src) = class_mana_source_role(&wiki_sources, record_id)?;
     let attributes_label = attributes_src.id;
-    let tables = parse_section_tables(attributes_src.html, "classes", attributes_label)?;
+    let attributes_root = attributes_src.parse()?;
+    let classes_node = section_node(&attributes_root, "classes", attributes_label)?;
+    let tables = classes_node.descendants_named("table");
 
     let attribute_row = find_class_row(
         &tables,
         &["Class", "Strength", "Dexterity", "Vitality", "Energy"],
         SORCERESS_CLASS_ID,
         attributes_label,
+        "class attributes table",
     )?;
     if attribute_row.len() < 5 {
-        return Err(unsupported(
-            "EXTRACTOR_LAYOUT_UNSUPPORTED",
-            format!(
-                "{attributes_label}: attribute row has {} cells",
-                attribute_row.len()
-            ),
+        return Err(layout_error(
+            attributes_label,
+            "class attributes table",
+            format!("attribute row has {} cells", attribute_row.len()),
         ));
     }
-    let starting_energy = parse_integer_cell(
-        &attribute_row[4],
-        &format!("{attributes_label}: energy for {SORCERESS_CLASS_ID}"),
+    let starting_energy = parse_canonical_uint_cell(
+        &parse_english_cell(attribute_row[4]),
+        attributes_label,
+        "class attributes table",
+        "energy cell",
     )?;
 
     let mana_row = find_class_row(
@@ -2075,25 +2432,32 @@ pub(crate) fn extract_class_mana(
         ],
         SORCERESS_CLASS_ID,
         attributes_label,
+        "class life/mana table",
     )?;
     if mana_row.len() < 7 {
-        return Err(unsupported(
-            "EXTRACTOR_LAYOUT_UNSUPPORTED",
-            format!(
-                "{attributes_label}: life/mana row has {} cells",
-                mana_row.len()
-            ),
+        return Err(layout_error(
+            attributes_label,
+            "class life/mana table",
+            format!("life/mana row has {} cells", mana_row.len()),
         ));
     }
-    let mana_at_level_1 = parse_integer_cell(
-        &mana_row[4],
-        &format!("{attributes_label}: mana at level 1"),
+    let mana_at_level_1 = parse_canonical_uint_cell(
+        &parse_english_cell(mana_row[4]),
+        attributes_label,
+        "class life/mana table",
+        "mana at level 1 cell",
     )?;
-    let mana_per_level =
-        parse_integer_cell(&mana_row[5], &format!("{attributes_label}: mana a level"))?;
-    let mana_per_energy_past_start = parse_integer_cell(
-        &mana_row[6],
-        &format!("{attributes_label}: mana a point of energy"),
+    let mana_per_level = parse_canonical_uint_cell(
+        &parse_english_cell(mana_row[5]),
+        attributes_label,
+        "class life/mana table",
+        "mana a level cell",
+    )?;
+    let mana_per_energy_past_start = parse_canonical_uint_cell(
+        &parse_english_cell(mana_row[6]),
+        attributes_label,
+        "class life/mana table",
+        "mana a point of Energy cell",
     )?;
 
     // Wiki claims backing "no skill uses mana; globe stays full".
@@ -2104,8 +2468,9 @@ pub(crate) fn extract_class_mana(
         "no skill uses mana here (attributes page)",
     )?;
     let stats_label = stats_src.id;
-    let stats_section = section_html(stats_src.html, "life-and-mana", stats_label)?;
-    let stats_text = normalize_text(stats_section);
+    let stats_root = stats_src.parse()?;
+    let stats_section = section_node(&stats_root, "life-and-mana", stats_label)?;
+    let stats_text = normalize_text(stats_section.inner_html());
     require_unique_sentence(
         &stats_text,
         "no skill uses mana here, so the globe stays full.",
@@ -2139,150 +2504,98 @@ pub(crate) fn extract_class_mana(
     Ok(RecordData::ClassMana(expected))
 }
 
-struct ParsedLevelOneSentence {
-    count: u64,
-    damage: u64,
-    pierce: Option<u64>,
-    chills: bool,
-}
-
-fn take_uint_prefix<'a>(text: &'a str, marker: &str) -> Option<(u64, &'a str)> {
-    let index = text.find(marker)?;
-    let token = &text[..index];
-    if token.is_empty() || !token.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    let value: u64 = token.parse().ok()?;
-    if value > MAX_SAFE_INTEGER {
-        return None;
-    }
-    Some((value, &text[index + marker.len()..]))
-}
-
-fn parse_level_one_sentence(
-    skill: OpeningSkillId,
-    sentence: &str,
-) -> Option<ParsedLevelOneSentence> {
+/// Full expected level-1 sentence for one opening skill, built from the
+/// verified typed rule and matching the pinned wiki wording exactly.
+fn opening_skill_level_one_sentence(skill: OpeningSkillId) -> String {
+    let rule = opening_skill_rule(skill);
+    let count = rule.projectile_count_at_level_1();
+    let damage = rule.damage_per_projectile_at_level_1();
     match skill {
         OpeningSkillId::FireBolt => {
-            let rest = sentence.strip_prefix("Fires ")?;
-            let (count, rest) = take_uint_prefix(rest, " bolt at the nearest monsters for ")?;
-            let (damage, rest) = take_uint_prefix(rest, " damage.")?;
-            if !rest.is_empty() {
-                return None;
-            }
-            Some(ParsedLevelOneSentence {
-                count,
-                damage,
-                pierce: None,
-                chills: false,
-            })
+            format!("Fires {count} bolt at the nearest monsters for {damage} damage.")
         }
         OpeningSkillId::ChargedBolt => {
-            let rest = sentence.strip_prefix("Fires ")?;
-            let (count, rest) = take_uint_prefix(rest, " sparks of lightning for ")?;
-            let (damage, rest) = take_uint_prefix(rest, " damage each.")?;
-            if !rest.is_empty() {
-                return None;
-            }
-            Some(ParsedLevelOneSentence {
-                count,
-                damage,
-                pierce: None,
-                chills: false,
-            })
+            format!("Fires {count} sparks of lightning for {damage} damage each.")
         }
         OpeningSkillId::IceBolt => {
-            let rest = sentence.strip_prefix("Fires ")?;
-            let (count, rest) = take_uint_prefix(rest, " bolt of ice that pierces ")?;
-            let (pierce, rest) = take_uint_prefix(rest, " and chills, for ")?;
-            let (damage, rest) = take_uint_prefix(rest, " damage.")?;
-            if !rest.is_empty() {
-                return None;
-            }
-            Some(ParsedLevelOneSentence {
-                count,
-                damage,
-                pierce: Some(pierce),
-                chills: true,
-            })
+            format!(
+                "Fires {count} bolt of ice that pierces {} and chills, for {damage} damage.",
+                rule.pierce_count()
+            )
         }
     }
 }
 
-fn verify_level_sentence(
-    skill: OpeningSkillId,
-    sentence: &str,
+/// Parse the level-1 Recharge cell: a canonical decimal prefix followed by
+/// exactly one English `s` unit span (and optionally the pinned Korean unit
+/// span). Any extra English value, misplaced text or unexpected language
+/// span is an explicit layout error.
+fn parse_seconds_cell(
+    cell_node: &HtmlNode<'_>,
     label: &str,
     context: &str,
-) -> Result<(), ContentError> {
-    let expected = opening_skill_rule(skill);
-    let Some(parsed) = parse_level_one_sentence(skill, sentence) else {
-        return Err(unsupported(
-            "EXTRACTOR_VALUE_MISMATCH",
-            format!(
-                "{label} ({context}): level-1 sentence {sentence:?} does not match the verified {} evidence layout",
-                skill.display_name()
-            ),
-        ));
-    };
-    let mut mismatch: Option<(String, String)> = None;
-    if parsed.count != expected.projectile_count_at_level_1 {
-        mismatch = Some(("projectile count".to_owned(), parsed.count.to_string()));
-    } else if parsed.damage != expected.damage_per_projectile_at_level_1 {
-        mismatch = Some(("damage".to_owned(), parsed.damage.to_string()));
-    } else if let Some(pierce) = parsed.pierce
-        && pierce != expected.pierce_count
-    {
-        mismatch = Some(("pierce".to_owned(), pierce.to_string()));
-    } else if parsed.chills != expected.chill_seconds.is_some() {
-        mismatch = Some(("chill presence".to_owned(), parsed.chills.to_string()));
+) -> Result<String, ContentError> {
+    let mut prefix = String::new();
+    let mut saw_element = false;
+    for child in cell_node.children() {
+        if child.is_text() {
+            if saw_element {
+                if !child.text().trim().is_empty() {
+                    return Err(layout_error(
+                        label,
+                        context,
+                        format!(
+                            "recharge cell has text {:?} after its unit span",
+                            child.text()
+                        ),
+                    ));
+                }
+            } else {
+                prefix.push_str(child.text());
+            }
+        } else {
+            saw_element = true;
+        }
     }
-    if let Some((field, found)) = mismatch {
-        return Err(unsupported(
-            "EXTRACTOR_VALUE_MISMATCH",
-            format!(
-                "{label} ({context}): {} level-1 {field} extracted {found} from {sentence:?}, which does not match the verified Sorceress evidence rule",
-                skill.display_name()
-            ),
+    let prefix = prefix.trim();
+    if prefix.is_empty() || !is_canonical_decimal(prefix) {
+        return Err(layout_error(
+            label,
+            context,
+            format!("recharge cell prefix {prefix:?} is not a canonical decimal"),
         ));
     }
-    Ok(())
-}
-
-fn parse_seconds_cell(raw_cell: &str, label: &str, context: &str) -> Result<String, ContentError> {
-    let Some(first_tag) = raw_cell.find('<') else {
-        return Err(unsupported(
-            "EXTRACTOR_LAYOUT_UNSUPPORTED",
-            format!("{label} ({context}): recharge cell has no unit span"),
-        ));
-    };
-    let prefix = raw_cell[..first_tag].trim();
-    if !is_canonical_decimal(prefix) {
-        return Err(unsupported(
-            "EXTRACTOR_LAYOUT_UNSUPPORTED",
+    let cell = parse_english_cell(cell_node);
+    if cell.english_spans != vec!["s".to_owned()] {
+        return Err(layout_error(
+            label,
+            context,
             format!(
-                "{label} ({context}): recharge cell prefix {prefix:?} is not a canonical decimal"
+                "recharge cell English unit span must be [\"s\"], got {:?}",
+                cell.english_spans
             ),
         ));
     }
-    let spans = english_span_texts(raw_cell);
-    if spans != vec!["s".to_owned()] {
-        return Err(unsupported(
-            "EXTRACTOR_LAYOUT_UNSUPPORTED",
+    let expected_english = format!("{prefix}s");
+    if cell.text != expected_english {
+        return Err(layout_error(
+            label,
+            context,
             format!(
-                "{label} ({context}): recharge cell English unit span must be [\"s\"], got {spans:?}"
+                "recharge cell English view {:?} must be exactly {expected_english:?}",
+                cell.text
             ),
         ));
     }
-    let plain = collapsed_plain_text(raw_cell);
-    let en_only = format!("{prefix} s");
-    let with_ko = format!("{prefix} s 초");
-    if plain != en_only && plain != with_ko {
-        return Err(unsupported(
-            "EXTRACTOR_LAYOUT_UNSUPPORTED",
+    let allowed_other =
+        cell.other_spans.is_empty() || cell.other_spans == vec![("ko".to_owned(), "초".to_owned())];
+    if !allowed_other {
+        return Err(layout_error(
+            label,
+            context,
             format!(
-                "{label} ({context}): recharge cell text {plain:?} is not the expected seconds cell"
+                "recharge cell has unexpected non-English spans {:?}; only the pinned Korean unit is supported",
+                cell.other_spans
             ),
         ));
     }
@@ -2303,67 +2616,40 @@ fn required_notes_claims(skill: OpeningSkillId) -> &'static [&'static str] {
     }
 }
 
-fn attr_value(open_tag: &str, attr: &str) -> Option<String> {
-    let lower = open_tag.to_ascii_lowercase();
-    let pattern = format!("{}=\"", attr.to_ascii_lowercase());
-    let mut search_from = 0;
-    while let Some(offset) = lower[search_from..].find(&pattern) {
-        let index = search_from + offset;
-        let boundary_ok = index == 0
-            || !open_tag.as_bytes()[index - 1].is_ascii_alphanumeric()
-                && open_tag.as_bytes()[index - 1] != b'_'
-                && open_tag.as_bytes()[index - 1] != b'-';
-        if boundary_ok {
-            let start = index + pattern.len();
-            let end = open_tag[start..].find('"')?;
-            return Some(open_tag[start..start + end].to_owned());
-        }
-        search_from = index + 1;
-    }
-    None
-}
-
-fn open_tag_class_contains(open_tag: &str, class_token: &str) -> bool {
-    attr_value(open_tag, "class")
-        .is_some_and(|value| value.split_whitespace().any(|token| token == class_token))
-}
-
-fn skill_page_icon_name(article: &str) -> Result<String, ContentError> {
+fn article_icon_name(article: &HtmlNode<'_>, label: &str) -> Result<String, ContentError> {
     let mut names: Vec<String> = Vec::new();
-    for (start, tag_end) in open_tag_ranges(article, "span") {
-        let open = &article[start..tag_end];
-        if open_tag_class_contains(open, "wiki-icon-l") {
-            let Some(icon) = attr_value(open, "data-icon") else {
-                return Err(unsupported(
-                    "EXTRACTOR_LAYOUT_UNSUPPORTED",
-                    "skill page hero icon has no data-icon attribute",
-                ));
-            };
-            names.push(icon);
-        }
+    for icon in article
+        .descendants_named("span")
+        .into_iter()
+        .filter(|node| node.has_class("wiki-icon-l"))
+    {
+        let Some(icon_name) = icon.attr("data-icon") else {
+            return Err(unsupported(
+                "EXTRACTOR_LAYOUT_UNSUPPORTED",
+                format!("{label}: skill page hero icon has no data-icon attribute"),
+            ));
+        };
+        names.push(icon_name);
     }
     match names.len() {
         1 => Ok(names.remove(0)),
         0 => Err(unsupported(
             "EXTRACTOR_LAYOUT_UNSUPPORTED",
-            "skill page hero icon (wiki-icon-l) was not found",
+            format!("{label}: skill page hero icon (wiki-icon-l) was not found"),
         )),
         count => Err(unsupported(
             "EXTRACTOR_LAYOUT_UNSUPPORTED",
-            format!("skill page has {count} hero icons; expected exactly one"),
+            format!("{label}: skill page has {count} hero icons; expected exactly one"),
         )),
     }
-}
-
-fn parse_required_u64(value: &str, label: &str, context: &str) -> Result<u64, ContentError> {
-    parse_integer_cell(value, &format!("{label} ({context})"))
 }
 
 fn verify_skill_page(source: &WikiSource<'_>, skill: OpeningSkillId) -> Result<(), ContentError> {
     let label = source.id;
     let expected = opening_skill_rule(skill);
-    let article = source.article()?;
-    let icon_name = skill_page_icon_name(article)?;
+    let root = source.parse()?;
+    let article = article_node(&root, label)?;
+    let icon_name = article_icon_name(article, label)?;
     if icon_name != skill.display_name() {
         return Err(unsupported(
             "EXTRACTOR_VALUE_MISMATCH",
@@ -2375,17 +2661,15 @@ fn verify_skill_page(source: &WikiSource<'_>, skill: OpeningSkillId) -> Result<(
         ));
     }
 
-    // Hero header facts (skill class/tree, element, required/max level).
-    // Scope the selection to the single `div.wiki-hero` block and require
-    // exactly one applicable `dl.wiki-facts` list inside it; never take the
-    // first matching list of a wider or multi-list scope.
-    let hero_divs: Vec<usize> = open_tag_ranges(article, "div")
+    // Hero header facts (skill class/tree, element, required/max level):
+    // exactly one div.wiki-hero in the article and exactly one applicable
+    // dl.wiki-facts inside its balanced scope.
+    let hero_divs: Vec<&HtmlNode<'_>> = article
+        .descendants_named("div")
         .into_iter()
-        .filter_map(|(start, tag_end)| {
-            open_tag_class_contains(&article[start..tag_end], "wiki-hero").then_some(tag_end)
-        })
+        .filter(|node| node.has_class("wiki-hero"))
         .collect();
-    let hero_tag_end = exactly_one(
+    let hero_div = exactly_one(
         hero_divs,
         label,
         "hero",
@@ -2393,18 +2677,12 @@ fn verify_skill_page(source: &WikiSource<'_>, skill: OpeningSkillId) -> Result<(
         "EXTRACTOR_LAYOUT_UNSUPPORTED",
         "EXTRACTOR_LAYOUT_UNSUPPORTED",
     )?;
-    let Some((hero_scope, _hero_end)) = nested_element_inner_from(article, "div", hero_tag_end)
-    else {
-        return Err(unsupported(
-            "EXTRACTOR_LAYOUT_UNSUPPORTED",
-            format!("{label} (hero): div.wiki-hero block has no closing tag"),
-        ));
-    };
-    let hero_dls: Vec<String> = element_blocks_with_open(hero_scope, "dl")
+    let hero_dls: Vec<&HtmlNode<'_>> = hero_div
+        .descendants_named("dl")
         .into_iter()
-        .filter_map(|(open, inner)| open_tag_class_contains(&open, "wiki-facts").then_some(inner))
+        .filter(|node| node.has_class("wiki-facts"))
         .collect();
-    let hero_inner = exactly_one(
+    let hero_dl = exactly_one(
         hero_dls,
         label,
         "hero",
@@ -2412,7 +2690,7 @@ fn verify_skill_page(source: &WikiSource<'_>, skill: OpeningSkillId) -> Result<(
         "EXTRACTOR_LAYOUT_UNSUPPORTED",
         "EXTRACTOR_LAYOUT_UNSUPPORTED",
     )?;
-    let hero_facts = parse_facts_dl(&hero_inner, label, "hero")?;
+    let hero_facts = parse_facts_dl(hero_dl, label, "hero")?;
     let hero_skill = unique_fact(
         &hero_facts,
         "Skill",
@@ -2421,15 +2699,15 @@ fn verify_skill_page(source: &WikiSource<'_>, skill: OpeningSkillId) -> Result<(
         "EXTRACTOR_LAYOUT_UNSUPPORTED",
         "EXTRACTOR_LAYOUT_UNSUPPORTED",
     )?;
-    let expected_hero_skill = format!("Sorceress {}", expected.tree().wiki_tree_label());
-    if hero_skill != expected_hero_skill {
-        return Err(unsupported(
-            "EXTRACTOR_VALUE_MISMATCH",
-            format!(
-                "{label}: hero Skill value {hero_skill:?} does not match expected {expected_hero_skill:?}"
-            ),
-        ));
-    }
+    let expected_hero_skill = format!("Sorceress · {}", expected.tree().wiki_tree_label());
+    require_english_cell_grammar(
+        &hero_skill.value,
+        label,
+        "hero",
+        "Skill value",
+        &expected_hero_skill,
+        &[2],
+    )?;
     let hero_element = unique_fact(
         &hero_facts,
         "Element",
@@ -2438,15 +2716,14 @@ fn verify_skill_page(source: &WikiSource<'_>, skill: OpeningSkillId) -> Result<(
         "EXTRACTOR_LAYOUT_UNSUPPORTED",
         "EXTRACTOR_LAYOUT_UNSUPPORTED",
     )?;
-    if hero_element != expected.element().wiki_element_label() {
-        return Err(unsupported(
-            "EXTRACTOR_VALUE_MISMATCH",
-            format!(
-                "{label}: hero Element value {hero_element:?} does not match expected {:?}",
-                expected.element().wiki_element_label()
-            ),
-        ));
-    }
+    require_english_cell_grammar(
+        &hero_element.value,
+        label,
+        "hero",
+        "Element value",
+        expected.element().wiki_element_label(),
+        &[1],
+    )?;
     let hero_required = unique_fact(
         &hero_facts,
         "Required level",
@@ -2455,7 +2732,16 @@ fn verify_skill_page(source: &WikiSource<'_>, skill: OpeningSkillId) -> Result<(
         "EXTRACTOR_LAYOUT_UNSUPPORTED",
         "EXTRACTOR_LAYOUT_UNSUPPORTED",
     )?;
-    let hero_required = parse_required_u64(hero_required, label, "hero required level")?;
+    require_english_cell_grammar(
+        &hero_required.value,
+        label,
+        "hero",
+        "Required level value",
+        &expected.required_level.to_string(),
+        &[0, 1],
+    )?;
+    let hero_required =
+        parse_canonical_uint_cell(&hero_required.value, label, "hero", "Required level value")?;
     if hero_required != expected.required_level {
         return Err(unsupported(
             "EXTRACTOR_VALUE_MISMATCH",
@@ -2473,7 +2759,15 @@ fn verify_skill_page(source: &WikiSource<'_>, skill: OpeningSkillId) -> Result<(
         "EXTRACTOR_LAYOUT_UNSUPPORTED",
         "EXTRACTOR_LAYOUT_UNSUPPORTED",
     )?;
-    let hero_max = parse_required_u64(hero_max, label, "hero max level")?;
+    require_english_cell_grammar(
+        &hero_max.value,
+        label,
+        "hero",
+        "Max level value",
+        &expected.max_level.to_string(),
+        &[0, 1],
+    )?;
+    let hero_max = parse_canonical_uint_cell(&hero_max.value, label, "hero", "Max level value")?;
     if hero_max != expected.max_level {
         return Err(unsupported(
             "EXTRACTOR_VALUE_MISMATCH",
@@ -2484,15 +2778,17 @@ fn verify_skill_page(source: &WikiSource<'_>, skill: OpeningSkillId) -> Result<(
         ));
     }
 
-    // "What it does" -> "At level 1" claim. Require exactly one applicable
-    // `dl.wiki-facts` list inside the unique section#what; never take the
-    // first of several lists.
-    let what_section = section_html(source.html, "what", label)?;
-    let what_dls: Vec<String> = element_blocks_with_open(what_section, "dl")
+    // "What it does" -> "At level 1" claim: unique section#what, exactly one
+    // applicable dl.wiki-facts inside its balanced scope (nested sections and
+    // comments are handled by the strict tree), and a single-English-value
+    // cell matching the full expected sentence exactly.
+    let what_section = section_node(&root, "what", label)?;
+    let what_dls: Vec<&HtmlNode<'_>> = what_section
+        .descendants_named("dl")
         .into_iter()
-        .filter_map(|(open, inner)| open_tag_class_contains(&open, "wiki-facts").then_some(inner))
+        .filter(|node| node.has_class("wiki-facts"))
         .collect();
-    let what_dl_inner = exactly_one(
+    let what_dl = exactly_one(
         what_dls,
         label,
         "#what",
@@ -2500,8 +2796,8 @@ fn verify_skill_page(source: &WikiSource<'_>, skill: OpeningSkillId) -> Result<(
         "EXTRACTOR_LAYOUT_UNSUPPORTED",
         "EXTRACTOR_LAYOUT_UNSUPPORTED",
     )?;
-    let what_facts = parse_facts_dl(&what_dl_inner, label, "#what")?;
-    let level_one_claim = unique_fact(
+    let what_facts = parse_facts_dl(what_dl, label, "#what")?;
+    let level_one_fact = unique_fact(
         &what_facts,
         "At level 1",
         label,
@@ -2509,36 +2805,67 @@ fn verify_skill_page(source: &WikiSource<'_>, skill: OpeningSkillId) -> Result<(
         "EXTRACTOR_CLAIM_NOT_FOUND",
         "EXTRACTOR_CLAIM_AMBIGUOUS",
     )?;
-    verify_level_sentence(skill, level_one_claim, label, "#what At level 1")?;
+    let level_one_claim = &level_one_fact.value;
+    let expected_level_one = opening_skill_level_one_sentence(skill);
+    require_single_english_cell(
+        level_one_claim,
+        label,
+        "#what At level 1",
+        "At level 1 damage claim",
+    )?;
+    require_english_cell_grammar(
+        level_one_claim,
+        label,
+        "#what At level 1",
+        "At level 1 damage claim",
+        &expected_level_one,
+        &[1],
+    )?;
 
-    // "Every level" table: level-1 row must repeat the sentence and carry the
-    // expected Recharge seconds cell.
-    let level_tables = parse_section_raw_tables(source.html, "levels", label)?;
+    // "Every level" table: unique section#levels, one matching table, a
+    // level-1 row whose level / statement / Recharge labels each follow the
+    // strict English-cell grammar.
+    let levels_section = section_node(&root, "levels", label)?;
+    let level_tables = levels_section.descendants_named("table");
     let header_prefix = ["level", "what it does", "recharge"];
-    let mut matching_tables: Vec<&Vec<Vec<String>>> = Vec::new();
-    for table in &level_tables {
-        let Some(header) = table.first() else {
+    let mut matching_tables: Vec<Vec<&HtmlNode<'_>>> = Vec::new();
+    for table in level_tables {
+        let rows = table_rows(table, label, "#levels table")?;
+        let Some(header_row) = rows.first() else {
             continue;
         };
-        if header.len() != header_prefix.len() {
+        let header_cells = row_cells(header_row, label, "#levels table")?;
+        if header_cells.len() != header_prefix.len() {
             continue;
         }
-        let head_ok = header_prefix
-            .iter()
-            .enumerate()
-            .all(|(index, expected_cell)| {
-                let text = english_span_texts(&header[index])
-                    .first()
-                    .cloned()
-                    .unwrap_or_else(|| collapsed_plain_text(&header[index]));
-                text.to_lowercase() == *expected_cell
-            });
+        let mut head_ok = true;
+        for (index, expected_cell) in header_prefix.iter().enumerate() {
+            let cell = parse_english_cell(header_cells[index]);
+            if cell.english_spans.len() > 1 {
+                return Err(layout_error(
+                    label,
+                    "#levels table",
+                    format!(
+                        "level table header cell {index} ({expected_cell}) must contain exactly one English label, found {} English values (English view {:?})",
+                        cell.english_spans.len(),
+                        cell.text
+                    ),
+                ));
+            }
+            if cell.english_spans.len() != 1
+                || cell.text != cell.english_spans[0]
+                || cell.text.to_lowercase() != *expected_cell
+            {
+                head_ok = false;
+                break;
+            }
+        }
         if head_ok {
-            matching_tables.push(table);
+            matching_tables.push(rows);
         }
     }
-    let table = match matching_tables.len() {
-        1 => matching_tables[0],
+    let rows = match matching_tables.len() {
+        1 => matching_tables.remove(0),
         0 => {
             return Err(unsupported(
                 "EXTRACTOR_ROW_NOT_FOUND",
@@ -2554,21 +2881,25 @@ fn verify_skill_page(source: &WikiSource<'_>, skill: OpeningSkillId) -> Result<(
             ));
         }
     };
-    let mut level_one_rows: Vec<&Vec<String>> = Vec::new();
-    for row in table.iter().skip(1) {
-        let Some(first) = row.first() else {
+    let mut level_one_rows: Vec<Vec<&HtmlNode<'_>>> = Vec::new();
+    for row in rows.iter().skip(1) {
+        let cells = row_cells(row, label, "#levels table")?;
+        let Some(first) = cells.first() else {
             continue;
         };
-        let level_text = english_span_texts(first)
-            .first()
-            .cloned()
-            .unwrap_or_else(|| collapsed_plain_text(first));
-        if level_text == "1" {
-            level_one_rows.push(row);
+        let level_cell = parse_english_cell(first);
+        let level = parse_canonical_uint_cell(
+            &level_cell,
+            label,
+            "#levels row level cell",
+            "level number cell",
+        )?;
+        if level == 1 {
+            level_one_rows.push(cells);
         }
     }
     let row = match level_one_rows.len() {
-        1 => level_one_rows[0],
+        1 => level_one_rows.remove(0),
         0 => {
             return Err(unsupported(
                 "EXTRACTOR_ROW_NOT_FOUND",
@@ -2583,25 +2914,37 @@ fn verify_skill_page(source: &WikiSource<'_>, skill: OpeningSkillId) -> Result<(
         }
     };
     if row.len() < 3 {
-        return Err(unsupported(
-            "EXTRACTOR_LAYOUT_UNSUPPORTED",
-            format!("{label}: level 1 row has {} cells", row.len()),
+        return Err(layout_error(
+            label,
+            "#levels row 1",
+            format!("level 1 row has {} cells", row.len()),
         ));
     }
-    let row_sentence = english_span_texts(&row[1])
-        .first()
-        .cloned()
-        .unwrap_or_else(|| collapsed_plain_text(&row[1]));
-    if row_sentence != level_one_claim {
+    let statement_cell = parse_english_cell(row[1]);
+    require_single_english_cell(
+        &statement_cell,
+        label,
+        "#levels row 1",
+        "level 1 damage statement cell",
+    )?;
+    if statement_cell.text != level_one_claim.text {
         return Err(unsupported(
             "EXTRACTOR_VALUE_MISMATCH",
             format!(
-                "{label}: level 1 table sentence {row_sentence:?} differs from #what At level 1 claim {level_one_claim:?}"
+                "{label}: level 1 table sentence {:?} differs from #what At level 1 claim {:?}",
+                statement_cell.text, level_one_claim.text
             ),
         ));
     }
-    verify_level_sentence(skill, &row_sentence, label, "#levels row 1")?;
-    let recharge_decimal = parse_seconds_cell(&row[2], label, "#levels row 1 recharge")?;
+    require_english_cell_grammar(
+        &statement_cell,
+        label,
+        "#levels row 1",
+        "level 1 damage statement cell",
+        &expected_level_one,
+        &[1],
+    )?;
+    let recharge_decimal = parse_seconds_cell(row[2], label, "#levels row 1 recharge")?;
     if recharge_decimal != expected.recharge_seconds().decimal() {
         return Err(unsupported(
             "EXTRACTOR_VALUE_MISMATCH",
@@ -2612,31 +2955,112 @@ fn verify_skill_page(source: &WikiSource<'_>, skill: OpeningSkillId) -> Result<(
         ));
     }
 
-    // "In this game" caption claims.
-    let notes_section = section_html(source.html, "notes", label)?;
-    let notes_spans = english_span_texts(notes_section);
+    // "In this game" caption claims: each `<li>` is judged by its complete
+    // English view, never by its first English span.
+    let notes_section = section_node(&root, "notes", label)?;
+    let note_items: Vec<EnglishCell> = notes_section
+        .descendants_named("li")
+        .into_iter()
+        .map(parse_english_cell)
+        .collect();
     for claim in required_notes_claims(skill) {
-        let count = notes_spans.iter().filter(|text| *text == claim).count();
-        if count == 0 {
-            return Err(unsupported(
-                "EXTRACTOR_CLAIM_NOT_FOUND",
-                format!(
-                    "{label}: expected {} evidence sentence not found: {claim:?}",
-                    skill.display_name()
-                ),
-            ));
-        }
-        if count > 1 {
-            return Err(unsupported(
-                "EXTRACTOR_CLAIM_AMBIGUOUS",
-                format!(
-                    "{label}: expected {} evidence sentence found {count} times: {claim:?}",
-                    skill.display_name()
-                ),
-            ));
+        let matching: Vec<&EnglishCell> = note_items
+            .iter()
+            .filter(|item| item.text == *claim)
+            .collect();
+        match matching.len() {
+            1 => {
+                let item = matching[0];
+                if item.english_spans.len() != 1 || item.text != item.english_spans[0] {
+                    return Err(layout_error(
+                        label,
+                        "#notes",
+                        format!(
+                            "expected {} evidence sentence to be exactly one English value, found {} English values (English view {:?})",
+                            skill.display_name(),
+                            item.english_spans.len(),
+                            item.text
+                        ),
+                    ));
+                }
+            }
+            0 => {
+                return Err(unsupported(
+                    "EXTRACTOR_CLAIM_NOT_FOUND",
+                    format!(
+                        "{label}: expected {} evidence sentence not found: {claim:?}",
+                        skill.display_name()
+                    ),
+                ));
+            }
+            count => {
+                return Err(unsupported(
+                    "EXTRACTOR_CLAIM_AMBIGUOUS",
+                    format!(
+                        "{label}: expected {} evidence sentence found {count} times: {claim:?}",
+                        skill.display_name()
+                    ),
+                ));
+            }
         }
     }
     Ok(())
+}
+
+fn row_name_cell(row: &HtmlNode<'_>, label: &str) -> Result<EnglishCell, ContentError> {
+    let names: Vec<&HtmlNode<'_>> = row
+        .descendants_named("span")
+        .into_iter()
+        .filter(|node| node.has_class("wiki-row-name"))
+        .collect();
+    let name_node = exactly_one(
+        names,
+        label,
+        "wiki-row",
+        "wiki-row-name span",
+        "EXTRACTOR_LAYOUT_UNSUPPORTED",
+        "EXTRACTOR_LAYOUT_UNSUPPORTED",
+    )?;
+    Ok(parse_english_cell(name_node))
+}
+
+fn row_meta_text(row: &HtmlNode<'_>, label: &str) -> Result<String, ContentError> {
+    let metas: Vec<&HtmlNode<'_>> = row
+        .descendants_named("span")
+        .into_iter()
+        .filter(|node| node.has_class("wiki-row-meta"))
+        .collect();
+    let meta_node = exactly_one(
+        metas,
+        label,
+        "wiki-row",
+        "wiki-row-meta span",
+        "EXTRACTOR_LAYOUT_UNSUPPORTED",
+        "EXTRACTOR_LAYOUT_UNSUPPORTED",
+    )?;
+    let cell = parse_english_cell(meta_node);
+    if !cell.english_spans.is_empty() {
+        return Err(layout_error(
+            label,
+            "wiki-row",
+            format!(
+                "wiki-row-meta must be a bare `Required · Max` text value, found {} English span(s) (English view {:?})",
+                cell.english_spans.len(),
+                cell.text
+            ),
+        ));
+    }
+    if !cell.other_spans.is_empty() {
+        return Err(layout_error(
+            label,
+            "wiki-row",
+            format!(
+                "wiki-row-meta must not contain language spans, found {:?}",
+                cell.other_spans
+            ),
+        ));
+    }
+    Ok(cell.text)
 }
 
 fn verify_skills_index(
@@ -2644,84 +3068,85 @@ fn verify_skills_index(
     expected_skills: &[OpeningSkillId; 3],
 ) -> Result<(), ContentError> {
     let label = source.id;
-    let article = source.article()?;
-    let div_ranges = open_tag_ranges(article, "div");
-    let mut container_count = 0usize;
-    let mut tree_divs: Vec<usize> = Vec::new();
-    for (start, tag_end) in &div_ranges {
-        let open = &article[*start..*tag_end];
-        if open_tag_class_contains(open, "wiki-trees") {
-            container_count += 1;
-        } else if open_tag_class_contains(open, "wiki-tree") {
-            tree_divs.push(*tag_end);
-        }
-    }
-    if container_count != 1 {
-        return Err(unsupported(
-            "EXTRACTOR_LAYOUT_UNSUPPORTED",
-            format!("{label}: expected one wiki-trees container, found {container_count}"),
+    let root = source.parse()?;
+    let article = article_node(&root, label)?;
+    let containers = article
+        .descendants_named("div")
+        .into_iter()
+        .filter(|node| node.has_class("wiki-trees"))
+        .count();
+    if containers != 1 {
+        return Err(layout_error(
+            label,
+            "skills index",
+            format!("expected one wiki-trees container, found {containers}"),
         ));
     }
-    if tree_divs.len() != 3 {
-        return Err(unsupported(
-            "EXTRACTOR_LAYOUT_UNSUPPORTED",
+    let tree_nodes: Vec<&HtmlNode<'_>> = article
+        .descendants_named("div")
+        .into_iter()
+        .filter(|node| node.has_class("wiki-tree"))
+        .collect();
+    if tree_nodes.len() != 3 {
+        return Err(layout_error(
+            label,
+            "skills index",
             format!(
-                "{label}: expected three wiki-tree blocks, found {}",
-                tree_divs.len()
+                "expected three wiki-tree blocks, found {}",
+                tree_nodes.len()
             ),
         ));
     }
     let mut seen_trees: Vec<SkillTree> = Vec::new();
     let mut matched_rows: Vec<(OpeningSkillId, SkillTree)> = Vec::new();
-    for tag_end in tree_divs {
-        let Some((tree_inner, _close_end)) = nested_element_inner_from(article, "div", tag_end)
-        else {
-            return Err(unsupported(
-                "EXTRACTOR_LAYOUT_UNSUPPORTED",
-                format!("{label}: wiki-tree block has no closing tag"),
-            ));
-        };
-        let h3_blocks: Vec<(String, String)> = element_blocks_with_open(tree_inner, "h3");
-        let (_h3_open, h3_inner) = exactly_one(
-            h3_blocks,
+    for tree_node in tree_nodes {
+        let h3_nodes = tree_node.descendants_named("h3");
+        let h3_node = exactly_one(
+            h3_nodes,
             label,
             "wiki-tree heading",
             "h3 heading inside wiki-tree block",
             "EXTRACTOR_LAYOUT_UNSUPPORTED",
             "EXTRACTOR_LAYOUT_UNSUPPORTED",
         )?;
-        let heading_texts = english_span_texts(&h3_inner);
-        let heading = if heading_texts.is_empty() {
-            collapsed_plain_text(&h3_inner)
-        } else {
-            heading_texts.join(" ")
-        };
+        let heading_cell = parse_english_cell(h3_node);
+        require_single_english_cell(
+            &heading_cell,
+            label,
+            "wiki-tree heading",
+            "wiki-tree h3 heading",
+        )?;
+        let heading = heading_cell.text;
         let Some(tree) = [SkillTree::Fire, SkillTree::Lightning, SkillTree::Cold]
             .into_iter()
             .find(|tree| tree.wiki_tree_label() == heading)
         else {
-            return Err(unsupported(
-                "EXTRACTOR_LAYOUT_UNSUPPORTED",
-                format!("{label}: unsupported skill tree heading {heading:?}"),
+            return Err(layout_error(
+                label,
+                "wiki-tree heading",
+                format!("unsupported skill tree heading {heading:?}"),
             ));
         };
         if seen_trees.contains(&tree) {
-            return Err(unsupported(
-                "EXTRACTOR_LAYOUT_UNSUPPORTED",
-                format!("{label}: duplicate skill tree heading {heading:?}"),
+            return Err(layout_error(
+                label,
+                "wiki-tree heading",
+                format!("duplicate skill tree heading {heading:?}"),
             ));
         }
         seen_trees.push(tree);
-        for (row_open, row_inner) in element_blocks_with_open(tree_inner, "a") {
-            if !open_tag_class_contains(&row_open, "wiki-row") {
-                continue;
-            }
-            let row_english = english_span_texts(&row_inner);
-            let name = if row_english.is_empty() {
-                collapsed_plain_text(&row_inner)
-            } else {
-                row_english.join(" ")
-            };
+        for row in tree_node
+            .descendants_named("a")
+            .into_iter()
+            .filter(|node| node.has_class("wiki-row"))
+        {
+            // Unrelated skill rows (evolutions and later skills) may carry
+            // legitimate extra badge spans (`Fire Ball` + `Evolution`); they
+            // are mapped by their complete English view and skipped unless
+            // they are one of the three opening skills. Matched opening rows
+            // must then be exactly one English value.
+            let name_cell = row_name_cell(row, label)?;
+            let name = name_cell.text.clone();
             let Some(skill) = OpeningSkillId::ALL
                 .iter()
                 .copied()
@@ -2732,17 +3157,19 @@ fn verify_skills_index(
             if !expected_skills.contains(&skill) {
                 continue;
             }
+            require_single_english_cell(&name_cell, label, "wiki-row", "wiki-row-name")?;
             // Meta "Required · Max".
-            let meta = row_meta_text(&row_inner, label)?;
+            let meta = row_meta_text(row, label)?;
             let (required_raw, max_raw) = meta.split_once('·').ok_or_else(|| {
-                unsupported(
-                    "EXTRACTOR_LAYOUT_UNSUPPORTED",
-                    format!("{label}: skill row meta {meta:?} is missing the level separator"),
+                layout_error(
+                    label,
+                    "wiki-row",
+                    format!("skill row meta {meta:?} is missing the level separator"),
                 )
             })?;
             let required_level =
-                parse_required_u64(required_raw.trim(), label, "row required level")?;
-            let max_level = parse_required_u64(max_raw.trim(), label, "row max level")?;
+                parse_required_u64_text(required_raw.trim(), label, "row required level")?;
+            let max_level = parse_required_u64_text(max_raw.trim(), label, "row max level")?;
             let expected = opening_skill_rule(skill);
             if required_level != expected.required_level || max_level != expected.max_level {
                 return Err(unsupported(
@@ -2755,10 +3182,11 @@ fn verify_skills_index(
                     ),
                 ));
             }
-            let Some(href) = attr_value(&row_open, "href") else {
-                return Err(unsupported(
-                    "EXTRACTOR_LAYOUT_UNSUPPORTED",
-                    format!("{label}: {} row has no href", skill.display_name()),
+            let Some(href) = row.attr("href") else {
+                return Err(layout_error(
+                    label,
+                    "wiki-row",
+                    format!("{} row has no href", skill.display_name()),
                 ));
             };
             let expected_href_suffix = format!("skills/sorceress/{}/", skill.wiki_slug());
@@ -2814,34 +3242,28 @@ fn verify_skills_index(
     Ok(())
 }
 
-fn row_meta_text(row_inner: &str, label: &str) -> Result<String, ContentError> {
-    let mut found: Option<String> = None;
-    let mut count = 0usize;
-    for (start, tag_end) in open_tag_ranges(row_inner, "span") {
-        let open = &row_inner[start..tag_end];
-        if !open_tag_class_contains(open, "wiki-row-meta") {
-            continue;
-        }
-        count += 1;
-        if let Some((inner, _close_end)) = element_inner_from(row_inner, "span", tag_end) {
-            found = Some(collapsed_plain_text(inner));
-        }
+fn parse_required_u64_text(value: &str, label: &str, context: &str) -> Result<u64, ContentError> {
+    if value.is_empty()
+        || !value.bytes().all(|byte| byte.is_ascii_digit())
+        || (value.len() > 1 && value.starts_with('0'))
+    {
+        return Err(layout_error(
+            label,
+            context,
+            format!("{value:?} is not a canonical non-negative integer"),
+        ));
     }
-    match (count, found) {
-        (1, Some(text)) => Ok(text),
-        (1, None) => Err(unsupported(
-            "EXTRACTOR_LAYOUT_UNSUPPORTED",
-            format!("{label}: wiki-row-meta span has no closing tag"),
-        )),
-        (0, _) => Err(unsupported(
-            "EXTRACTOR_LAYOUT_UNSUPPORTED",
-            format!("{label}: wiki-row has no wiki-row-meta span"),
-        )),
-        (count, _) => Err(unsupported(
-            "EXTRACTOR_LAYOUT_UNSUPPORTED",
-            format!("{label}: wiki-row has {count} wiki-row-meta spans; expected one"),
-        )),
+    let parsed: u64 = value
+        .parse()
+        .map_err(|_| layout_error(label, context, format!("{value:?} is out of range")))?;
+    if parsed > MAX_SAFE_INTEGER {
+        return Err(layout_error(
+            label,
+            context,
+            format!("value {parsed} exceeds the safe-integer range"),
+        ));
     }
+    Ok(parsed)
 }
 
 /// Extract and verify the class-scoped Sorceress opening-skills rule from
@@ -2882,15 +3304,17 @@ pub(crate) fn extract_opening_skills(
     let mut index_pages: Vec<WikiSource<'_>> = Vec::new();
     let mut skill_pages: Vec<WikiSource<'_>> = Vec::new();
     for source in &wiki_sources {
-        let article = source.article()?;
-        let has_trees = open_tag_ranges(article, "div")
-            .iter()
-            .any(|(start, tag_end)| {
-                open_tag_class_contains(&article[*start..*tag_end], "wiki-trees")
-            });
-        let has_skill_sections = section_present(source.html, "what")
-            && section_present(source.html, "levels")
-            && section_present(source.html, "notes");
+        let root = source.parse()?;
+        let article = article_node(&root, source.id)?;
+        let has_trees = article
+            .descendants_named("div")
+            .into_iter()
+            .any(|node| node.has_class("wiki-trees"));
+        let has_skill_sections = ["what", "levels", "notes"].iter().all(|section_id| {
+            root.descendants_named("section")
+                .iter()
+                .any(|node| node.attr("id").as_deref() == Some(*section_id))
+        });
         match (has_trees, has_skill_sections) {
             (true, false) => index_pages.push(*source),
             (false, true) => skill_pages.push(*source),
@@ -2922,8 +3346,9 @@ pub(crate) fn extract_opening_skills(
     // expected skill must appear exactly once and no unknown skill may appear.
     let mut pages: Vec<(OpeningSkillId, WikiSource<'_>)> = Vec::new();
     for page in &skill_pages {
-        let article = page.article()?;
-        let icon_name = skill_page_icon_name(article)?;
+        let root = page.parse()?;
+        let article = article_node(&root, page.id)?;
+        let icon_name = article_icon_name(article, page.id)?;
         let Some(skill) = OpeningSkillId::ALL
             .iter()
             .copied()
