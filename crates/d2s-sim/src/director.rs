@@ -233,6 +233,30 @@
 //! [`Director::remove_scenery`] is the controlled removal for a broken prop, and
 //! `PROPS = 10` spacing counts the persistent list.
 //!
+//! **Tick-0 completeness and allocation provenance (schema 3):**
+//! - A tick-0 checkpoint must hold exactly the five live `Initial` scenery records with ids
+//!   `1..=5`, zero removed ranges, zero actors/packs and zero monster/pack allocations.
+//!   Each live initial record is checked against the deterministic 20-draw constructor
+//!   sequence re-derived from the bound `run_seed` (kind, quantized turn, radius,
+//!   `skillCooldown` draw) and the shared hero origin derived from positions. Empty or
+//!   partial tick-0 scenery, or in-range field/position forgeries, fail typed
+//!   (`InitialSceneryIncomplete`, `InitialSceneryContentMismatch`), so a tick-0 reload
+//!   always resumes the golden tick 1 (five placements ids `6..=10`, 68 draws) rather than
+//!   re-placing ids `6..=15` with 88 draws.
+//! - Cumulative allocation counters `monster_allocated`, `pack_allocated`,
+//!   `scenery_allocated` (starts at 5) are persisted independently of live tables and
+//!   satisfy `next_* == *_allocated + 1`; removals never decrement them. Every allocation
+//!   is live or recorded in a merged, sorted, non-adjacent [`RemovedRange`] ledger
+//!   (`monster_removed`, `pack_removed`, `scenery_removed`), and live IDs plus removed
+//!   ranges must partition `1..=allocated` with no gap, overlap, duplicate or out-of-range
+//!   entry. Removing all actors/scenery therefore keeps the high-water and can never
+//!   reissue ids; `next_* = 1/1/6` after pruning is rejected. After the first tick scenery
+//!   allocations must be at least five initial plus five placements (`10`). The first tick
+//!   additionally re-derives the deterministic spawn/pack/placement allocation counts from
+//!   the bound run seed (`FirstTickAllocationMismatch`), which rejects clearing the ledger
+//!   at tick 1 (it is calibrated for the documented parent sequence: constructor, then the
+//!   director's first tick before the opening-hand draws).
+//!
 //! A [`DirectorCheckpoint`] also binds the director to its authoritative world context:
 //! - its [`DirectorRngBinding`] stores the run seed, gameplay stream seed, Act I begin
 //!   count and last observed gameplay `state`/`draws`; [`Director::start_normal_act_i`] and
@@ -241,8 +265,9 @@
 //! - [`Director::sync_quiescent_context`] is the controlled quiescent-phase call: the
 //!   parent supplies the current [`RngStreams`] and the live authoritative `&[MonsterActor]`
 //!   list (read-only; no `MonsterActor` change is needed). It verifies RNG seed/begin/state
-//!   lineage and syncs the director's actor view (ids, kinds, current positions, facings)
-//!   without drawing or changing gameplay state;
+//!   lineage, requires every actor's full `definition()` to equal the pinned content
+//!   definition for its kind, and syncs the director's actor view (ids, kinds, current
+//!   positions, facings) without drawing or changing gameplay state;
 //! - [`DirectorCheckpoint::new`] then accepts only a director that is already synced to the
 //!   supplied RNG and authoritative actors (1:1 ids/kinds/live state/current
 //!   position/facing), stores a clone of the authoritative `MonsterActor` snapshot, and on
@@ -252,6 +277,15 @@
 //!   [`MAX_TOTAL_BOUND_DRAWS`]), so an unrelated or edited counterpart is rejected typed.
 //!   [`DirectorCheckpoint::validate_against`] verifies a loaded checkpoint against the
 //!   caller's live RNG/actor context before installation.
+//!
+//! **Pinned content binding:** the director stores the two accepted Normal definitions
+//! (`DirectorContent`: `fallen1`, `zombie1`) and validation requires them to equal the
+//! canonical pinned rows compiled from the source facts (`ContentBindingMismatch` /
+//! `DefinitionNotPinned`); a forged self-consistent `MonsterDefinition` (for example
+//! `damage_a1_half = 1234`, or `life_half`/health maximum `200`) is rejected on
+//! `sync_actors`, checkpoint creation, checkpoint deserialization and restore because each
+//! authoritative `MonsterActor::definition()` must equal `director.content().definition(kind)`
+//! (`ActorDefinitionMismatch`). Reload needs no installed files or external content.
 //!
 //! Legitimately moved actors are accepted (positions are authoritative and never compared
 //! with original spawn coordinates after sync); dead actors must be removed with
@@ -276,8 +310,9 @@
 use std::fmt;
 
 use d2s_content::encounter::{
-    ENCOUNTER_RECORD_ID, EncounterSliceManifest, MONSTER_FALLEN1, MONSTER_ZOMBIE1,
-    MonsterOpeningRow,
+    DamageRaw, DamageUnits, ENCOUNTER_RECORD_ID, EncounterSliceManifest, ExactRational,
+    MONSTER_FALLEN1, MONSTER_ZOMBIE1, ModeTiming, MonsterOpeningRow, MonsterTimings, TimingEvent,
+    derive_damage_units, derive_radius,
 };
 use d2s_model::geometry::{
     GeometryError, Q16_16_SCALE, Turn, UnitVector, WorldCoord, WorldPoint, WorldVector,
@@ -290,9 +325,9 @@ use crate::monster::{MonsterActor, MonsterDefinition, MonsterId, MonsterKind};
 use crate::rng::{RngError, RngStreams, StreamId};
 
 /// Director checkpoint schema version (independent of the RNG stream schema).
-pub const DIRECTOR_SCHEMA_VERSION: u32 = 2;
+pub const DIRECTOR_SCHEMA_VERSION: u32 = 3;
 /// Checkpoint envelope schema version.
-pub const DIRECTOR_CHECKPOINT_SCHEMA: u32 = 2;
+pub const DIRECTOR_CHECKPOINT_SCHEMA: u32 = 3;
 
 /// Normal Act I index (`act1` at `ACTS[0]`).
 pub const NORMAL_ACT_INDEX: u32 = 0;
@@ -401,6 +436,20 @@ pub const PLACE_PROP_RADIUS_MIN_RAW: i32 = FIELD_SPAWN_RADIUS_RAW;
 /// `placeProps` radius maximum in Q16.16 raw (`FIELD_RADIUS + 40 + 300`, no extra 40).
 pub const PLACE_PROP_RADIUS_MAX_RAW: i32 =
     FIELD_SPAWN_RADIUS_RAW + PLACE_PROP_EXTRA_SPAN_UNITS as i32 * Q16_16_SCALE;
+/// Bound on tracked monotonic allocation history: the cumulative high-water allocation
+/// count (`monster_allocated`, `pack_allocated`, `scenery_allocated`) must never exceed
+/// this documented storage bound, and the merged removed-range ledgers may hold at most
+/// this many entries. Within the supported 55 s window the worst case is far below it.
+pub const MAX_TRACKED_ALLOCATIONS: u64 = u32::MAX as u64;
+/// Bound on one merged removed-ID range ledger.
+pub const MAX_REMOVED_RANGE_ENTRIES: usize = 65_536;
+/// `placeProps` runs at ticks `1, 31, 61, ...` (once per second of director time after
+/// the constructor timer starts at `0`).
+pub const PLACE_PROP_TICK_PERIOD: u64 = TICKS_PER_SECOND as u64;
+/// Minimum cumulative scenery allocations after the first director tick: five initial
+/// constructor props plus at least five `placeProps` placements to reach `PROPS = 10`.
+pub const MIN_SCENERY_ALLOCATED_AFTER_FIRST_TICK: u64 =
+    (INITIAL_PROPS as u64) + (INITIAL_PROPS as u64);
 
 /// Exact-rational source weight scale: source weights `[1, 1, 0.5, 1, 1]` are stored as
 /// integer halves `[2, 2, 1, 2, 2]` with total `9` (`2 * 4.5`). No floating point is used.
@@ -691,6 +740,27 @@ impl SceneryId {
     }
 }
 
+/// One inclusive, maximal, merged range of allocated-then-removed monotonic IDs.
+///
+/// Removed IDs are tracked independently of live tables so controlled removals never
+/// decrement allocation high-water counters and a checkpoint cannot truncate history to
+/// reuse an ID. Ranges are strictly increasing, non-overlapping and non-adjacent.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemovedRange {
+    /// First removed raw id in the range (>= 1).
+    pub start: u32,
+    /// Last removed raw id in the range (inclusive, >= `start`, <= allocated high-water).
+    pub end: u32,
+}
+
+impl RemovedRange {
+    /// Number of allocated IDs in this inclusive range.
+    pub const fn count(self) -> u64 {
+        (self.end as u64) - (self.start as u64) + 1
+    }
+}
+
 /// Scenery breakable kind spawned by `randomProp()` (`simRandom() < 0.5 ? "barrel" : "urn"`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -951,6 +1021,9 @@ pub enum InvalidDirectorContent {
     ZombieLoneOverrideMismatch,
     /// The verified encounter manifest has no row for a required monster key.
     MissingEncounterMonster(&'static str),
+    /// The supplied Normal opening rows are internally self-consistent but do not match
+    /// the pinned accepted `fallen1`/`zombie1` definitions.
+    DefinitionNotPinned,
 }
 
 impl fmt::Display for InvalidDirectorContent {
@@ -986,6 +1059,9 @@ impl fmt::Display for InvalidDirectorContent {
                     "verified encounter manifest is missing required monster {key}"
                 )
             }
+            Self::DefinitionNotPinned => f.write_str(
+                "director content rows must equal the pinned Normal fallen1/zombie1 definitions",
+            ),
         }
     }
 }
@@ -1057,6 +1133,22 @@ pub enum InvalidDirectorState {
     SourceLeaderInvalid,
     /// RNG binding fields violate bounded internal invariants.
     RngBindingInvalid(&'static str),
+    /// `next_*` high-water does not equal `*_allocated + 1` (or allocated out of bound).
+    AllocationCounterMismatch(&'static str),
+    /// Live plus removed IDs do not partition `1..=allocated` (gap/overlap/out-of-range).
+    AllocationLedgerInvalid(&'static str),
+    /// A merged removed-range ledger exceeds its bound or is malformed.
+    RemovedRangeLedgerInvalid(&'static str),
+    /// Stored pinned Normal content binding does not match the canonical accepted rows.
+    ContentBindingMismatch,
+    /// Tick-0 checkpoint must hold exactly the five live initial scenery records.
+    InitialSceneryIncomplete,
+    /// Tick-1 cumulative allocations do not match the deterministic first-tick replay
+    /// from the bound run seed.
+    FirstTickAllocationMismatch(&'static str),
+    /// Live initial scenery record does not match the deterministic constructor draw from
+    /// the bound run seed (kind/turn/radius/skill draw/hero origin).
+    InitialSceneryContentMismatch(u32),
 }
 
 impl fmt::Display for InvalidDirectorState {
@@ -1171,6 +1263,39 @@ impl fmt::Display for InvalidDirectorState {
             Self::RngBindingInvalid(reason) => {
                 write!(f, "director RNG binding is invalid: {reason}")
             }
+            Self::AllocationCounterMismatch(name) => {
+                write!(
+                    f,
+                    "AllocationCounterMismatch: director {name} high-water counter does not match its cumulative allocation count"
+                )
+            }
+            Self::AllocationLedgerInvalid(name) => {
+                write!(
+                    f,
+                    "AllocationLedgerInvalid: director {name} live and removed IDs do not partition the allocated ID ledger"
+                )
+            }
+            Self::RemovedRangeLedgerInvalid(name) => {
+                write!(f, "RemovedRangeLedgerInvalid: director {name} removed-range ledger is invalid")
+            }
+            Self::ContentBindingMismatch => {
+                f.write_str("ContentBindingMismatch: director content binding does not match the pinned Normal definitions")
+            }
+            Self::InitialSceneryIncomplete => f.write_str(
+                "InitialSceneryIncomplete: fresh tick-0 director must hold exactly the five initial scenery props",
+            ),
+            Self::FirstTickAllocationMismatch(name) => {
+                write!(
+                    f,
+                    "FirstTickAllocationMismatch: director {name} cumulative allocations do not match the deterministic first tick"
+                )
+            }
+            Self::InitialSceneryContentMismatch(id) => {
+                write!(
+                    f,
+                    "InitialSceneryContentMismatch: director initial scenery id {id} does not match the constructor draw sequence"
+                )
+            }
         }
     }
 }
@@ -1242,6 +1367,9 @@ pub enum DirectorError {
     PreexistingActBegin,
     /// Constructor requires the fresh gameplay state to equal its seed at zero draws.
     NonFreshGameplayState { expected: u32, found: u32 },
+    /// Authoritative actor definition does not equal the director's pinned content
+    /// definition for its kind (e.g. tampered damage/life/speed/timings).
+    ActorDefinitionMismatch { actor: MonsterId },
 }
 
 impl fmt::Display for DirectorError {
@@ -1373,6 +1501,13 @@ impl fmt::Display for DirectorError {
                     "NonFreshGameplayState: director constructor requires fresh gameplay state {expected:#010x}, found {found:#010x}"
                 )
             }
+            Self::ActorDefinitionMismatch { actor } => {
+                write!(
+                    f,
+                    "ActorDefinitionMismatch: authoritative actor {} definition does not match the pinned content",
+                    actor.get()
+                )
+            }
         }
     }
 }
@@ -1400,13 +1535,166 @@ impl From<InvalidDirectorState> for DirectorError {
 /// Verified Normal Act I content usable to construct the bounded director. Only the two
 /// accepted rows (`fallen1`, `zombie1`) become playable definitions; their group/party
 /// facts are checked against the pinned Blood Moor roster before use.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct DirectorContent {
     fallen1: MonsterDefinition,
     zombie1: MonsterDefinition,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawDirectorContent {
+    fallen1: MonsterDefinition,
+    zombie1: MonsterDefinition,
+}
+
+impl<'de> Deserialize<'de> for DirectorContent {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = RawDirectorContent::deserialize(deserializer)?;
+        let content = Self {
+            fallen1: raw.fallen1,
+            zombie1: raw.zombie1,
+        };
+        let canonical = Self::canonical_pinned().map_err(D::Error::custom)?;
+        if content != canonical {
+            return Err(D::Error::custom(
+                "ContentBindingMismatch: DirectorContent stored definitions do not match the pinned Normal fallen1/zombie1 rows",
+            ));
+        }
+        Ok(content)
+    }
+}
+
 impl DirectorContent {
+    /// Canonical pinned Normal opening rows (build `20261224.1`, commit `b9cdbd537`) as
+    /// typed source facts: `fallen1` and `zombie1` catalog rows with timings from
+    /// `timings.json` (identical to the accepted encounter content records). These are
+    /// numeric/statistical game facts with provenance, not guessed defaults; they anchor
+    /// the director's content binding without requiring installed files at reload.
+    fn canonical_pinned_rows() -> Result<(MonsterOpeningRow, MonsterOpeningRow), DirectorError> {
+        fn rational(num: i64, den: u64) -> Result<ExactRational, DirectorError> {
+            ExactRational::from_ratio(num, den).map_err(DirectorError::Content)
+        }
+        fn timing(
+            frames: u32,
+            fps: (i64, u64),
+            event: Option<u32>,
+        ) -> Result<ModeTiming, DirectorError> {
+            Ok(ModeTiming {
+                frames_per_direction: frames,
+                fps: rational(fps.0, fps.1)?,
+                events: event
+                    .map(|frame| vec![TimingEvent { frame, count: 1 }])
+                    .unwrap_or_default(),
+            })
+        }
+        let fallen_timings = MonsterTimings {
+            nu: Some(timing(20, (25, 1), None)?),
+            wl: Some(timing(10, (25, 1), None)?),
+            rn: None,
+            a1: Some(timing(10, (25, 1), Some(7))?),
+            a2: Some(timing(15, (25, 1), Some(8))?),
+            gh: Some(timing(7, (25, 1), None)?),
+            dt: Some(timing(20, (25, 1), None)?),
+            unavailable_modes: vec!["RN".to_owned()],
+        };
+        let zombie_timings = MonsterTimings {
+            nu: Some(timing(8, (125, 16), None)?),
+            wl: Some(timing(12, (325, 32), None)?),
+            rn: Some(timing(8, (25, 2), None)?),
+            a1: Some(timing(16, (25, 1), Some(9))?),
+            a2: Some(timing(16, (25, 1), Some(9))?),
+            gh: Some(timing(5, (475, 32), None)?),
+            dt: Some(timing(19, (325, 16), None)?),
+            unavailable_modes: Vec::new(),
+        };
+        let fallen = MonsterOpeningRow {
+            logical_key: MONSTER_FALLEN1.to_owned(),
+            ai_name: "Fallen".to_owned(),
+            level_normal: 1,
+            hp_raw: [1, 4],
+            life: 10,
+            radius: derive_radius(2).map_err(DirectorError::Content)?,
+            size: 2,
+            stationary: false,
+            exp_raw: 18,
+            xp: 1,
+            cold_effect_percent: -50,
+            poison_resist_percent: 0,
+            aip: [30, 10, 50, 20, 0, 0, 0, 0],
+            melee_aip_index: Some(3),
+            melee_chance_percent: 50,
+            speed_raw: [5, 5],
+            walk_speed: 90,
+            chase_speed: 90,
+            damage_raw: DamageRaw {
+                a1: [1, 2],
+                a2: [1, 2],
+            },
+            damage_units: DamageUnits {
+                a1: derive_damage_units([1, 2]).map_err(DirectorError::Content)?,
+                a2: derive_damage_units([1, 2]).map_err(DirectorError::Content)?,
+            },
+            raw_group: [2, 3],
+            group: [1, 1],
+            party: [2, 3],
+            group_lone_override: true,
+            timings: fallen_timings,
+        };
+        let zombie = MonsterOpeningRow {
+            logical_key: MONSTER_ZOMBIE1.to_owned(),
+            ai_name: "Zombie".to_owned(),
+            level_normal: 1,
+            hp_raw: [7, 12],
+            life: 38,
+            radius: derive_radius(2).map_err(DirectorError::Content)?,
+            size: 2,
+            stationary: false,
+            exp_raw: 33,
+            xp: 2,
+            cold_effect_percent: -50,
+            poison_resist_percent: 50,
+            aip: [30, 10, 0, 20, 0, 0, 0, 0],
+            melee_aip_index: None,
+            melee_chance_percent: 100,
+            speed_raw: [1, 3],
+            walk_speed: 34,
+            chase_speed: 62,
+            damage_raw: DamageRaw {
+                a1: [1, 3],
+                a2: [2, 3],
+            },
+            damage_units: DamageUnits {
+                a1: derive_damage_units([1, 3]).map_err(DirectorError::Content)?,
+                a2: derive_damage_units([2, 3]).map_err(DirectorError::Content)?,
+            },
+            raw_group: [1, 2],
+            group: [1, 2],
+            party: [0, 0],
+            group_lone_override: false,
+            timings: zombie_timings,
+        };
+        Ok((fallen, zombie))
+    }
+
+    /// Build the canonical pinned definition binding from the source facts.
+    pub fn canonical_pinned() -> Result<Self, DirectorError> {
+        let (fallen, zombie) = Self::canonical_pinned_rows()?;
+        let fallen1 =
+            MonsterDefinition::from_opening_row(&fallen).map_err(DirectorError::Monster)?;
+        let zombie1 =
+            MonsterDefinition::from_opening_row(&zombie).map_err(DirectorError::Monster)?;
+        Ok(Self { fallen1, zombie1 })
+    }
+
+    /// Whether this content equals the canonical pinned Normal definitions.
+    pub fn is_pinned(&self) -> Result<bool, DirectorError> {
+        Ok(*self == Self::canonical_pinned()?)
+    }
+
     /// Build from the two accepted Normal opening rows (sorted content order is not
     /// required for the arguments; each row is validated against its own pinned facts).
     pub fn from_opening_rows(
@@ -1471,7 +1759,13 @@ impl DirectorContent {
             MonsterDefinition::from_opening_row(fallen1).map_err(DirectorError::Monster)?;
         let zombie1 =
             MonsterDefinition::from_opening_row(zombie1).map_err(DirectorError::Monster)?;
-        Ok(Self { fallen1, zombie1 })
+        let content = Self { fallen1, zombie1 };
+        if !content.is_pinned()? {
+            return Err(DirectorError::InvalidContent(
+                InvalidDirectorContent::DefinitionNotPinned,
+            ));
+        }
+        Ok(content)
     }
 
     /// Build from a verified build-pinned Normal opening encounter manifest. The manifest
@@ -1807,6 +2101,255 @@ fn construction_base_state(run_seed: u32) -> Result<u32, DirectorError> {
 // Director state
 // ---------------------------------------------------------------------------
 
+fn ref_next_raw(state: &mut u32) -> u32 {
+    let (next, raw) = mulberry32_step(*state);
+    *state = next;
+    raw
+}
+
+/// Insert one removed id into a sorted, merged, non-adjacent inclusive range ledger.
+fn record_removed_range(
+    name: &'static str,
+    ranges: &mut Vec<RemovedRange>,
+    id: u32,
+) -> Result<(), DirectorError> {
+    if id == 0 {
+        return Err(InvalidDirectorState::RemovedRangeLedgerInvalid(name).into());
+    }
+    let mut start = id;
+    let mut end = id;
+    let mut index = 0usize;
+    while index < ranges.len() {
+        let range = ranges[index];
+        if u64::from(range.end) + 1 < u64::from(start) {
+            index += 1;
+            continue;
+        }
+        if u64::from(end) + 1 < u64::from(range.start) {
+            break;
+        }
+        start = start.min(range.start);
+        end = end.max(range.end);
+        ranges.remove(index);
+    }
+    if ranges.len() >= MAX_REMOVED_RANGE_ENTRIES {
+        return Err(InvalidDirectorState::RemovedRangeLedgerInvalid(name).into());
+    }
+    ranges.insert(index, RemovedRange { start, end });
+    Ok(())
+}
+
+fn validate_counter_consistency(
+    name: &'static str,
+    next: u64,
+    allocated: u64,
+    max_next: u64,
+) -> Result<(), DirectorError> {
+    if next == 0 || next > max_next {
+        return Err(InvalidDirectorState::AllocationCounterMismatch(name).into());
+    }
+    if allocated > MAX_TRACKED_ALLOCATIONS {
+        return Err(InvalidDirectorState::AllocationCounterMismatch(name).into());
+    }
+    if next != allocated + 1 {
+        return Err(InvalidDirectorState::AllocationCounterMismatch(name).into());
+    }
+    Ok(())
+}
+
+fn validate_removed_ranges(
+    name: &'static str,
+    ranges: &[RemovedRange],
+    allocated: u64,
+) -> Result<(), DirectorError> {
+    if ranges.len() > MAX_REMOVED_RANGE_ENTRIES {
+        return Err(InvalidDirectorState::RemovedRangeLedgerInvalid(name).into());
+    }
+    let mut previous_end: u64 = 0;
+    for range in ranges {
+        if range.start == 0 || range.end < range.start {
+            return Err(InvalidDirectorState::RemovedRangeLedgerInvalid(name).into());
+        }
+        let start = u64::from(range.start);
+        let end = u64::from(range.end);
+        if end > allocated {
+            return Err(InvalidDirectorState::RemovedRangeLedgerInvalid(name).into());
+        }
+        // Maximal merged ranges: strictly after the previous range by at least a gap.
+        if previous_end != 0 && start <= previous_end + 1 {
+            return Err(InvalidDirectorState::RemovedRangeLedgerInvalid(name).into());
+        }
+        previous_end = end;
+    }
+    Ok(())
+}
+
+/// Verify live IDs (strictly increasing, sorted) plus merged removed ranges partition
+/// exactly `1..=allocated` with no gap or overlap.
+fn validate_id_partition(
+    name: &'static str,
+    allocated: u64,
+    live_ids: &[u32],
+    removed: &[RemovedRange],
+) -> Result<(), DirectorError> {
+    if allocated > MAX_TRACKED_ALLOCATIONS {
+        return Err(InvalidDirectorState::AllocationCounterMismatch(name).into());
+    }
+    validate_removed_ranges(name, removed, allocated)?;
+    let mut previous_live = 0u32;
+    for &id in live_ids {
+        if id == 0 || u64::from(id) > allocated || id <= previous_live {
+            return Err(InvalidDirectorState::AllocationLedgerInvalid(name).into());
+        }
+        previous_live = id;
+    }
+    let mut live_index = 0usize;
+    let mut range_index = 0usize;
+    let mut expected: u64 = 1;
+    loop {
+        let next_live = live_ids.get(live_index).map(|id| u64::from(*id));
+        let next_range = removed
+            .get(range_index)
+            .map(|range| (u64::from(range.start), u64::from(range.end)));
+        match (next_live, next_range) {
+            (None, None) => break,
+            (Some(live), Some((range_start, range_end))) => {
+                if live < range_start {
+                    if live != expected {
+                        return Err(InvalidDirectorState::AllocationLedgerInvalid(name).into());
+                    }
+                    expected += 1;
+                    live_index += 1;
+                } else {
+                    if range_start != expected {
+                        return Err(InvalidDirectorState::AllocationLedgerInvalid(name).into());
+                    }
+                    expected = range_end + 1;
+                    range_index += 1;
+                }
+            }
+            (Some(live), None) => {
+                if live != expected {
+                    return Err(InvalidDirectorState::AllocationLedgerInvalid(name).into());
+                }
+                expected += 1;
+                live_index += 1;
+            }
+            (None, Some((range_start, range_end))) => {
+                if range_start != expected {
+                    return Err(InvalidDirectorState::AllocationLedgerInvalid(name).into());
+                }
+                expected = range_end + 1;
+                range_index += 1;
+            }
+        }
+    }
+    if expected != allocated + 1 {
+        return Err(InvalidDirectorState::AllocationLedgerInvalid(name).into());
+    }
+    Ok(())
+}
+
+#[derive(Copy, Clone)]
+struct ExpectedInitialScenery {
+    kind: SceneryKind,
+    radius_raw: i32,
+    angle_turn: Turn,
+    skill_cooldown_draw: u32,
+}
+
+/// Independently replay the constructor's 20 gameplay property draws from `run_seed`.
+fn expected_initial_scenery(run_seed: u32) -> Result<[ExpectedInitialScenery; 5], DirectorError> {
+    let mut state = run_seed;
+    let mut records = [ExpectedInitialScenery {
+        kind: SceneryKind::Barrel,
+        radius_raw: 0,
+        angle_turn: Turn::ZERO,
+        skill_cooldown_draw: 0,
+    }; 5];
+    for record in &mut records {
+        let angle_raw = ref_next_raw(&mut state);
+        let radius_draw = ref_next_raw(&mut state);
+        let kind_raw = ref_next_raw(&mut state);
+        let skill_cooldown_draw = ref_next_raw(&mut state);
+        let radius_raw = INITIAL_PROP_RADIUS_BASE_UNITS * Q16_16_SCALE
+            + scaled_fraction_raw(radius_draw, INITIAL_PROP_RADIUS_SPAN_UNITS)?;
+        *record = ExpectedInitialScenery {
+            kind: prop_kind_from_draw(kind_raw),
+            radius_raw,
+            angle_turn: turn_from_angle_draw(angle_raw),
+            skill_cooldown_draw,
+        };
+    }
+    Ok(records)
+}
+
+/// Deterministic allocation counts of the first director tick from the fresh run seed:
+/// `(monsters, packs, placeProps placements)`. Tick 1 has no prior live actors and no
+/// external draws in the documented parent sequence, so this is independent of removals.
+fn expected_first_tick_allocations(run_seed: u32) -> Result<(u64, u64, u64), DirectorError> {
+    let mut state = construction_base_state(run_seed)?;
+    let mut monsters = 0u64;
+    let mut packs = 0u64;
+    let mut placements = 0u64;
+    let mut spawns: i64 = i64::from(FIRST_FLOOR).clamp(0, i64::from(TOP_UP_PER_FRAME));
+    let ranged: u32 = 0;
+    let ranged_cap = normal_opening_ranged_cap_at_tick(1);
+    for _ in 0..TOP_UP_PER_FRAME {
+        if spawns <= 0 {
+            break;
+        }
+        let pick_raw = ref_next_raw(&mut state);
+        let kind = blood_moor_pick(pick_raw);
+        let facts = pool_facts(kind);
+        if facts.from_afar && ranged >= ranged_cap {
+            continue;
+        }
+        if !facts.supported {
+            return Err(DirectorError::Unsupported(
+                UnsupportedEncounter::PoolMonster { at_tick: 1, kind },
+            ));
+        }
+        let _angle = ref_next_raw(&mut state);
+        let group = roll_inclusive(ref_next_raw(&mut state), facts.group[0], facts.group[1]);
+        let minion_slots = facts.party[0].max(facts.party[1]) as usize;
+        let minion_kinds = &facts.minions[..facts.minions.len().min(minion_slots)];
+        let budget_at_call = spawns;
+        let mut pack_span: i64 = 0;
+        let mut came: i64 = 0;
+        for member in 0..group {
+            if member > 0 && pack_span >= budget_at_call {
+                break;
+            }
+            let party_size = if minion_kinds.is_empty() {
+                0
+            } else {
+                roll_inclusive(ref_next_raw(&mut state), facts.party[0], facts.party[1])
+            };
+            pack_span += 1 + i64::from(party_size);
+            came += 1 + i64::from(party_size);
+        }
+        packs += 1;
+        for _ in 0..came {
+            // Member/follower position x, y and spawnEnemy skillCooldown draws.
+            let _ = ref_next_raw(&mut state);
+            let _ = ref_next_raw(&mut state);
+            let _ = ref_next_raw(&mut state);
+        }
+        monsters += came as u64;
+        spawns -= came;
+    }
+    let mut props = INITIAL_PROPS as u64;
+    while props < u64::from(PROP_CAP) {
+        for _ in 0..4 {
+            let _ = ref_next_raw(&mut state);
+        }
+        props += 1;
+        placements += 1;
+    }
+    Ok((monsters, packs, placements))
+}
+
 /// Persistent pack-frame metadata allocated once per accepted `spawnPack` call.
 ///
 /// The frame carries the pack anchor (the member-0 leader's `offscreenPoint`), group size
@@ -1844,12 +2387,19 @@ pub struct Director {
     next_monster_id: u64,
     next_pack_id: u64,
     next_scenery_id: u64,
+    monster_allocated: u64,
+    pack_allocated: u64,
+    scenery_allocated: u64,
     owed: u64,
     ranged_held: bool,
     rng_binding: DirectorRngBinding,
+    content: DirectorContent,
     packs: Vec<PackFrameRecord>,
     actors: Vec<FieldActorRecord>,
     scenery: Vec<ScenerySpawnRequest>,
+    monster_removed: Vec<RemovedRange>,
+    pack_removed: Vec<RemovedRange>,
+    scenery_removed: Vec<RemovedRange>,
 }
 
 #[derive(Deserialize)]
@@ -1868,12 +2418,19 @@ struct RawDirector {
     next_monster_id: u64,
     next_pack_id: u64,
     next_scenery_id: u64,
+    monster_allocated: u64,
+    pack_allocated: u64,
+    scenery_allocated: u64,
     owed: u64,
     ranged_held: bool,
     rng_binding: DirectorRngBinding,
+    content: DirectorContent,
     packs: Vec<PackFrameRecord>,
     actors: Vec<FieldActorRecord>,
     scenery: Vec<ScenerySpawnRequest>,
+    monster_removed: Vec<RemovedRange>,
+    pack_removed: Vec<RemovedRange>,
+    scenery_removed: Vec<RemovedRange>,
 }
 
 impl<'de> Deserialize<'de> for Director {
@@ -1896,12 +2453,19 @@ impl<'de> Deserialize<'de> for Director {
             next_monster_id: raw.next_monster_id,
             next_pack_id: raw.next_pack_id,
             next_scenery_id: raw.next_scenery_id,
+            monster_allocated: raw.monster_allocated,
+            pack_allocated: raw.pack_allocated,
+            scenery_allocated: raw.scenery_allocated,
             owed: raw.owed,
             ranged_held: raw.ranged_held,
             rng_binding: raw.rng_binding,
+            content: raw.content,
             packs: raw.packs,
             actors: raw.actors,
             scenery: raw.scenery,
+            monster_removed: raw.monster_removed,
+            pack_removed: raw.pack_removed,
+            scenery_removed: raw.scenery_removed,
         };
         director.validate().map_err(D::Error::custom)?;
         Ok(director)
@@ -1983,12 +2547,19 @@ impl Director {
             next_monster_id: 1,
             next_pack_id: 1,
             next_scenery_id: u64::from(INITIAL_PROPS) + 1,
+            monster_allocated: 0,
+            pack_allocated: 0,
+            scenery_allocated: u64::from(INITIAL_PROPS),
             owed: 0,
             ranged_held: false,
             rng_binding,
+            content: content.clone(),
             packs: Vec::new(),
             actors: Vec::new(),
             scenery: initial_scenery.clone(),
+            monster_removed: Vec::new(),
+            pack_removed: Vec::new(),
+            scenery_removed: Vec::new(),
         };
         director.validate()?;
         *rng = staged_rng;
@@ -1999,9 +2570,10 @@ impl Director {
     }
 
     /// Validate every stored invariant (checkpoint tamper guard). This checks local
-    /// structure (schema, tick/phase, IDs, pack frames, actor membership, persistent
-    /// scenery tables, RNG binding bounds). Cross-context checks against an exact
-    /// `RngStreams` / `MonsterActor` snapshot happen in
+    /// structure (schema, tick/phase, pinned content binding, cumulative allocation
+    /// counters and removed-range ledgers, pack frames, actor membership, persistent
+    /// scenery tables and deterministic first-tick/initial-scenery provenance). Cross
+    /// context checks against an exact `RngStreams` / `MonsterActor` snapshot happen in
     /// [`DirectorCheckpoint::new`]/[`DirectorCheckpoint::validate`].
     pub fn validate(&self) -> Result<(), DirectorError> {
         if self.schema != DIRECTOR_SCHEMA_VERSION {
@@ -2055,17 +2627,94 @@ impl Director {
                 InvalidDirectorState::SceneryIdCounterOutOfRange(self.next_scenery_id).into(),
             );
         }
+        validate_counter_consistency(
+            "monster",
+            self.next_monster_id,
+            self.monster_allocated,
+            u64::from(u32::MAX) + 1,
+        )?;
+        validate_counter_consistency(
+            "pack",
+            self.next_pack_id,
+            self.pack_allocated,
+            u64::from(u32::MAX) + 1,
+        )?;
+        validate_counter_consistency(
+            "scenery",
+            self.next_scenery_id,
+            self.scenery_allocated,
+            u64::from(u32::MAX) + 1,
+        )?;
+        if self.scenery_allocated < u64::from(INITIAL_PROPS) {
+            return Err(InvalidDirectorState::AllocationCounterMismatch("scenery").into());
+        }
         if self.owed > MAX_OWED {
             return Err(InvalidDirectorState::OwedOutOfRange(self.owed).into());
         }
+        // Complete semantic content binding: stored definitions must be the pinned
+        // accepted Normal rows, never a second forged self-consistent profile.
+        if self.content != DirectorContent::canonical_pinned()? {
+            return Err(InvalidDirectorState::ContentBindingMismatch.into());
+        }
         self.rng_binding.validate_internal()?;
+        self.validate_deterministic_history()?;
         self.validate_packs()?;
         self.validate_actors()?;
         self.validate_scenery()?;
         Ok(())
     }
 
+    /// Deterministic provenance checks that cannot be derived from live tables alone:
+    /// tick 0 must hold exactly the five constructor scenery props; after tick 1 the
+    /// cumulative allocations must match the first-tick replay from the bound run seed,
+    /// and scenery allocations can never fall below five initial plus five placements.
+    fn validate_deterministic_history(&self) -> Result<(), DirectorError> {
+        if self.ticks == 0 {
+            let fresh_initial = self.scenery.len() == INITIAL_PROPS as usize
+                && self.scenery.iter().enumerate().all(|(index, record)| {
+                    record.scenery_id.get() == index as u32 + 1
+                        && record.origin == SceneryOrigin::Initial
+                        && record.spawned_tick == 0
+                })
+                && self.scenery_removed.is_empty()
+                && self.scenery_allocated == u64::from(INITIAL_PROPS)
+                && self.next_scenery_id == u64::from(INITIAL_PROPS) + 1;
+            let fresh_monsters = self.actors.is_empty()
+                && self.packs.is_empty()
+                && self.monster_removed.is_empty()
+                && self.pack_removed.is_empty()
+                && self.monster_allocated == 0
+                && self.pack_allocated == 0
+                && self.next_monster_id == 1
+                && self.next_pack_id == 1;
+            if !fresh_initial || !fresh_monsters {
+                return Err(InvalidDirectorState::InitialSceneryIncomplete.into());
+            }
+            return Ok(());
+        }
+        if self.scenery_allocated < MIN_SCENERY_ALLOCATED_AFTER_FIRST_TICK {
+            return Err(InvalidDirectorState::FirstTickAllocationMismatch("scenery").into());
+        }
+        if self.ticks == 1 {
+            let (monsters, packs, _placements) =
+                expected_first_tick_allocations(self.rng_binding.run_seed)?;
+            if self.monster_allocated != monsters {
+                return Err(InvalidDirectorState::FirstTickAllocationMismatch("monster").into());
+            }
+            if self.pack_allocated != packs {
+                return Err(InvalidDirectorState::FirstTickAllocationMismatch("pack").into());
+            }
+            // Scenery: tick 1 always tops the alive props up to PROPS = 10 from the five
+            // constructor props (or from fewer if props were broken before the first
+            // director phase), so cumulative scenery allocations are at least ten; the
+            // lower bound above enforces this and rejects truncated initial history.
+        }
+        Ok(())
+    }
+
     fn validate_packs(&self) -> Result<(), DirectorError> {
+        let live_ids: Vec<u32> = self.packs.iter().map(|frame| frame.pack_id.get()).collect();
+        validate_id_partition("pack", self.pack_allocated, &live_ids, &self.pack_removed)?;
         let mut previous_pack_id = 0u32;
         for frame in &self.packs {
             let pack_id = frame.pack_id.get();
@@ -2115,6 +2764,17 @@ impl Director {
         if self.actors.len() > MAX_DIRECTOR_ACTORS {
             return Err(InvalidDirectorState::ActorCountOutOfRange(self.actors.len()).into());
         }
+        let live_ids: Vec<u32> = self
+            .actors
+            .iter()
+            .map(|actor| actor.monster_id.get())
+            .collect();
+        validate_id_partition(
+            "monster",
+            self.monster_allocated,
+            &live_ids,
+            &self.monster_removed,
+        )?;
         let mut previous_id = 0u32;
         let mut previous_pack_id = 0u32;
         let mut previous_member_key: (u16, u16) = (0, 0);
@@ -2206,6 +2866,19 @@ impl Director {
                 InvalidDirectorState::BreakablePropsOutOfRange(self.scenery.len() as u32).into(),
             );
         }
+        let live_ids: Vec<u32> = self
+            .scenery
+            .iter()
+            .map(|record| record.scenery_id.get())
+            .collect();
+        validate_id_partition(
+            "scenery",
+            self.scenery_allocated,
+            &live_ids,
+            &self.scenery_removed,
+        )?;
+        let expected_initial = expected_initial_scenery(self.rng_binding.run_seed)?;
+        let mut hero_origin: Option<WorldPoint> = None;
         let mut previous_id = 0u32;
         for record in &self.scenery {
             let id = record.scenery_id.get();
@@ -2232,9 +2905,43 @@ impl Director {
                         )
                         .into());
                     }
+                    // Exact constructor provenance: the record must be the deterministic
+                    // draw for this id from the bound run seed, not any in-range forgery.
+                    let expected = expected_initial[(id - 1) as usize];
+                    if record.kind != expected.kind
+                        || record.radius_raw != expected.radius_raw
+                        || record.angle_turn != expected.angle_turn
+                        || record.skill_cooldown_draw != expected.skill_cooldown_draw
+                    {
+                        return Err(InvalidDirectorState::InitialSceneryContentMismatch(id).into());
+                    }
+                    // All live initial placements share one constructor hero origin.
+                    let magnitude =
+                        WorldCoord::from_raw(record.radius_raw).map_err(DirectorError::Geometry)?;
+                    let radial = UnitVector::from_turn(record.angle_turn)
+                        .scaled(magnitude)
+                        .map_err(DirectorError::Geometry)?;
+                    let origin = record
+                        .position
+                        .checked_sub_vector(radial)
+                        .map_err(DirectorError::Geometry)?;
+                    match hero_origin {
+                        None => hero_origin = Some(origin),
+                        Some(existing) if existing != origin => {
+                            return Err(
+                                InvalidDirectorState::InitialSceneryContentMismatch(id).into()
+                            );
+                        }
+                        Some(_) => {}
+                    }
                 }
                 (SceneryOrigin::PlaceProps, false) => {
                     if record.spawned_tick == 0 || record.spawned_tick > self.ticks {
+                        return Err(
+                            InvalidDirectorState::SceneryTickInvalid(record.spawned_tick).into(),
+                        );
+                    }
+                    if (record.spawned_tick - 1) % PLACE_PROP_TICK_PERIOD != 0 {
                         return Err(
                             InvalidDirectorState::SceneryTickInvalid(record.spawned_tick).into(),
                         );
@@ -2340,6 +3047,42 @@ impl Director {
         &self.scenery
     }
 
+    /// Pinned content binding used to validate every authoritative actor definition.
+    pub const fn content(&self) -> &DirectorContent {
+        &self.content
+    }
+
+    /// Cumulative MonsterIds ever allocated (never decremented by removals).
+    pub const fn monster_allocated(&self) -> u64 {
+        self.monster_allocated
+    }
+
+    /// Cumulative pack frames ever allocated (never decremented by removals).
+    pub const fn pack_allocated(&self) -> u64 {
+        self.pack_allocated
+    }
+
+    /// Cumulative SceneryIds ever allocated, including the five initial constructor props
+    /// (never decremented by removals).
+    pub const fn scenery_allocated(&self) -> u64 {
+        self.scenery_allocated
+    }
+
+    /// Merged removed-MonsterId ranges (provenance ledger independent of live actors).
+    pub fn removed_monster_ranges(&self) -> &[RemovedRange] {
+        &self.monster_removed
+    }
+
+    /// Merged removed-PackId ranges.
+    pub fn removed_pack_ranges(&self) -> &[RemovedRange] {
+        &self.pack_removed
+    }
+
+    /// Merged removed-SceneryId ranges.
+    pub fn removed_scenery_ranges(&self) -> &[RemovedRange] {
+        &self.scenery_removed
+    }
+
     /// Count of live ordinary field actors.
     pub fn alive_count(&self) -> u32 {
         u32::try_from(self.actors.len()).unwrap_or(u32::MAX)
@@ -2355,23 +3098,33 @@ impl Director {
     }
 
     /// Report a dead/despawned actor so the next tick's field count frees room for top-up.
-    /// Removal is compaction only: `MonsterId` allocation stays monotonic. The pack frame
-    /// is pruned only when its last live actor is removed (surviving followers stay valid).
+    /// Removal is compaction only: `MonsterId` allocation high-water and cumulative totals
+    /// stay monotonic and the removed id is recorded in the independent removed-range
+    /// ledger (no reuse). The pack frame is pruned only when its last live actor is
+    /// removed (surviving followers stay valid) and that pack id is then tombstoned.
     pub fn remove_actor(&mut self, id: MonsterId) -> Result<FieldActorRecord, DirectorError> {
+        // Validate persistent history/invariants before any real scene change.
+        self.validate()?;
         let mut staged = self.clone();
         let index = staged
             .actors
             .binary_search_by_key(&id, |actor| actor.monster_id)
             .map_err(|_| DirectorError::UnknownFieldActor(id))?;
         let removed = staged.actors.remove(index);
+        record_removed_range("monster", &mut staged.monster_removed, id.get())?;
         let pack_still_live = staged
             .actors
             .iter()
             .any(|actor| actor.pack_id == removed.pack_id);
         if !pack_still_live {
+            let before = staged.packs.len();
             staged
                 .packs
                 .retain(|frame| frame.pack_id != removed.pack_id);
+            if staged.packs.len() == before {
+                return Err(InvalidDirectorState::AllocationLedgerInvalid("pack").into());
+            }
+            record_removed_range("pack", &mut staged.pack_removed, removed.pack_id.get())?;
         }
         staged.validate()?;
         *self = staged;
@@ -2379,14 +3132,18 @@ impl Director {
     }
 
     /// Report a broken/despawned scenery prop so a later `placeProps` second can place a
-    /// replacement (monotonic `SceneryId` never reused).
+    /// replacement (monotonic `SceneryId` and cumulative totals never decrease or reuse;
+    /// the removed id is recorded in the independent removed-range ledger).
     pub fn remove_scenery(&mut self, id: SceneryId) -> Result<ScenerySpawnRequest, DirectorError> {
+        // Validate persistent history/invariants before any real scene change.
+        self.validate()?;
         let mut staged = self.clone();
         let index = staged
             .scenery
             .binary_search_by_key(&id, |record| record.scenery_id)
             .map_err(|_| DirectorError::UnknownScenery(id))?;
         let removed = staged.scenery.remove(index);
+        record_removed_range("scenery", &mut staged.scenery_removed, id.get())?;
         staged.validate()?;
         *self = staged;
         Ok(removed)
@@ -2461,6 +3218,11 @@ impl Director {
                     actor: record.monster_id,
                 });
             }
+            if actor.definition() != self.content.definition(kind) {
+                return Err(DirectorError::ActorDefinitionMismatch {
+                    actor: record.monster_id,
+                });
+            }
             record.position = actor.position();
             record.facing = actor.facing();
         }
@@ -2498,6 +3260,9 @@ impl Director {
             };
             if actor.definition().kind() != kind {
                 return Err(DirectorError::ActorKindMismatch { actor: id });
+            }
+            if actor.definition() != self.content.definition(kind) {
+                return Err(DirectorError::ActorDefinitionMismatch { actor: id });
             }
             if actor.position() != record.position {
                 return Err(DirectorError::ActorPositionMismatch { actor: id });
@@ -2927,6 +3692,7 @@ impl Director {
         }
         let id = MonsterId::new(self.next_monster_id as u32);
         self.next_monster_id += 1;
+        self.monster_allocated += 1;
         Ok(id)
     }
 
@@ -2936,6 +3702,7 @@ impl Director {
         }
         let id = PackId::new(self.next_pack_id as u32);
         self.next_pack_id += 1;
+        self.pack_allocated += 1;
         Ok(id)
     }
 
@@ -2945,6 +3712,7 @@ impl Director {
         }
         let id = SceneryId::new(self.next_scenery_id as u32);
         self.next_scenery_id += 1;
+        self.scenery_allocated += 1;
         Ok(id)
     }
 }
@@ -3072,15 +3840,19 @@ fn offset_point(
         .map_err(DirectorError::Geometry)
 }
 
-/// Strict checkpoint envelope: director state, the exact `RngStreams` snapshot and the
-/// authoritative live `MonsterActor` snapshot.
+/// Strict checkpoint envelope (schema 3): director state (including pinned content binding,
+/// cumulative allocation counters and merged removed-range ledgers), the exact
+/// `RngStreams` snapshot and the authoritative live `MonsterActor` snapshot.
 ///
 /// The parent must sync the director with the world context
 /// ([`Director::sync_quiescent_context`]) before creating a checkpoint when other systems
 /// drew RNG or moved actors. `new` and deserialization require the director, RNG and
-/// authoritative actor snapshot to be mutually consistent (1:1 ids/kinds/live state/current
-/// positions/facings, exact fingerprint) and reject any mismatch typed. The director never
-/// rerolls, reseeds, regenerates scenery or reuses IDs on resume.
+/// authoritative actor snapshot to be mutually consistent (1:1 ids/kinds, full
+/// `MonsterActor::definition()` equal to the pinned content definition, live state, current
+/// positions/facings, exact fingerprint, valid allocation ledgers and tick-0/tick-1
+/// provenance) and reject any mismatch typed. The director never rerolls, reseeds,
+/// regenerates scenery or reuses IDs on resume; stale schema 1/2 checkpoints fail typed
+/// with `UnsupportedSchema`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct DirectorCheckpoint {
     schema_version: u32,
