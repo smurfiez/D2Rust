@@ -19,6 +19,14 @@ const MAX_HEADER_MESSAGE_CHARS: usize = 64;
 const MAX_PATH_MESSAGE_CHARS: usize = 1024;
 /// Longest sanitized Classic scene error text shown in the status label.
 const MAX_SCENE_MESSAGE_CHARS: usize = 512;
+/// Longest sanitized host failure (panic/readiness/timeout) detail shown in
+/// the status label.
+pub(crate) const MAX_HOST_FAILURE_CHARS: usize = 512;
+/// Replacement text for redacted path/URI-shaped untrusted tokens.
+const REDACTED_PATH: &str = "<redacted-path>";
+/// Bound on the quoted-token scan window; unterminated quoted tokens beyond
+/// this window are never echoed (the remainder is redacted or dropped).
+const MAX_QUOTED_SCAN_CHARS: usize = 4096;
 
 /// Expected media type for one bounded pack transport payload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,6 +137,10 @@ pub(crate) enum ClassicBootstrapError {
         path: String,
     },
     Scene(ClassicSceneError),
+    GraphicsUnavailable,
+    HostFailure {
+        detail: String,
+    },
     AppStartupFailed,
 }
 
@@ -162,7 +174,8 @@ impl std::fmt::Display for ClassicBootstrapError {
                 actual,
             } => write!(
                 f,
-                "GET {path} returned content type {actual}, expected {expected}"
+                "GET {path} returned content type {}, expected {expected}",
+                browser_diagnostic_with_limit(actual, MAX_HEADER_MESSAGE_CHARS)
             ),
             Self::ContentRange { path } => {
                 write!(f, "GET {path} returned a forbidden Content-Range header")
@@ -227,17 +240,25 @@ impl std::fmt::Display for ClassicBootstrapError {
                 "GET {path} failed or was rejected by the browser (network error or redirected response)"
             ),
             Self::Scene(error) => {
-                // Bound and sanitize: provenance parse errors can embed a
-                // server-supplied raw path value, so the displayed text keeps
-                // typed meaning and relative paths only within a fixed cap.
-                let redacted = redact_hex_digests(&error.to_string());
-                write!(
-                    f,
-                    "classic scene failure: {}",
-                    sanitize_for_message(&redacted, MAX_SCENE_MESSAGE_CHARS)
-                )
+                // Outward display boundary: route every scene error through
+                // the checked label (digest redaction, path-shaped token
+                // redaction, control-character replacement and length bound)
+                // so raw provenance values never reach the page status.
+                write!(f, "classic scene failure: {}", crate::scene_error(error))
             }
-            Self::AppStartupFailed => write!(f, "Classic scene application did not start cleanly"),
+            Self::GraphicsUnavailable => write!(
+                f,
+                "no usable WebGL2 graphics context is available for the Classic renderer"
+            ),
+            Self::HostFailure { detail } => write!(
+                f,
+                "classic application host failure: {}",
+                browser_diagnostic_with_limit(detail, MAX_HOST_FAILURE_CHARS)
+            ),
+            Self::AppStartupFailed => write!(
+                f,
+                "Classic scene application did not report renderer and scene readiness"
+            ),
         }
     }
 }
@@ -298,6 +319,312 @@ pub(crate) fn expected_mime_for_asset_path(
                 MAX_PATH_MESSAGE_CHARS,
             ),
         })
+    }
+}
+
+/// Outward-facing sanitized diagnostic for any warning/error text shown in
+/// the browser status label, promise rejection or console.
+///
+/// The text is processed in this order:
+/// 1. long hexadecimal digests are replaced with `<digest>`;
+/// 2. path/URI-shaped tokens are replaced with `<redacted-path>` — quoted
+///    tokens (single or double quotes, honor `\"` escapes) are scanned to
+///    their closing quote so paths containing spaces are redacted whole;
+///    unquoted tokens are matched on explicit path prefixes/schemes rather
+///    than a naive slash replacement, so MIME types such as
+///    `application/json`, HTTP phrases such as `expected HTTP 200` and the
+///    literal `'/'` separator note survive intact;
+/// 3. non-printable characters are replaced with `?` and the result is
+///    bounded to `max_chars` characters (with a trailing `...` marker).
+///
+/// Only the documented MIME shape and bare `/` are exempt from quoted
+/// redaction; every absolute POSIX, Windows drive/UNC, `file:` URI, network
+/// URI and parent-relative path is redacted regardless of its first path
+/// component (no `/Users`-specific shortcut).
+pub(crate) fn browser_diagnostic_with_limit(raw: &str, max_chars: usize) -> String {
+    let digest_redacted = redact_hex_digests(raw);
+    let path_redacted = redact_path_like_tokens(&digest_redacted);
+    sanitize_for_message(&path_redacted, max_chars)
+}
+
+/// Browser status/rejection diagnostic with the standard bounded length.
+pub(crate) fn browser_diagnostic(raw: &str) -> String {
+    browser_diagnostic_with_limit(raw, MAX_SCENE_MESSAGE_CHARS)
+}
+
+/// Typed scene error map to its bounded outward-facing diagnostic.
+pub(crate) fn scene_error_display(error: &ClassicSceneError) -> String {
+    browser_diagnostic(&error.to_string())
+}
+
+/// True when `s` is a single dotted media type such as `application/json`
+/// (or one with safe `key=value` parameters such as
+/// `text/html; charset=utf-8`), never a filesystem path.
+fn is_mime_like(s: &str) -> bool {
+    let mut parts = s.split(';');
+    let essence = parts.next().unwrap_or("").trim();
+    if !is_mime_essence(essence) {
+        return false;
+    }
+    for parameter in parts {
+        let parameter = parameter.trim();
+        if parameter.is_empty() {
+            continue;
+        }
+        let Some((key, value)) = parameter.split_once('=') else {
+            return false;
+        };
+        let key = key.trim();
+        let value = value.trim();
+        if key.is_empty() || value.is_empty() {
+            return false;
+        }
+        let token_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+');
+        if !key.chars().all(token_char) || !value.chars().all(token_char) {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_mime_essence(s: &str) -> bool {
+    let Some((type_part, subtype)) = s.split_once('/') else {
+        return false;
+    };
+    if type_part.is_empty() || subtype.is_empty() || subtype.contains('/') {
+        return false;
+    }
+    let token_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+');
+    type_part
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphanumeric())
+        && type_part.chars().all(token_char)
+        && subtype.chars().all(token_char)
+}
+
+/// Explicit Windows drive prefix such as `C:\...`, `D:/...` or `C:relative`.
+fn has_windows_drive_prefix(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+/// Whether an already-delimited token (quoted content or unquoted word core)
+/// is path/URI-shaped untrusted text that must not be echoed.
+/// Same-origin transport URL paths produced by this app's Rust transport
+/// (`/pack/...` raw relative asset paths and the exact provenance URL) are
+/// safe relative URL text, never private filesystem paths.
+fn is_safe_pack_url_path(value: &str) -> bool {
+    if value == "/pack-provenance.json" {
+        return true;
+    }
+    let Some(rest) = value.strip_prefix("/pack/") else {
+        return false;
+    };
+    !rest.is_empty()
+        && rest.split('/').all(|segment| {
+            !segment.is_empty()
+                && segment != "."
+                && segment != ".."
+                && !segment.contains('%')
+                && !segment.contains('\\')
+        })
+}
+
+/// Index of a slash inside an otherwise plain unquoted token that starts a
+/// path-shaped substring after a field delimiter (for example
+/// `prefix::/Users/x`, `label:/a/b`, `x=(/a/b)`). Returns the byte index of
+/// the slash so the caller can keep the typed prefix and redact the rest.
+fn embedded_path_start(token: &str) -> Option<usize> {
+    for (idx, ch) in token.char_indices() {
+        if ch == '/' && idx > 0 {
+            let previous = token[..idx].chars().next_back();
+            if previous.is_some_and(|c| matches!(c, '=' | ':' | ',' | ';' | '(' | '[' | '{' | '<'))
+            {
+                return Some(idx);
+            }
+        }
+    }
+    None
+}
+
+fn is_path_like_token(value: &str) -> bool {
+    if value.is_empty() || value == "/" {
+        return false;
+    }
+    if is_mime_like(value) || is_safe_pack_url_path(value) {
+        return false;
+    }
+    value.starts_with('/')
+        || value.starts_with('~')
+        || value.starts_with('\\')
+        || has_windows_drive_prefix(value)
+        || value.starts_with("file:")
+        || value.contains("://")
+        || value.starts_with("./")
+        || value.starts_with("../")
+        || value.contains("/../")
+        || value.contains("/./")
+        || value.contains('\\')
+}
+
+/// Stricter quoted-token classification: also redacts quoted relative paths
+/// that contain whitespace (for example `"gear/foo bar.json"`).
+fn is_path_like_quoted(content: &str) -> bool {
+    if content.is_empty()
+        || content == "/"
+        || is_mime_like(content)
+        || is_safe_pack_url_path(content)
+    {
+        return false;
+    }
+    if is_path_like_token(content) {
+        return true;
+    }
+    content.contains('/') && content.chars().any(char::is_whitespace)
+}
+
+/// Redact path/URI-shaped tokens from a diagnostic string.
+fn redact_path_like_tokens(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while !rest.is_empty() {
+        let first = rest.chars().next().expect("non-empty remainder");
+        if first == '"' || first == '\'' {
+            let quote = first;
+            let after_open = &rest[quote.len_utf8()..];
+            let mut close_idx: Option<usize> = None;
+            let mut escaped = false;
+            let mut truncated = false;
+            for (scanned, (idx, c)) in after_open.char_indices().enumerate() {
+                if scanned >= MAX_QUOTED_SCAN_CHARS {
+                    truncated = true;
+                    break;
+                }
+                if escaped {
+                    escaped = false;
+                    continue;
+                }
+                if c == '\\' {
+                    if quote == '"' {
+                        escaped = true;
+                        continue;
+                    }
+                    // Single-quoted Windows-style paths keep literal
+                    // backslashes; only an escaped quote/backslash is an
+                    // escape sequence there.
+                    if matches!(
+                        after_open[idx + 1..].chars().next(),
+                        Some('\'') | Some('\\')
+                    ) {
+                        escaped = true;
+                        continue;
+                    }
+                }
+                if c == quote {
+                    close_idx = Some(idx);
+                    break;
+                }
+            }
+            let content = match close_idx {
+                Some(idx) => &after_open[..idx],
+                None => after_open,
+            };
+            // If the closing quote is beyond the bounded scan window, inspect
+            // only the scanned prefix; a path-shaped prefix redacts to the
+            // end of the string so no suffix of a huge path can leak.
+            let prefix = if truncated {
+                let end = content
+                    .char_indices()
+                    .nth(MAX_QUOTED_SCAN_CHARS)
+                    .map(|(idx, _)| idx)
+                    .unwrap_or(content.len());
+                &content[..end]
+            } else {
+                content
+            };
+            if is_path_like_quoted(prefix) {
+                out.push(quote);
+                out.push_str(REDACTED_PATH);
+                if truncated || close_idx.is_none() {
+                    // Unterminated/path longer than the scan window: redact
+                    // the remainder rather than risk echoing a suffix.
+                    break;
+                }
+                out.push(quote);
+                rest = &after_open[close_idx.expect("checked above") + quote.len_utf8()..];
+                continue;
+            }
+            match close_idx {
+                Some(idx) if !truncated => {
+                    out.push(quote);
+                    out.push_str(&after_open[..idx]);
+                    out.push(quote);
+                    rest = &after_open[idx + quote.len_utf8()..];
+                }
+                _ => {
+                    // Not path-shaped within the scan window: keep the opening
+                    // quote and continue scanning the remaining text; the
+                    // final length bound limits any huge benign string.
+                    out.push(quote);
+                    rest = after_open;
+                }
+            }
+            continue;
+        }
+        if first.is_whitespace() {
+            out.push(first);
+            rest = &rest[first.len_utf8()..];
+            continue;
+        }
+        // Unquoted token up to whitespace or a quote character.
+        let end = rest
+            .char_indices()
+            .find(|(_, c)| c.is_whitespace() || *c == '"' || *c == '\'')
+            .map(|(idx, _)| idx)
+            .unwrap_or(rest.len());
+        let token = &rest[..end];
+        push_unquoted_token(token, &mut out);
+        rest = &rest[end..];
+    }
+    out
+}
+
+fn push_unquoted_token(token: &str, out: &mut String) {
+    // Keep trailing sentence punctuation outside the redaction marker.
+    let trimmed_len = token
+        .char_indices()
+        .rev()
+        .find(|(_, c)| !matches!(c, ',' | ';' | ':' | ')' | ']' | '}' | '.' | '!' | '?'))
+        .map(|(idx, c)| idx + c.len_utf8())
+        .unwrap_or(0);
+    let (core, trailing) = token.split_at(trimmed_len);
+    if core.is_empty() {
+        out.push_str(token);
+        return;
+    }
+    if let Some((prefix, value)) = core.split_once('=')
+        && !prefix.is_empty()
+        && prefix
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        && is_path_like_token(value)
+    {
+        out.push_str(prefix);
+        out.push('=');
+        out.push_str(REDACTED_PATH);
+        out.push_str(trailing);
+        return;
+    }
+    if is_path_like_token(core) {
+        out.push_str(REDACTED_PATH);
+        out.push_str(trailing);
+    } else if let Some(index) = embedded_path_start(core) {
+        out.push_str(&core[..index]);
+        out.push_str(REDACTED_PATH);
+        out.push_str(trailing);
+    } else {
+        out.push_str(token);
     }
 }
 

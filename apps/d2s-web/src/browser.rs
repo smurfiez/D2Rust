@@ -8,53 +8,117 @@
 //! Rust-derived request order, sealing/finishing the validated prepared scene
 //! and only then building/running the Classic Bevy app.
 
-use js_sys::{Array, Date, Error as JsError, Uint8Array};
-use wasm_bindgen::JsCast;
+use std::cell::RefCell;
+
+use js_sys::{Array, Date, Error as JsError, Function, Promise, Reflect, Uint8Array};
+use wasm_bindgen::closure::Closure;
 use wasm_bindgen::prelude::*;
+use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{
-    AbortController, AbortSignal, HtmlElement, ReadableStreamDefaultReader, Request,
-    RequestCredentials, RequestInit, RequestMode, RequestRedirect, Response,
+    AbortController, AbortSignal, HtmlCanvasElement, HtmlElement, ReadableStreamDefaultReader,
+    Request, RequestCredentials, RequestInit, RequestMode, RequestRedirect, Response,
 };
 
+use d2s_bevy::classic::scene::{ClassicHostHooks, ClassicHostReadinessPlugin};
 use d2s_bevy::{
     ClassicBrowserPackPlan, ClassicSceneReport, PreparedClassicScene, build_app,
     build_classic_scene_app,
 };
 
 use crate::protocol::{
-    ClassicBootstrapError, ExpectedMime, ResponseContractError, check_content_type,
-    checked_chunk_total, expected_mime_for_asset_path, pack_asset_url_path, parse_content_length,
-    provenance_max_bytes, validate_response_contract,
+    ClassicBootstrapError, ExpectedMime, MAX_HOST_FAILURE_CHARS, ResponseContractError,
+    browser_diagnostic_with_limit, check_content_type, checked_chunk_total,
+    expected_mime_for_asset_path, pack_asset_url_path, parse_content_length, provenance_max_bytes,
+    validate_response_contract,
 };
 use crate::{
     CLASSIC_STATUS_LABEL, MAX_STREAM_READS_PER_FILE, OVERALL_BOOTSTRAP_TIMEOUT_MS,
-    PACK_PROVENANCE_URL_PATH, REQUEST_TIMEOUT_MS,
+    PACK_PROVENANCE_URL_PATH, READINESS_TIMEOUT_MS, REQUEST_TIMEOUT_MS,
 };
 
 const STATUS_ELEMENT_ID: &str = "shell-status";
 const CANVAS_ELEMENT_ID: &str = "bevy";
+const HOST_FAILURE_CALLBACK_GLOBAL: &str = "__d2sReportFailure";
 
-/// Installs the console panic bridge. Does not start any application; the JS
-/// bootstrap calls the explicit `demo` or `runClassic` exports after `init()`.
+/// One pending browser-host readiness signal: the JS resolve/reject functions
+/// of the promise awaited by `runClassic`/`demo`. Single-threaded wasm shares
+/// the JS event loop with the Bevy app, so the app's own update system and the
+/// panic hook settle this latch on the same thread.
+struct HostSignal {
+    resolve: Function,
+    reject: Function,
+    settled: bool,
+}
+
+thread_local! {
+    static HOST_SIGNAL: RefCell<Option<HostSignal>> = const { RefCell::new(None) };
+}
+
+/// Installs the panic bridge: console reporting (via `console_error_panic_hook`)
+/// plus the visible host failure channel so a wasm panic (for example a failed
+/// wgpu surface creation) produces a bounded textual error and cannot leave the
+/// page showing a ready state or a silent black canvas.
 #[wasm_bindgen(start)]
 pub fn start() {
-    console_error_panic_hook::set_once();
+    install_panic_bridge();
+}
+
+fn report_host_panic(raw: &str) {
+    let safe = browser_diagnostic_with_limit(raw, MAX_HOST_FAILURE_CHARS);
+    report_host_failure(&safe);
+}
+
+/// Re-install the browser panic bridge after building a Bevy app: Bevy's
+/// `PanicHandlerPlugin` (part of `DefaultPlugins`) sets its own
+/// console-only panic hook during plugin build, replacing the one installed
+/// by the wasm start hook. Installing ours after app construction and before
+/// `run()` keeps both the bounded visible failure channel and the console
+/// stack diagnostic active.
+fn install_panic_bridge() {
+    std::panic::set_hook(Box::new(|info| {
+        report_host_panic(&info.to_string());
+        console_error_panic_hook::hook(info);
+    }));
 }
 
 /// Original Gate 1 procedural demonstration shell, explicit demo/default route
-/// only. Never called by the classic route.
+/// only. Resolves only after the real renderer reported readiness through the
+/// app update pipeline; a blocked WebGL2 context or Bevy panic rejects with a
+/// bounded visible failure instead of hiding the status.
 #[wasm_bindgen(js_name = demo)]
-pub fn demo() {
-    let _ = build_app().run();
+pub async fn demo() -> Result<(), JsValue> {
+    match demo_bootstrap().await {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let message = format!("D2Rust Gate 1 demonstration shell failed: {error}");
+            set_status(&message);
+            Err(JsError::new(&message).into())
+        }
+    }
+}
+
+async fn demo_bootstrap() -> Result<(), ClassicBootstrapError> {
+    preflight_webgl2()?;
+    let ready = register_host_signal();
+    let mut app = build_app();
+    install_panic_bridge();
+    install_host_readiness(&mut app, false)?;
+    let exit = app.run();
+    if exit.is_error() {
+        return Err(ClassicBootstrapError::AppStartupFailed);
+    }
+    await_host_ready(ready, READINESS_TIMEOUT_MS).await
 }
 
 /// Classic browser asset bootstrap entrypoint.
 ///
 /// Resolves only after the validated `PreparedClassicScene` has been built,
-/// the Classic scene app has started (`app.run()` returned success), and the
-/// shell status element has been hidden. Any provenance, transport, staging,
-/// preparation or app-start failure rejects with a typed error message.
+/// the Bevy renderer and Classic scene `Startup` reported readiness through
+/// the normal `Update` pipeline, the prepared-scene diagnostics were
+/// published, and the shell status element has been hidden. Any provenance,
+/// transport, staging, preparation, graphics or app-start failure rejects
+/// with a typed error message and never publishes prepared/started fields.
 #[wasm_bindgen(js_name = runClassic)]
 pub async fn run_classic() -> Result<(), JsValue> {
     match classic_bootstrap().await {
@@ -158,17 +222,166 @@ async fn start_validated_scene(
     set_status(&format!(
         "{CLASSIC_STATUS_LABEL}: starting Classic 2D presentation scene..."
     ));
+    preflight_webgl2()?;
+    let ready = register_host_signal();
     let mut app = build_classic_scene_app(prepared, None)?;
-    write_scene_attributes(report, request_count, staged_bytes, provenance_bytes_len)?;
+    install_panic_bridge();
+    install_host_readiness(&mut app, true)?;
     let exit = app.run();
-    if !exit.is_success() {
+    if exit.is_error() {
         return Err(ClassicBootstrapError::AppStartupFailed);
     }
+    // On wasm `App::run()` only registers the winit event loop and returns;
+    // wait for the app's own update system to confirm real renderer resources
+    // and a loaded Classic scene before publishing any ready/started state.
+    await_host_ready(ready, READINESS_TIMEOUT_MS).await?;
+    write_scene_attributes(report, request_count, staged_bytes, provenance_bytes_len)?;
+    set_canvas_attribute("data-classic-renderer-ready", "true")?;
     let elapsed_ms = (now_ms() - started_ms).max(0.0);
     set_canvas_attribute("data-classic-elapsed-ms", &format!("{elapsed_ms:.1}"))?;
     set_canvas_attribute("data-classic-started", "true")?;
     hide_status()?;
     Ok(())
+}
+
+/// Install the host readiness hooks/plugin on the app before it runs.
+fn install_host_readiness(
+    app: &mut d2s_bevy::App,
+    require_classic_scene: bool,
+) -> Result<(), ClassicBootstrapError> {
+    app.insert_resource(ClassicHostHooks::new(
+        require_classic_scene,
+        signal_host_ready,
+        |reason| {
+            report_host_failure(&format!("host application error: {reason}"));
+        },
+    ));
+    app.add_plugins(ClassicHostReadinessPlugin);
+    Ok(())
+}
+
+/// Probe that the target canvas can create a WebGL2 context before starting
+/// the wasm Bevy app, so a blocked/disabled graphics stack fails visibly with a
+/// typed error instead of a wgpu surface panic or a black canvas.
+fn preflight_webgl2() -> Result<(), ClassicBootstrapError> {
+    let window = browser_window()?;
+    let document = window
+        .document()
+        .ok_or(ClassicBootstrapError::BrowserEnvironment {
+            reason: "document is unavailable",
+        })?;
+    let canvas = document
+        .get_element_by_id(CANVAS_ELEMENT_ID)
+        .ok_or(ClassicBootstrapError::BrowserEnvironment {
+            reason: "canvas element #bevy is missing",
+        })?
+        .dyn_into::<HtmlCanvasElement>()
+        .map_err(|_| ClassicBootstrapError::BrowserEnvironment {
+            reason: "canvas element #bevy is not an HTMLCanvasElement",
+        })?;
+    // Creating the WebGL2 context on the real canvas preflights the exact
+    // canvas wgpu will use; wgpu's backend later receives the same context.
+    match canvas.get_context("webgl2") {
+        Ok(Some(_)) => Ok(()),
+        _ => Err(ClassicBootstrapError::GraphicsUnavailable),
+    }
+}
+
+/// Register a promise resolved by the app's readiness system or rejected by
+/// the panic hook / readiness timeout.
+fn register_host_signal() -> Promise {
+    Promise::new(&mut |resolve: Function, reject: Function| {
+        HOST_SIGNAL.with(|cell| {
+            *cell.borrow_mut() = Some(HostSignal {
+                resolve,
+                reject,
+                settled: false,
+            });
+        });
+    })
+}
+
+fn signal_host_ready() {
+    HOST_SIGNAL.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if let Some(signal) = slot.as_mut()
+            && !signal.settled
+        {
+            signal.settled = true;
+            let _ = signal.resolve.call0(&JsValue::UNDEFINED);
+        }
+    });
+}
+
+/// Report a host-level failure: reject the pending readiness promise (if any)
+/// and notify the page's immediate failure listener so the status text is
+/// shown even when the wasm call stack cannot resume after a trap.
+fn report_host_failure(raw: &str) {
+    let detail = browser_diagnostic_with_limit(raw, MAX_HOST_FAILURE_CHARS);
+    let notified = HOST_SIGNAL.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        match slot.as_mut() {
+            Some(signal) if !signal.settled => {
+                signal.settled = true;
+                let _ = signal
+                    .reject
+                    .call1(&JsValue::UNDEFINED, &JsError::new(&detail).into());
+                true
+            }
+            Some(_) => false,
+            None => true,
+        }
+    });
+    if notified {
+        notify_js_failure(&detail);
+    }
+}
+
+fn notify_js_failure(detail: &str) {
+    let global: JsValue = js_sys::global().into();
+    let Ok(callback) = Reflect::get(&global, &JsValue::from_str(HOST_FAILURE_CALLBACK_GLOBAL))
+    else {
+        return;
+    };
+    if let Ok(function) = callback.dyn_into::<Function>() {
+        let _ = function.call1(&JsValue::UNDEFINED, &JsValue::from_str(detail));
+    }
+}
+
+async fn await_host_ready(promise: Promise, limit_ms: u32) -> Result<(), ClassicBootstrapError> {
+    // Bounded failure timeout: if neither a readiness signal nor a panic
+    // arrives, fail visibly instead of leaving the page waiting forever.
+    schedule_host_timeout(limit_ms);
+    match JsFuture::from(promise).await {
+        Ok(_) => Ok(()),
+        Err(value) => {
+            let raw = value
+                .as_string()
+                .unwrap_or_else(|| "host application failed before startup readiness".to_string());
+            Err(ClassicBootstrapError::HostFailure {
+                detail: browser_diagnostic_with_limit(&raw, MAX_HOST_FAILURE_CHARS),
+            })
+        }
+    }
+}
+
+fn schedule_host_timeout(limit_ms: u32) {
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let callback = Closure::once_into_js(|| {
+        let settled =
+            HOST_SIGNAL.with(|cell| cell.borrow().as_ref().is_some_and(|signal| signal.settled));
+        if !settled {
+            report_host_failure(
+                "host application did not report renderer and scene readiness before the bounded deadline",
+            );
+        }
+    });
+    let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(
+        callback.unchecked_ref::<Function>(),
+        i32::try_from(limit_ms).unwrap_or(i32::MAX),
+    );
 }
 
 /// Bound `window` or return a typed environment failure.

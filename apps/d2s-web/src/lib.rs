@@ -46,6 +46,9 @@ pub const CLASSIC_STATUS_LABEL: &str = "Classic presentation probe (not gameplay
 pub const REQUEST_TIMEOUT_MS: u32 = 30_000;
 /// Overall bootstrap deadline covering provenance, all pack reads and staging.
 pub const OVERALL_BOOTSTRAP_TIMEOUT_MS: u32 = 120_000;
+/// Bounded readiness deadline for the Bevy renderer + Classic scene `Startup`
+/// (measured after the validated scene has been prepared and the app started).
+pub const READINESS_TIMEOUT_MS: u32 = 30_000;
 /// Bound on stream read iterations for one file (each chunk is also byte
 /// budget-checked before cloning).
 pub const MAX_STREAM_READS_PER_FILE: usize = 65_536;
@@ -55,7 +58,22 @@ pub fn status() -> &'static str {
     "D2Rust web Gate 1 demonstration shell: no playable systems implemented yet"
 }
 
-#[cfg(any(target_arch = "wasm32", test))]
+/// Outward-facing sanitized label for a Classic scene failure.
+///
+/// Every browser reachable `ClassicSceneError` display, promise rejection and
+/// status update routes through this export. It preserves the typed error
+/// text and validated relative asset paths, redacts long hex digests and
+/// path/URI-shaped untrusted tokens (quoted or unquoted absolute POSIX,
+/// Windows drive/UNC and `file:`/network URIs, including paths containing
+/// spaces), replaces control characters and bounds the length so raw
+/// provenance values can never be echoed to the page.
+pub fn scene_error(error: &d2s_bevy::ClassicSceneError) -> String {
+    protocol::scene_error_display(error)
+}
+
+// Host-independent transport and diagnostic sanitization rules. Compiled on
+// every target so the outward `scene_error` label is available natively too.
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
 mod protocol;
 
 #[cfg(target_arch = "wasm32")]
@@ -65,9 +83,10 @@ mod browser;
 mod tests {
     use super::*;
     use crate::protocol::{
-        ClassicBootstrapError, ExpectedMime, ResponseContractError, check_content_type,
-        checked_chunk_total, expected_mime_for_asset_path, pack_asset_url_path,
-        parse_content_length, provenance_max_bytes, redact_hex_digests, sanitize_for_message,
+        ClassicBootstrapError, ExpectedMime, ResponseContractError, browser_diagnostic,
+        browser_diagnostic_with_limit, check_content_type, checked_chunk_total,
+        expected_mime_for_asset_path, pack_asset_url_path, parse_content_length,
+        provenance_max_bytes, redact_hex_digests, sanitize_for_message, scene_error_display,
         validate_response_contract,
     };
 
@@ -94,6 +113,7 @@ mod tests {
         assert_eq!(REQUEST_TIMEOUT_MS, 30_000);
         assert_eq!(OVERALL_BOOTSTRAP_TIMEOUT_MS, 120_000);
         const { assert!(MAX_STREAM_READS_PER_FILE >= 1024) };
+        assert_eq!(READINESS_TIMEOUT_MS, 30_000);
     }
 
     #[test]
@@ -313,6 +333,62 @@ mod tests {
             assert!(html_text.contains("unverified") || html_text.contains("provenance"));
             assert!(!html_text.contains("<!doctype"));
             assert!(!html_text.contains("/Users/"));
+
+            // Mutated provenance: real hashes/bytes except the first manifest
+            // path points at a private absolute source path. The browser-visible
+            // status must preserve the typed relative-path failure while the
+            // absolute path and filename are redacted.
+            let mutated_path = String::from_utf8(provenance.clone()).unwrap().replacen(
+                r#""path": "gear.json""#,
+                r#""path": "/Users/smurf/games/d2-survivors-web/CONTROLLED-SOURCE-PATH.json""#,
+                1,
+            );
+            assert!(mutated_path.contains("CONTROLLED-SOURCE-PATH.json"));
+            let path_error =
+                match ClassicBrowserPackPlan::from_provenance_bytes(mutated_path.as_bytes()) {
+                    Err(error) => error,
+                    Ok(_) => panic!("mutated absolute manifest path must fail plan construction"),
+                };
+            assert!(matches!(path_error, d2s_bevy::ClassicSceneError::Asset(_)));
+            let scene_mapped = scene_error(&path_error);
+            assert_eq!(scene_mapped, scene_error_display(&path_error));
+            assert!(scene_mapped.contains("classic asset failure:"));
+            assert!(scene_mapped.contains("classic pack is unverified"));
+            assert!(
+                scene_mapped.contains("provenance manifest path \"<redacted-path>\" is invalid")
+            );
+            assert!(scene_mapped.contains("asset path must be relative, not absolute"));
+            assert!(scene_mapped.len() <= 512 + 3);
+            let status = format!(
+                "{CLASSIC_STATUS_LABEL} failed: {}",
+                ClassicBootstrapError::Scene(path_error)
+            );
+            for forbidden in [
+                "/Users",
+                "smurf",
+                "d2-survivors-web",
+                "CONTROLLED-SOURCE-PATH",
+                "secret.json",
+            ] {
+                assert!(
+                    !status.contains(forbidden),
+                    "browser status leaked {forbidden:?}: {status}"
+                );
+            }
+            assert!(status.starts_with(
+                "Classic presentation probe (not gameplay) failed: classic scene failure: classic asset failure:"
+            ));
+            assert!(status.contains("asset path must be relative, not absolute"));
+
+            // The same mutated path embedded in another classic-asset wrapper
+            // is redacted no matter which prefix introduced the quote.
+            let generic = browser_diagnostic(
+                "provenance media root \"/private/var/folders/ab/secret media root.json\" is invalid: asset path must use '/' separators, not backslash",
+            );
+            assert_eq!(
+                generic,
+                "provenance media root \"<redacted-path>\" is invalid: asset path must use '/' separators, not backslash"
+            );
             // Mismatched required-byte fixture: JSON provenance with wrong
             // sha256 for every manifest still initializes, then typed
             // mismatch on the first staged file.
@@ -370,17 +446,179 @@ mod tests {
         assert!(text.contains("<html><body>nope"));
         assert!(!text.contains("innerHTML"));
 
-        // Displayed Classic scene failures are digest-redacted, sanitized and
-        // bounded, so a server-supplied provenance path value cannot flood the
-        // status element.
+        // Displayed Classic scene failures are digest-redacted, path-redacted,
+        // sanitized and bounded, so a server-supplied provenance path value
+        // cannot flood or leak into the status element.
         let oversized_scene =
             ClassicBootstrapError::Scene(d2s_bevy::ClassicSceneError::InvalidPreparedScene {
                 reason: format!("{} {}", "a".repeat(4096), "b\u{1}".repeat(64)),
             })
             .to_string();
-        assert!(oversized_scene.len() <= 46 + 512 + 3);
+        assert!(oversized_scene.len() <= 23 + 512 + 3);
         assert!(oversized_scene.contains("classic scene failure:"));
         assert!(!oversized_scene.contains('\u{1}'));
+
+        // Path-shaped untrusted tokens are redacted whole (including quoted
+        // paths with spaces), for any absolute prefix — never only /Users —
+        // while typed MIME/HTTP/separator text and relative asset paths
+        // survive intact.
+        assert_eq!(
+            browser_diagnostic(
+                "provenance manifest path \"/Users/smurf/games/d2-survivors-web/CONTROLLED-SOURCE-PATH.json\" is invalid: asset path must be relative, not absolute"
+            ),
+            "provenance manifest path \"<redacted-path>\" is invalid: asset path must be relative, not absolute"
+        );
+        assert_eq!(
+            browser_diagnostic("provenance manifest path \"/etc/passwd\" is invalid"),
+            "provenance manifest path \"<redacted-path>\" is invalid"
+        );
+        assert_eq!(
+            browser_diagnostic("open \"/home/other/My Documents/secret.json\" failed"),
+            "open \"<redacted-path>\" failed"
+        );
+        assert_eq!(
+            browser_diagnostic("open '/var/private/secret file.json' failed"),
+            "open '<redacted-path>' failed"
+        );
+        assert_eq!(
+            browser_diagnostic("windows \"C:\\Users\\smurf\\secret.json\" rejected"),
+            "windows \"<redacted-path>\" rejected"
+        );
+        assert_eq!(
+            browser_diagnostic("windows \"D:/Projects/private/secret.json\" rejected"),
+            "windows \"<redacted-path>\" rejected"
+        );
+        assert_eq!(
+            browser_diagnostic("unc \"\\\\server\\share\\x.json\" rejected"),
+            "unc \"<redacted-path>\" rejected"
+        );
+        assert_eq!(
+            browser_diagnostic("uri \"file:///Users/smurf/secret.json\" rejected"),
+            "uri \"<redacted-path>\" rejected"
+        );
+        assert_eq!(
+            browser_diagnostic(
+                "unquoted /Users/smurf/secret.json and C:\\Users\\x and file:///etc/x"
+            ),
+            "unquoted <redacted-path> and <redacted-path> and <redacted-path>"
+        );
+        assert_eq!(
+            browser_diagnostic("key=/home/other/secret.txt: tail"),
+            "key=<redacted-path>: tail"
+        );
+        assert_eq!(
+            browser_diagnostic("relative ../secret and ./hidden and sprites/monsters/fallen1.json"),
+            "relative <redacted-path> and <redacted-path> and sprites/monsters/fallen1.json"
+        );
+        // Unterminated quoted path: nothing of the path is echoed.
+        let unterminated = browser_diagnostic("open \"/Users/smurf/secret");
+        assert_eq!(unterminated, "open \"<redacted-path>");
+        assert!(!unterminated.contains("smurf"));
+        // Non-ASCII inside and around a path never panics and is redacted.
+        let unicode = browser_diagnostic("path \"/Users/日本語/ファイル.json\" café ok");
+        assert_eq!(unicode, "path \"<redacted-path>\" caf? ok");
+        assert!(!unicode.contains("日本語"));
+        // Huge quoted path is redacted to the bounded marker, no payload echo.
+        let huge = format!("\"/Users/{}\"", "a".repeat(10_000));
+        let huge_bounded = browser_diagnostic(&huge);
+        assert_eq!(huge_bounded, "\"<redacted-path>\"");
+        assert!(huge_bounded.len() < 32);
+
+        // MIME types, HTTP phrases, the '/' separator note and relative asset
+        // paths are preserved.
+        for preserved in [
+            "content type application/json",
+            "expected application/json",
+            "expected HTTP 200",
+            "asset path must use '/' separators, not backslash",
+            "text/html; charset=utf-8",
+            "application/octet-stream",
+            "source hash mismatch for gear.json",
+            "sprites/monsters/fallen1.json mode NU",
+        ] {
+            assert_eq!(
+                browser_diagnostic(preserved),
+                preserved,
+                "safe typed text must be preserved: {preserved:?}"
+            );
+        }
+        assert_eq!(
+            browser_diagnostic_with_limit("text/html; charset=utf-8", 64),
+            "text/html; charset=utf-8"
+        );
+        // Transport URL paths are Rust-derived (`/pack/...`) and stay in the
+        // transport error variants, never passed through the scene sanitizer.
+        assert_eq!(
+            ClassicBootstrapError::HttpStatus {
+                path: "/pack/gear.json".to_string(),
+                status: 404,
+            }
+            .to_string(),
+            "GET /pack/gear.json returned HTTP 404, expected HTTP 200"
+        );
+        // Absolute URL-looking tokens are redacted by the generic scanner.
+        assert_eq!(
+            browser_diagnostic("redirected to https://example.invalid/private/x"),
+            "redirected to <redacted-path>"
+        );
+        // A path embedded after an arbitrary delimiter/prefix is redacted from
+        // the delimiter onward while the typed prefix survives.
+        assert_eq!(
+            browser_diagnostic("CONTROLLED-STUB-FAILURE::/Users/smurf/games/d2-survivors-web/XXXX"),
+            "CONTROLLED-STUB-FAILURE::<redacted-path>"
+        );
+        // Unquoted path tokens stop at whitespace; the absolute part is still
+        // redacted (quoted paths with spaces are redacted whole above).
+        assert_eq!(
+            browser_diagnostic("prefix:/home/other/secret key/file.json tail"),
+            "prefix:<redacted-path> key/file.json tail"
+        );
+        assert_eq!(
+            browser_diagnostic("x=(/var/private/secret.json)"),
+            "x=(<redacted-path>)"
+        );
+        // Same-origin Rust transport URL paths are preserved as typed text,
+        // while traversal/encoded pack-like paths are still redacted.
+        assert_eq!(
+            browser_diagnostic("GET /pack/gear.json"),
+            "GET /pack/gear.json"
+        );
+        assert_eq!(
+            browser_diagnostic("GET /pack-provenance.json returned HTTP 404"),
+            "GET /pack-provenance.json returned HTTP 404"
+        );
+        assert_eq!(
+            browser_diagnostic("bad /pack/../secret and /pack/a%2fb"),
+            "bad <redacted-path> and <redacted-path>"
+        );
+
+        // Nested Classic scene errors route through the lib.rs scene_error()
+        // export and the typed ClassicBootstrapError::Scene display.
+        let nested_scene = d2s_bevy::ClassicSceneError::UnsupportedAsset {
+            subject: "sorceress STF-NU".to_string(),
+            reason: "manifest path \"/home/other/My Documents/secret.json\" rejected".to_string(),
+        };
+        let mapped = scene_error(&nested_scene);
+        assert_eq!(mapped, scene_error_display(&nested_scene));
+        assert!(mapped.contains("classic asset sorceress STF-NU is unsupported"));
+        assert!(mapped.contains("\"<redacted-path>\" rejected"));
+        assert!(!mapped.contains("/home/other"));
+        assert!(!mapped.contains("My Documents"));
+        let nested_display = ClassicBootstrapError::Scene(nested_scene).to_string();
+        assert_eq!(nested_display, format!("classic scene failure: {mapped}"));
+
+        // Hash mismatch display keeps relative asset path and redacts digests.
+        let hash_text = ClassicBootstrapError::Scene(d2s_bevy::ClassicSceneError::InvalidPreparedScene {
+            reason: "source hash mismatch for gear.json: expected efa4981362548191726d26cf79f8561510c55d284b2528c6f47bad7edb553ead, got 44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a".to_string(),
+        })
+        .to_string();
+        assert!(
+            hash_text
+                .contains("source hash mismatch for gear.json: expected <digest>, got <digest>")
+        );
+        assert!(
+            !hash_text.contains("efa4981362548191726d26cf79f8561510c55d284b2528c6f47bad7edb553ead")
+        );
 
         let err = ClassicBootstrapError::LimitExceeded {
             path: "/pack/gear.json".to_string(),
@@ -407,8 +645,11 @@ mod tests {
         assert!(INDEX_HTML.contains("const glue = await import(\"./d2s_web.js\");"));
         assert!(INDEX_HTML.contains("let wasm;"));
         assert!(INDEX_HTML.contains("wasm = await glue.default();"));
-        assert!(INDEX_HTML.contains("wasm.demo();"));
-        assert!(INDEX_HTML.contains("await wasm.runClassic();"));
+        assert!(INDEX_HTML.contains("await withHostFailure(wasm.demo());"));
+        assert!(INDEX_HTML.contains("await withHostFailure(wasm.runClassic());"));
+        assert!(INDEX_HTML.contains("globalThis.__d2sReportFailure ="));
+        assert!(INDEX_HTML.contains("__d2sReportFailure"));
+        assert!(INDEX_HTML.contains("Promise.race([promise, hostFailure, fallback])"));
         let import_at = INDEX_HTML
             .find("await import(\"./d2s_web.js\")")
             .expect("guarded glue import");
@@ -427,12 +668,29 @@ mod tests {
         assert!(INDEX_HTML.contains("Unknown or ambiguous page mode"));
         assert!(INDEX_HTML.contains("textContent"));
         assert!(!INDEX_HTML.contains("innerHTML"));
+        // JS error display routes every route's failure through the shared
+        // describeError helper: normalized, digest/path redacted, control-
+        // sanitized, bounded by Unicode scalar values with explicit "..."
+        // truncation, and never logs raw failure objects or stacks.
+        assert!(INDEX_HTML.contains("const MAX_ERROR_TEXT = 1024;"));
+        assert!(INDEX_HTML.contains("function describeError(error)"));
+        assert!(INDEX_HTML.contains("function redactPathLikeTokens(raw)"));
+        assert!(INDEX_HTML.contains("function redactHexDigests(raw)"));
+        assert!(INDEX_HTML.contains("const scalars = Array.from(redacted);"));
+        assert!(INDEX_HTML.contains("MAX_ERROR_TEXT - 3).join(\"\") + \"...\""));
+        assert!(INDEX_HTML.contains("showError(message)"));
+        assert!(INDEX_HTML.contains("status.textContent = describeError(message);"));
+        assert!(
+            INDEX_HTML.contains("const prefix = \"D2Rust Gate 1 demonstration shell failed\";")
+        );
+        assert!(!INDEX_HTML.contains("console.error"));
+        assert!(!INDEX_HTML.contains(".stack"));
         assert!(INDEX_HTML.contains("failed to start"));
         assert!(INDEX_HTML.contains("Gate 1"));
         // Status is only hidden after the awaited classic bootstrap resolves,
         // never merely when init() resolves or fetch completes.
         let classic_await = INDEX_HTML
-            .find("await wasm.runClassic();")
+            .find("await withHostFailure(wasm.runClassic());")
             .expect("classic bootstrap await");
         let hide_after_classic = INDEX_HTML[classic_await..]
             .find("status.hidden = true")

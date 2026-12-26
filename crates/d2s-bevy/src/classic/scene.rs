@@ -21,17 +21,18 @@
 //! startup or tests unless a capture config is supplied.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 
+use bevy::app::AppExit;
 use bevy::asset::RenderAssetUsages;
 use bevy::camera::ScalingMode;
 use bevy::image::ImageSampler;
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
-
-#[cfg(not(target_arch = "wasm32"))]
-use bevy::app::AppExit;
+use bevy::render::renderer::{RenderAdapterInfo, RenderDevice};
 #[cfg(not(target_arch = "wasm32"))]
 use bevy::render::view::window::screenshot::{Screenshot, ScreenshotCaptured, save_to_disk};
+use bevy::render::{GpuResourceAppExt, RenderApp};
 
 use super::capture::CaptureArtifact;
 #[cfg(not(target_arch = "wasm32"))]
@@ -151,6 +152,159 @@ impl ClassicCaptureConfig {
             });
         }
         Ok(())
+    }
+}
+
+/// Host-visible startup readiness hooks, installed as an optional Bevy
+/// resource (for example by a web host before running the app).
+///
+/// When present, [`ClassicHostReadinessPlugin`]'s update system reports
+/// readiness only after:
+///
+/// 1. the Bevy renderer resources exist in the main world
+///    ([`RenderDevice`] and [`RenderAdapterInfo`], inserted by
+///    `RenderPlugin::finish` only once asynchronous renderer creation has
+///    completed with a real adapter/device), and
+/// 2. when `require_classic_scene` is set, the Classic scene `Startup` system
+///    has spawned the camera and every prepared sprite
+///    ([`ClassicSceneState::loaded`], `camera_spawned`, `sprite_count > 0`).
+///
+/// It also reports a failure when Bevy writes an error [`AppExit`] before
+/// readiness. The system observes the normal Bevy update pipeline; without
+/// this resource, or without any host callback being installed, it does
+/// nothing. Native `App::run()` still blocks until exit as before.
+#[derive(Resource)]
+pub struct ClassicHostHooks {
+    require_classic_scene: bool,
+    on_ready: Box<dyn Fn() + Send + Sync>,
+    on_failure: Box<dyn Fn(&str) + Send + Sync>,
+}
+
+impl ClassicHostHooks {
+    /// Wrap host callbacks. `on_ready` is invoked at most once, after the
+    /// readiness gate passes; `on_failure` at most once, with a short static
+    /// reason when Bevy reports an error exit before readiness.
+    pub fn new(
+        require_classic_scene: bool,
+        on_ready: impl Fn() + Send + Sync + 'static,
+        on_failure: impl Fn(&str) + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            require_classic_scene,
+            on_ready: Box::new(on_ready),
+            on_failure: Box::new(on_failure),
+        }
+    }
+}
+
+/// Internal latch for [`ClassicHostReadinessPlugin`].
+#[derive(Resource, Default)]
+struct ClassicHostSignalState {
+    ready_reported: bool,
+    failed: bool,
+}
+
+/// GPU resource inserted into the render world by [`ClassicHostReadinessPlugin`]
+/// during Bevy's `RenderStartup` schedule. `RenderStartup` runs only after the
+/// asynchronous `RenderDevice` has been acquired and unpacked into both worlds
+/// and `RenderState` transitions from `Initializing` to `Ready`. Its
+/// `FromWorld` sets a safe atomic latch; the main-world readiness system then
+/// treats that latch as proof that the real renderer startup ran.
+#[derive(Resource)]
+pub struct ClassicGpuStartupMarker;
+
+static CLASSIC_GPU_STARTUP_RAN: AtomicBool = AtomicBool::new(false);
+
+impl FromWorld for ClassicGpuStartupMarker {
+    fn from_world(_world: &mut World) -> Self {
+        CLASSIC_GPU_STARTUP_RAN.store(true, Ordering::SeqCst);
+        Self
+    }
+}
+
+/// Whether the render world's `RenderStartup` schedule has run for this
+/// process (see [`ClassicGpuStartupMarker`]). Never true on a blocked or
+/// panicking GPU initialization.
+pub fn classic_gpu_startup_ran() -> bool {
+    CLASSIC_GPU_STARTUP_RAN.load(Ordering::SeqCst)
+}
+
+/// Pure readiness decision used by [`classic_host_signal_system`]: readiness
+/// requires real GPU resources and completed render startup, plus a loaded
+/// Classic scene when requested.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClassicHostReadiness {
+    Pending,
+    Ready,
+}
+
+pub fn classic_host_readiness(
+    renderer_resources_ready: bool,
+    gpu_startup_ran: bool,
+    require_classic_scene: bool,
+    classic_scene_loaded: bool,
+) -> ClassicHostReadiness {
+    if renderer_resources_ready
+        && gpu_startup_ran
+        && (!require_classic_scene || classic_scene_loaded)
+    {
+        ClassicHostReadiness::Ready
+    } else {
+        ClassicHostReadiness::Pending
+    }
+}
+
+/// Plugin that runs the host readiness gate in the normal `Update` schedule.
+/// Add it to the app (after inserting [`ClassicHostHooks`] when a callback is
+/// wanted); both the classic probe app and the demonstration shell may use it.
+#[derive(Default)]
+pub struct ClassicHostReadinessPlugin;
+
+impl Plugin for ClassicHostReadinessPlugin {
+    fn build(&self, app: &mut App) {
+        app.init_resource::<ClassicHostSignalState>()
+            .add_systems(Update, classic_host_signal_system);
+        // Late in plugin registration: require the render world's own
+        // RenderStartup schedule to have initialized GPU resources before
+        // readiness can be signalled.
+        if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
+            render_app.init_gpu_resource::<ClassicGpuStartupMarker>();
+        }
+    }
+}
+
+fn classic_host_signal_system(
+    hooks: Option<Res<ClassicHostHooks>>,
+    mut signal_state: ResMut<ClassicHostSignalState>,
+    scene_state: Option<Res<ClassicSceneState>>,
+    render_device: Option<Res<RenderDevice>>,
+    adapter_info: Option<Res<RenderAdapterInfo>>,
+    mut exits: MessageReader<AppExit>,
+) {
+    let Some(hooks) = hooks else {
+        return;
+    };
+    if signal_state.ready_reported || signal_state.failed {
+        return;
+    }
+    if exits.read().any(|exit| exit.is_error()) {
+        signal_state.failed = true;
+        (hooks.on_failure)("Bevy application exited with an error before startup readiness");
+        return;
+    }
+    let renderer_resources_ready = render_device.is_some() && adapter_info.is_some();
+    let classic_scene_loaded = scene_state
+        .as_deref()
+        .is_some_and(|state| state.loaded && state.camera_spawned && state.sprite_count > 0);
+    if classic_host_readiness(
+        renderer_resources_ready,
+        classic_gpu_startup_ran(),
+        hooks.require_classic_scene,
+        classic_scene_loaded,
+    ) == ClassicHostReadiness::Ready
+    {
+        signal_state.ready_reported = true;
+        (hooks.on_ready)();
     }
 }
 
@@ -803,6 +957,101 @@ mod tests {
         app.insert_resource(Assets::<TextureAtlasLayout>::default());
         app.add_plugins(plugin);
         app
+    }
+
+    #[test]
+    fn host_readiness_gate_requires_renderer_and_loaded_classic_scene() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Renderer resources alone are not enough: RenderStartup must have run.
+        assert_eq!(
+            classic_host_readiness(true, false, false, false),
+            ClassicHostReadiness::Pending
+        );
+        assert_eq!(
+            classic_host_readiness(true, false, true, true),
+            ClassicHostReadiness::Pending
+        );
+        assert_eq!(
+            classic_host_readiness(false, true, false, false),
+            ClassicHostReadiness::Pending
+        );
+        assert_eq!(
+            classic_host_readiness(true, true, false, false),
+            ClassicHostReadiness::Ready
+        );
+        assert_eq!(
+            classic_host_readiness(true, true, true, false),
+            ClassicHostReadiness::Pending
+        );
+        assert_eq!(
+            classic_host_readiness(true, true, true, true),
+            ClassicHostReadiness::Ready
+        );
+
+        // A headless world without RenderDevice/RenderAdapterInfo must never
+        // signal readiness even when the Classic scene loaded, and the signal
+        // is latched at most once.
+        let ready_calls = Arc::new(AtomicUsize::new(0));
+        let failure_calls = Arc::new(AtomicUsize::new(0));
+        let ready_counter = ready_calls.clone();
+        let failure_counter = failure_calls.clone();
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins);
+        app.insert_resource(ClassicHostHooks::new(
+            true,
+            move || {
+                ready_counter.fetch_add(1, Ordering::SeqCst);
+            },
+            move |_reason| {
+                failure_counter.fetch_add(1, Ordering::SeqCst);
+            },
+        ));
+        app.add_plugins(ClassicHostReadinessPlugin);
+        app.update();
+        app.update();
+        assert_eq!(ready_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(failure_calls.load(Ordering::SeqCst), 0);
+
+        // Leaving the scene unloaded with no renderer resources also stays
+        // pending; adding a plain state resource without loaded=true does not
+        // satisfy the gate.
+        app.insert_resource(ClassicSceneState::default());
+        app.update();
+        assert_eq!(ready_calls.load(Ordering::SeqCst), 0);
+
+        // An error AppExit before readiness reports the failure once and never
+        // reports readiness.
+        let mut failing = App::new();
+        failing.add_plugins(MinimalPlugins);
+        let ready_fail = Arc::new(AtomicUsize::new(0));
+        let failure_fail = Arc::new(AtomicUsize::new(0));
+        let rf = ready_fail.clone();
+        let ff = failure_fail.clone();
+        failing.insert_resource(ClassicHostHooks::new(
+            true,
+            move || {
+                rf.fetch_add(1, Ordering::SeqCst);
+            },
+            move |_reason| {
+                ff.fetch_add(1, Ordering::SeqCst);
+            },
+        ));
+        failing.add_plugins(ClassicHostReadinessPlugin);
+        failing.world_mut().write_message(AppExit::error());
+        failing.update();
+        failing.world_mut().write_message(AppExit::error());
+        failing.update();
+        assert_eq!(ready_fail.load(Ordering::SeqCst), 0);
+        assert_eq!(failure_fail.load(Ordering::SeqCst), 1);
+
+        // Without hooks the plugin is inert (no resource, no callbacks).
+        let mut inert = App::new();
+        inert.add_plugins(MinimalPlugins);
+        inert.add_plugins(ClassicHostReadinessPlugin);
+        inert.update();
+        assert_eq!(ready_calls.load(Ordering::SeqCst), 0);
     }
 
     #[test]

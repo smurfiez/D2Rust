@@ -30,6 +30,34 @@ pub const MAX_PREPARED_ATLASES: usize = 8;
 pub const MAX_PREPARED_SPRITES: usize = 512;
 /// Maximum total RGBA bytes across prepared images in the bounded probe.
 pub const MAX_PREPARED_IMAGE_BYTES: u64 = 16 * 1024 * 1024;
+/// Longest recognized safe provenance build label (`YYYYMMDD.N`: 8 decimal
+/// date digits, one dot and up to 8 decimal digits).
+pub const MAX_SAFE_PACK_BUILD_LABEL_LEN: usize = 17;
+/// Fixed label printed instead of unrecognized provenance build metadata.
+pub const REDACTED_PACK_BUILD_LABEL: &str = "<redacted>";
+
+/// Return the safe display label for provenance `build_pin.build` metadata.
+///
+/// Provenance accepts any build string, so the value is untrusted text that
+/// may embed private paths, markup or an unbounded payload. Only the
+/// documented package build shape (`YYYYMMDD.N`, 8 decimal date digits, a dot
+/// and 1..=8 decimal digits, at most [`MAX_SAFE_PACK_BUILD_LABEL_LEN`] ASCII
+/// bytes) is echoed verbatim; every other value — including the valid-pack
+/// fallback — is replaced by [`REDACTED_PACK_BUILD_LABEL`]. Unrecognized
+/// metadata never fails the scene; it simply is never echoed.
+pub fn safe_pack_build_label(raw: &str) -> &str {
+    let bytes = raw.as_bytes();
+    let valid = bytes.len() >= 10
+        && bytes.len() <= MAX_SAFE_PACK_BUILD_LABEL_LEN
+        && bytes[..8].iter().all(u8::is_ascii_digit)
+        && bytes[8] == b'.'
+        && bytes[9..].iter().all(u8::is_ascii_digit);
+    if valid {
+        raw
+    } else {
+        REDACTED_PACK_BUILD_LABEL
+    }
+}
 
 /// Presentation asset key for one prepared image. This is an authored
 /// presentation key, not a game/entity id and not a Bevy handle.
@@ -142,13 +170,28 @@ pub struct ClassicSceneReport {
 }
 
 impl ClassicSceneReport {
+    /// Safe bounded provenance build label for logs and summaries.
+    ///
+    /// The raw [`ClassicSceneReport::pack_build`] field carries provenance
+    /// metadata verbatim for equality/reset checks; outward output must use
+    /// this checked label so arbitrary or private build text is never echoed.
+    pub fn safe_pack_build_label(&self) -> &str {
+        safe_pack_build_label(&self.pack_build)
+    }
+
     /// Human-readable bounded lines printed by the native debug entrypoint.
+    ///
+    /// Every echoed field has a fixed shape or validated type: numeric
+    /// counts/sizes, enum role names, hash-length hex digests, validated
+    /// relative [`AssetRelPath`] values and the checked provenance build
+    /// label ([`Self::safe_pack_build_label`]); raw provenance metadata is
+    /// never interpolated.
     pub fn summary_lines(&self) -> Vec<String> {
         let mut lines = Vec::new();
         lines.push(format!(
             "[classic-scene] visual_map_v{} pack_build={} images={} bytes={} atlases={} sprites={}",
             self.map_version,
-            self.pack_build,
+            self.safe_pack_build_label(),
             self.image_count,
             self.image_bytes,
             self.atlas_count,
@@ -594,6 +637,93 @@ mod tests {
                 .iter()
                 .any(|line| line.contains("floor area=blood-moor"))
         );
+    }
+
+    #[test]
+    fn summary_lines_echo_only_bounded_safe_pack_build_metadata() {
+        assert_eq!(safe_pack_build_label("20261224.1"), "20261224.1");
+        assert_eq!(
+            safe_pack_build_label("20261224.12345678"),
+            "20261224.12345678"
+        );
+        for bad in [
+            "hello",
+            "",
+            "test",
+            "unit-test",
+            "20261224",
+            "20261224.",
+            "20261224.1 ",
+            "20261224.1\n",
+            "20261224.123456789",
+            "202612241.1",
+            "20261224.1.2",
+            "20261224.1\u{0}",
+            "２０２６１２２４.1",
+            "/Users/smurf/games/d2-survivors-web/<img src=x onerror=alert(1)>",
+            "v20261224.1",
+            " 20261224.1",
+        ] {
+            assert_eq!(
+                safe_pack_build_label(bad),
+                REDACTED_PACK_BUILD_LABEL,
+                "build {bad:?} must not be echoed"
+            );
+        }
+
+        let mut scene = tiny_scene();
+        scene.report.pack_build = "20261224.1".to_string();
+        let lines = scene.report.summary_lines();
+        assert_eq!(lines.len(), 4);
+        assert!(lines[0].starts_with(
+            "[classic-scene] visual_map_v1 pack_build=20261224.1 images=2 bytes=12 atlases=1 sprites=2"
+        ));
+
+        // Unrecognized build metadata with a private path, markup and a long
+        // payload is neither echoed nor a hard failure: the scene still
+        // validates and every summary line stays bounded.
+        let malicious = format!(
+            "/Users/smurf/games/d2-survivors-web/<img src=x onerror=alert(1)>{}",
+            "B".repeat(1024)
+        );
+        scene.report.pack_build = malicious;
+        scene
+            .validate()
+            .expect("unrecognized build metadata must not fail scene validation");
+        assert_eq!(scene.report.pack_build.as_bytes()[0], b'/');
+        assert_eq!(
+            scene.report.safe_pack_build_label(),
+            REDACTED_PACK_BUILD_LABEL
+        );
+        let lines = scene.report.summary_lines();
+        assert!(
+            lines[0].contains("pack_build=<redacted> images=2 bytes=12 atlases=1 sprites=2"),
+            "unexpected first summary line: {}",
+            lines[0]
+        );
+        for line in &lines {
+            assert!(line.len() < 256, "summary line exceeds bound: {line}");
+            for forbidden in [
+                "/Users",
+                "d2-survivors-web",
+                "smurf",
+                "<img",
+                "onerror",
+                "BBBB",
+            ] {
+                assert!(
+                    !line.contains(forbidden),
+                    "summary line leaked {forbidden:?}: {line}"
+                );
+            }
+        }
+
+        for bad in ["hello", "test", "unit-test", "20261224"] {
+            scene.report.pack_build = bad.to_string();
+            let lines = scene.report.summary_lines();
+            assert!(lines[0].contains("pack_build=<redacted> "));
+            assert!(!lines[0].contains(bad));
+        }
     }
 
     #[test]

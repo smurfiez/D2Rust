@@ -67,11 +67,246 @@
     <script type="module">
       const status = document.getElementById("shell-status");
       const CLASSIC_LABEL = "Classic presentation probe (not gameplay)";
+      const DEMO_LABEL = "D2Rust Gate 1 demonstration shell failed to start";
+      const MAX_ERROR_TEXT = 1024;
+      const JS_BOOTSTRAP_FALLBACK_MS = 150000;
+      const REDACTED_PATH = "<redacted-path>";
+
+      // Shared outward diagnostic helper for every JS-originated failure in
+      // both routes: normalize exception/JSError/non-Error, redact long hex
+      // digests and path/URI-shaped tokens (absolute POSIX, Windows
+      // drive/UNC, file:/network URIs, relative ../ paths, quoted paths with
+      // spaces) while preserving typed MIME/HTTP/relative text, replace
+      // control characters, then bound by Unicode scalar values (never
+      // splitting surrogate pairs) with an explicit "..." truncation marker.
+      function isMimeEssence(text) {
+        const parts = text.split("/");
+        if (parts.length !== 2 || parts[0].length === 0 || parts[1].length === 0) return false;
+        const token = /^[A-Za-z0-9._+-]+$/;
+        return /^[A-Za-z0-9]/.test(parts[0]) && token.test(parts[0]) && token.test(parts[1]);
+      }
+      function isMimeLike(text) {
+        const parts = text.split(";");
+        if (!isMimeEssence(parts[0].trim())) return false;
+        for (const raw of parts.slice(1)) {
+          const parameter = raw.trim();
+          if (parameter === "") continue;
+          const eq = parameter.indexOf("=");
+          if (eq <= 0) return false;
+          const key = parameter.slice(0, eq).trim();
+          const value = parameter.slice(eq + 1).trim();
+          if (key === "" || value === "") return false;
+          const token = /^[A-Za-z0-9._+-]+$/;
+          if (!token.test(key) || !token.test(value)) return false;
+        }
+        return true;
+      }
+      function isSafePackUrlPath(value) {
+        if (value === "/pack-provenance.json") return true;
+        if (!value.startsWith("/pack/")) return false;
+        const rest = value.slice("/pack/".length);
+        if (rest === "") return false;
+        return rest.split("/").every(
+          (segment) =>
+            segment !== "" &&
+            segment !== "." &&
+            segment !== ".." &&
+            !segment.includes("%") &&
+            !segment.includes("\\"),
+        );
+      }
+      function embeddedPathStart(token) {
+        for (let i = 1; i < token.length; i += 1) {
+          if (token[i] === "/" && "=,:;([{<".includes(token[i - 1])) return i;
+        }
+        return -1;
+      }
+      function isPathLikeToken(value) {
+        if (value === "" || value === "/") return false;
+        if (isMimeLike(value) || isSafePackUrlPath(value)) return false;
+        return (
+          value.startsWith("/") ||
+          value.startsWith("~") ||
+          value.startsWith("\\") ||
+          /^[A-Za-z]:/.test(value) ||
+          value.startsWith("file:") ||
+          value.includes("://") ||
+          value.startsWith("./") ||
+          value.startsWith("../") ||
+          value.includes("/../") ||
+          value.includes("/./") ||
+          value.includes("\\")
+        );
+      }
+      function isPathLikeQuoted(content) {
+        if (content === "" || content === "/" || isMimeLike(content) || isSafePackUrlPath(content)) {
+          return false;
+        }
+        if (isPathLikeToken(content)) return true;
+        return content.includes("/") && /\s/.test(content);
+      }
+      function pushUnquotedToken(token, out) {
+        let trimmed = token.length;
+        const trailingChars = ",;:)]}.!?";
+        while (trimmed > 0 && trailingChars.includes(token[trimmed - 1])) trimmed -= 1;
+        const core = token.slice(0, trimmed);
+        const trailing = token.slice(trimmed);
+        if (core === "") {
+          out.push(token);
+          return;
+        }
+        const eq = core.indexOf("=");
+        if (eq > 0) {
+          const key = core.slice(0, eq);
+          const value = core.slice(eq + 1);
+          if (/^[A-Za-z0-9_.-]+$/.test(key) && isPathLikeToken(value)) {
+            out.push(key + "=" + REDACTED_PATH + trailing);
+            return;
+          }
+        }
+        if (isPathLikeToken(core)) {
+          out.push(REDACTED_PATH + trailing);
+          return;
+        }
+        const embedded = embeddedPathStart(core);
+        if (embedded > 0) {
+          out.push(core.slice(0, embedded) + REDACTED_PATH + trailing);
+          return;
+        }
+        out.push(token);
+      }
+      function redactPathLikeTokens(raw) {
+        let out = "";
+        let i = 0;
+        while (i < raw.length) {
+          const ch = raw[i];
+          if (ch === '"' || ch === "'") {
+            const quote = ch;
+            let j = i + 1;
+            let close = -1;
+            let escaped = false;
+            while (j < raw.length) {
+              const c = raw[j];
+              if (escaped) {
+                escaped = false;
+                j += 1;
+                continue;
+              }
+              if (c === "\\") {
+                if (quote === '"') {
+                  escaped = true;
+                  j += 1;
+                  continue;
+                }
+                const next = raw[j + 1];
+                if (next === "'" || next === "\\") {
+                  escaped = true;
+                  j += 1;
+                  continue;
+                }
+              }
+              if (c === quote) {
+                close = j;
+                break;
+              }
+              j += 1;
+            }
+            const content = close === -1 ? raw.slice(i + 1) : raw.slice(i + 1, close);
+            if (isPathLikeQuoted(content)) {
+              out += quote + REDACTED_PATH;
+              if (close === -1) {
+                return out;
+              }
+              out += quote;
+              i = close + 1;
+              continue;
+            }
+            if (close === -1) {
+              out += quote + content;
+              i = raw.length;
+              continue;
+            }
+            out += quote + content + quote;
+            i = close + 1;
+            continue;
+          }
+          if (/\s/.test(ch)) {
+            out += ch;
+            i += 1;
+            continue;
+          }
+          let j = i;
+          while (j < raw.length && !/[\s"']/.test(raw[j])) j += 1;
+          pushUnquotedToken(raw.slice(i, j), { push: (piece) => (out += piece) });
+          i = j;
+        }
+        return out;
+      }
+      function redactHexDigests(raw) {
+        return raw.replace(/[0-9a-fA-F]{32,}/g, "<digest>");
+      }
+      function describeError(error) {
+        let text;
+        try {
+          if (error instanceof Error && typeof error.message === "string") {
+            text = error.message;
+          } else if (typeof error === "string") {
+            text = error;
+          } else {
+            text = String(error);
+          }
+        } catch {
+          text = "<unprintable error>";
+        }
+        if (typeof text !== "string") text = "<unprintable error>";
+        const clean = text.replace(/[\u0000-\u001f\u007f]/g, "?");
+        const redacted = redactPathLikeTokens(redactHexDigests(clean));
+        const scalars = Array.from(redacted);
+        if (scalars.length > MAX_ERROR_TEXT) {
+          return scalars.slice(0, MAX_ERROR_TEXT - 3).join("") + "...";
+        }
+        return redacted;
+      }
+
+      let activeRoute = null;
+      let hostFailureReject = null;
+
+      function failurePrefix(route) {
+        return route === "classic" ? `${CLASSIC_LABEL} failed: ` : `${DEMO_LABEL}: `;
+      }
 
       function showError(message) {
         if (!status) return;
         status.hidden = false;
-        status.textContent = message;
+        status.textContent = describeError(message);
+      }
+
+      // Immediate visible failure channel for wasm panics / host errors even
+      // when the wasm call stack cannot resume after a trap. Registered before
+      // any module import or init call.
+      globalThis.__d2sReportFailure = (message) => {
+        const detail = describeError(message);
+        showError(`${failurePrefix(activeRoute)}${detail}`);
+        if (hostFailureReject) {
+          const reject = hostFailureReject;
+          hostFailureReject = null;
+          reject(new Error(detail));
+        }
+      };
+
+      function withHostFailure(promise) {
+        const hostFailure = new Promise((_, reject) => {
+          hostFailureReject = reject;
+        });
+        const fallback = new Promise((_, reject) => {
+          setTimeout(
+            () => reject(new Error("browser bootstrap deadline expired before startup readiness")),
+            JS_BOOTSTRAP_FALLBACK_MS,
+          );
+        });
+        return Promise.race([promise, hostFailure, fallback]).finally(() => {
+          hostFailureReject = null;
+        });
       }
 
       function parseRoute() {
@@ -92,13 +327,10 @@
         try {
           route = parseRoute();
         } catch (error) {
-          showError(
-            `D2Rust failed to select a page mode: ${
-              error instanceof Error ? error.message : String(error)
-            }`,
-          );
+          showError(`D2Rust failed to select a page mode: ${describeError(error)}`);
           return;
         }
+        activeRoute = route;
 
         if (route === "classic" && status) {
           status.hidden = false;
@@ -112,31 +344,27 @@
           const glue = await import("./d2s_web.js");
           wasm = await glue.default();
         } catch (error) {
-          const detail = error instanceof Error ? error.message : String(error);
-          showError(
-            route === "classic"
-              ? `${CLASSIC_LABEL} failed to initialize: ${detail}`
-              : `D2Rust Gate 1 demonstration shell failed to start: ${detail}`,
-          );
+          showError(`${failurePrefix(route)}${describeError(error)}`);
           return;
         }
 
         if (route === "demo") {
           try {
-            wasm.demo();
+            await withHostFailure(wasm.demo());
             if (status) status.hidden = true;
           } catch (error) {
-            const detail = error instanceof Error ? error.message : String(error);
-            showError(`D2Rust Gate 1 demonstration shell failed to start: ${detail}`);
+            const detail = describeError(error);
+            const prefix = "D2Rust Gate 1 demonstration shell failed";
+            showError(detail.startsWith(prefix) ? detail : `${DEMO_LABEL}: ${detail}`);
           }
           return;
         }
 
         try {
-          await wasm.runClassic();
+          await withHostFailure(wasm.runClassic());
           if (status) status.hidden = true;
         } catch (error) {
-          const detail = error instanceof Error ? error.message : String(error);
+          const detail = describeError(error);
           showError(detail.includes(CLASSIC_LABEL) ? detail : `${CLASSIC_LABEL} failed: ${detail}`);
         }
       }

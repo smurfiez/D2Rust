@@ -34,6 +34,7 @@ web-sys = { workspace = true, features = [
     "Document",
     "Element",
     "Headers",
+    "HtmlCanvasElement",
     "HtmlElement",
     "Node",
     "Performance",
