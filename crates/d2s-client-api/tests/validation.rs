@@ -23,10 +23,10 @@ fn publisher_rejects_invalid_inputs_without_advancing_sequence_or_mutating_state
     let kf = publisher
         .publish_keyframe(
             Tick(0),
-            Keyframe {
-                entities: vec![entity(0, g, 0), entity(1, g, 1), entity(2, g, 2)],
-                ui: UiSnapshot::none(0),
-            },
+            Keyframe::new(
+                vec![entity(0, g, 0), entity(1, g, 1), entity(2, g, 2)],
+                UiSnapshot::none(0),
+            ),
         )
         .unwrap();
 
@@ -247,10 +247,7 @@ fn publisher_rejects_slot_reuse_tombstones_and_non_monotonic_allocation() {
     publisher
         .publish_keyframe(
             Tick(0),
-            Keyframe {
-                entities: vec![entity(0, g, 0), entity(2, g, 2)],
-                ui: UiSnapshot::none(0),
-            },
+            Keyframe::new(vec![entity(0, g, 0), entity(2, g, 2)], UiSnapshot::none(0)),
         )
         .unwrap();
 
@@ -336,10 +333,7 @@ fn publisher_rejects_slot_reuse_tombstones_and_non_monotonic_allocation() {
     let err = publisher
         .publish_keyframe(
             Tick(2),
-            Keyframe {
-                entities: vec![entity(0, g, 0), entity(3, g, 3)],
-                ui: UiSnapshot::none(0),
-            },
+            Keyframe::new(vec![entity(0, g, 0), entity(3, g, 3)], UiSnapshot::none(0)),
         )
         .unwrap_err();
     assert_eq!(
@@ -351,30 +345,21 @@ fn publisher_rejects_slot_reuse_tombstones_and_non_monotonic_allocation() {
     publisher
         .publish_keyframe(
             Tick(2),
-            Keyframe {
-                entities: vec![entity(3, g, 3), entity(4, g, 4)],
-                ui: UiSnapshot::none(0),
-            },
+            Keyframe::new(vec![entity(3, g, 3), entity(4, g, 4)], UiSnapshot::none(0)),
         )
         .unwrap();
     // Drop slot 3 in a later keyframe; it becomes a tombstone too.
     publisher
         .publish_keyframe(
             Tick(3),
-            Keyframe {
-                entities: vec![entity(4, g, 4)],
-                ui: UiSnapshot::none(0),
-            },
+            Keyframe::new(vec![entity(4, g, 4)], UiSnapshot::none(0)),
         )
         .unwrap();
     // Re-adding dropped slot 3 in the same generation is rejected.
     let err = publisher
         .publish_keyframe(
             Tick(4),
-            Keyframe {
-                entities: vec![entity(3, g, 3), entity(4, g, 4)],
-                ui: UiSnapshot::none(0),
-            },
+            Keyframe::new(vec![entity(3, g, 3), entity(4, g, 4)], UiSnapshot::none(0)),
         )
         .unwrap_err();
     assert_eq!(
@@ -394,10 +379,7 @@ fn header_and_keyframe_structural_validation_is_exact() {
     header.schema = FRAME_SCHEMA_VERSION + 1;
     let frame = Frame {
         header,
-        body: FrameBody::Keyframe(Keyframe {
-            entities: vec![],
-            ui: UiSnapshot::none(0),
-        }),
+        body: FrameBody::Keyframe(Keyframe::new(vec![], UiSnapshot::none(0))),
     }
     .seal();
     assert_eq!(
@@ -414,10 +396,7 @@ fn header_and_keyframe_structural_validation_is_exact() {
     header.tick_duration = TickDuration::new(1, 60);
     let frame = Frame {
         header,
-        body: FrameBody::Keyframe(Keyframe {
-            entities: vec![],
-            ui: UiSnapshot::none(0),
-        }),
+        body: FrameBody::Keyframe(Keyframe::new(vec![], UiSnapshot::none(0))),
     }
     .seal();
     assert!(matches!(
@@ -439,10 +418,7 @@ fn header_and_keyframe_structural_validation_is_exact() {
     header.base = Some(snap(s, g, 1));
     let frame = Frame {
         header,
-        body: FrameBody::Keyframe(Keyframe {
-            entities: vec![],
-            ui: UiSnapshot::none(0),
-        }),
+        body: FrameBody::Keyframe(Keyframe::new(vec![], UiSnapshot::none(0))),
     }
     .seal();
     assert_eq!(
@@ -605,10 +581,7 @@ fn apply_order_and_cosmetic_event_order_are_preserved() {
             publisher
                 .publish_keyframe(
                     Tick(0),
-                    Keyframe {
-                        entities: vec![entity(0, g, 0), entity(1, g, 1)],
-                        ui: UiSnapshot::none(0),
-                    },
+                    Keyframe::new(vec![entity(0, g, 0), entity(1, g, 1)], UiSnapshot::none(0)),
                 )
                 .unwrap(),
         )

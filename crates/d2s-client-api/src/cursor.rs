@@ -1,18 +1,30 @@
-//! Reader cursor and `needs_keyframe` latch.
+//! Reader cursor, host-driven session fence and `needs_keyframe` latch.
 //!
 //! Every candidate frame is fully validated before any presentation state is
 //! changed. Any rejection latches `needs_keyframe`; only a self-contained valid
 //! keyframe clears the latch. Identical replay of the accepted frame is
 //! idempotent (and a replay of an accepted keyframe also clears a latch set
 //! after that keyframe).
+//!
+//! Session switching is host-driven. A cursor is locked to the first session
+//! it binds (explicitly through [`FrameCursor::bind_session`] or by accepting
+//! its first keyframe). Every later frame from another session is rejected
+//! without mutation, including older keyframes and deltas. A host that starts a
+//! new game or explicitly re-enters a saved compatible session must call
+//! [`FrameCursor::reset_session`] first. Opaque `SessionId` values are not
+//! chronologically ordered, so no numeric comparison is used to permit a
+//! switch. Renderer-local invalidation never changes the bound session or the
+//! authoritative generation fence.
 
 use core::fmt;
 use std::sync::Arc;
 
 use crate::digest::PayloadDigest;
-use crate::entity::PresentationEntity;
-use crate::frame::{FrameBody, ProtocolError, PublishedFrame, validate_header_shape};
-use crate::ids::{PresentationEntityId, SnapshotId};
+use crate::entity::{PresentationEntity, PresentationEvent};
+use crate::frame::{
+    FrameBody, FrameHeader, Keyframe, ProtocolError, PublishedFrame, validate_header_shape,
+};
+use crate::ids::{GenerationId, PresentationEntityId, SessionId, SnapshotId, Tick};
 use crate::state::{PresentationState, accept_keyframe, apply_validated_delta, validate_delta};
 use crate::ui::UiSnapshot;
 
@@ -20,11 +32,14 @@ use crate::ui::UiSnapshot;
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ApplyOutcome {
     /// A self-contained keyframe initialized or replaced presentation state.
+    /// Cosmetic events carried by the frame are delivered once for this
+    /// admission.
     KeyframeApplied,
-    /// A delta was applied to the exact accepted base.
+    /// A delta was applied to the exact accepted base. Cosmetic events carried
+    /// by the delta are delivered once for this admission.
     DeltaApplied,
-    /// Identical replay of the accepted frame; no state changed. Consumers
-    /// must not re-apply cosmetic events from the returned accepted frame.
+    /// Identical replay of the accepted frame; presentation state did not
+    /// change and no cosmetic events are delivered.
     IdempotentReplay,
 }
 
@@ -39,9 +54,7 @@ impl ApplyOutcome {
 }
 
 /// Accepted frame receipt. The receipt holds the immutable owner handle, not a
-/// copy of mutable simulation state. For [`ApplyOutcome::IdempotentReplay`] the
-/// frame is the previously accepted allocation; do not re-emit its cosmetic
-/// events.
+/// copy of mutable simulation state.
 #[derive(Clone, Debug)]
 pub struct ApplyReceipt {
     pub outcome: ApplyOutcome,
@@ -55,6 +68,23 @@ impl ApplyReceipt {
 
     pub fn digest(&self) -> PayloadDigest {
         self.frame.digest()
+    }
+
+    /// Cosmetic events to deliver for this admission, in source order.
+    ///
+    /// Delivery is exactly once per admitted frame: a [`ApplyOutcome::KeyframeApplied`]
+    /// or [`ApplyOutcome::DeltaApplied`] delivers the events carried by its
+    /// keyframe/delta once; a rejected frame delivers none; an
+    /// [`ApplyOutcome::IdempotentReplay`] returns an empty slice so a consumer
+    /// that was already given this frame cannot duplicate events. The raw
+    /// immutable payload remains available through [`PublishedFrame::cosmetic_events`]
+    /// for inspection.
+    pub fn cosmetic_events(&self) -> &[PresentationEvent] {
+        if self.outcome == ApplyOutcome::IdempotentReplay {
+            &[]
+        } else {
+            self.frame.cosmetic_events()
+        }
     }
 }
 
@@ -78,20 +108,26 @@ pub enum CursorError {
         snapshot: SnapshotId,
         accepted: SnapshotId,
     },
-    /// Delta or older keyframe from a stale generation.
+    /// A frame from a generation older than the cursor's generation fence.
     StaleGeneration {
         snapshot: SnapshotId,
-        accepted: SnapshotId,
+        accepted_generation: GenerationId,
     },
-    /// A delta cannot switch sessions; only a self-contained keyframe can.
+    /// A frame from a session other than the host-bound active session.
     WrongSession {
         snapshot: SnapshotId,
-        accepted: SnapshotId,
+        active_session: SessionId,
     },
-    /// A delta cannot switch generations; only a keyframe can.
+    /// A delta cannot switch to a newer authoritative generation; a keyframe
+    /// is required.
     WrongGeneration {
         snapshot: SnapshotId,
-        accepted: SnapshotId,
+        accepted_generation: GenerationId,
+    },
+    /// `bind_session` cannot silently switch an already-bound cursor.
+    SessionAlreadyBound {
+        active: SessionId,
+        requested: SessionId,
     },
 }
 
@@ -111,19 +147,34 @@ impl fmt::Display for CursorError {
             Self::StaleFrame { snapshot, accepted } => {
                 write!(f, "frame {snapshot} is older than accepted {accepted}")
             }
-            Self::StaleGeneration { snapshot, accepted } => write!(
+            Self::StaleGeneration {
+                snapshot,
+                accepted_generation,
+            } => write!(
                 f,
-                "frame generation in {snapshot} is older than accepted {accepted}"
+                "frame {snapshot} belongs to generation older than accepted generation {}",
+                accepted_generation.0
             ),
-            Self::WrongSession { snapshot, accepted } => write!(
+            Self::WrongSession {
+                snapshot,
+                active_session,
+            } => write!(
                 f,
-                "delta from session {} cannot apply to accepted session {}",
-                snapshot.session.0, accepted.session.0
+                "frame from session {} cannot apply to active session {}; host must reset_session explicitly",
+                snapshot.session.0, active_session.0
             ),
-            Self::WrongGeneration { snapshot, accepted } => write!(
+            Self::WrongGeneration {
+                snapshot,
+                accepted_generation,
+            } => write!(
                 f,
-                "delta from generation {} cannot apply to accepted generation {}",
-                snapshot.generation.0, accepted.generation.0
+                "delta from generation {} cannot switch accepted generation {}; keyframe required",
+                snapshot.generation.0, accepted_generation.0
+            ),
+            Self::SessionAlreadyBound { active, requested } => write!(
+                f,
+                "cursor is already bound to session {}; host must reset_session explicitly instead of binding {}",
+                active.0, requested.0
             ),
         }
     }
@@ -131,13 +182,52 @@ impl fmt::Display for CursorError {
 
 impl std::error::Error for CursorError {}
 
+/// Host-declared resume boundary for a saved compatible session.
+///
+/// A resumable load preserves `SessionId` and `GenerationId`; the presentation
+/// sequence and repository UI revision continue from the saved checkpoint
+/// rather than restarting at 1/0. Call [`FrameCursor::resume_session`] with this
+/// boundary before consuming the resumed host's frames.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResumeBoundary {
+    pub snapshot: SnapshotId,
+    pub tick: Tick,
+    pub ui: UiSnapshot,
+}
+
+impl ResumeBoundary {
+    pub fn new(snapshot: SnapshotId, tick: Tick, ui: UiSnapshot) -> Self {
+        Self { snapshot, tick, ui }
+    }
+}
+
+/// Last accepted snapshot fence (and, after local invalidation, the validation
+/// baseline). It survives renderer-local invalidation so an old same-generation
+/// keyframe cannot roll back sequence, tick, UI revision or generation after
+/// local caches are discarded.
+#[derive(Clone, Debug)]
+struct AcceptedFence {
+    snapshot: SnapshotId,
+    digest: PayloadDigest,
+    ui: UiSnapshot,
+    tick: Tick,
+    restored_boundary: bool,
+}
+
 /// Stateful frame reader for a renderer or host adapter.
 ///
 /// It owns only the accepted presentation projection (stable entity data and
-/// complete UI) plus the immutable `Arc` owner handle for the last accepted
-/// frame. It never holds mutable simulation state.
+/// complete UI), the immutable `Arc` owner handle for the last accepted frame,
+/// and an active-session/generation fence. It never holds mutable simulation
+/// state or a controller.
 pub struct FrameCursor {
+    active_session: Option<SessionId>,
+    fence: Option<AcceptedFence>,
     state: Option<PresentationState>,
+    /// Validation baseline retained across renderer-local invalidation so a
+    /// rejoin keyframe in the same generation cannot resurrect retired slots or
+    /// skip slot-monotonic allocation. Cleared when the next keyframe commits.
+    local_baseline: Option<PresentationState>,
     last_frame: Option<Arc<PublishedFrame>>,
     needs_keyframe: bool,
 }
@@ -149,27 +239,130 @@ impl Default for FrameCursor {
 }
 
 impl FrameCursor {
-    /// Fresh cursor: no accepted snapshot, so a keyframe is required.
+    /// Fresh unbound cursor: no active session and no accepted snapshot, so a
+    /// keyframe is required. The first accepted keyframe binds the session
+    /// unless the host binds one explicitly first.
     pub fn new() -> Self {
         Self {
+            active_session: None,
+            fence: None,
             state: None,
+            local_baseline: None,
             last_frame: None,
             needs_keyframe: true,
         }
     }
 
-    /// Renderer-local reset/context loss discards local caches and requires a
-    /// keyframe. It cannot increment authoritative generation.
-    pub fn invalidate_local(&mut self) {
+    /// Host-driven active-session binding. While unbound, this chooses the
+    /// session that the first frame must belong to; after a session is bound,
+    /// binding a different session is rejected. Re-binding the same session is
+    /// idempotent. Use [`Self::reset_session`] to deliberately switch sessions
+    /// (new game or explicit re-entry of a saved compatible session).
+    pub fn bind_session(&mut self, session: SessionId) -> Result<(), CursorError> {
+        match self.active_session {
+            Some(active) if active == session => Ok(()),
+            Some(active) => Err(CursorError::SessionAlreadyBound {
+                active,
+                requested: session,
+            }),
+            None => {
+                self.active_session = Some(session);
+                Ok(())
+            }
+        }
+    }
+
+    /// Host-driven explicit session reset/switch. This is the only operation
+    /// that replaces the active session: it clears accepted projection state,
+    /// the snapshot/generation fence and the last owner handle, binds `session`,
+    /// and requires a keyframe. It supports starting a new game and explicitly
+    /// re-entering a saved compatible session (resumable saves preserve their
+    /// saved session and generation). A renderer-local reset must not call this.
+    pub fn reset_session(&mut self, session: SessionId) {
+        self.active_session = Some(session);
+        self.fence = None;
         self.state = None;
+        self.local_baseline = None;
         self.last_frame = None;
         self.needs_keyframe = true;
+    }
+
+    /// Host-driven resumable-load resume for a saved compatible session.
+    ///
+    /// This is the explicit load/restore entry point. It preserves the saved
+    /// session and generation and installs the saved maximum snapshot
+    /// boundary, tick and UI baseline, so:
+    /// - pre-save or older frames (including pre-load deltas) are rejected;
+    /// - a fresh complete keyframe at the saved sequence + 1 (or at sequence 1
+    ///   only after an authoritative generation increase) is required and
+    ///   accepted, proving no sequence-1 collision;
+    /// - tick and UI revision cannot regress below the saved model values.
+    ///
+    /// It deliberately replaces any active session/fence (host-explicit load),
+    /// discards local projection caches and latches `needs_keyframe`. It never
+    /// changes authoritative generation (the controller owns that). Invalid UI
+    /// schema leaves the cursor unchanged.
+    pub fn resume_session(&mut self, boundary: ResumeBoundary) -> Result<(), CursorError> {
+        boundary.ui.validate().map_err(|error| {
+            CursorError::Protocol(ProtocolError::UnsupportedUiSchema {
+                found: error.found,
+                expected: error.expected,
+            })
+        })?;
+        self.active_session = Some(boundary.snapshot.session);
+        self.fence = Some(AcceptedFence {
+            snapshot: boundary.snapshot,
+            digest: PayloadDigest::from_bytes([0u8; 32]),
+            ui: boundary.ui,
+            tick: boundary.tick,
+            restored_boundary: true,
+        });
+        self.state = None;
+        self.local_baseline = None;
+        self.last_frame = None;
+        self.needs_keyframe = true;
+        Ok(())
+    }
+
+    /// Resume from a publisher checkpoint produced before saving. Convenience
+    /// wrapper around [`Self::resume_session`].
+    pub fn resume_from_checkpoint(
+        &mut self,
+        checkpoint: &crate::publisher::PublisherCheckpoint,
+    ) -> Result<(), CursorError> {
+        self.resume_session(checkpoint.resume_boundary())
+    }
+
+    /// Renderer-local reset/context loss. It discards local projection caches
+    /// and requires a keyframe, but it cannot change the bound session, the
+    /// snapshot/generation/tick/UI fence, or authoritative generation. The
+    /// prior validation baseline is retained for slot/tombstone checks. A
+    /// same-session stale generation/sequence/tick/UI keyframe is still
+    /// rejected.
+    pub fn invalidate_local(&mut self) {
+        if let Some(state) = self.state.take() {
+            self.local_baseline = Some(state);
+        }
+        self.last_frame = None;
+        self.needs_keyframe = true;
+    }
+
+    pub fn active_session(&self) -> Option<SessionId> {
+        self.active_session
+    }
+
+    /// Snapshot fence retained even after renderer-local invalidation.
+    pub fn fence_snapshot(&self) -> Option<SnapshotId> {
+        self.fence.as_ref().map(|fence| fence.snapshot)
     }
 
     pub fn needs_keyframe(&self) -> bool {
         self.needs_keyframe
     }
 
+    /// Currently applied snapshot, or `None` when local state is empty or
+    /// invalidated. See [`Self::fence_snapshot`] for the retained monotonic
+    /// fence.
     pub fn snapshot(&self) -> Option<SnapshotId> {
         self.state.as_ref().map(|state| state.snapshot)
     }
@@ -205,8 +398,10 @@ impl FrameCursor {
     }
 
     /// Apply a sealed frame. On success the returned receipt carries the
-    /// immutable owner handle; on failure no part of the frame is applied and
-    /// `needs_keyframe` is latched.
+    /// immutable owner handle and the events to deliver; on failure no part of
+    /// the frame is applied and `needs_keyframe` is latched. A frame from a
+    /// session other than the active session is rejected even if it is a
+    /// self-contained keyframe.
     pub fn apply(&mut self, frame: Arc<PublishedFrame>) -> Result<ApplyReceipt, CursorError> {
         match self.apply_inner(frame) {
             Ok(receipt) => Ok(receipt),
@@ -217,6 +412,45 @@ impl FrameCursor {
         }
     }
 
+    fn commit_keyframe(
+        &mut self,
+        frame: Arc<PublishedFrame>,
+        state: PresentationState,
+    ) -> ApplyReceipt {
+        if self.active_session.is_none() {
+            self.active_session = Some(state.snapshot.session);
+        }
+        self.fence = Some(AcceptedFence {
+            snapshot: state.snapshot,
+            digest: state.digest,
+            ui: state.ui.clone(),
+            tick: state.tick,
+            restored_boundary: false,
+        });
+        self.state = Some(state);
+        self.local_baseline = None;
+        self.last_frame = Some(frame.clone());
+        self.needs_keyframe = false;
+        ApplyReceipt {
+            outcome: ApplyOutcome::KeyframeApplied,
+            frame,
+        }
+    }
+
+    fn commit_delta(&mut self, frame: Arc<PublishedFrame>) {
+        if let Some(state) = self.state.as_ref() {
+            self.fence = Some(AcceptedFence {
+                snapshot: state.snapshot,
+                digest: state.digest,
+                ui: state.ui.clone(),
+                tick: state.tick,
+                restored_boundary: false,
+            });
+        }
+        self.local_baseline = None;
+        self.last_frame = Some(frame);
+    }
+
     fn apply_inner(&mut self, frame: Arc<PublishedFrame>) -> Result<ApplyReceipt, CursorError> {
         let header = *frame.header();
         let is_keyframe = frame.is_keyframe();
@@ -225,128 +459,250 @@ impl FrameCursor {
 
         validate_header_shape(&header, is_keyframe).map_err(CursorError::Protocol)?;
 
-        let Some(state) = self.state.as_ref() else {
-            if !is_keyframe {
-                return Err(CursorError::NeedsKeyframe);
+        // Active-session fence. An unbound cursor may bind through its first
+        // keyframe; once bound, only host reset_session/resume_session can
+        // switch sessions. Renderer-local invalidation never clears this.
+        if let Some(active) = self.active_session {
+            if snapshot.session != active {
+                return Err(CursorError::WrongSession {
+                    snapshot,
+                    active_session: active,
+                });
             }
-            let FrameBody::Keyframe(keyframe) = frame.body() else {
-                unreachable!("is_keyframe checked");
-            };
-            let next_state =
-                accept_keyframe(None, &header, digest, keyframe).map_err(CursorError::Protocol)?;
-            self.state = Some(next_state);
-            self.last_frame = Some(frame.clone());
-            self.needs_keyframe = false;
-            return Ok(ApplyReceipt {
-                outcome: ApplyOutcome::KeyframeApplied,
-                frame,
-            });
-        };
+        } else if !is_keyframe {
+            return Err(CursorError::NeedsKeyframe);
+        }
 
-        let accepted = state.snapshot;
+        if let Some(fence) = self.fence.clone() {
+            let fence_snapshot = fence.snapshot;
 
-        if snapshot.session == accepted.session && snapshot.generation == accepted.generation {
-            if snapshot.seq == accepted.seq {
-                if digest != state.digest {
-                    return Err(CursorError::ConflictingReplay {
-                        snapshot,
-                        expected: state.digest,
-                        actual: digest,
-                    });
-                }
-                if self.needs_keyframe {
-                    let accepted_is_keyframe = self
-                        .last_frame
-                        .as_ref()
-                        .is_some_and(|accepted_frame| accepted_frame.is_keyframe());
-                    if !is_keyframe || !accepted_is_keyframe {
-                        return Err(CursorError::NeedsKeyframe);
-                    }
-                    self.needs_keyframe = false;
-                }
-                let accepted_frame = self
-                    .last_frame
-                    .clone()
-                    .expect("accepted state always has an owner handle");
-                return Ok(ApplyReceipt {
-                    outcome: ApplyOutcome::IdempotentReplay,
-                    frame: accepted_frame,
+            if snapshot.generation < fence_snapshot.generation {
+                return Err(CursorError::StaleGeneration {
+                    snapshot,
+                    accepted_generation: fence_snapshot.generation,
                 });
             }
 
-            if snapshot.seq < accepted.seq {
-                return Err(CursorError::StaleFrame { snapshot, accepted });
-            }
+            if let Some(state) = self.state.as_ref() {
+                if snapshot.generation > fence_snapshot.generation {
+                    if !is_keyframe {
+                        return Err(CursorError::WrongGeneration {
+                            snapshot,
+                            accepted_generation: fence_snapshot.generation,
+                        });
+                    }
+                    let FrameBody::Keyframe(keyframe) = frame.body() else {
+                        unreachable!("is_keyframe checked");
+                    };
+                    // Cross-generation keyframe: tick and UI revision
+                    // monotonicity are enforced against the same-session
+                    // previous state; slots restart for the new generation.
+                    let next_state = accept_keyframe(Some(state), &header, digest, keyframe)
+                        .map_err(CursorError::Protocol)?;
+                    return Ok(self.commit_keyframe(frame, next_state));
+                }
 
-            if !is_keyframe {
+                if snapshot.seq < fence_snapshot.seq {
+                    return Err(CursorError::StaleFrame {
+                        snapshot,
+                        accepted: fence_snapshot,
+                    });
+                }
+                if snapshot.seq == fence_snapshot.seq {
+                    if digest != state.digest {
+                        return Err(CursorError::ConflictingReplay {
+                            snapshot,
+                            expected: state.digest,
+                            actual: digest,
+                        });
+                    }
+                    if self.needs_keyframe {
+                        let accepted_is_keyframe = self
+                            .last_frame
+                            .as_ref()
+                            .is_some_and(|accepted_frame| accepted_frame.is_keyframe());
+                        if !is_keyframe || !accepted_is_keyframe {
+                            return Err(CursorError::NeedsKeyframe);
+                        }
+                        self.needs_keyframe = false;
+                    }
+                    let accepted_frame = self
+                        .last_frame
+                        .clone()
+                        .expect("accepted state always has an owner handle");
+                    return Ok(ApplyReceipt {
+                        outcome: ApplyOutcome::IdempotentReplay,
+                        frame: accepted_frame,
+                    });
+                }
+
+                if is_keyframe {
+                    let FrameBody::Keyframe(keyframe) = frame.body() else {
+                        unreachable!("is_keyframe checked");
+                    };
+                    let next_state = accept_keyframe(Some(state), &header, digest, keyframe)
+                        .map_err(CursorError::Protocol)?;
+                    return Ok(self.commit_keyframe(frame, next_state));
+                }
+
                 if self.needs_keyframe {
                     return Err(CursorError::NeedsKeyframe);
                 }
                 let FrameBody::Delta(delta) = frame.body() else {
                     unreachable!("is_keyframe checked");
                 };
-                // Validate against the untouched state, then apply in place.
                 {
                     let state_ref = self.state.as_ref().expect("state checked");
                     validate_delta(state_ref, &header, delta).map_err(CursorError::Protocol)?;
                 }
                 let state_mut = self.state.as_mut().expect("state checked");
                 apply_validated_delta(state_mut, &header, digest, delta);
-                self.last_frame = Some(frame.clone());
+                self.commit_delta(frame.clone());
                 return Ok(ApplyReceipt {
                     outcome: ApplyOutcome::DeltaApplied,
                     frame,
                 });
             }
 
-            let FrameBody::Keyframe(keyframe) = frame.body() else {
-                unreachable!("is_keyframe checked");
-            };
-            let next_state = accept_keyframe(Some(state), &header, digest, keyframe)
-                .map_err(CursorError::Protocol)?;
-            self.state = Some(next_state);
-            self.last_frame = Some(frame.clone());
-            self.needs_keyframe = false;
-            Ok(ApplyReceipt {
-                outcome: ApplyOutcome::KeyframeApplied,
-                frame,
-            })
-        } else if snapshot.session != accepted.session {
+            // No applied local state, but a fence exists. This is either a
+            // renderer-local invalidation (validation baseline retained) or a
+            // host resume boundary (baseline absent, tick/UI boundary checked).
+            if snapshot.generation > fence_snapshot.generation {
+                if !is_keyframe {
+                    return Err(CursorError::WrongGeneration {
+                        snapshot,
+                        accepted_generation: fence_snapshot.generation,
+                    });
+                }
+                let FrameBody::Keyframe(keyframe) = frame.body() else {
+                    unreachable!("is_keyframe checked");
+                };
+                match self.local_baseline.as_ref() {
+                    Some(baseline) => {
+                        let next_state = accept_keyframe(Some(baseline), &header, digest, keyframe)
+                            .map_err(CursorError::Protocol)?;
+                        return Ok(self.commit_keyframe(frame, next_state));
+                    }
+                    None => {
+                        validate_keyframe_against_fence(&fence, &header, keyframe)
+                            .map_err(CursorError::Protocol)?;
+                        let next_state = accept_keyframe(None, &header, digest, keyframe)
+                            .map_err(CursorError::Protocol)?;
+                        return Ok(self.commit_keyframe(frame, next_state));
+                    }
+                }
+            }
+
+            // Same generation as fence without applied local state.
+            if fence.restored_boundary && snapshot.seq <= fence_snapshot.seq {
+                // Pre-save frames, including deltas at the resume boundary, can
+                // never restore or overwrite resumed presentation state.
+                return Err(CursorError::StaleFrame {
+                    snapshot,
+                    accepted: fence_snapshot,
+                });
+            }
+            if snapshot.seq < fence_snapshot.seq {
+                return Err(CursorError::StaleFrame {
+                    snapshot,
+                    accepted: fence_snapshot,
+                });
+            }
+            if snapshot.seq == fence_snapshot.seq {
+                if digest != fence.digest {
+                    return Err(CursorError::ConflictingReplay {
+                        snapshot,
+                        expected: fence.digest,
+                        actual: digest,
+                    });
+                }
+                if !is_keyframe {
+                    return Err(CursorError::NeedsKeyframe);
+                }
+                // Exact replay of the accepted keyframe after renderer-local
+                // invalidation: restore local state from the retained
+                // validation baseline without re-delivering cosmetic events.
+                // Digest equality proves this is the same whole payload as the
+                // accepted frame (a delta accepted last has a different
+                // body-tagged digest and cannot match this keyframe).
+                if let Some(baseline) = self.local_baseline.take() {
+                    self.state = Some(baseline);
+                    self.last_frame = Some(frame.clone());
+                    self.needs_keyframe = false;
+                    return Ok(ApplyReceipt {
+                        outcome: ApplyOutcome::IdempotentReplay,
+                        frame,
+                    });
+                }
+                return Err(CursorError::NeedsKeyframe);
+            }
+
+            // snapshot.seq > fence_snapshot.seq without local state.
             if !is_keyframe {
-                return Err(CursorError::WrongSession { snapshot, accepted });
+                return Err(CursorError::NeedsKeyframe);
             }
             let FrameBody::Keyframe(keyframe) = frame.body() else {
                 unreachable!("is_keyframe checked");
             };
-            let next_state =
-                accept_keyframe(None, &header, digest, keyframe).map_err(CursorError::Protocol)?;
-            self.state = Some(next_state);
-            self.last_frame = Some(frame.clone());
-            self.needs_keyframe = false;
-            Ok(ApplyReceipt {
-                outcome: ApplyOutcome::KeyframeApplied,
-                frame,
-            })
-        } else {
-            // Same session, different generation.
-            if snapshot.generation < accepted.generation {
-                return Err(CursorError::StaleGeneration { snapshot, accepted });
+            match self.local_baseline.as_ref() {
+                Some(baseline) => {
+                    let next_state = accept_keyframe(Some(baseline), &header, digest, keyframe)
+                        .map_err(CursorError::Protocol)?;
+                    return Ok(self.commit_keyframe(frame, next_state));
+                }
+                None => {
+                    validate_keyframe_against_fence(&fence, &header, keyframe)
+                        .map_err(CursorError::Protocol)?;
+                    let next_state = accept_keyframe(None, &header, digest, keyframe)
+                        .map_err(CursorError::Protocol)?;
+                    return Ok(self.commit_keyframe(frame, next_state));
+                }
             }
-            if !is_keyframe {
-                return Err(CursorError::WrongGeneration { snapshot, accepted });
-            }
-            let FrameBody::Keyframe(keyframe) = frame.body() else {
-                unreachable!("is_keyframe checked");
-            };
-            let next_state =
-                accept_keyframe(None, &header, digest, keyframe).map_err(CursorError::Protocol)?;
-            self.state = Some(next_state);
-            self.last_frame = Some(frame.clone());
-            self.needs_keyframe = false;
-            Ok(ApplyReceipt {
-                outcome: ApplyOutcome::KeyframeApplied,
-                frame,
-            })
         }
+
+        // Unbound first frame or host reset_session/new session: require a
+        // self-contained keyframe.
+        if !is_keyframe {
+            return Err(CursorError::NeedsKeyframe);
+        }
+        let FrameBody::Keyframe(keyframe) = frame.body() else {
+            unreachable!("is_keyframe checked");
+        };
+        let next_state =
+            accept_keyframe(None, &header, digest, keyframe).map_err(CursorError::Protocol)?;
+        Ok(self.commit_keyframe(frame, next_state))
     }
+}
+
+fn validate_keyframe_against_fence(
+    fence: &AcceptedFence,
+    header: &FrameHeader,
+    keyframe: &Keyframe,
+) -> Result<(), ProtocolError> {
+    if header.tick.0 < fence.tick.0 {
+        return Err(ProtocolError::TickRegression {
+            previous: fence.tick.0,
+            incoming: header.tick.0,
+        });
+    }
+    if keyframe.ui.revision < fence.ui.revision {
+        return Err(ProtocolError::UiRevisionRegressed {
+            previous: fence.ui.revision,
+            incoming: keyframe.ui.revision,
+        });
+    }
+    if keyframe.ui.screen != fence.ui.screen {
+        if keyframe.ui.revision <= fence.ui.revision {
+            return Err(ProtocolError::UiRevisionNotIncreased {
+                previous: fence.ui.revision,
+                incoming: keyframe.ui.revision,
+            });
+        }
+    } else if keyframe.ui.revision != fence.ui.revision {
+        return Err(ProtocolError::UiRevisionWithoutScreenChange {
+            previous: fence.ui.revision,
+            incoming: keyframe.ui.revision,
+        });
+    }
+    Ok(())
 }

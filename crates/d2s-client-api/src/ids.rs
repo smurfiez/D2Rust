@@ -222,6 +222,21 @@ impl SlotAllocator {
         self.generation
     }
 
+    /// Next slot high-water mark to be allocated. Includes retired/tombstone
+    /// slots so a checkpoint/restore cannot reuse an old slot.
+    pub const fn next_slot(&self) -> u64 {
+        self.next_slot
+    }
+
+    /// Restore an allocator from a validated high-water mark. Callers must not
+    /// lower the mark below any slot ever used in this generation.
+    pub const fn from_next_slot(generation: GenerationId, next_slot: u64) -> Self {
+        Self {
+            generation,
+            next_slot,
+        }
+    }
+
     /// Allocate the next slot in this generation. Returns a typed error rather
     /// than wrapping after `u32::MAX`.
     pub fn allocate(

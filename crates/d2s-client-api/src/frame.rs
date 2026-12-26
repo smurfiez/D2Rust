@@ -13,7 +13,7 @@ use crate::ui::UiSnapshot;
 
 /// Current frame protocol schema. Incompatible changes require a new version
 /// and review; there is no implicit migration.
-pub const FRAME_SCHEMA_VERSION: u16 = 1;
+pub const FRAME_SCHEMA_VERSION: u16 = 2;
 
 /// The frame header shared by keyframes and deltas.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -25,12 +25,47 @@ pub struct FrameHeader {
     pub tick_duration: TickDuration,
 }
 
-/// Self-contained complete presentation state.
+/// Self-contained complete presentation state and the cosmetic events admitted
+/// with this frame.
+///
+/// A keyframe produced by a host can include newly admitted source-ordered
+/// cosmetic events. A keyframe synthesized by [`crate::FramePublisher`] when a
+/// delta is promoted (routine cadence or history eviction) carries exactly the
+/// promoted delta's events, in source order, so no admitted event is silently
+/// discarded. A recovery keyframe that does not promote a new delta carries an
+/// empty event list. Events are delivered once when the frame is admitted; an
+/// idempotent replay delivers none (see [`crate::ApplyReceipt::cosmetic_events`]).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Keyframe {
     pub entities: Vec<PresentationEntity>,
     /// Always complete UI, including the explicitly empty `UiScreen::None`.
     pub ui: UiSnapshot,
+    /// Source-ordered cosmetic-only events delivered with this keyframe.
+    pub cosmetic_events: Vec<PresentationEvent>,
+}
+
+impl Keyframe {
+    /// A complete keyframe with no cosmetic events.
+    pub fn new(entities: Vec<PresentationEntity>, ui: UiSnapshot) -> Self {
+        Self {
+            entities,
+            ui,
+            cosmetic_events: Vec::new(),
+        }
+    }
+
+    /// A complete keyframe carrying explicit cosmetic events.
+    pub fn with_cosmetic_events(
+        entities: Vec<PresentationEntity>,
+        ui: UiSnapshot,
+        cosmetic_events: Vec<PresentationEvent>,
+    ) -> Self {
+        Self {
+            entities,
+            ui,
+            cosmetic_events,
+        }
+    }
 }
 
 /// Incremental frame relative to an exact base snapshot.
@@ -104,6 +139,16 @@ impl Frame {
     pub fn seal(self) -> Arc<PublishedFrame> {
         PublishedFrame::seal(self)
     }
+
+    /// Cosmetic events carried by this frame, in source order. For a delta
+    /// these are `Delta::cosmetic_events`; for a keyframe these are
+    /// `Keyframe::cosmetic_events` (including promoted delta events).
+    pub fn cosmetic_events(&self) -> &[PresentationEvent] {
+        match &self.body {
+            FrameBody::Keyframe(keyframe) => &keyframe.cosmetic_events,
+            FrameBody::Delta(delta) => &delta.cosmetic_events,
+        }
+    }
 }
 
 /// Immutable, sealed frame allocation. Clones share the same allocation; no
@@ -145,6 +190,13 @@ impl PublishedFrame {
 
     pub fn is_keyframe(&self) -> bool {
         self.frame.is_keyframe()
+    }
+
+    /// Cosmetic events carried by this immutable frame allocation. Delivery
+    /// must go through [`crate::ApplyReceipt::cosmetic_events`] so an
+    /// idempotent replay is not delivered twice.
+    pub fn cosmetic_events(&self) -> &[PresentationEvent] {
+        self.frame.cosmetic_events()
     }
 }
 
@@ -256,6 +308,10 @@ pub enum ProtocolError {
     },
     UiUnchangedInDelta {
         revision: u64,
+    },
+    UiRevisionWithoutScreenChange {
+        previous: u64,
+        incoming: u64,
     },
     TickRegression {
         previous: u64,
@@ -372,6 +428,10 @@ impl fmt::Display for ProtocolError {
             Self::UiUnchangedInDelta { revision } => write!(
                 f,
                 "delta carries UI revision {revision} without a changed complete screen"
+            ),
+            Self::UiRevisionWithoutScreenChange { previous, incoming } => write!(
+                f,
+                "UI revision changed from {previous} to {incoming} without a changed complete screen"
             ),
             Self::TickRegression { previous, incoming } => {
                 write!(f, "tick regressed from {previous} to {incoming}")
@@ -494,6 +554,19 @@ pub fn validate_keyframe_shape(
         }
         previous_slot = Some(entity.id.slot);
     }
+    validate_cosmetic_events(&keyframe.cosmetic_events)
+}
+
+/// Validate source-ordered cosmetic-only event payloads.
+pub fn validate_cosmetic_events(events: &[PresentationEvent]) -> Result<(), ProtocolError> {
+    for (index, event) in events.iter().enumerate() {
+        event
+            .validate()
+            .map_err(|_| ProtocolError::InvalidCosmeticEvent {
+                index,
+                reason: "duration_ticks must be non-zero",
+            })?;
+    }
     Ok(())
 }
 
@@ -580,15 +653,7 @@ pub fn validate_delta_shape(header: &FrameHeader, delta: &Delta) -> Result<(), P
         }
     }
 
-    for (index, event) in delta.cosmetic_events.iter().enumerate() {
-        event
-            .validate()
-            .map_err(|_| ProtocolError::InvalidCosmeticEvent {
-                index,
-                reason: "duration_ticks must be non-zero",
-            })?;
-    }
-    Ok(())
+    validate_cosmetic_events(&delta.cosmetic_events)
 }
 
 fn validate_sorted_entities(
@@ -685,19 +750,13 @@ mod tests {
     #[test]
     fn keyframe_shape_rejects_duplicate_unordered_and_bad_animation() {
         let h = header(1, None);
-        let key = Keyframe {
-            entities: vec![entity(0), entity(0)],
-            ui: UiSnapshot::none(0),
-        };
+        let key = Keyframe::new(vec![entity(0), entity(0)], UiSnapshot::none(0));
         assert_eq!(
             validate_keyframe_shape(&h, &key),
             Err(ProtocolError::DuplicateEntity { id: entity(0).id })
         );
 
-        let unordered = Keyframe {
-            entities: vec![entity(1), entity(0)],
-            ui: UiSnapshot::none(0),
-        };
+        let unordered = Keyframe::new(vec![entity(1), entity(0)], UiSnapshot::none(0));
         assert_eq!(
             validate_keyframe_shape(&h, &unordered),
             Err(ProtocolError::UnorderedEntities {
@@ -707,10 +766,7 @@ mod tests {
 
         let mut bad = entity(0);
         bad.animation.duration_ticks = Some(0);
-        let invalid = Keyframe {
-            entities: vec![bad],
-            ui: UiSnapshot::none(0),
-        };
+        let invalid = Keyframe::new(vec![bad], UiSnapshot::none(0));
         assert!(matches!(
             validate_keyframe_shape(&h, &invalid),
             Err(ProtocolError::InvalidAnimation { .. })
@@ -797,19 +853,13 @@ mod tests {
     fn ui_screen_variants_are_digest_distinct() {
         let base = Frame {
             header: header(1, None),
-            body: FrameBody::Keyframe(Keyframe {
-                entities: Vec::new(),
-                ui: UiSnapshot::none(0),
-            }),
+            body: FrameBody::Keyframe(Keyframe::new(Vec::new(), UiSnapshot::none(0))),
         };
         let mut hud = UiSnapshot::none(0);
         hud.screen = UiScreen::Pause;
         let other = Frame {
             header: header(1, None),
-            body: FrameBody::Keyframe(Keyframe {
-                entities: Vec::new(),
-                ui: hud,
-            }),
+            body: FrameBody::Keyframe(Keyframe::new(Vec::new(), hud)),
         };
         assert_ne!(base.payload_digest(), other.payload_digest());
     }

@@ -48,9 +48,12 @@ impl FixedCoord {
         self.0
     }
 
-    /// Convert a finite presentation coordinate into Q16.16 using round-to-
-    /// nearest, ties-to-even. Non-finite values and values whose rounded raw
-    /// value does not fit in `i32` are rejected.
+    /// Host-side convenience converting a finite presentation coordinate into
+    /// Q16.16 using platform float math with round-to-nearest, ties-to-even.
+    /// Non-finite values and values whose rounded raw value does not fit in
+    /// `i32` are rejected. For cross-platform identical wire/digest values,
+    /// transport the canonical raw integer via [`Self::from_raw`] (or use
+    /// [`Position::from_raw`]).
     pub fn from_f64(value: f64) -> Result<Self, CoordinateError> {
         if !value.is_finite() {
             return Err(CoordinateError::NotFinite);
@@ -169,16 +172,32 @@ impl Facing {
         Ok(Self { x, y })
     }
 
-    /// Convert a presentation-space vector to a normalized facing. The input is
-    /// normalized before fixed-point conversion so callers may supply raw
-    /// velocity or aim vectors. Non-finite values and near-zero vectors are
-    /// rejected.
+    /// Convert a presentation-space `f64` vector to a normalized facing.
+    ///
+    /// This is a host-side convenience only. It uses platform floating-point
+    /// `hypot`/division, whose last-bit behavior may differ between native and
+    /// WASM at rounding boundaries, so it is **not** claimed to produce
+    /// cross-platform identical wire/digest values for arbitrary inputs. Use
+    /// [`Self::from_fixed_vector`] (canonical fixed-point integer input with
+    /// deterministic integer normalization) or [`Self::from_cardinal`]
+    /// (constant table) when a facing crosses a platform boundary or enters a
+    /// payload digest.
+    ///
+    /// Non-finite components return `NotFinite`; finite values whose magnitude
+    /// or norm overflows (`f64::MAX`, or `hypot` overflowing to infinity)
+    /// return `OutOfRange`; near-zero vectors return `ZeroVector`.
     pub fn from_f64(dx: f64, dy: f64) -> Result<Self, FacingError> {
         if !dx.is_finite() || !dy.is_finite() {
             return Err(FacingError::NotFinite);
         }
+        if dx.abs() >= f64::MAX || dy.abs() >= f64::MAX {
+            return Err(FacingError::OutOfRange);
+        }
         let length = dx.hypot(dy);
-        if !length.is_finite() || length <= 1.0e-12 {
+        if !length.is_finite() {
+            return Err(FacingError::OutOfRange);
+        }
+        if length <= 1.0e-12 {
             return Err(FacingError::ZeroVector);
         }
         let nx = dx / length;
@@ -186,6 +205,67 @@ impl Facing {
         let x = FixedCoord::from_f64(nx).map_err(|_| FacingError::OutOfRange)?;
         let y = FixedCoord::from_f64(ny).map_err(|_| FacingError::OutOfRange)?;
         Self::from_fixed(x, y)
+    }
+
+    /// Canonical cross-platform normalization from fixed-point integer input.
+    ///
+    /// `dx_raw`/`dy_raw` are Q16.16 raw direction components (the same integer
+    /// representation used in frame payloads). Normalization uses only exact
+    /// integer arithmetic: `127`-bit norm, deterministic integer square root and
+    /// round-to-nearest division. The result is the same on every platform and
+    /// therefore safe for payload digests. Zero input returns `ZeroVector`.
+    pub fn from_fixed_vector(dx_raw: i32, dy_raw: i32) -> Result<Self, FacingError> {
+        if dx_raw == 0 && dy_raw == 0 {
+            return Err(FacingError::ZeroVector);
+        }
+        let dx = i128::from(dx_raw);
+        let dy = i128::from(dy_raw);
+        let norm_sq = (dx * dx + dy * dy) as u128;
+        // len_scaled = round(sqrt(norm_sq) * 2^16)
+        let scaled_sq = norm_sq << 32;
+        let mut len_scaled = isqrt_u128(scaled_sq);
+        let next = len_scaled + 1;
+        if next * next <= scaled_sq {
+            len_scaled = next;
+        }
+        if len_scaled == 0 {
+            return Err(FacingError::ZeroVector);
+        }
+        let numerator_scale: i128 = 1i128 << 32; // 65536 * 65536
+        let x_raw = div_round_nearest(dx * numerator_scale, len_scaled);
+        let y_raw = div_round_nearest(dy * numerator_scale, len_scaled);
+        if x_raw < i128::from(i32::MIN)
+            || x_raw > i128::from(i32::MAX)
+            || y_raw < i128::from(i32::MIN)
+            || y_raw > i128::from(i32::MAX)
+        {
+            return Err(FacingError::OutOfRange);
+        }
+        Self::from_fixed(
+            FixedCoord::from_raw(x_raw as i32),
+            FixedCoord::from_raw(y_raw as i32),
+        )
+    }
+
+    /// Constant-table canonical facing for an 8-way direction index
+    /// (0 = +x/east, increasing counter-clockwise: NE, N, NW, W, SW, S, SE).
+    /// These are known-scaled integer constants, independent of platform float
+    /// math and safe for digests.
+    pub fn from_cardinal(index: u8) -> Option<Self> {
+        const D: i32 = 46_341; // round(65536 / sqrt(2)) within norm tolerance
+        const ONE: i32 = FIXED_ONE_RAW;
+        let (x, y) = match index {
+            0 => (ONE, 0),
+            1 => (D, D),
+            2 => (0, ONE),
+            3 => (-D, D),
+            4 => (-ONE, 0),
+            5 => (-D, -D),
+            6 => (0, -ONE),
+            7 => (D, -D),
+            _ => return None,
+        };
+        Self::from_fixed(FixedCoord::from_raw(x), FixedCoord::from_raw(y)).ok()
     }
 
     pub const fn x(self) -> FixedCoord {
@@ -201,6 +281,35 @@ impl Default for Facing {
     fn default() -> Self {
         Self::EAST
     }
+}
+
+fn isqrt_u128(value: u128) -> u128 {
+    if value < 2 {
+        return value;
+    }
+    let bits = 128 - value.leading_zeros();
+    let mut x = 1u128 << bits.div_ceil(2);
+    loop {
+        let next = (x + value / x) / 2;
+        if next >= x {
+            return x;
+        }
+        x = next;
+    }
+}
+
+fn div_round_nearest(numerator: i128, denominator: u128) -> i128 {
+    let denominator = denominator as i128;
+    let negative = numerator < 0;
+    let magnitude = numerator.unsigned_abs();
+    let denominator_magnitude = denominator.unsigned_abs();
+    let mut quotient = magnitude / denominator_magnitude;
+    let remainder = magnitude % denominator_magnitude;
+    if remainder * 2 >= denominator_magnitude {
+        quotient += 1;
+    }
+    let quotient = quotient as i128;
+    if negative { -quotient } else { quotient }
 }
 
 #[cfg(test)]
@@ -255,6 +364,18 @@ mod tests {
 
         assert_eq!(Facing::from_f64(0.0, 0.0), Err(FacingError::ZeroVector));
         assert_eq!(Facing::from_f64(f64::NAN, 1.0), Err(FacingError::NotFinite));
+        // Finite f64::MAX and overflowing finite pairs are OutOfRange, not
+        // misclassified as ZeroVector.
+        assert_eq!(
+            Facing::from_f64(f64::MAX, f64::MAX),
+            Err(FacingError::OutOfRange)
+        );
+        assert_eq!(
+            Facing::from_f64(f64::MAX, 0.0),
+            Err(FacingError::OutOfRange)
+        );
+        // Large but non-overflowing finite vectors still normalize normally.
+        assert!(Facing::from_f64(1.0e308, 1.0e308).is_ok());
         assert_eq!(
             Facing::from_fixed(FixedCoord::from_raw(0), FixedCoord::from_raw(0)),
             Err(FacingError::ZeroVector)
@@ -267,5 +388,34 @@ mod tests {
             Facing::from_fixed(FixedCoord::from_raw(131_072), FixedCoord::from_raw(0)),
             Err(FacingError::OutOfRange)
         );
+    }
+
+    #[test]
+    fn fixed_vector_normalization_is_exact_and_platform_independent() {
+        assert_eq!(
+            Facing::from_fixed_vector(0, 0),
+            Err(FacingError::ZeroVector)
+        );
+        assert_eq!(Facing::from_fixed_vector(65_536, 0).unwrap(), Facing::EAST);
+        assert_eq!(
+            Facing::from_fixed_vector(0, -65_536).unwrap(),
+            Facing::from_cardinal(6).unwrap()
+        );
+        let diag = Facing::from_fixed_vector(65_536, 65_536).unwrap();
+        assert_eq!(diag, Facing::from_cardinal(1).unwrap());
+        assert_eq!(diag.x().raw(), 46_341);
+        assert_eq!(diag.y().raw(), 46_341);
+        let scaled = Facing::from_fixed_vector(1_000_000, 0).unwrap();
+        assert_eq!(scaled, Facing::EAST);
+        let max = Facing::from_fixed_vector(i32::MAX, i32::MAX).unwrap();
+        assert_eq!(max, diag);
+        // All 8 cardinal constants are valid and unique; index > 7 is None.
+        let mut seen = std::collections::BTreeSet::new();
+        for index in 0..8u8 {
+            let facing = Facing::from_cardinal(index).unwrap();
+            assert!(seen.insert(facing));
+            assert!(Facing::from_cardinal(index).is_some());
+        }
+        assert!(Facing::from_cardinal(8).is_none());
     }
 }

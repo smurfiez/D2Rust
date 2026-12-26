@@ -121,6 +121,10 @@ fn encode_keyframe(out: &mut Encoder, keyframe: &Keyframe) {
         encode_entity(out, entity);
     }
     encode_ui(out, &keyframe.ui);
+    out.len(keyframe.cosmetic_events.len());
+    for event in &keyframe.cosmetic_events {
+        encode_event(out, event);
+    }
 }
 
 fn encode_entity(out: &mut Encoder, entity: &PresentationEntity) {
@@ -337,6 +341,34 @@ mod tests {
     }
 
     #[test]
+    fn keyframe_cosmetic_events_contribute_to_digest() {
+        use crate::entity::{PresentationEvent, SoundId};
+        let base = Frame {
+            header: FrameHeader {
+                schema: FRAME_SCHEMA_VERSION,
+                snapshot: SnapshotId::new(SessionId(9), GenerationId(4), 12),
+                base: None,
+                tick: Tick(8),
+                tick_duration: CANONICAL_TICK_DURATION,
+            },
+            body: FrameBody::Keyframe(Keyframe::new(Vec::new(), UiSnapshot::none(0))),
+        };
+        let with_event = Frame {
+            header: base.header,
+            body: FrameBody::Keyframe(Keyframe::with_cosmetic_events(
+                Vec::new(),
+                UiSnapshot::none(0),
+                vec![PresentationEvent::Sound {
+                    sound: SoundId(1),
+                    variant: 0,
+                    position: None,
+                }],
+            )),
+        };
+        assert_ne!(base.payload_digest(), with_event.payload_digest());
+    }
+
+    #[test]
     fn every_payload_section_contributes_to_digest() {
         let base = sample_frame();
         let mut body_changed = base.clone();
@@ -351,10 +383,7 @@ mod tests {
 
         let mut base_changed = base.clone();
         base_changed.header.base = None;
-        base_changed.body = FrameBody::Keyframe(Keyframe {
-            entities: Vec::new(),
-            ui: UiSnapshot::none(0),
-        });
+        base_changed.body = FrameBody::Keyframe(Keyframe::new(Vec::new(), UiSnapshot::none(0)));
         assert_ne!(base.payload_digest(), base_changed.payload_digest());
     }
 }

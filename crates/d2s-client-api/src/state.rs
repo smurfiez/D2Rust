@@ -29,13 +29,8 @@ impl PresentationState {
         &self,
         id: PresentationEntityId,
     ) -> Option<&crate::entity::PresentationEntity> {
-        self.entities.get(&id.slot)
+        self.entities.get(&id.slot).filter(|entity| entity.id == id)
     }
-}
-
-fn same_stream(previous: &PresentationState, header: &FrameHeader) -> bool {
-    previous.snapshot.session == header.snapshot.session
-        && previous.snapshot.generation == header.snapshot.generation
 }
 
 /// Validate a keyframe against the previously accepted presentation state (if
@@ -49,9 +44,16 @@ pub(crate) fn accept_keyframe(
     validate_header_shape(header, true)?;
     validate_keyframe_shape(header, keyframe)?;
 
-    let prior_stream = previous.filter(|state| same_stream(state, header));
+    // Stream-level monotonicity is per session, not per presentation
+    // generation: an authoritative generation increase restarts snapshot
+    // sequence numbering and slot allocation, but simulation tick and model UI
+    // revision must not regress to 0 for an already-running session.
+    let prior_same_session =
+        previous.filter(|state| state.snapshot.session == header.snapshot.session);
+    let prior_stream =
+        prior_same_session.filter(|state| state.snapshot.generation == header.snapshot.generation);
 
-    if let Some(prior) = prior_stream {
+    if let Some(prior) = prior_same_session {
         if header.tick.0 < prior.tick.0 {
             return Err(ProtocolError::TickRegression {
                 previous: prior.tick.0,
@@ -64,13 +66,22 @@ pub(crate) fn accept_keyframe(
                 incoming: keyframe.ui.revision,
             });
         }
-        if keyframe.ui.screen != prior.ui.screen && keyframe.ui.revision <= prior.ui.revision {
-            return Err(ProtocolError::UiRevisionNotIncreased {
+        if keyframe.ui.screen != prior.ui.screen {
+            if keyframe.ui.revision <= prior.ui.revision {
+                return Err(ProtocolError::UiRevisionNotIncreased {
+                    previous: prior.ui.revision,
+                    incoming: keyframe.ui.revision,
+                });
+            }
+        } else if keyframe.ui.revision != prior.ui.revision {
+            return Err(ProtocolError::UiRevisionWithoutScreenChange {
                 previous: prior.ui.revision,
                 incoming: keyframe.ui.revision,
             });
         }
+    }
 
+    if let Some(prior) = prior_stream {
         let mut max_slot = prior.max_used_slot;
         for entity in &keyframe.entities {
             let slot = entity.id.slot;

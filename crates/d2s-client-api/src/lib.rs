@@ -26,30 +26,84 @@
 //!
 //! Host/projection side:
 //! 1. Implement [`ReadOnlyProjectionView`] as a read-only wrapper over the
-//!    host's authoritative facade (never a mutable controller).
-//! 2. Call [`ProjectionAdapter::reconcile_view`] each tick. Its
-//!    [`ProjectionOutput`] is either a complete [`Keyframe`] (first frame,
-//!    after [`ProjectionAdapter::reset_generation`]) or a [`Delta`].
-//! 3. Pass the output to [`FramePublisher::publish_keyframe`] or
-//!    [`FramePublisher::publish_delta`]. The publisher allocates the exact
-//!    snapshot sequence, promotes deltas to keyframes on routine cadence or
-//!    history eviction, and returns an immutable `Arc<PublishedFrame>`.
+//!    host's authoritative facade (never a mutable controller). Entity keys
+//!    must be stable authoritative identities. `visit_cosmetic_events` exposes
+//!    pending source-ordered events read-only and repeatably; the host clears
+//!    its event source only after a successful publication, so a rejected
+//!    attempt retries with the same events and nothing is drained/lost.
+//! 2. Call [`ProjectionAdapter::reconcile_and_publish`] (or
+//!    [`ProjectionAdapter::resync_and_publish`] to force a complete keyframe
+//!    for recovery without changing generation). These are transactional: a
+//!    projection error or publisher rejection leaves the adapter baseline,
+//!    UI revision, slot allocator, event source and publisher unchanged, so
+//!    retrying the same view at a valid tick publishes the same
+//!    movement/UI/events. There is no public reconcile-only step that commits
+//!    before acceptance. The first publication after restore/reset is
+//!    automatically a complete keyframe.
+//! 3. The publisher allocates the exact snapshot sequence, seals an immutable
+//!    `Arc<PublishedFrame>`, promotes deltas to keyframes on routine cadence or
+//!    history eviction, and carries promoted `Delta::cosmetic_events` into
+//!    `Keyframe::cosmetic_events` in source order. Nothing is silently dropped.
+//!    Keyframes carry `cosmetic_events` explicitly and the payload digest covers
+//!    them. Deliver events once through [`ApplyReceipt::cosmetic_events`]: it
+//!    returns the frame/delta events on `KeyframeApplied`/`DeltaApplied` and an
+//!    empty slice on `IdempotentReplay`; rejected frames deliver none.
 //! 4. On an authoritative generation transition call
-//!    [`FramePublisher::reset_generation`] and
-//!    [`ProjectionAdapter::reset_generation`], then publish the resulting
-//!    keyframe with sequence 1.
+//!    [`ProjectionAdapter::reset_generation`] and
+//!    [`FramePublisher::reset_generation`] (both strictly increasing) and then
+//!    publish the resulting keyframe with sequence 1. Same-session tick and UI
+//!    revision remain monotonic across the generation reset (they cannot
+//!    rewind to 0). Renderer-local resets never do this.
+//! 5. Resumable load preserving saved `SessionId`/`GenerationId`: save
+//!    [`FramePublisher::checkpoint`] and [`ProjectionAdapter::checkpoint`]
+//!    bundled through [`PresentationResumeCheckpoint::new`] (cross-validated;
+//!    mismatches are explicit errors). On load
+//!    [`PresentationResumeCheckpoint::restore`] returns paired publisher and
+//!    adapter continuing at saved sequence + 1, requiring a fresh keyframe
+//!    before deltas, with the saved tick/UI revision, live mappings and
+//!    tombstone/high-water ledger intact (no sequence-1 collision, no slot
+//!    reuse). If no valid checkpoint is available, fail explicitly rather than
+//!    constructing a generic fresh publisher for a resumed session.
 //!
 //! Bevy/presentation side:
-//! 1. Hold a [`FrameCursor`].
+//! 1. Hold a [`FrameCursor`]. Bind the host-chosen active session explicitly
+//!    with [`FrameCursor::bind_session`] (or let the first accepted keyframe
+//!    bind it once; a cursor is then locked to that session). For a new game
+//!    or other deliberate replacement, the host calls
+//!    [`FrameCursor::reset_session`]. For a saved compatible resume, call
+//!    [`FrameCursor::resume_session`] with the saved [`ResumeBoundary`] (or
+//!    [`FrameCursor::resume_from_checkpoint`]): pre-save/older frames are
+//!    rejected and the next complete keyframe must be at saved sequence + 1
+//!    (or after an authoritative generation increase). Every frame from
+//!    another session, including older keyframes/deltas or a later foreign
+//!    session, is rejected without mutation; opaque session IDs are never
+//!    compared for ordering.
 //! 2. For each frame handle received from the host, call
 //!    [`FrameCursor::apply`]. On success read the immutable accepted frame
-//!    through [`ApplyReceipt::frame`] and the read-only current projection via
-//!    [`FrameCursor::entities`] / [`FrameCursor::ui`].
+//!    through [`ApplyReceipt::frame`], the read-only current projection via
+//!    [`FrameCursor::entities`] / [`FrameCursor::ui`], and deliver
+//!    [`ApplyReceipt::cosmetic_events`] once.
 //! 3. On rejection the cursor latches [`FrameCursor::needs_keyframe`] and
-//!    applies nothing. Recover with a self-contained keyframe (for base
-//!    expiry, [`FramePublisher::latest_keyframe`] or the frames retained from
-//!    it); renderer-local context loss calls [`FrameCursor::invalidate_local`]
-//!    and never increments generation.
+//!    applies nothing. A self-contained keyframe clears the latch.
+//!    [`FramePublisher::latest_keyframe`] is appropriate only for a fresh
+//!    cursor or one whose accepted snapshot is at or before that keyframe; a
+//!    cursor that accepted a later snapshot cannot rewind (StaleFrame is safe).
+//!    For guaranteed forward recovery use
+//!    [`FramePublisher::fresh_recovery_keyframe`] or
+//!    [`ProjectionAdapter::resync_and_publish`]. Renderer-local context loss
+//!    calls [`FrameCursor::invalidate_local`], which keeps the active session,
+//!    snapshot/generation/tick/UI fence and slot validation baseline and
+//!    cannot change authoritative generation; a stale generation/session
+//!    keyframe cannot restore through that path.
+//!
+//! # Geometry/digest portability
+//!
+//! Payload digests cover canonical raw Q16.16 integers. For cross-platform
+//! identical facing values use [`Facing::from_fixed_vector`] (exact integer
+//! normalization) or [`Facing::from_cardinal`] (constant table).
+//! [`Facing::from_f64`] and [`Position::from_f64`] are host-side conveniences
+//! using platform float math and are not claimed to produce identical values
+//! at native/WASM round boundaries.
 
 #![forbid(unsafe_code)]
 
@@ -65,7 +119,7 @@ mod sha256;
 mod state;
 mod ui;
 
-pub use cursor::{ApplyOutcome, ApplyReceipt, CursorError, FrameCursor};
+pub use cursor::{ApplyOutcome, ApplyReceipt, CursorError, FrameCursor, ResumeBoundary};
 pub use digest::PayloadDigest;
 pub use entity::{
     AnimError, AnimSemantic, AnimState, Appearance, CosmeticEventError, EntityUpdate,
@@ -73,8 +127,8 @@ pub use entity::{
 };
 pub use frame::{
     Delta, FRAME_SCHEMA_VERSION, Frame, FrameBody, FrameHeader, Keyframe, ProtocolError,
-    PublishedFrame, validate_delta_shape, validate_entity, validate_header_shape,
-    validate_keyframe_shape, validate_ui_snapshot,
+    PublishedFrame, validate_cosmetic_events, validate_delta_shape, validate_entity,
+    validate_header_shape, validate_keyframe_shape, validate_ui_snapshot,
 };
 pub use geometry::{
     CoordinateError, FIXED_FRACTIONAL_BITS, FIXED_ONE_RAW, Facing, FacingError, FixedCoord,
@@ -85,9 +139,12 @@ pub use ids::{
     SlotAllocator, SnapshotId, SnapshotSequenceError, Tick, TickDuration,
 };
 pub use projection::{
-    ProjectedEntity, ProjectionAdapter, ProjectionError, ProjectionOutput, ReadOnlyProjectionView,
+    PresentationResumeCheckpoint, PresentationResumeError, ProjectedEntity, ProjectionAdapter,
+    ProjectionCheckpoint, ProjectionError, ProjectionPublishError, ReadOnlyProjectionView,
 };
-pub use publisher::{FramePublisher, KEYFRAME_INTERVAL_TICKS, MAX_RETAINED_FRAMES, PublishError};
+pub use publisher::{
+    FramePublisher, KEYFRAME_INTERVAL_TICKS, MAX_RETAINED_FRAMES, PublishError, PublisherCheckpoint,
+};
 pub use ui::{
     CardOfferUi, HudUi, LevelUpUi, UI_SCHEMA_VERSION, UiSchemaError, UiScreen, UiSnapshot, UiTextId,
 };

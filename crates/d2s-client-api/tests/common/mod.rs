@@ -71,7 +71,27 @@ pub fn keyframe_frame(
 ) -> Arc<PublishedFrame> {
     Frame {
         header: keyframe_header(session_id, generation_id, seq, tick),
-        body: FrameBody::Keyframe(Keyframe { entities, ui }),
+        body: FrameBody::Keyframe(Keyframe::new(entities, ui)),
+    }
+    .seal()
+}
+
+pub fn keyframe_frame_with_events(
+    session_id: SessionId,
+    generation_id: GenerationId,
+    seq: u64,
+    tick: u64,
+    entities: Vec<PresentationEntity>,
+    ui: UiSnapshot,
+    cosmetic_events: Vec<d2s_client_api::PresentationEvent>,
+) -> Arc<PublishedFrame> {
+    Frame {
+        header: keyframe_header(session_id, generation_id, seq, tick),
+        body: FrameBody::Keyframe(Keyframe::with_cosmetic_events(
+            entities,
+            ui,
+            cosmetic_events,
+        )),
     }
     .seal()
 }
