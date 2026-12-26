@@ -158,10 +158,25 @@ Rules:
   root: `.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`, `.json`, `.bin`, `.dat`,
   `.ogg`, `.wav`, `.mp3`. HTML, JavaScript, SVG, WASM, executables, extensionless
   files and other unknown extensions are denied with `403` even when a matching
-  file exists.
+  file exists. The request URL extension and the real resolved file's extension
+  must both be allowlisted.
 - Symlinks are allowed only when their real path stays contained inside the
-  real pack root; escaping symlinks return `403`. Directories are never listed
-  and pack requests never fall back to `index.html`.
+  real pack root; escaping symlinks return `403`. Directories and other
+  non-regular files are never listed, mapped to `index.html` or streamed, and
+  pack requests never fall back to `index.html` or the artifact root.
+- **Real-target type semantics:** on every pack request the host resolves the
+  requested path with `realpath`, which follows symlink chains to the final
+  target rather than stopping at an intermediate link. Containment is checked
+  against the resolved real pack root, and the extension allowlist is
+  revalidated against the real target's last path component, not only the URL
+  extension (for example `/pack/alias.json -> secret.js` and
+  `/pack/alias.png -> secret.txt` return `403`, as do direct requests for
+  those files). The response `Content-Type` is derived from that validated real
+  target extension, never from the URL extension alone. This assumes the
+  immutable local pack-root model: the pack root is trusted player-owned data,
+  every request re-resolves and revalidates, and hostile same-user file
+  replacement races are outside this local host's sandbox contract rather than
+  silently weakening these checks.
 - Pack responses are read-only (`GET`/`HEAD`; every other method returns `405`
   with `Allow: GET, HEAD`), carry `Cache-Control: no-store` and
   `X-Content-Type-Options: nosniff`, and never fall back to the artifact root.

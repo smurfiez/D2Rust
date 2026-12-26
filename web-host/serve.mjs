@@ -316,8 +316,16 @@ export function resolvePackRequestPath(packRootDir, requestTarget) {
  * Resolves an exact `/pack/` request to an existing regular file under
  * `packRootDir`. The real pack root is resolved and must be a directory; a
  * missing pack root yields 404 (never a fallback to the artifact root).
- * Symlinks are allowed only when their real target stays inside the real pack
- * root. Directories are never listed or mapped to `index.html`.
+ *
+ * Every request resolves the requested path with `realpath`, which follows
+ * symlink chains to the final target. Symlinks are allowed only when that real
+ * target stays inside the real pack root. The extension allowlist is then
+ * revalidated against the real target's last path component (the request URL
+ * extension was already checked lexically by [`resolvePackRequestPath`]) and
+ * the returned MIME type is derived from that validated real target, not from
+ * the URL extension. A symlink in the pack root therefore cannot alias a
+ * prohibited file type behind an allowlisted URL extension. Directories and
+ * other non-regular files are never listed or mapped to `index.html`.
  *
  * @param {string} packRootDir
  * @param {string} requestTarget
@@ -336,9 +344,6 @@ export async function resolvePackFile(packRootDir, requestTarget) {
     return { status: 404, reason: 'pack root is missing' };
   }
 
-  const info = await statFile(lexical.filePath);
-  if (!info) return { status: 404, reason: 'pack asset not found' };
-
   let realFile;
   try {
     realFile = await realpath(lexical.filePath);
@@ -350,12 +355,29 @@ export async function resolvePackFile(packRootDir, requestTarget) {
     return { status: 403, reason: 'symlink escapes the pack root' };
   }
 
+  // Revalidate the allowed asset type on the real resolved target, and derive
+  // the response MIME type from that validated target extension.
+  const mimeType = packMimeTypeFor(realFile);
+  if (mimeType === null) {
+    return { status: 403, reason: 'pack asset type is not allowed' };
+  }
+
+  let info;
+  try {
+    info = await stat(realFile);
+  } catch {
+    return { status: 404, reason: 'pack asset not found' };
+  }
+  if (!info.isFile()) {
+    return { status: 403, reason: 'pack asset is not a regular file' };
+  }
+
   return {
     status: 200,
     filePath: realFile,
     relativePath: lexical.relativePath,
     size: info.size,
-    mimeType: lexical.mimeType,
+    mimeType,
   };
 }
 

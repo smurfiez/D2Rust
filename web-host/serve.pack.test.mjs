@@ -27,6 +27,18 @@ const PACK_SECRET_TEXT = 'TOP SECRET PACK (must never be served)';
 const ARTIFACT_SECRET_TEXT = 'TOP SECRET ARTIFACT (must never be served)';
 const PACK_JSON = '{"schemaVersion":1,"entries":[]}\n';
 const PACK_CONFIG_JSON = '{"nested":true}\n';
+const IN_ROOT_SECRET_JS = 'TOP SECRET PACK JS (must never be served)';
+const IN_ROOT_SECRET_TXT = 'TOP SECRET PACK TXT (must never be served)';
+
+async function trySymlink(target, linkPath) {
+  try {
+    await symlink(target, linkPath);
+    return true;
+  } catch (error) {
+    if (error.code === 'EPERM' || error.code === 'EACCES') return false;
+    throw error;
+  }
+}
 
 function requestOn(port, path, method = 'GET') {
   return new Promise((resolvePromise, rejectPromise) => {
@@ -238,6 +250,11 @@ describe('createStaticServer /pack/ opt-in (HTTP behavior)', () => {
   let artifactEscapeCreated = false;
   let packEscapeCreated = false;
   let packInternalLinkCreated = false;
+  let maliciousAliasLinksCreated = false;
+  let escapeChainCreated = false;
+  let chainLinksCreated = false;
+  let mimeAliasLinksCreated = false;
+  let dirAliasLinksCreated = false;
   let defaultPort;
   let packPort;
   let missingPackPort;
@@ -270,6 +287,11 @@ describe('createStaticServer /pack/ opt-in (HTTP behavior)', () => {
     await writeFile(join(packRoot, 'vector.svg'), '<svg xmlns="http://www.w3.org/2000/svg"></svg>');
     await writeFile(join(packRoot, 'program.exe'), Buffer.from('MZ'));
     await writeFile(join(packRoot, 'noext'), 'no extension');
+    // In-root files with prohibited extensions that malicious aliases try to mask.
+    await writeFile(join(packRoot, 'secret.js'), IN_ROOT_SECRET_JS);
+    await writeFile(join(packRoot, 'secret.txt'), IN_ROOT_SECRET_TXT);
+    await mkdir(join(packRoot, 'dir-as.png'), { recursive: true });
+    await writeFile(join(packRoot, 'dir-as.png', 'inside.txt'), IN_ROOT_SECRET_TXT);
     await writeFile(join(outside, 'pack-secret.json'), PACK_SECRET_TEXT);
     await writeFile(join(outside, 'artifact-secret.txt'), ARTIFACT_SECRET_TEXT);
 
@@ -291,6 +313,58 @@ describe('createStaticServer /pack/ opt-in (HTTP behavior)', () => {
     } catch (error) {
       if (error.code !== 'EPERM' && error.code !== 'EACCES') throw error;
     }
+
+    // Prohibited real targets aliased behind allowlisted URL extensions.
+    const jsAlias = await trySymlink(join(packRoot, 'secret.js'), join(packRoot, 'js-alias.json'));
+    const txtAlias = await trySymlink(
+      join(packRoot, 'secret.txt'),
+      join(packRoot, 'txt-alias.png'),
+    );
+    const jsAliasPng = await trySymlink(join(packRoot, 'secret.js'), join(packRoot, 'js-alias.png'));
+    const txtAliasJson = await trySymlink(
+      join(packRoot, 'secret.txt'),
+      join(packRoot, 'txt-alias.json'),
+    );
+    maliciousAliasLinksCreated = jsAlias && txtAlias && jsAliasPng && txtAliasJson;
+
+    // Chained symlinks: intermediate extension must not matter, only final target.
+    const badHop = await trySymlink(join(packRoot, 'secret.js'), join(packRoot, 'bad-hop.png'));
+    const badChain =
+      badHop && (await trySymlink(join(packRoot, 'bad-hop.png'), join(packRoot, 'bad-chain.json')));
+    const goodHop =
+      packInternalLinkCreated &&
+      (await trySymlink(join(packRoot, 'alias.json'), join(packRoot, 'good-hop.png')));
+    const goodChain =
+      goodHop && (await trySymlink(join(packRoot, 'good-hop.png'), join(packRoot, 'good-chain.bin')));
+    chainLinksCreated = badChain && goodChain;
+
+    const escapeHop =
+      packEscapeCreated &&
+      (await trySymlink(join(packRoot, 'evil.json'), join(packRoot, 'escape-hop.png')));
+    escapeChainCreated =
+      escapeHop &&
+      (await trySymlink(join(packRoot, 'escape-hop.png'), join(packRoot, 'escape-chain.json')));
+
+    // Response MIME type must come from the validated real target extension.
+    const dataBinAlias = await trySymlink(
+      join(packRoot, 'data.json'),
+      join(packRoot, 'data-alias.bin'),
+    );
+    const dataPngAlias = await trySymlink(
+      join(packRoot, 'data.json'),
+      join(packRoot, 'data-alias.png'),
+    );
+    const binPngAlias = await trySymlink(
+      join(packRoot, 'raw.bin'),
+      join(packRoot, 'bin-alias.png'),
+    );
+    mimeAliasLinksCreated = dataBinAlias && dataPngAlias && binPngAlias;
+
+    const dirAlias = await trySymlink(
+      join(packRoot, 'dir-as.png'),
+      join(packRoot, 'dir-alias.json'),
+    );
+    dirAliasLinksCreated = dirAlias;
 
     defaultServer = createStaticServer({ root });
     await new Promise((resolvePromise) => defaultServer.listen(0, '127.0.0.1', resolvePromise));
@@ -447,7 +521,113 @@ describe('createStaticServer /pack/ opt-in (HTTP behavior)', () => {
     }
     const response = await requestOn(packPort, '/pack/alias.json');
     assert.equal(response.status, 200);
+    assert.equal(response.headers['content-type'], 'application/json; charset=utf-8');
     assert.equal(response.body.toString('utf8'), PACK_JSON);
+  });
+
+  test('denies in-root symlink aliases whose real target type is prohibited', async (t) => {
+    // Direct prohibited files are always 403, even inside the opted-in pack root.
+    for (const target of ['/pack/secret.js', '/pack/secret.txt']) {
+      const response = await requestOn(packPort, target);
+      assert.equal(response.status, 403, `${target} -> ${response.status}`);
+      const body = response.body.toString('utf8');
+      assert.ok(!body.includes('TOP SECRET'), target);
+      assert.ok(!body.includes('must never be served'), target);
+    }
+
+    if (!maliciousAliasLinksCreated) {
+      t.skip('symlink creation is not permitted on this platform');
+      return;
+    }
+    for (const target of [
+      '/pack/js-alias.json',
+      '/pack/txt-alias.png',
+      '/pack/js-alias.png',
+      '/pack/txt-alias.json',
+    ]) {
+      for (const method of ['GET', 'HEAD']) {
+        const response = await requestOn(packPort, target, method);
+        assert.equal(response.status, 403, `${method} ${target} -> ${response.status}`);
+        if (method === 'GET') {
+          assert.ok(response.body.toString('utf8').startsWith('403 Forbidden'));
+          assert.ok(!response.body.toString('utf8').includes('TOP SECRET'), target);
+          assert.ok(!response.body.toString('utf8').includes('secret.js'), target);
+          assert.ok(!response.body.toString('utf8').includes('secret.txt'), target);
+        } else {
+          assert.equal(response.body.length, 0, `${method} ${target}`);
+        }
+      }
+      const resolved = await resolvePackFile(packRoot, target);
+      assert.equal(resolved.status, 403, target);
+      assert.match(resolved.reason, /pack asset type is not allowed/);
+    }
+    // The valid JSON alias and direct valid pack assets are unaffected.
+    const valid = await requestOn(packPort, '/pack/alias.json');
+    assert.equal(valid.status, 200);
+    assert.equal(valid.body.toString('utf8'), PACK_JSON);
+  });
+
+  test('resolves chained symlinks to the final target type and containment', async (t) => {
+    if (!chainLinksCreated) {
+      t.skip('symlink creation is not permitted on this platform');
+      return;
+    }
+    const good = await requestOn(packPort, '/pack/good-chain.bin');
+    assert.equal(good.status, 200);
+    assert.equal(good.headers['content-type'], 'application/json; charset=utf-8');
+    assert.equal(good.body.toString('utf8'), PACK_JSON);
+
+    const bad = await requestOn(packPort, '/pack/bad-chain.json');
+    assert.equal(bad.status, 403);
+    assert.ok(!bad.body.toString('utf8').includes('TOP SECRET'));
+    const badResolved = await resolvePackFile(packRoot, '/pack/bad-chain.json');
+    assert.equal(badResolved.status, 403);
+    assert.match(badResolved.reason, /pack asset type is not allowed/);
+
+    if (escapeChainCreated) {
+      const escape = await requestOn(packPort, '/pack/escape-chain.json');
+      assert.equal(escape.status, 403);
+      assert.ok(!escape.body.toString('utf8').includes('TOP SECRET'));
+      const escapeResolved = await resolvePackFile(packRoot, '/pack/escape-chain.json');
+      assert.equal(escapeResolved.status, 403);
+      assert.match(escapeResolved.reason, /symlink escapes the pack root/);
+    }
+  });
+
+  test('derives pack response MIME type from the validated real target extension', async (t) => {
+    if (!mimeAliasLinksCreated) {
+      t.skip('symlink creation is not permitted on this platform');
+      return;
+    }
+    // URL says .bin or .png; real target is data.json.
+    for (const target of ['/pack/data-alias.bin', '/pack/data-alias.png']) {
+      const response = await requestOn(packPort, target);
+      assert.equal(response.status, 200, target);
+      assert.equal(response.headers['content-type'], 'application/json; charset=utf-8', target);
+      assert.equal(response.body.toString('utf8'), PACK_JSON, target);
+    }
+    // URL says .png; real target is raw.bin.
+    const bin = await requestOn(packPort, '/pack/bin-alias.png');
+    assert.equal(bin.status, 200);
+    assert.equal(bin.headers['content-type'], 'application/octet-stream');
+    assert.deepEqual(bin.body, Buffer.from([0x00, 0x01, 0x02, 0xff]));
+  });
+
+  test('rejects real targets that are not regular files even with an allowlisted extension', async (t) => {
+    const directDir = await requestOn(packPort, '/pack/dir-as.png');
+    assert.equal(directDir.status, 403);
+    assert.ok(!directDir.body.toString('utf8').includes('TOP SECRET'));
+
+    if (!dirAliasLinksCreated) {
+      t.skip('symlink creation is not permitted on this platform');
+      return;
+    }
+    const aliasedDir = await requestOn(packPort, '/pack/dir-alias.json');
+    assert.equal(aliasedDir.status, 403);
+    assert.ok(!aliasedDir.body.toString('utf8').includes('TOP SECRET'));
+    const resolved = await resolvePackFile(packRoot, '/pack/dir-alias.json');
+    assert.equal(resolved.status, 403);
+    assert.match(resolved.reason, /not a regular file/);
   });
 
   test('symlinked pack root directories are resolved to their real path', async (t) => {
