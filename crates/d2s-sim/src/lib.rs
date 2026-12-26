@@ -61,6 +61,7 @@ pub mod ids;
 pub mod monster;
 pub mod movement;
 pub mod opening;
+pub mod pickups;
 pub mod projectiles;
 pub mod projection;
 pub mod rng;
