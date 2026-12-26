@@ -263,6 +263,10 @@ struct AcceptedFrame {
     schema: u16,
     kind: AcceptedKind,
     snapshot: SnapshotId,
+    /// Header base that was accepted with this frame: `None` for a keyframe,
+    /// the accepted prior snapshot for a delta. Replay identity checks it
+    /// exactly so a forged base cannot skip header validation.
+    base: Option<SnapshotId>,
     tick: Tick,
     tick_duration: TickDurationView,
     payload_digest: VerifiedPayloadDigest,
@@ -524,6 +528,9 @@ impl PresentationBridge {
                 if accepted.tick != header.tick || accepted.tick_duration != header.tick_duration {
                     return Err(self.reject(FrameRejection::ReplayHeaderMismatch { snapshot }));
                 }
+                if let Err(rejection) = validate_replay_header_base(&accepted, &header) {
+                    return Err(self.reject(rejection));
+                }
                 if self.needs_keyframe {
                     if accepted.kind == AcceptedKind::Delta {
                         return Err(self.reject(FrameRejection::NeedsKeyframe));
@@ -531,9 +538,6 @@ impl PresentationBridge {
                     let PresentationPayloadView::Keyframe(keyframe) = payload else {
                         return Err(self.reject(FrameRejection::DigestMismatch { snapshot }));
                     };
-                    if header.base.is_some() {
-                        return Err(self.reject(FrameRejection::KeyframeHasBase));
-                    }
                     let history = self.history.clone();
                     if let Err(rejection) = validate_keyframe(
                         &snapshot,
@@ -789,6 +793,7 @@ impl PresentationBridge {
             schema: header.schema,
             kind: AcceptedKind::Keyframe,
             snapshot,
+            base: header.base,
             tick: header.tick,
             tick_duration: header.tick_duration,
             payload_digest,
@@ -871,6 +876,7 @@ impl PresentationBridge {
             schema: header.schema,
             kind: AcceptedKind::Delta,
             snapshot: header.snapshot,
+            base: header.base,
             tick: header.tick,
             tick_duration: header.tick_duration,
             payload_digest,
@@ -884,6 +890,66 @@ impl PresentationBridge {
             spawned,
             updated,
             retired,
+        }
+    }
+}
+
+/// Validates a same-snapshot replay's `header.base` against the accepted frame
+/// kind/base before any idempotence or latched recovery decision.
+///
+/// Keyframes must carry no base (`KeyframeHasBase`). Delta replays must carry a
+/// present base that is structurally adjacent to the same snapshot (session,
+/// generation and `seq == base.seq + 1`) and exactly equals the accepted base
+/// (`WrongBase` otherwise). A forged base therefore cannot bypass normal header
+/// validators or the keyframe/delta latch rules.
+fn validate_replay_header_base(
+    accepted: &AcceptedFrame,
+    header: &FrameHeaderView,
+) -> Result<(), FrameRejection> {
+    match accepted.kind {
+        AcceptedKind::Keyframe => {
+            if header.base.is_some() {
+                Err(FrameRejection::KeyframeHasBase)
+            } else {
+                Ok(())
+            }
+        }
+        AcceptedKind::Delta => {
+            let Some(base) = header.base else {
+                return Err(FrameRejection::DeltaWithoutBase);
+            };
+            let snapshot = header.snapshot;
+            if snapshot.session != base.session {
+                return Err(FrameRejection::WrongSession {
+                    expected: base.session,
+                    got: snapshot.session,
+                });
+            }
+            if snapshot.generation != base.generation {
+                return Err(FrameRejection::WrongGeneration {
+                    expected: base.generation,
+                    got: snapshot.generation,
+                });
+            }
+            let Some(expected_next_seq) = base.seq.checked_add(1) else {
+                return Err(FrameRejection::SequenceOverflow { base: base.seq });
+            };
+            if snapshot.seq != expected_next_seq {
+                return Err(FrameRejection::NonAdjacentSequence {
+                    expected: expected_next_seq,
+                    got: snapshot.seq,
+                });
+            }
+            let Some(expected_base) = accepted.base else {
+                return Err(FrameRejection::ReplayHeaderMismatch { snapshot });
+            };
+            if base != expected_base {
+                return Err(FrameRejection::WrongBase {
+                    expected: expected_base,
+                    got: base,
+                });
+            }
+            Ok(())
         }
     }
 }
@@ -1930,6 +1996,299 @@ mod tests {
             Err(FrameRejection::NeedsKeyframe)
         );
         assert!(bridge.needs_keyframe());
+    }
+
+    type BridgeStateFingerprint = (
+        Option<SnapshotId>,
+        Option<Tick>,
+        Option<TickDurationView>,
+        UiSnapshotView,
+        Vec<PresentationEntityState>,
+        Vec<CosmeticEventView>,
+        u64,
+        u64,
+    );
+
+    fn bridge_state_fingerprint(bridge: &PresentationBridge) -> BridgeStateFingerprint {
+        (
+            bridge.accepted_snapshot(),
+            bridge.accepted_tick(),
+            bridge.accepted_tick_duration(),
+            bridge.ui().clone(),
+            bridge.entities().cloned().collect(),
+            bridge.last_cosmetic_events().to_vec(),
+            bridge.render_epoch(),
+            bridge.accepted_frame_count(),
+        )
+    }
+
+    fn accepted_delta_bridge() -> (PresentationBridge, PresentationFrameView) {
+        let (mut bridge, base) = valid_keyframe();
+        let delta = delta_frame(
+            snapshot(1, 0, 2),
+            base,
+            2,
+            DeltaView {
+                updates: vec![
+                    EntityUpdateView::new(PresentationEntityId {
+                        slot: 1,
+                        generation: GenerationId(0),
+                    })
+                    .with_position(PositionView::new(1.0, 1.0)),
+                ],
+                ..DeltaView::empty()
+            },
+        );
+        bridge.apply_frame(delta.clone()).unwrap();
+        (bridge, delta)
+    }
+
+    #[test]
+    fn keyframe_replay_with_forged_base_is_rejected_without_mutation() {
+        let (mut bridge, snap) = valid_keyframe();
+        let valid_replay = keyframe_frame(
+            snap,
+            1,
+            vec![entity(1, 0, 0.0, 0.0), entity(2, 0, 5.0, 5.0)],
+            UiSnapshotView::screen(1, 10),
+        );
+        // Non-vacuous control: the untouched replay is a true idempotent replay.
+        assert_eq!(
+            bridge.apply_frame(valid_replay.clone()).unwrap(),
+            FrameOutcome::IdempotentReplay
+        );
+        assert!(!bridge.needs_keyframe());
+        assert!(!bridge.take_keyframe_request());
+
+        let mut forged = valid_replay.clone();
+        forged.header.base = Some(snapshot(7, 5, 3));
+        let before = bridge_state_fingerprint(&bridge);
+        let before_rejected = bridge.rejected_frame_count();
+        assert_eq!(
+            bridge.apply_frame(forged),
+            Err(FrameRejection::KeyframeHasBase)
+        );
+        assert!(bridge.needs_keyframe());
+        assert_eq!(
+            bridge.last_rejection(),
+            Some(&FrameRejection::KeyframeHasBase)
+        );
+        assert!(bridge.take_keyframe_request());
+        assert_eq!(bridge_state_fingerprint(&bridge), before);
+        assert_eq!(bridge.rejected_frame_count(), before_rejected + 1);
+
+        // The valid clone (base None) is still accepted while latched and
+        // performs the expected recovery, proving forged input did not latch
+        // corrupt accepted state into a permanent recovery failure.
+        let epoch_before_recovery = bridge.render_epoch();
+        assert_eq!(
+            bridge.apply_frame(valid_replay).unwrap(),
+            FrameOutcome::AppliedKeyframe {
+                lifecycle_reset: true,
+                entity_count: 2
+            }
+        );
+        assert!(!bridge.needs_keyframe());
+        assert_eq!(bridge.last_rejection(), None);
+        assert_eq!(bridge.render_epoch(), epoch_before_recovery + 1);
+    }
+
+    #[test]
+    fn delta_replay_with_forged_base_is_rejected_without_mutation() {
+        // Non-vacuous control: the untouched delta replay is idempotent when
+        // unlatched.
+        let (mut bridge, delta) = accepted_delta_bridge();
+        assert_eq!(
+            bridge.apply_frame(delta.clone()).unwrap(),
+            FrameOutcome::IdempotentReplay
+        );
+        assert!(!bridge.needs_keyframe());
+
+        let cases = [
+            (
+                None,
+                FrameRejection::DeltaWithoutBase,
+                "missing base cannot skip validation",
+            ),
+            (
+                Some(snapshot(2, 0, 1)),
+                FrameRejection::WrongSession {
+                    expected: SessionId(2),
+                    got: SessionId(1),
+                },
+                "forged base with wrong session is rejected",
+            ),
+            (
+                Some(snapshot(1, 1, 1)),
+                FrameRejection::WrongGeneration {
+                    expected: GenerationId(1),
+                    got: GenerationId(0),
+                },
+                "forged base with wrong generation is rejected",
+            ),
+            (
+                Some(snapshot(1, 0, 0)),
+                FrameRejection::NonAdjacentSequence {
+                    expected: 1,
+                    got: 2,
+                },
+                "stale base sequence is rejected",
+            ),
+            (
+                Some(snapshot(1, 0, 5)),
+                FrameRejection::NonAdjacentSequence {
+                    expected: 6,
+                    got: 2,
+                },
+                "future base sequence is rejected",
+            ),
+        ];
+        for (forged_base, expected, reason) in cases {
+            let (mut bridge, delta) = accepted_delta_bridge();
+            let mut forged = delta;
+            forged.header.base = forged_base;
+            let before = bridge_state_fingerprint(&bridge);
+            let before_rejected = bridge.rejected_frame_count();
+            assert_eq!(
+                bridge.apply_frame(forged),
+                Err(expected.clone()),
+                "{reason}"
+            );
+            assert!(bridge.needs_keyframe(), "{reason}");
+            assert_eq!(bridge.last_rejection(), Some(&expected), "{reason}");
+            assert!(bridge.take_keyframe_request(), "{reason}");
+            assert_eq!(bridge_state_fingerprint(&bridge), before, "{reason}");
+            assert_eq!(
+                bridge.rejected_frame_count(),
+                before_rejected + 1,
+                "{reason}"
+            );
+        }
+    }
+
+    #[test]
+    fn latched_delta_replay_and_forged_bases_keep_original_rejection() {
+        let (mut bridge, delta) = accepted_delta_bridge();
+        let accepted_snapshot = snapshot(1, 0, 2);
+        let bad = delta_frame(
+            snapshot(1, 0, 3),
+            accepted_snapshot,
+            3,
+            DeltaView {
+                retired: vec![PresentationEntityId {
+                    slot: 88,
+                    generation: GenerationId(0),
+                }],
+                ..DeltaView::empty()
+            },
+        );
+        let root_rejection = bridge.apply_frame(bad).unwrap_err();
+        assert_eq!(
+            root_rejection,
+            FrameRejection::MissingEntity {
+                id: PresentationEntityId {
+                    slot: 88,
+                    generation: GenerationId(0)
+                }
+            }
+        );
+        assert!(bridge.needs_keyframe());
+        let before = bridge_state_fingerprint(&bridge);
+        let before_rejected = bridge.rejected_frame_count();
+
+        // True identical delta replay with unchanged base is rejected while
+        // latched, with NeedsKeyframe (not idempotent success).
+        assert_eq!(
+            bridge.apply_frame(delta.clone()),
+            Err(FrameRejection::NeedsKeyframe)
+        );
+        assert_eq!(bridge.last_rejection(), Some(&root_rejection));
+        assert_eq!(bridge_state_fingerprint(&bridge), before);
+        assert_eq!(bridge.rejected_frame_count(), before_rejected + 1);
+
+        // Forged base is rejected by base validation before latch handling.
+        let mut forged = delta;
+        forged.header.base = Some(snapshot(2, 0, 1));
+        assert_eq!(
+            bridge.apply_frame(forged),
+            Err(FrameRejection::WrongSession {
+                expected: SessionId(2),
+                got: SessionId(1)
+            })
+        );
+        assert_eq!(bridge.last_rejection(), Some(&root_rejection));
+        assert!(bridge.needs_keyframe());
+        assert_eq!(bridge_state_fingerprint(&bridge), before);
+    }
+
+    #[test]
+    fn latched_keyframe_replay_rejects_forged_base_but_valid_clone_recovers() {
+        let (mut bridge, snap) = valid_keyframe();
+        let bad_delta = delta_frame(
+            snapshot(1, 0, 2),
+            snap,
+            2,
+            DeltaView {
+                retired: vec![PresentationEntityId {
+                    slot: 99,
+                    generation: GenerationId(0),
+                }],
+                ..DeltaView::empty()
+            },
+        );
+        let root_rejection = bridge.apply_frame(bad_delta).unwrap_err();
+        assert_eq!(
+            root_rejection,
+            FrameRejection::MissingEntity {
+                id: PresentationEntityId {
+                    slot: 99,
+                    generation: GenerationId(0)
+                }
+            }
+        );
+        assert!(bridge.needs_keyframe());
+        assert_eq!(bridge.last_rejection(), Some(&root_rejection));
+        let epoch_before_recovery = bridge.render_epoch();
+        let before = bridge_state_fingerprint(&bridge);
+
+        let mut forged = keyframe_frame(
+            snap,
+            1,
+            vec![entity(1, 0, 0.0, 0.0), entity(2, 0, 5.0, 5.0)],
+            UiSnapshotView::screen(1, 10),
+        );
+        forged.header.base = Some(SnapshotId::new(SessionId(9), GenerationId(4), 99));
+        assert_eq!(
+            bridge.apply_frame(forged),
+            Err(FrameRejection::KeyframeHasBase)
+        );
+        assert!(bridge.needs_keyframe());
+        assert_eq!(
+            bridge.last_rejection(),
+            Some(&root_rejection),
+            "forged input must not overwrite the root latch reason"
+        );
+        assert_eq!(bridge.render_epoch(), epoch_before_recovery);
+        assert_eq!(bridge_state_fingerprint(&bridge), before);
+
+        let mut valid_clone = keyframe_frame(
+            snap,
+            1,
+            vec![entity(1, 0, 0.0, 0.0), entity(2, 0, 5.0, 5.0)],
+            UiSnapshotView::screen(1, 10),
+        );
+        valid_clone.header.base = None;
+        assert_eq!(
+            bridge.apply_frame(valid_clone).unwrap(),
+            FrameOutcome::AppliedKeyframe {
+                lifecycle_reset: true,
+                entity_count: 2
+            }
+        );
+        assert!(!bridge.needs_keyframe());
+        assert_eq!(bridge.last_rejection(), None);
+        assert_eq!(bridge.render_epoch(), epoch_before_recovery + 1);
+        assert_eq!(bridge.accepted_snapshot(), Some(snap));
     }
 
     #[test]
