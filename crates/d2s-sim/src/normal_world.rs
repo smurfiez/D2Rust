@@ -12,7 +12,10 @@
 //! # Bounded scope and content bindings
 //!
 //! - Fresh, gearless Normal level-1 Sorceress, 0 run gold, 80 life = 160 half-points
-//!   ([`HealthHalf`]); no equipment, summons, passives or movement-speed modifiers.
+//!   ([`HealthHalf`]); no equipment, summons, passives or movement-speed modifiers. Source
+//!   `gainLevelLife` grants [`SORCERESS_LEVEL_LIFE_HALF`] (8 half = 4 whole life) to both
+//!   current and maximum life for every level gained in the pickup phase (level 2 = 168/168
+//!   half, level 3 = 176/176 half), preserving prior damage rather than healing to maximum.
 //! - The constructor requires a [`NormalProfileIdentity`] that exactly equals the profile
 //!   revalidated from the host-supplied verified base manifest (four-record Sorceress/Act I
 //!   slice: 80 life, Str 10/Dex 25/Vit 10/Energy 35) and verified opening manifest (two-record
@@ -81,24 +84,36 @@
 //!    activation is strict `< 70` and persistent; IDs/positions/values/worth and the
 //!    5-then-9 per-level curve are owned by the pickups module. XP beyond the verified
 //!    level-3 total (14) fails with [`crate::pickups::PickupError::UnsupportedSubsequentCurve`]
-//!    and rolls the entire world and RNG back.
+//!    and rolls the entire world and RNG back. Immediately after that step, source
+//!    `gainLevelLife` is applied once for every level actually gained (ordered `Levelled`
+//!    events): current and maximum half life each increase by [`SORCERESS_LEVEL_LIFE_HALF`]
+//!    through checked integer arithmetic (level 1→2: 160→168, 2→3: 168→176; a 140-current
+//!    damaged hero becomes 148 then 156, never restored to maximum). The `Levelled` count,
+//!    order and pending counts must match the reported new level; any mismatch or arithmetic
+//!    overflow fails with [`NormalWorldError::LevelLifeGain`] and rolls back the tick.
 //!
 //! The tick is one transaction: the complete world and the caller's [`RngStreams`] are cloned
-//! and committed only after every phase succeeds. Any RNG boundary, geometry, content, snapshot
-//! or XP error returns typed with both the world and RNG byte-for-byte unchanged. For a hero
-//! that dies during phase 1, the *current* tick still runs the remaining ordered phases (no
-//! invented early abort); the outcome reports `hero_died = true`, and every subsequent call is
-//! blocked with [`NormalWorldBlock::HeroDead`] and performs no damage, mutation or RNG draw.
+//! and committed only after every phase succeeds. Any RNG boundary, geometry, content, snapshot,
+//! level-life or XP error returns typed with both the world and RNG byte-for-byte unchanged. For
+//! a hero reduced to zero life during phase 1, the *current* tick still runs the remaining
+//! ordered phases (no invented early abort) because source `Game` checks `player.life <= 0` /
+//! calls `onLifeGone` only after pickups: a level gained by that tick's pickup phase adds its
+//! life gain after the damage, so a hero at 0 half with a level gained becomes 8 half
+//! (`hero_died = false`) and may advance again; without a covering level `hero_died = true`
+//! and every subsequent call is blocked with [`NormalWorldBlock::HeroDead`], performing no
+//! damage, mutation or RNG draw.
 //!
 //! # Caller contract
 //!
 //! - Call only while the controller play state is `Playing` and after hero movement; pass the
 //!   updated hero point. Paused/level-up/dead ticks must not call `step` (and the world itself
 //!   blocks once its hero health is zero).
-//! - The world owns hero health ([`HealthHalf`], full = 160 half). Do not apply
-//!   `hero_damage_half` a second time: read [`NormalWorldStepOutcome::hero_health_after`] /
-//!   [`NormalCombatWorld::hero_health`]. `hero_damage_half` is the half-point amount actually
-//!   removed this tick.
+//! - The world owns hero health ([`HealthHalf`], full = 160 half at level 1; maximum 168 at
+//!   level 2 and 176 at level 3 after source level life). Do not apply `hero_damage_half` a
+//!   second time and do not add level life separately: read
+//!   [`NormalWorldStepOutcome::hero_health_after`] / [`NormalCombatWorld::hero_health`], which
+//!   are post-pickup and include level life. `hero_damage_half` is only the half-point amount
+//!   actually removed by monster strikes this tick.
 //! - Treat `monster_events`, `skill_phase`, `projectile_events`, `hits`, `pickup` and `blocked`
 //!   as **ephemeral, read-only outputs** of this tick for presentation/UI/controller state
 //!   decisions (death state, level-up offer scheduling). Do not re-apply their damage, gem
@@ -128,7 +143,8 @@
 //!
 //! [`NormalWorldSnapshot`] is a distinct `schema_version = 1` envelope with strict JSON
 //! (`deny_unknown_fields`), integer-only numbers and full invariants: profile identity,
-//! encounter content hash, staged scenario marker, hero half health, full [`SkillCastState`]
+//! encounter content hash, staged scenario marker, hero half health (maximum bound to profile
+//! life, level and [`SORCERESS_LEVEL_LIFE_HALF`]; current preserved from damage history), full [`SkillCastState`]
 //! (known mask, cooldowns), full mid-flight [`ProjectileStore`] (positions, directions,
 //! remainders, timers, life, per-skill hit sets/remaining hits, chill/jitter), [`ExperienceGemStore`]
 //! (next id, IDs, positions, value/worth, magnet flags), [`ExperienceProgress`] (level, cumulative
@@ -177,8 +193,9 @@ use crate::monster::{
 use crate::movement::{HERO_SPEED_UNITS_PER_SECOND, MotionEligibility};
 use crate::opening::OpeningSkill;
 use crate::pickups::{
-    ExperienceGemStore, ExperienceProgress, GemId, HERO_PICKUP_RADIUS_UNITS, PickupError,
-    PickupFrame, PickupStepResult, XP_FOR_LEVEL_1, XP_FOR_LEVEL_2,
+    ExperienceGemStore, ExperienceProgress, GemId, HERO_PICKUP_RADIUS_UNITS, Levelled,
+    MAX_SUPPORTED_LEVEL, PickupError, PickupFrame, PickupStepResult, XP_FOR_LEVEL_1,
+    XP_FOR_LEVEL_2,
 };
 use crate::projectiles::{
     DamageRecord, JitterSpec, PROJECTILE_SCHEMA_VERSION, Projectile, ProjectileError,
@@ -198,6 +215,21 @@ pub const NORMAL_WORLD_SCHEMA_VERSION: u32 = 1;
 /// half-point health unit used by [`crate::monster`] (`1 life = 2 half`). Fire Bolt's
 /// 21 whole damage therefore removes at most 42 half points; no float or rounding enters.
 pub const ORDINARY_DAMAGE_TO_HALF_FACTOR: u32 = 2;
+
+/// Sorceress life gained per level in half-point life units, added to both current and maximum
+/// life once per level gained (pinned build `20261224.1`, commit `b9cdbd537`).
+///
+/// Source evidence (read-only, never executed): `life.ts` `CHARSTATS.sorceress.lifePerLevel = 8`
+/// fourths... more precisely `lifePerLevel(cls) = CHARSTATS[cls].lifePerLevel / 4 * LIFE_SCALE`
+/// with `LIFE_SCALE = 2`, i.e. `8 / 4 * 2 = 4` whole survivor life units per level;
+/// `gainLevelLife(player, levels = 1)` does `player.maxLife += life; player.life += life` with
+/// `life = lifePerLevel(player.cls) * levels`. In the fresh gearless scope `player.lifePercent`
+/// is absent so no `keepGearLife` share applies. `Game.gainXp` invokes `gainLevelLife(player)`
+/// once for each level callback from `experience.ts gainExperience`, inside the tick's pickup
+/// phase. One whole life unit is two half points, so the exact per-level gain is
+/// `4 * 2 = 8` half points: level 1 is `80/80` (`160/160` half), level 2 `84/84` (`168/168`),
+/// level 3 `88/88` (`176/176`). No rounding, float, gear or Vitality share participates.
+pub const SORCERESS_LEVEL_LIFE_HALF: u32 = 8;
 
 /// Bounded Normal mechanisms that stay explicitly unsupported by this composed world.
 ///
@@ -364,6 +396,9 @@ pub enum NormalWorldError {
     UnknownHitTarget(FoeId),
     /// Skill damage conversion overflowed half-point units.
     DamageOverflow,
+    /// Source per-level hero life gain (`gainLevelLife`) could not be applied coherently or
+    /// overflowed checked half-point arithmetic. The whole world and RNG remain unchanged.
+    LevelLifeGain { detail: String },
     /// The supplied [`NormalProfileIdentity`] is not the profile revalidated from the manifests.
     ProfileMismatch { detail: String },
     /// Snapshot content hash / actor definition does not match the verified manifests.
@@ -394,6 +429,9 @@ impl fmt::Display for NormalWorldError {
                 write!(f, "normal world hit target {} has no actor", target.get())
             }
             Self::DamageOverflow => f.write_str("normal world skill damage conversion overflowed"),
+            Self::LevelLifeGain { detail } => {
+                write!(f, "normal world level life gain error: {detail}")
+            }
             Self::ProfileMismatch { detail } => {
                 write!(
                     f,
@@ -508,11 +546,15 @@ pub struct NormalWorldStepOutcome {
     pub projectile_events: Vec<ProjectileEvent>,
     /// Ordered hits applied to actors with kill/gem accounting.
     pub hits: Vec<NormalWorldHitOutcome>,
-    /// Half-points actually removed from the world-owned hero health this tick.
+    /// Half-points actually removed from the world-owned hero health this tick by monster
+    /// strikes. Per-level life gain never alters this value.
     pub hero_damage_half: u32,
-    /// World-owned hero health after this tick.
+    /// World-owned hero health after this tick's phases, including any source per-level life
+    /// gain applied in the pickup phase (post-pickup current and maximum half health).
     pub hero_health_after: HealthHalf,
-    /// True only when this tick reduced the living hero to zero.
+    /// True only when the hero is dead after this tick's pickup/level-life phase. A lethal
+    /// monster strike from a living start that is rescued by a level gained in the same tick's
+    /// pickup phase reports `false` (source `onLifeGone` runs after pickups).
     pub hero_died: bool,
     /// Pickup phase result (collected gems, XP, progress, per-level callbacks).
     pub pickup: PickupStepResult,
@@ -852,7 +894,12 @@ impl NormalCombatWorld {
     ///   is the verified `ICE_BOLT_CHILL_UNITS` value drained per tick and is zero unless Ice
     ///   Bolt is the selected skill, and attack clocks are multiples of the selected-skill
     ///   reachable tick increment below their completion timing with zero cooldown while
-    ///   attacking.
+    ///   attacking;
+    /// - hero maximum half health must equal
+    ///   `profile.max_life * 2 + SORCERESS_LEVEL_LIFE_HALF * (experience.level() - 1)` for a
+    ///   validated level in `1..=3` (160 / 168 / 176 half for a fresh Sorceress at levels
+    ///   1 / 2 / 3), while current half health may be any value `0..=max` (damage history is
+    ///   preserved, never reconstructed from the level or clamped to maximum).
     ///
     /// No supplied state or stream is mutated on failure; every rejection is typed and the
     /// snapshot bytes are never clamped or rewritten.
@@ -1185,7 +1232,6 @@ impl NormalCombatWorld {
         let monster_events = monster_result.events().to_vec();
         let monster_damage_total = monster_result.hero_damage_total_half()?;
         let hero_damage_half = hero_health.apply_damage(monster_damage_total);
-        let hero_died = !hero_health.is_alive();
 
         // Post-actor positions with stable ascending actor order and live flags. `MonsterId` and
         // `FoeId` share the same `u32` namespace; the conversion is lossless and every hit target
@@ -1221,9 +1267,16 @@ impl NormalCombatWorld {
             &mut frame,
         )?;
 
-        // Phase 4: single pickup/XP step on the same per-tick frame.
+        // Phase 4: single pickup/XP step on the same per-tick frame, then source
+        // `gainLevelLife` once for every level actually gained by that pickup step.
+        let level_before = experience.level();
+        let pending_before = experience.pending_level_ups();
         let pickup = frame.step(experience, MotionEligibility::Allowed)?;
         drop(frame);
+        apply_level_life_gain(hero_health, level_before, pending_before, &pickup)?;
+        // Source `Game` checks `player.life <= 0` / calls `onLifeGone` only after the pickup
+        // phase, so a level gained in this tick rescues a hero reduced to zero by phase-1 hits.
+        let hero_died = !hero_health.is_alive();
 
         Ok(NormalWorldStepOutcome {
             tick,
@@ -2056,6 +2109,147 @@ fn validate_actor_clocks_reachable(
     Ok(())
 }
 
+/// Expected world-owned hero maximum half health for a bounded experience level:
+/// `profile.max_life * 2 + SORCERESS_LEVEL_LIFE_HALF * (level - 1)` with checked arithmetic.
+///
+/// Only the verified level range `1..=MAX_SUPPORTED_LEVEL` (1..=3) is accepted; every step is
+/// checked so a forged/overflowing level or profile value fails typed and never wraps.
+fn hero_max_half_for_level(profile_max_life: u32, level: u32) -> Result<u32, NormalWorldError> {
+    if !(1..=MAX_SUPPORTED_LEVEL).contains(&level) {
+        return Err(NormalWorldError::InvalidSnapshot {
+            detail: format!(
+                "hero level {level} is outside the verified bounded range 1..={MAX_SUPPORTED_LEVEL}"
+            ),
+        });
+    }
+    let base =
+        profile_max_life
+            .checked_mul(2)
+            .ok_or_else(|| NormalWorldError::InvalidSnapshot {
+                detail: "hero base maximum half health overflowed".to_owned(),
+            })?;
+    let gains = level - 1;
+    let level_life = SORCERESS_LEVEL_LIFE_HALF
+        .checked_mul(gains)
+        .ok_or_else(|| NormalWorldError::InvalidSnapshot {
+            detail: "hero per-level life gain overflowed".to_owned(),
+        })?;
+    base.checked_add(level_life)
+        .ok_or_else(|| NormalWorldError::InvalidSnapshot {
+            detail: "hero maximum half health with level life overflowed".to_owned(),
+        })
+}
+
+/// Apply the source `gainLevelLife` per-level gain to the world-owned hero health after the
+/// pickup phase produced its ordered [`Levelled`] events.
+///
+/// `gainLevelLife` runs once inside `Game.gainXp`'s per-level callback and adds
+/// `SORCERESS_LEVEL_LIFE_HALF` to both current and maximum life, preserving any prior damage
+/// (partial current life is never healed to maximum). This helper:
+/// - defensively checks that the ordered `Levelled` events exactly match the new level number
+///   (`after_level - before_level`), each event's `level` is consecutive from `before_level + 1`
+///   and each `pending` is consecutive from `before_pending + 1`, and the final pending count
+///   matches; a mismatch is a typed [`NormalWorldError::LevelLifeGain`] and leaves health
+///   untouched (the enclosing clone-and-commit tick then rolls back world and RNG);
+/// - rejects a downward/unknown level transition with checked subtraction;
+/// - applies the gain once per actual level with checked addition to current and maximum and
+///   rebuilds [`HealthHalf`] via [`HealthHalf::from_parts`], rejecting overflow or invalid state
+///   without mutation.
+fn apply_level_life_gain(
+    hero_health: &mut HealthHalf,
+    level_before: u32,
+    pending_before: u32,
+    pickup: &PickupStepResult,
+) -> Result<(), NormalWorldError> {
+    let after_level = pickup.progress.level();
+    let after_pending = pickup.progress.pending_level_ups();
+    let gains =
+        after_level
+            .checked_sub(level_before)
+            .ok_or_else(|| NormalWorldError::LevelLifeGain {
+                detail: format!(
+                    "pickup progress level {after_level} went backwards from {level_before}"
+                ),
+            })?;
+    let expected_pending =
+        pending_before
+            .checked_add(gains)
+            .ok_or_else(|| NormalWorldError::LevelLifeGain {
+                detail: "pending level-up count overflowed".to_owned(),
+            })?;
+    if after_pending != expected_pending {
+        return Err(NormalWorldError::LevelLifeGain {
+            detail: format!(
+                "pickup progress pending level-ups {after_pending} differs from {pending_before} + {gains} gained levels"
+            ),
+        });
+    }
+    if pickup.levelled.len() as u64 != u64::from(gains) {
+        return Err(NormalWorldError::LevelLifeGain {
+            detail: format!(
+                "pickup reported {} Levelled events for {gains} gained level(s) from level {level_before} to {after_level}",
+                pickup.levelled.len()
+            ),
+        });
+    }
+    for (index, event) in pickup.levelled.iter().enumerate() {
+        let index_u32 = u32::try_from(index).map_err(|_| NormalWorldError::LevelLifeGain {
+            detail: "Levelled event index overflowed".to_owned(),
+        })?;
+        let expected_level = level_before
+            .checked_add(index_u32)
+            .and_then(|value| value.checked_add(1))
+            .ok_or_else(|| NormalWorldError::LevelLifeGain {
+                detail: "Levelled event level overflowed".to_owned(),
+            })?;
+        let expected_event_pending = pending_before
+            .checked_add(index_u32)
+            .and_then(|value| value.checked_add(1))
+            .ok_or_else(|| NormalWorldError::LevelLifeGain {
+                detail: "Levelled event pending count overflowed".to_owned(),
+            })?;
+        if event.level != expected_level || event.pending != expected_event_pending {
+            return Err(NormalWorldError::LevelLifeGain {
+                detail: format!(
+                    "Levelled event {index} is (level {}, pending {}) but expected (level {expected_level}, pending {expected_event_pending})",
+                    event.level, event.pending
+                ),
+            });
+        }
+    }
+
+    let mut staged = *hero_health;
+    for _ in 0..gains {
+        let next_max = staged
+            .max()
+            .checked_add(SORCERESS_LEVEL_LIFE_HALF)
+            .ok_or_else(|| NormalWorldError::LevelLifeGain {
+                detail: format!(
+                    "hero maximum half life {} + {SORCERESS_LEVEL_LIFE_HALF} overflowed",
+                    staged.max()
+                ),
+            })?;
+        let next_current = staged
+            .current()
+            .checked_add(SORCERESS_LEVEL_LIFE_HALF)
+            .ok_or_else(|| NormalWorldError::LevelLifeGain {
+                detail: format!(
+                    "hero current half life {} + {SORCERESS_LEVEL_LIFE_HALF} overflowed",
+                    staged.current()
+                ),
+            })?;
+        staged = HealthHalf::from_parts(next_current, next_max).map_err(|error| {
+            NormalWorldError::LevelLifeGain {
+                detail: format!(
+                    "hero level life gain produced an invalid health state ({next_current}/{next_max} half): {error}"
+                ),
+            }
+        })?;
+    }
+    *hero_health = staged;
+    Ok(())
+}
+
 /// Strict `schema_version = 1` snapshot envelope of the bounded Normal combat world.
 ///
 /// Deserialization validates every structural invariant via [`Self::validate_structure`];
@@ -2104,17 +2298,26 @@ impl NormalWorldSnapshot {
                     .to_owned(),
             }
         })?;
-        let expected_max = self.profile.max_life.checked_mul(2).ok_or_else(|| {
-            NormalWorldError::InvalidSnapshot {
-                detail: "hero maximum half health overflowed".to_owned(),
-            }
-        })?;
+        // Experience progress (level 1..=3, exact cumulative curve and pending count) must be
+        // validated before deriving the expected maximum health from the level.
+        self.experience.validate()?;
+        let expected_max = hero_max_half_for_level(self.profile.max_life, self.experience.level())?;
         if self.hero_health.max() != expected_max {
             return Err(NormalWorldError::InvalidSnapshot {
                 detail: format!(
-                    "snapshot hero max half health {} differs from profile max {} half",
+                    "snapshot hero max half health {} differs from expected {expected_max} half for profile max life {} at level {}",
                     self.hero_health.max(),
-                    expected_max
+                    self.profile.max_life,
+                    self.experience.level()
+                ),
+            });
+        }
+        if self.hero_health.current() > self.hero_health.max() {
+            return Err(NormalWorldError::InvalidSnapshot {
+                detail: format!(
+                    "snapshot hero current half health {} exceeds max {}",
+                    self.hero_health.current(),
+                    self.hero_health.max()
                 ),
             });
         }
@@ -2141,7 +2344,6 @@ impl NormalWorldSnapshot {
             }
         })?;
         self.gems.validate()?;
-        self.experience.validate()?;
         let mut previous: Option<u32> = None;
         for actor in &self.actors {
             let id = actor.identity().get();
@@ -2198,5 +2400,237 @@ impl<'de> Deserialize<'de> for NormalWorldSnapshot {
         };
         snapshot.validate_structure().map_err(D::Error::custom)?;
         Ok(snapshot)
+    }
+}
+
+#[cfg(test)]
+mod level_life_unit_tests {
+    use super::*;
+
+    fn progress(level: u32, total_xp: u64, pending: u32) -> ExperienceProgress {
+        ExperienceProgress::from_parts(level, total_xp, pending).expect("valid progress")
+    }
+
+    fn pickup(progress: ExperienceProgress, levelled: Vec<Levelled>) -> PickupStepResult {
+        PickupStepResult {
+            advanced: true,
+            blocked: None,
+            collected_gems: Vec::new(),
+            collected_xp: 0,
+            progress,
+            levelled,
+        }
+    }
+
+    #[test]
+    fn level_life_gain_applies_once_per_level_and_preserves_partial_current() {
+        // Source `gainLevelLife`: current and maximum each rise by 8 half per level, so a
+        // partially damaged hero stays damaged (140/160 -> 148/168 -> 156/176), never healed to
+        // maximum.
+        let mut health = HealthHalf::from_parts(140, 160).unwrap();
+        let one = pickup(
+            progress(2, 5, 1),
+            vec![Levelled {
+                level: 2,
+                pending: 1,
+            }],
+        );
+        apply_level_life_gain(&mut health, 1, 0, &one).expect("one level gain");
+        assert_eq!((health.current(), health.max()), (148, 168));
+        let next_one = pickup(
+            progress(3, 14, 2),
+            vec![Levelled {
+                level: 3,
+                pending: 2,
+            }],
+        );
+        apply_level_life_gain(&mut health, 2, 1, &next_one).expect("next level gain");
+        assert_eq!((health.current(), health.max()), (156, 176));
+        let two = pickup(
+            progress(3, 14, 2),
+            vec![
+                Levelled {
+                    level: 2,
+                    pending: 1,
+                },
+                Levelled {
+                    level: 3,
+                    pending: 2,
+                },
+            ],
+        );
+        let mut multi = HealthHalf::from_parts(140, 160).unwrap();
+        apply_level_life_gain(&mut multi, 1, 0, &two).expect("two level gain");
+        assert_eq!((multi.current(), multi.max()), (156, 176));
+
+        // Dead-at-zero hero rescued by one level becomes 8 half/4 life with max +8.
+        let mut dead = HealthHalf::from_parts(0, 160).unwrap();
+        apply_level_life_gain(&mut dead, 1, 0, &one).expect("rescue gain");
+        assert_eq!((dead.current(), dead.max()), (8, 168));
+        // Multi-level rescue from zero: +16 half current, +16 half max.
+        let mut dead_two = HealthHalf::from_parts(0, 160).unwrap();
+        apply_level_life_gain(&mut dead_two, 1, 0, &two).expect("rescue two gains");
+        assert_eq!((dead_two.current(), dead_two.max()), (16, 176));
+
+        // No level gained: health untouched.
+        let mut unchanged = HealthHalf::from_parts(151, 160).unwrap();
+        let none = pickup(progress(1, 0, 0), Vec::new());
+        apply_level_life_gain(&mut unchanged, 1, 0, &none).expect("no gain");
+        assert_eq!((unchanged.current(), unchanged.max()), (151, 160));
+
+        // Odd current half value with L2/L3 max is preserved (no rounding/clamp).
+        let mut odd = HealthHalf::from_parts(151, 168).unwrap();
+        apply_level_life_gain(
+            &mut odd,
+            2,
+            0,
+            &pickup(
+                progress(3, 14, 1),
+                vec![Levelled {
+                    level: 3,
+                    pending: 1,
+                }],
+            ),
+        )
+        .expect("odd partial gain");
+        assert_eq!((odd.current(), odd.max()), (159, 176));
+    }
+
+    #[test]
+    fn level_life_gain_rejects_artificial_event_mismatch_without_mutation() {
+        let mut health = HealthHalf::from_parts(140, 160).unwrap();
+        // Reported level 1->2 but two Levelled events.
+        let wrong_count = pickup(
+            progress(2, 5, 1),
+            vec![
+                Levelled {
+                    level: 2,
+                    pending: 1,
+                },
+                Levelled {
+                    level: 2,
+                    pending: 1,
+                },
+            ],
+        );
+        assert!(matches!(
+            apply_level_life_gain(&mut health, 1, 0, &wrong_count),
+            Err(NormalWorldError::LevelLifeGain { .. })
+        ));
+        assert_eq!((health.current(), health.max()), (140, 160));
+        // Reported level 1->2 but no Levelled events.
+        let missing = pickup(progress(2, 5, 1), Vec::new());
+        assert!(matches!(
+            apply_level_life_gain(&mut health, 1, 0, &missing),
+            Err(NormalWorldError::LevelLifeGain { .. })
+        ));
+        assert_eq!((health.current(), health.max()), (140, 160));
+        // Wrong event order (level 3 first / skipped level 2).
+        let wrong_order = pickup(
+            progress(3, 14, 2),
+            vec![
+                Levelled {
+                    level: 3,
+                    pending: 2,
+                },
+                Levelled {
+                    level: 2,
+                    pending: 1,
+                },
+            ],
+        );
+        assert!(matches!(
+            apply_level_life_gain(&mut health, 1, 0, &wrong_order),
+            Err(NormalWorldError::LevelLifeGain { .. })
+        ));
+        assert_eq!((health.current(), health.max()), (140, 160));
+        // Event pending count incoherent with before/after pending.
+        let wrong_pending_event = pickup(
+            progress(2, 5, 1),
+            vec![Levelled {
+                level: 2,
+                pending: 2,
+            }],
+        );
+        assert!(matches!(
+            apply_level_life_gain(&mut health, 1, 0, &wrong_pending_event),
+            Err(NormalWorldError::LevelLifeGain { .. })
+        ));
+        assert_eq!((health.current(), health.max()), (140, 160));
+        // After pending count incoherent with before pending + gains.
+        let wrong_after_pending = pickup(
+            progress(2, 5, 1),
+            vec![Levelled {
+                level: 2,
+                pending: 1,
+            }],
+        );
+        assert!(matches!(
+            apply_level_life_gain(&mut health, 1, 1, &wrong_after_pending),
+            Err(NormalWorldError::LevelLifeGain { .. })
+        ));
+        assert_eq!((health.current(), health.max()), (140, 160));
+    }
+
+    #[test]
+    fn level_life_gain_rejects_backward_level_and_overflow_without_mutation() {
+        // Downward/unknown level transition: checked subtraction, never wrapping or healing.
+        let mut health = HealthHalf::from_parts(140, 168).unwrap();
+        let backwards = pickup(progress(1, 0, 0), Vec::new());
+        assert!(matches!(
+            apply_level_life_gain(&mut health, 2, 1, &backwards),
+            Err(NormalWorldError::LevelLifeGain { .. })
+        ));
+        assert_eq!((health.current(), health.max()), (140, 168));
+
+        // u32 overflow in max/current gain is typed and leaves health untouched.
+        let mut maxed = HealthHalf::from_parts(u32::MAX - 4, u32::MAX).unwrap();
+        let gain = pickup(
+            progress(2, 5, 1),
+            vec![Levelled {
+                level: 2,
+                pending: 1,
+            }],
+        );
+        assert!(matches!(
+            apply_level_life_gain(&mut maxed, 1, 0, &gain),
+            Err(NormalWorldError::LevelLifeGain { .. })
+        ));
+        assert_eq!((maxed.current(), maxed.max()), (u32::MAX - 4, u32::MAX));
+
+        // Two-level gain where the first fits and the second overflows must not keep the first
+        // partial mutation.
+        let mut almost = HealthHalf::from_parts(0, u32::MAX - 8).unwrap();
+        let two = pickup(
+            progress(3, 14, 2),
+            vec![
+                Levelled {
+                    level: 2,
+                    pending: 1,
+                },
+                Levelled {
+                    level: 3,
+                    pending: 2,
+                },
+            ],
+        );
+        assert!(matches!(
+            apply_level_life_gain(&mut almost, 1, 0, &two),
+            Err(NormalWorldError::LevelLifeGain { .. })
+        ));
+        assert_eq!((almost.current(), almost.max()), (0, u32::MAX - 8));
+
+        // Level outside the verified curve fails the snapshot max derivation helper typed.
+        assert!(matches!(
+            hero_max_half_for_level(80, 0),
+            Err(NormalWorldError::InvalidSnapshot { .. })
+        ));
+        assert!(matches!(
+            hero_max_half_for_level(80, 4),
+            Err(NormalWorldError::InvalidSnapshot { .. })
+        ));
+        assert_eq!(hero_max_half_for_level(80, 1).unwrap(), 160);
+        assert_eq!(hero_max_half_for_level(80, 2).unwrap(), 168);
+        assert_eq!(hero_max_half_for_level(80, 3).unwrap(), 176);
     }
 }
