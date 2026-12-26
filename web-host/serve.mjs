@@ -3,7 +3,12 @@
 // artifacts. It only ever serves files under its web root (`artifacts/web` by
 // default) and refuses path traversal, malformed encodings and symlink escapes.
 //
+// An explicit `--pack-root <dir>` opt-in mounts player-owned local pack files
+// read-only under the exact `/pack/` URL prefix with a restricted asset
+// extension allowlist. Without it, `/pack/` requests return 404.
+//
 // Usage: node web-host/serve.mjs [--root <dir>] [--host 127.0.0.1] [--port 8080]
+//                                 [--pack-root <dir>]
 //
 // The helpers are exported so `node --test web-host/serve.test.mjs` can exercise
 // path safety and MIME handling without starting a browser.
@@ -40,6 +45,28 @@ const MIME_TYPES = new Map([
 /** Fallback content type for files without a known web extension. */
 export const DEFAULT_MIME_TYPE = 'application/octet-stream';
 
+/** Exact URL prefix for player-owned local pack files (off unless opted in). */
+export const PACK_PREFIX = '/pack/';
+
+/**
+ * Extension allowlist for `/pack/` assets. Only passive media/metadata types
+ * are served; HTML, JavaScript, SVG, WASM and other active or unknown content
+ * stay denied even when a matching file exists under the pack root.
+ */
+export const PACK_MIME_TYPES = new Map([
+  ['.png', 'image/png'],
+  ['.jpg', 'image/jpeg'],
+  ['.jpeg', 'image/jpeg'],
+  ['.webp', 'image/webp'],
+  ['.gif', 'image/gif'],
+  ['.json', 'application/json; charset=utf-8'],
+  ['.bin', 'application/octet-stream'],
+  ['.dat', 'application/octet-stream'],
+  ['.ogg', 'audio/ogg'],
+  ['.wav', 'audio/wav'],
+  ['.mp3', 'audio/mpeg'],
+]);
+
 const STATUS_TEXT = new Map([
   [400, 'Bad Request'],
   [403, 'Forbidden'],
@@ -55,6 +82,28 @@ const STATUS_TEXT = new Map([
  */
 export function mimeTypeFor(filePath) {
   return MIME_TYPES.get(extname(filePath).toLowerCase()) ?? DEFAULT_MIME_TYPE;
+}
+
+/**
+ * Content type for an allowlisted pack asset path, or `null` when the extension
+ * is not allowed for `/pack/` exposure.
+ * @param {string} filePath
+ * @returns {string | null}
+ */
+export function packMimeTypeFor(filePath) {
+  return PACK_MIME_TYPES.get(extname(filePath).toLowerCase()) ?? null;
+}
+
+/**
+ * Raw path portion (query/fragment stripped) of an origin-form request target,
+ * used only for exact-prefix routing; validation happens in the resolvers.
+ * @param {unknown} requestTarget
+ * @returns {string | null}
+ */
+function requestPathPart(requestTarget) {
+  if (typeof requestTarget !== 'string' || !requestTarget.startsWith('/')) return null;
+  const terminator = requestTarget.search(/[?#]/);
+  return terminator === -1 ? requestTarget : requestTarget.slice(0, terminator);
 }
 
 /**
@@ -174,6 +223,142 @@ async function statFile(filePath) {
   }
 }
 
+/**
+ * Lexically maps an origin-form request target under the exact `/pack/` prefix
+ * to a candidate pack asset file under `packRootDir`.
+ *
+ * The `/pack/` suffix must be a validated asset relative path: it may not be
+ * empty, absolute, backslash-separated, contain empty/`.`/`..` segments, drive
+ * or scheme separators, or an extension outside [`PACK_MIME_TYPES`]. Directory
+ * requests and `index.html` fallbacks do not exist for pack files.
+ * Symlink containment is checked against the real pack root in
+ * [`resolvePackFile`].
+ *
+ * @param {string} packRootDir
+ * @param {string} requestTarget raw `req.url` value
+ * @returns {{status: number, filePath: string, relativePath: string, mimeType: string} | {status: number, reason: string}}
+ */
+export function resolvePackRequestPath(packRootDir, requestTarget) {
+  if (typeof requestTarget !== 'string' || requestTarget.length === 0) {
+    return { status: 400, reason: 'empty request target' };
+  }
+  if (!requestTarget.startsWith('/')) {
+    return { status: 400, reason: 'request target must be an origin-form path' };
+  }
+
+  const rawPath = requestPathPart(requestTarget);
+  if (rawPath === null || !rawPath.startsWith(PACK_PREFIX)) {
+    return { status: 404, reason: 'not a pack request' };
+  }
+
+  let decoded;
+  try {
+    decoded = decodeURIComponent(rawPath);
+  } catch {
+    return { status: 400, reason: 'malformed percent-encoding' };
+  }
+  if (decoded.includes('\0')) {
+    return { status: 400, reason: 'null byte in request path' };
+  }
+  if (!decoded.startsWith(PACK_PREFIX)) {
+    return { status: 404, reason: 'not a pack request' };
+  }
+
+  const remainder = decoded.slice(PACK_PREFIX.length);
+  if (remainder.length === 0) {
+    return { status: 404, reason: 'pack asset path is required' };
+  }
+  if (remainder.startsWith('/') || remainder.startsWith('\\')) {
+    return { status: 403, reason: 'absolute paths are forbidden in pack requests' };
+  }
+  if (remainder.includes('\\')) {
+    return { status: 403, reason: 'backslash separators are forbidden in pack requests' };
+  }
+
+  const segments = [];
+  for (const segment of remainder.split('/')) {
+    if (segment === '') {
+      return { status: 403, reason: 'empty path segment is not a valid asset path' };
+    }
+    if (segment === '.') {
+      return { status: 403, reason: 'dot path segment is not a valid asset path' };
+    }
+    if (segment === '..') {
+      return { status: 403, reason: 'path traversal is forbidden' };
+    }
+    if (segment.includes(':')) {
+      return { status: 403, reason: 'drive or scheme separator is forbidden' };
+    }
+    segments.push(segment);
+  }
+
+  const mimeType = packMimeTypeFor(segments[segments.length - 1]);
+  if (mimeType === null) {
+    return { status: 403, reason: 'pack asset type is not allowed' };
+  }
+
+  const root = resolve(packRootDir);
+  const candidate = join(root, ...segments);
+  const rel = relative(root, candidate);
+  if (rel === '' || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+    return { status: 403, reason: 'resolved path escapes the pack root' };
+  }
+
+  return {
+    status: 200,
+    filePath: candidate,
+    relativePath: segments.join('/'),
+    mimeType,
+  };
+}
+
+/**
+ * Resolves an exact `/pack/` request to an existing regular file under
+ * `packRootDir`. The real pack root is resolved and must be a directory; a
+ * missing pack root yields 404 (never a fallback to the artifact root).
+ * Symlinks are allowed only when their real target stays inside the real pack
+ * root. Directories are never listed or mapped to `index.html`.
+ *
+ * @param {string} packRootDir
+ * @param {string} requestTarget
+ * @returns {Promise<{status: 200, filePath: string, relativePath: string, size: number, mimeType: string} | {status: number, reason: string}>}
+ */
+export async function resolvePackFile(packRootDir, requestTarget) {
+  const lexical = resolvePackRequestPath(packRootDir, requestTarget);
+  if (lexical.status !== 200) return lexical;
+
+  let realRoot;
+  try {
+    realRoot = await realpath(resolve(packRootDir));
+    const rootInfo = await stat(realRoot);
+    if (!rootInfo.isDirectory()) return { status: 404, reason: 'pack root is missing' };
+  } catch {
+    return { status: 404, reason: 'pack root is missing' };
+  }
+
+  const info = await statFile(lexical.filePath);
+  if (!info) return { status: 404, reason: 'pack asset not found' };
+
+  let realFile;
+  try {
+    realFile = await realpath(lexical.filePath);
+  } catch {
+    return { status: 404, reason: 'pack asset not found' };
+  }
+  const rel = relative(realRoot, realFile);
+  if (rel === '' || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+    return { status: 403, reason: 'symlink escapes the pack root' };
+  }
+
+  return {
+    status: 200,
+    filePath: realFile,
+    relativePath: lexical.relativePath,
+    size: info.size,
+    mimeType: lexical.mimeType,
+  };
+}
+
 function baseHeaders(extra) {
   return {
     'Cache-Control': 'no-store',
@@ -204,10 +389,22 @@ function writeText(response, method, status, body, extraHeaders = {}) {
  * Supports GET and HEAD only; every response carries `Cache-Control: no-store`
  * and `X-Content-Type-Options: nosniff`.
  *
- * @param {{root?: string}} [options]
+ * `packRoot` is an explicit opt-in: when omitted or null, every `/pack/`
+ * request returns 404 and only the artifact web root is served. Requests whose
+ * raw path starts with the exact `/pack/` prefix never fall back to the
+ * artifact root; all other requests follow the existing artifact resolution.
+ *
+ * @param {{root?: string, packRoot?: string | null}} [options]
  */
-export function createStaticServer({ root = DEFAULT_ROOT } = {}) {
+export function createStaticServer({ root = DEFAULT_ROOT, packRoot = null } = {}) {
   const rootDir = resolve(root);
+  let packRootDir = null;
+  if (packRoot !== null && packRoot !== undefined) {
+    if (typeof packRoot !== 'string' || packRoot.trim() === '') {
+      throw new TypeError('packRoot must be a non-empty directory path');
+    }
+    packRootDir = resolve(packRoot);
+  }
 
   return createHttpServer(async (request, response) => {
     const method = request.method ?? 'GET';
@@ -217,7 +414,18 @@ export function createStaticServer({ root = DEFAULT_ROOT } = {}) {
         return;
       }
 
-      const resolved = await resolveRequestFile(rootDir, request.url ?? '');
+      const requestTarget = request.url ?? '';
+      const rawPath = requestPathPart(requestTarget);
+      const isPackRequest = rawPath !== null && rawPath.startsWith(PACK_PREFIX);
+      let resolved;
+      if (isPackRequest) {
+        resolved =
+          packRootDir === null
+            ? { status: 404, reason: 'pack root is not enabled' }
+            : await resolvePackFile(packRootDir, requestTarget);
+      } else {
+        resolved = await resolveRequestFile(rootDir, requestTarget);
+      }
       if (resolved.status !== 200) {
         writeText(response, method, resolved.status, resolved.reason);
         return;
@@ -226,7 +434,7 @@ export function createStaticServer({ root = DEFAULT_ROOT } = {}) {
       response.writeHead(
         200,
         baseHeaders({
-          'Content-Type': mimeTypeFor(resolved.filePath),
+          'Content-Type': resolved.mimeType ?? mimeTypeFor(resolved.filePath),
           'Content-Length': resolved.size,
         }),
       );
@@ -257,17 +465,29 @@ export function createStaticServer({ root = DEFAULT_ROOT } = {}) {
 
 function usage() {
   return [
-    'Usage: node web-host/serve.mjs [--root <dir>] [--host <addr>] [--port <n>]',
+    'Usage: node web-host/serve.mjs [--root <dir>] [--host <addr>] [--port <n>] [--pack-root <dir>]',
     '',
-    '  --root <dir>   directory to serve (default: artifacts/web in this repo)',
-    '  --host <addr>  listen address (default: 127.0.0.1)',
-    '  --port <n>     listen port (default: 8080; 0 picks a free port)',
-    '  --help         show this message',
+    '  --root <dir>       directory to serve (default: artifacts/web in this repo)',
+    '  --host <addr>      listen address (default: 127.0.0.1)',
+    '  --port <n>         listen port (default: 8080; 0 picks a free port)',
+    '  --pack-root <dir>  opt in to serving player-owned pack files read-only',
+    '                     under the exact /pack/ URL prefix (default: disabled)',
+    '  --help             show this message',
   ].join('\n');
 }
 
-function parseArgs(argv) {
-  const options = { root: DEFAULT_ROOT, host: DEFAULT_HOST, port: DEFAULT_PORT, help: false };
+/**
+ * Parses CLI arguments. Exported for `node:test` coverage of error handling.
+ * @param {string[]} argv
+ */
+export function parseArgs(argv) {
+  const options = {
+    root: DEFAULT_ROOT,
+    host: DEFAULT_HOST,
+    port: DEFAULT_PORT,
+    packRoot: null,
+    help: false,
+  };
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
     const value = argv[index + 1];
@@ -275,7 +495,7 @@ function parseArgs(argv) {
       options.help = true;
       continue;
     }
-    if (arg === '--root' || arg === '--host' || arg === '--port') {
+    if (arg === '--root' || arg === '--host' || arg === '--port' || arg === '--pack-root') {
       if (value === undefined || value.startsWith('--')) {
         throw new Error(`missing value for ${arg}`);
       }
@@ -284,6 +504,11 @@ function parseArgs(argv) {
         options.root = resolve(value);
       } else if (arg === '--host') {
         options.host = value;
+      } else if (arg === '--pack-root') {
+        if (value.trim() === '') {
+          throw new Error('invalid pack root: empty path');
+        }
+        options.packRoot = resolve(value);
       } else {
         const port = Number(value);
         if (!Number.isInteger(port) || port < 0 || port > 65535 || String(port) !== value) {
@@ -296,6 +521,31 @@ function parseArgs(argv) {
     throw new Error(`unknown argument: ${arg}`);
   }
   return options;
+}
+
+/**
+ * Resolves an existing directory to its real path (symlinks resolved).
+ * @param {string} label
+ * @param {string} dir
+ * @returns {Promise<string>}
+ */
+async function resolveExistingDirectory(label, dir) {
+  let real;
+  try {
+    real = await realpath(resolve(dir));
+  } catch (error) {
+    throw new Error(`${label} is not readable: ${dir} (${error instanceof Error ? error.message : String(error)})`);
+  }
+  let info;
+  try {
+    info = await stat(real);
+  } catch (error) {
+    throw new Error(`${label} is not readable: ${dir} (${error instanceof Error ? error.message : String(error)})`);
+  }
+  if (!info.isDirectory()) {
+    throw new Error(`${label} is not a directory: ${dir}`);
+  }
+  return real;
 }
 
 async function main() {
@@ -313,17 +563,29 @@ async function main() {
     return;
   }
 
+  let rootDir;
   try {
-    const info = await stat(options.root);
-    if (!info.isDirectory()) throw new Error('not a directory');
+    rootDir = await resolveExistingDirectory('web root', options.root);
   } catch (error) {
-    console.error(`web root is not readable: ${options.root} (${error.message})`);
+    console.error(error.message);
     console.error('Build the WASM shell first; see web-host/README.md.');
     process.exitCode = 1;
     return;
   }
 
-  const server = createStaticServer({ root: options.root });
+  let packRootDir = null;
+  if (options.packRoot !== null) {
+    try {
+      packRootDir = await resolveExistingDirectory('pack root', options.packRoot);
+    } catch (error) {
+      console.error(error.message);
+      console.error('Pass --pack-root only with an existing directory of player-owned pack files.');
+      process.exitCode = 1;
+      return;
+    }
+  }
+
+  const server = createStaticServer({ root: rootDir, packRoot: packRootDir });
   server.on('error', (error) => {
     console.error(`web host error: ${error.message}`);
     process.exitCode = 1;
@@ -331,7 +593,12 @@ async function main() {
   server.listen(options.port, options.host, () => {
     const address = server.address();
     const port = typeof address === 'object' && address !== null ? address.port : options.port;
-    console.log(`D2Rust Gate 0 web host: serving ${options.root} at http://${options.host}:${port}/`);
+    console.log(`D2Rust Gate 1 web host: serving ${rootDir} at http://${options.host}:${port}/`);
+    if (packRootDir !== null) {
+      console.log(`Pack files: ${packRootDir} read-only at /pack/`);
+    } else {
+      console.log('Pack files: disabled (pass --pack-root <dir> to opt in)');
+    }
   });
 }
 

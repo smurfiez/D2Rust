@@ -3,9 +3,9 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>D2Rust - Gate 0 Bevy probe</title>
+    <title>D2Rust - Gate 1 Classic 2D presentation</title>
     <!--
-      Self-contained bootstrap page for the Gate 0 Bevy WASM probe.
+      Self-contained bootstrap page for the Gate 1 Bevy WASM demonstration shell.
       No external JavaScript, CSS, fonts or game assets are referenced; the only
       script loaded is the locally generated wasm-bindgen glue `./d2s_web.js`.
       Copy this file to `artifacts/web/index.html` after running wasm-bindgen.
@@ -55,9 +55,9 @@
   </head>
   <body>
     <main id="bevy-stage">
-      <canvas id="bevy" aria-label="D2Rust Gate 0 Bevy rendering probe"></canvas>
+      <canvas id="bevy" aria-label="D2Rust Gate 1 Bevy demonstration shell"></canvas>
     </main>
-    <p id="shell-status" role="status">Starting D2Rust Gate 0 Bevy probe...</p>
+    <p id="shell-status" role="status">Starting D2Rust Gate 1 demonstration shell...</p>
     <script type="module">
       import init from "./d2s_web.js";
 
@@ -67,10 +67,10 @@
         await init();
         if (status) status.hidden = true;
       } catch (error) {
-        console.error("D2Rust Gate 0 Bevy probe failed to start", error);
+        console.error("D2Rust Gate 1 demonstration shell failed to start", error);
         if (status) {
           status.hidden = false;
-          status.textContent = `D2Rust Gate 0 Bevy probe failed to start: ${
+          status.textContent = `D2Rust Gate 1 demonstration shell failed to start: ${
             error instanceof Error ? error.message : String(error)
           }`;
         }
