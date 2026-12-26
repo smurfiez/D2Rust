@@ -22,6 +22,17 @@
 //!   world units the target is cleared and the hero does not move that tick
 //!   (no snap to the clicked point). The target is a world point, never a
 //!   screen-pixel or layer-texture coordinate.
+//! - `input.ts` `moveVector()` normalizes keyboard/touch input to a full
+//!   unit vector, but returns the pad's left-stick vector with its magnitude
+//!   preserved (comment: "a stick pushed half way walks her at half pace").
+//!   `padControl.ts` supplies that vector through `gamepad.ts::stickVector`,
+//!   which maps the radial dead zone and clamps speed to `<= 1` full
+//!   deflection. In `Game.stepWorld`, position moves by
+//!   `move.x * speed * dt` (so half deflection moves 2.5 world units per
+//!   tick) while facing normalizes `move.x / length`; a zero move vector
+//!   leaves position and facing unchanged. Analog input is therefore a
+//!   distinct magnitude-preserving movement intent, never a keyboard
+//!   direction normalized to full speed.
 //!
 //! # D2Rust numeric rule
 //!
@@ -41,6 +52,15 @@
 //!   never exceed the whole-vector `327_680^2` step bound, preserving speed
 //!   without an 8-way cardinal facing. `UnitVector::scaled` remains the
 //!   separate rounded velocity helper and is not used for movement steps.
+//! - Analog deflection is a normalized `UnitVector` direction plus an
+//!   explicit Q16.16 [`AnalogMagnitude`] in `0..=1` full deflection. The
+//!   effective per-tick step is exactly `5 * magnitude_raw` Q16 raw units
+//!   (`150/30 = 5` world units at full deflection), so half deflection
+//!   `32_768` moves exactly `163_840` raw (`2.5` world units), quarter moves
+//!   `81_920` raw, and full deflection matches the keyboard full step. The
+//!   bounded geometry step guarantees `used.length_squared() <= step^2` and
+//!   facing is normalized from the actual displacement; a zero magnitude is
+//!   [`MoveIntent::Stop`] semantics (no movement, facing retained).
 //! - Click-to-walk uses `WorldPoint::advance_towards_point`, which clamps a
 //!   closer approach to the exact remaining distance instead of overshooting
 //!   (at the fixed 5-unit step and strict 6-unit stop distance the clamp is
@@ -49,9 +69,10 @@
 //! # State, intents and failure atomicity
 //!
 //! [`HeroMovement`] holds only world position, normalized facing and a
-//! [`MotionStage`] carrying the mutually exclusive active keyboard direction or
-//! fixed click target. Its JSON form is strict, validates every field, carries
-//! an explicit schema version and contains only raw integer coordinates.
+//! [`MotionStage`] carrying the mutually exclusive active keyboard direction,
+//! analog deflection or fixed click target. Its JSON form is strict, validates
+//! every field, carries an explicit schema version and contains only raw
+//! integer coordinates/magnitudes.
 //!
 //! [`advance_tick`] is a pure function: it takes the current state, a
 //! [`MoveIntent`] and a [`MotionEligibility`] guard and returns a
@@ -107,6 +128,11 @@ pub const HERO_SPEED_PER_TICK_UNITS: i32 = 5;
 /// Exact Q16.16 raw movement per full-speed tick (`5 * 65_536 = 327_680`).
 pub const HERO_SPEED_PER_TICK_RAW: i32 = HERO_SPEED_PER_TICK_UNITS * Q16_16_SCALE;
 
+/// Raw analog magnitude at full deflection (`1.0`, same Q16 scale as one
+/// world unit). The pinned host `stickVector` clamps speed to at most this;
+/// values above full deflection are rejected rather than becoming a boost.
+pub const ANALOG_MAGNITUDE_FULL_RAW: i32 = Q16_16_SCALE;
+
 /// Strict click-to-walk stop distance in world units (`ARRIVE_DISTANCE = 6`).
 ///
 /// A residual distance strictly less than this clears the target without
@@ -115,9 +141,12 @@ pub const CLICK_STOP_DISTANCE_UNITS: i32 = 6;
 
 /// Schema version of the serialized [`HeroMovement`] state.
 ///
-/// A future schema change must be introduced as an explicit versioned
-/// migration in the parent save format; this module rejects any other version
-/// instead of guessing an upgrade.
+/// Version 1 covers the `Direction`, `WalkTo` and `Analog` stages; the analog
+/// variant was added while this module was still unreleased and unwired from
+/// `Game` saves, so no existing persisted user format changed and no version
+/// bump is needed. A future schema change after integration must be introduced
+/// as an explicit versioned migration in the parent save format; this module
+/// rejects any other version instead of guessing an upgrade.
 pub const HERO_MOVEMENT_SCHEMA_VERSION: u32 = 1;
 
 /// Typed eligibility guard for the controller's play-state/death gate.
@@ -159,18 +188,97 @@ impl fmt::Display for MotionEligibility {
     }
 }
 
+/// Analog deflection magnitude in Q16.16 units of full speed (`0` at rest,
+/// `ANALOG_MAGNITUDE_FULL_RAW` full deflection).
+///
+/// Serializes as a bare signed raw integer and validates `0..=65_536` on
+/// construction and deserialization. Negative values, floats and values above
+/// full deflection fail typed instead of becoming a speed boost or silently
+/// clamping. A zero magnitude is accepted as an input meaning "at rest" and
+/// produces [`MoveIntent::Stop`]-equivalent motion (see [`MoveIntent::Analog`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[repr(transparent)]
+pub struct AnalogMagnitude(i32);
+
+impl AnalogMagnitude {
+    /// At rest (`0` raw, zero speed).
+    pub const ZERO: Self = Self(0);
+    /// Full deflection (`65_536` raw, full keyboard-equivalent speed).
+    pub const FULL: Self = Self(ANALOG_MAGNITUDE_FULL_RAW);
+
+    /// Construct from a raw Q16.16 magnitude in `0..=65_536`.
+    pub const fn from_raw(raw: i32) -> Result<Self, MovementError> {
+        if raw >= 0 && raw <= ANALOG_MAGNITUDE_FULL_RAW {
+            Ok(Self(raw))
+        } else {
+            Err(MovementError::AnalogMagnitudeOutOfRange { raw: raw as i64 })
+        }
+    }
+
+    /// Raw Q16.16 magnitude (`0` at rest, `65_536` full deflection).
+    pub const fn raw(self) -> i32 {
+        self.0
+    }
+
+    /// Whether this magnitude is at rest.
+    pub const fn is_zero(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Exact raw per-tick displacement budget: `5 * magnitude_raw`.
+    ///
+    /// Because a full-speed tick is exactly `5` world units (`150/30`), the
+    /// Q16 scale cancels: raw step = `(5 * raw_magnitude)`, e.g. `32768 ->
+    /// 163840` (2.5 units) and `16384 -> 81920` (1.25 units). The result is
+    /// always within the bounded [`WorldCoord`] range.
+    pub fn effective_step(self) -> Result<WorldCoord, MovementError> {
+        let step = self
+            .0
+            .checked_mul(HERO_SPEED_PER_TICK_UNITS)
+            .ok_or(MovementError::Overflow)?;
+        WorldCoord::from_raw(step).map_err(MovementError::from_geometry)
+    }
+}
+
+impl Serialize for AnalogMagnitude {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_i32(self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for AnalogMagnitude {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = i32::deserialize(deserializer)?;
+        Self::from_raw(raw).map_err(de::Error::custom)
+    }
+}
+
 /// Lightweight snapshot of how the current movement stage is driven.
 ///
-/// `Direction` and `WalkTo` are mutually exclusive by construction. `WalkTo`
-/// always carries a target at least the strict 6-unit stop distance away from
-/// the current position; states closer than that are invalid and rejected on
-/// restore.
+/// `Direction`, `Analog` and `WalkTo` are mutually exclusive by construction.
+/// `WalkTo` always carries a target at least the strict 6-unit stop distance
+/// away from the current position; states closer than that are invalid and
+/// rejected on restore. A persisted `Analog` stage must have non-zero
+/// magnitude (zero analog input clears to `Idle` on that tick).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MotionStage {
-    /// No active keyboard direction or click target; the hero stands still.
+    /// No active keyboard/analog direction or click target; the hero stands still.
     Idle,
-    /// Active keyboard direction, already normalized by geometry.
+    /// Active keyboard direction, already normalized by geometry (full speed).
     Direction(UnitVector),
+    /// Active analog deflection with preserved magnitude (`0..=1` full speed).
+    Analog {
+        /// Normalized movement/facing direction.
+        direction: UnitVector,
+        /// Preserved analog deflection magnitude (non-zero in persisted state).
+        magnitude: AnalogMagnitude,
+    },
     /// Active fixed click-to-walk world target.
     WalkTo(WorldPoint),
 }
@@ -217,6 +325,10 @@ pub enum InvalidMovementState {
     /// 6-unit stop distance. `advance_tick` always clears such a target, so
     /// this state cannot be produced by the movement state machine.
     ClickTargetWithinStopDistance,
+    /// A persisted `Analog` stage had zero magnitude. Zero analog input clears
+    /// the stage to `Idle` on that tick, so this state cannot be produced by
+    /// the movement state machine.
+    ZeroAnalogMagnitude,
 }
 
 impl fmt::Display for InvalidMovementState {
@@ -225,6 +337,10 @@ impl fmt::Display for InvalidMovementState {
             Self::ClickTargetWithinStopDistance => write!(
                 f,
                 "click target is strictly within the {CLICK_STOP_DISTANCE_UNITS}-world-unit stop distance"
+            ),
+            Self::ZeroAnalogMagnitude => write!(
+                f,
+                "persisted Analog stage has zero magnitude (zero analog clears to Idle)"
             ),
         }
     }
@@ -241,8 +357,18 @@ pub enum MovementError {
     MotionBlocked(MotionEligibility),
     /// A zero vector cannot define a movement direction/facing.
     ZeroDirection,
+    /// A keyboard direction vector was partial (length strictly below one
+    /// full-deflection world unit). It was rejected instead of silently
+    /// normalized to full speed; use [`MoveIntent::analog_from_raw_vector`] /
+    /// [`MoveIntent::Analog`] to preserve a partial magnitude.
+    PartialDirection,
     /// A raw direction was not an approximately unit-length Q16.16 vector.
     InvalidDirection,
+    /// An analog magnitude was negative or above full deflection (`1.0`).
+    AnalogMagnitudeOutOfRange {
+        /// Raw Q16.16 magnitude supplied by the caller.
+        raw: i64,
+    },
     /// Checked movement arithmetic left the bounded Q16.16 world range.
     Overflow,
     /// A raw command value was outside the bounded Q16.16 world range.
@@ -284,9 +410,16 @@ impl fmt::Display for MovementError {
             Self::ZeroDirection => {
                 f.write_str("zero direction cannot define hero movement or facing")
             }
-            Self::InvalidDirection => {
-                f.write_str("direction is not an approximately unit-length Q16.16 vector")
-            }
+            Self::PartialDirection => f.write_str(
+                "partial direction vector is not a full-speed keyboard direction; use MoveIntent::analog_from_raw_vector or MoveIntent::Analog to preserve magnitude",
+            ),
+            Self::InvalidDirection => f.write_str(
+                "direction is not an approximately unit-length Q16.16 vector (keyboard directions are full-length units; partial analog vectors use MoveIntent::Analog)",
+            ),
+            Self::AnalogMagnitudeOutOfRange { raw } => write!(
+                f,
+                "analog magnitude raw {raw} is outside [0, {ANALOG_MAGNITUDE_FULL_RAW}] (full deflection is {ANALOG_MAGNITUDE_FULL_RAW}; clamp raw stick deflection to full, values above full are not a speed boost)"
+            ),
             Self::Overflow => f.write_str(
                 "hero movement checked arithmetic exceeded the bounded world coordinate range",
             ),
@@ -366,7 +499,7 @@ impl HeroMovement {
         self.facing
     }
 
-    /// Current motion stage (idle, keyboard direction or fixed click target).
+    /// Current motion stage (idle, keyboard direction, analog or click target).
     pub const fn stage(&self) -> MotionStage {
         self.stage
     }
@@ -375,7 +508,7 @@ impl HeroMovement {
     pub const fn click_target(&self) -> Option<WorldPoint> {
         match self.stage {
             MotionStage::WalkTo(target) => Some(target),
-            MotionStage::Idle | MotionStage::Direction(_) => None,
+            MotionStage::Idle | MotionStage::Direction(_) | MotionStage::Analog { .. } => None,
         }
     }
 
@@ -383,7 +516,18 @@ impl HeroMovement {
     pub const fn keyboard_direction(&self) -> Option<UnitVector> {
         match self.stage {
             MotionStage::Direction(direction) => Some(direction),
-            MotionStage::Idle | MotionStage::WalkTo(_) => None,
+            MotionStage::Idle | MotionStage::Analog { .. } | MotionStage::WalkTo(_) => None,
+        }
+    }
+
+    /// Active analog `(direction, magnitude)`, if the stage is `Analog`.
+    pub const fn analog(&self) -> Option<(UnitVector, AnalogMagnitude)> {
+        match self.stage {
+            MotionStage::Analog {
+                direction,
+                magnitude,
+            } => Some((direction, magnitude)),
+            MotionStage::Idle | MotionStage::Direction(_) | MotionStage::WalkTo(_) => None,
         }
     }
 
@@ -394,16 +538,24 @@ impl HeroMovement {
     }
 
     fn validate_parts(position: WorldPoint, stage: MotionStage) -> Result<(), MovementError> {
-        if let MotionStage::WalkTo(target) = stage {
-            let stop = click_stop_distance()?;
-            if position
-                .distance_less_than(target, stop)
-                .map_err(MovementError::from_geometry)?
-            {
+        match stage {
+            MotionStage::WalkTo(target) => {
+                let stop = click_stop_distance()?;
+                if position
+                    .distance_less_than(target, stop)
+                    .map_err(MovementError::from_geometry)?
+                {
+                    return Err(MovementError::InvalidState(
+                        InvalidMovementState::ClickTargetWithinStopDistance,
+                    ));
+                }
+            }
+            MotionStage::Analog { magnitude, .. } if magnitude.is_zero() => {
                 return Err(MovementError::InvalidState(
-                    InvalidMovementState::ClickTargetWithinStopDistance,
+                    InvalidMovementState::ZeroAnalogMagnitude,
                 ));
             }
+            MotionStage::Idle | MotionStage::Direction(_) | MotionStage::Analog { .. } => {}
         }
         Ok(())
     }
@@ -426,31 +578,62 @@ impl Default for HeroMovement {
 
 /// One tick's typed movement request from the controller.
 ///
-/// Hosts capture repeated keyboard directions and click/hold world points;
-/// this module consumes no OS, touch or controller hardware input.
+/// Hosts capture repeated keyboard directions, analog stick vectors and
+/// click/hold world points; this module consumes no OS, touch or controller
+/// hardware input. Keyboard and analog are deliberately distinct: a keyboard
+/// [`MoveIntent::Direction`] always moves at full speed, while
+/// [`MoveIntent::Analog`] preserves its bounded deflection magnitude (source
+/// `input.ts` gives keys/touch a unit vector and the pad its stick magnitude).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MoveIntent {
-    /// Keep the current stage (including a held/fixed click target or active
-    /// keyboard direction). With no stage, the hero stands still.
+    /// Keep the current stage (including a held/fixed click target, active
+    /// keyboard direction or active analog deflection). With no stage, the
+    /// hero stands still.
     KeepCurrent,
-    /// Set a new normalized keyboard direction and clear any click target.
-    /// Hosts supply repeated key directions while keys are held; releasing
-    /// keys is [`MoveIntent::Stop`].
+    /// Set a new normalized keyboard direction and clear any click target or
+    /// analog deflection. Hosts supply repeated key directions while keys are
+    /// held; releasing keys is [`MoveIntent::Stop`]. Always full speed.
     Direction(UnitVector),
-    /// Set a fixed world click target and clear any keyboard intention.
+    /// Set an analog direction with preserved deflection magnitude, clearing
+    /// any click target or keyboard direction. A zero magnitude is accepted as
+    /// "at rest" and has [`MoveIntent::Stop`] semantics (no movement, stage
+    /// clears to `Idle`, facing retained); it is never converted to east or
+    /// full speed. Hosts whose resting pad should leave an active click target
+    /// walking (source `moveVector` returns zero without clearing the target)
+    /// send [`MoveIntent::KeepCurrent`] instead of zero analog.
+    Analog {
+        /// Normalized deflection direction.
+        direction: UnitVector,
+        /// Q16.16 deflection magnitude in `0..=1` full speed.
+        magnitude: AnalogMagnitude,
+    },
+    /// Set a fixed world click target and clear any keyboard/analog intention.
     WalkTo(WorldPoint),
-    /// Clear both click target and keyboard direction, retaining position and
-    /// facing.
+    /// Clear click target, keyboard direction and analog deflection, retaining
+    /// position and facing.
     Stop,
 }
 
 impl MoveIntent {
     /// Build a keyboard [`MoveIntent::Direction`] by normalizing a bounded
-    /// Q16.16 world vector with geometry (diagonals normalize to unit length).
+    /// Q16.16 **full-deflection** world vector with geometry (diagonals
+    /// normalize to unit length without changing speed).
     ///
-    /// Zero fails with [`MovementError::ZeroDirection`]; bounded out-of-range
-    /// vectors fail with `OutOfRange`; no floating-point input is accepted.
+    /// Partial vectors (length strictly below one world unit, for example a
+    /// half stick `32_768` raw) fail with [`MovementError::PartialDirection`]
+    /// and are never silently normalized to full speed; use
+    /// [`MoveIntent::analog_from_raw_vector`] or [`MoveIntent::Analog`] for
+    /// partial deflection. Zero fails with [`MovementError::ZeroDirection`];
+    /// bounded out-of-range vectors fail with `OutOfRange`; no floating-point
+    /// input is accepted.
     pub fn direction_from_vector(vector: WorldVector) -> Result<Self, MovementError> {
+        if vector == WorldVector::ZERO {
+            return Err(MovementError::ZeroDirection);
+        }
+        let full_squared = u128::from(Q16_16_SCALE as u32) * u128::from(Q16_16_SCALE as u32);
+        if vector.length_squared() < full_squared {
+            return Err(MovementError::PartialDirection);
+        }
         UnitVector::normalize(vector)
             .map(Self::Direction)
             .map_err(MovementError::from_geometry)
@@ -459,9 +642,9 @@ impl MoveIntent {
     /// Build a keyboard direction from raw Q16.16 components that must
     /// already be an approximately unit-length vector.
     ///
-    /// Zero fails with `ZeroDirection`; non-unit raw directions fail with
-    /// `InvalidDirection`; raw components outside the bounded model range
-    /// fail with `OutOfRange`.
+    /// Zero fails with `ZeroDirection`; non-unit raw directions (including
+    /// partial vectors such as `(32_768, 0)`) fail with `InvalidDirection`;
+    /// raw components outside the bounded model range fail with `OutOfRange`.
     pub fn direction_from_raw_unit(x: i32, y: i32) -> Result<Self, MovementError> {
         // Enforce the bounded Q16.16 coordinate range before geometry's
         // squared-norm check so extreme raw values fail typed.
@@ -473,10 +656,49 @@ impl MoveIntent {
     }
 
     /// Build a keyboard direction from raw Q16.16 vector components,
-    /// normalizing the bounded vector with geometry.
+    /// normalizing the bounded **full-deflection** vector with geometry.
+    ///
+    /// Partial vectors (for example a half stick `(32_768, 0)`) fail with
+    /// [`MovementError::PartialDirection`] instead of being silently
+    /// converted to full speed; use [`MoveIntent::analog_from_raw_vector`].
     pub fn direction_from_raw_vector(dx: i32, dy: i32) -> Result<Self, MovementError> {
         let vector = WorldVector::from_raw(dx, dy).map_err(MovementError::from_geometry)?;
         Self::direction_from_vector(vector)
+    }
+
+    /// Build an analog [`MoveIntent::Analog`] from a bounded raw Q16.16
+    /// deflection vector, preserving its magnitude (source `input.ts` pad
+    /// vector: a stick pushed half way walks at half pace).
+    ///
+    /// * `(32_768, 0)` -> direction east, magnitude `32_768` (`0.5`), which
+    ///   moves exactly `163_840` raw (`2.5` world units) per tick.
+    /// * `(16_384, 0)` -> direction east, magnitude `16_384` (`0.25`).
+    /// * Zero vector returns [`MoveIntent::Stop`] (source zero move vector has
+    ///   no direction; it never resets facing to east).
+    /// * Magnitude is the exact floor integer length of the raw vector so it
+    ///   can never overstate deflection. A vector longer than one world unit
+    ///   (above full deflection) fails typed with
+    ///   [`MovementError::AnalogMagnitudeOutOfRange`]; hosts apply the source
+    ///   `stickVector` clamp before sending and this module never boosts speed
+    ///   above full deflection. Non-zero input direction is normalized by
+    ///   geometry, independent of its magnitude.
+    pub fn analog_from_raw_vector(dx: i32, dy: i32) -> Result<Self, MovementError> {
+        let vector = WorldVector::from_raw(dx, dy).map_err(MovementError::from_geometry)?;
+        if vector == WorldVector::ZERO {
+            return Ok(Self::Stop);
+        }
+        let raw_length = floor_sqrt_u128(vector.length_squared());
+        if raw_length > u128::from(ANALOG_MAGNITUDE_FULL_RAW as u32) {
+            return Err(MovementError::AnalogMagnitudeOutOfRange {
+                raw: i64::try_from(raw_length).unwrap_or(i64::MAX),
+            });
+        }
+        let magnitude = AnalogMagnitude::from_raw(raw_length as i32)?;
+        let direction = UnitVector::normalize(vector).map_err(MovementError::from_geometry)?;
+        Ok(Self::Analog {
+            direction,
+            magnitude,
+        })
     }
 }
 
@@ -505,10 +727,17 @@ pub struct MovementStep {
 /// Rules implemented from the pinned source:
 /// 1. `MotionEligibility` must be `Allowed`; otherwise `MotionBlocked`.
 /// 2. `Stop` clears target/direction and retains position and facing.
-/// 3. `Direction` clears the click target, moves one full-speed step
-///    (`5` world units) along the already-normalized unit vector, and sets
-///    facing to that unit vector.
-/// 4. `WalkTo` clears keyboard direction and walks straight toward the fixed
+/// 3. `Direction` clears the click target and analog, moves one full-speed
+///    step (`5` world units) along the already-normalized unit vector, and
+///    sets facing to the normalized displacement actually applied.
+/// 4. `Analog { direction, magnitude }` clears the click target and keyboard
+///    direction. A zero magnitude has `Stop` semantics (no movement, stage
+///    becomes `Idle`, facing retained). Otherwise it moves with the exact
+///    bounded step `5 * magnitude_raw` Q16 raw units (half `32_768` ->
+///    `163_840` raw = 2.5 units; quarter `16_384` -> `81_920` raw = 1.25
+///    units) along the normalized direction, sets facing to the normalized
+///    displacement actually applied, and keeps the `Analog` stage.
+/// 5. `WalkTo` clears keyboard/analog direction and walks straight toward the fixed
 ///    world target. Residual distance strictly `< 6` world units clears the
 ///    target with no movement (and preserves facing). Otherwise the step is
 ///    clamped by geometry to the true remaining distance (never passing a
@@ -516,8 +745,9 @@ pub struct MovementStep {
 ///    updated to the normalized displacement actually applied; a resulting
 ///    residual `< 6` clears the target at the end of the moving tick so a
 ///    persisted `WalkTo` stage always has a target at least 6 units away.
-/// 5. `KeepCurrent` continues the current stage without changing it
-///    (fixed click target or keyboard direction); `Idle` stays still.
+/// 6. `KeepCurrent` continues the current stage without changing it
+///    (fixed click target, keyboard direction or analog deflection); `Idle`
+///    stays still.
 pub fn advance_tick(
     state: &HeroMovement,
     intent: MoveIntent,
@@ -542,6 +772,10 @@ pub fn advance_tick(
                 MotionStage::Direction(direction),
                 step,
             ),
+            MotionStage::Analog {
+                direction,
+                magnitude,
+            } => advance_analog(state.position, state.facing, direction, magnitude),
             MotionStage::WalkTo(target) => {
                 advance_to_target(state.position, state.facing, target, step)
             }
@@ -553,8 +787,37 @@ pub fn advance_tick(
             MotionStage::Direction(direction),
             step,
         ),
+        MoveIntent::Analog {
+            direction,
+            magnitude,
+        } => advance_analog(state.position, state.facing, direction, magnitude),
         MoveIntent::WalkTo(target) => advance_to_target(state.position, state.facing, target, step),
     }
+}
+
+/// Apply analog deflection: preserve magnitude (`5 * magnitude_raw` raw step)
+/// and treat zero magnitude as `Stop` semantics (no movement, idle, facing
+/// kept) instead of converting it to east or full speed.
+fn advance_analog(
+    position: WorldPoint,
+    facing: UnitVector,
+    direction: UnitVector,
+    magnitude: AnalogMagnitude,
+) -> Result<MovementStep, MovementError> {
+    if magnitude.is_zero() {
+        return Ok(idle_step(position, facing, MotionStage::Idle));
+    }
+    let step = magnitude.effective_step()?;
+    advance_in_direction(
+        position,
+        facing,
+        direction,
+        MotionStage::Analog {
+            direction,
+            magnitude,
+        },
+        step,
+    )
 }
 
 fn idle_step(position: WorldPoint, facing: UnitVector, stage: MotionStage) -> MovementStep {
@@ -659,7 +922,86 @@ fn click_stop_distance() -> Result<WorldCoord, MovementError> {
     WorldCoord::from_units(CLICK_STOP_DISTANCE_UNITS).map_err(MovementError::from_geometry)
 }
 
+/// Exact floor integer square root of a `u128` (deterministic integer-only
+/// fixed-point magnitude derivation; never overstates analog deflection).
+fn floor_sqrt_u128(value: u128) -> u128 {
+    if value < 2 {
+        return value;
+    }
+    let bits = 128 - value.leading_zeros();
+    let mut x = 1u128 << bits.div_ceil(2);
+    loop {
+        let next = (x + value / x) / 2;
+        if next >= x {
+            return x;
+        }
+        x = next;
+    }
+}
+
 // --- Strict serialization -------------------------------------------------
+
+/// Strict wire payload for [`MotionStage::Analog`] / [`MoveIntent::Analog`]:
+/// exactly the `direction` and `magnitude` fields, no unknown/duplicate fields
+/// and no sequence/tuple form.
+#[derive(Serialize)]
+struct AnalogPayload {
+    direction: UnitVector,
+    magnitude: AnalogMagnitude,
+}
+
+impl<'de> Deserialize<'de> for AnalogPayload {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct AnalogPayloadVisitor;
+
+        impl<'de> Visitor<'de> for AnalogPayloadVisitor {
+            type Value = AnalogPayload;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON object with exactly the fields direction and magnitude")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut direction: Option<UnitVector> = None;
+                let mut magnitude: Option<AnalogMagnitude> = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "direction" => {
+                            if direction.is_some() {
+                                return Err(de::Error::duplicate_field("direction"));
+                            }
+                            direction = Some(map.next_value()?);
+                        }
+                        "magnitude" => {
+                            if magnitude.is_some() {
+                                return Err(de::Error::duplicate_field("magnitude"));
+                            }
+                            magnitude = Some(map.next_value()?);
+                        }
+                        other => {
+                            return Err(de::Error::unknown_field(
+                                other,
+                                &["direction", "magnitude"],
+                            ));
+                        }
+                    }
+                }
+                Ok(AnalogPayload {
+                    direction: direction.ok_or_else(|| de::Error::missing_field("direction"))?,
+                    magnitude: magnitude.ok_or_else(|| de::Error::missing_field("magnitude"))?,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(AnalogPayloadVisitor)
+    }
+}
 
 impl Serialize for HeroMovement {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
@@ -771,6 +1113,20 @@ impl Serialize for MotionStage {
                 map.serialize_entry("Direction", direction)?;
                 map.end()
             }
+            Self::Analog {
+                direction,
+                magnitude,
+            } => {
+                let mut map = serializer.serialize_map(Some(1))?;
+                map.serialize_entry(
+                    "Analog",
+                    &AnalogPayload {
+                        direction: *direction,
+                        magnitude: *magnitude,
+                    },
+                )?;
+                map.end()
+            }
             Self::WalkTo(target) => {
                 let mut map = serializer.serialize_map(Some(1))?;
                 map.serialize_entry("WalkTo", target)?;
@@ -792,7 +1148,7 @@ impl<'de> Deserialize<'de> for MotionStage {
 
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str(
-                    "either \"Idle\" or a single-entry object {\"Direction\": unit} or {\"WalkTo\": point}",
+                    "either \"Idle\" or a single-entry object {\"Direction\": unit}, {\"Analog\": {direction, magnitude}} or {\"WalkTo\": point}",
                 )
             }
 
@@ -805,7 +1161,7 @@ impl<'de> Deserialize<'de> for MotionStage {
                 } else {
                     Err(de::Error::unknown_variant(
                         value,
-                        &["Idle", "Direction", "WalkTo"],
+                        &["Idle", "Direction", "Analog", "WalkTo"],
                     ))
                 }
             }
@@ -819,6 +1175,18 @@ impl<'de> Deserialize<'de> for MotionStage {
                     .ok_or_else(|| de::Error::invalid_length(0, &self))?;
                 let stage = match key.as_str() {
                     "Direction" => MotionStage::Direction(map.next_value::<UnitVector>()?),
+                    "Analog" => {
+                        let payload = map.next_value::<AnalogPayload>()?;
+                        if payload.magnitude.is_zero() {
+                            return Err(de::Error::custom(MovementError::InvalidState(
+                                InvalidMovementState::ZeroAnalogMagnitude,
+                            )));
+                        }
+                        MotionStage::Analog {
+                            direction: payload.direction,
+                            magnitude: payload.magnitude,
+                        }
+                    }
                     "WalkTo" => MotionStage::WalkTo(map.next_value::<WorldPoint>()?),
                     "Idle" => {
                         return Err(de::Error::custom(
@@ -828,7 +1196,7 @@ impl<'de> Deserialize<'de> for MotionStage {
                     other => {
                         return Err(de::Error::unknown_variant(
                             other,
-                            &["Idle", "Direction", "WalkTo"],
+                            &["Idle", "Direction", "Analog", "WalkTo"],
                         ));
                     }
                 };
@@ -858,6 +1226,20 @@ impl Serialize for MoveIntent {
                 map.serialize_entry("Direction", direction)?;
                 map.end()
             }
+            Self::Analog {
+                direction,
+                magnitude,
+            } => {
+                let mut map = serializer.serialize_map(Some(1))?;
+                map.serialize_entry(
+                    "Analog",
+                    &AnalogPayload {
+                        direction: *direction,
+                        magnitude: *magnitude,
+                    },
+                )?;
+                map.end()
+            }
             Self::WalkTo(target) => {
                 let mut map = serializer.serialize_map(Some(1))?;
                 map.serialize_entry("WalkTo", target)?;
@@ -879,7 +1261,7 @@ impl<'de> Deserialize<'de> for MoveIntent {
 
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str(
-                    "either \"KeepCurrent\"/\"Stop\" or a single-entry object {\"Direction\": unit} or {\"WalkTo\": point}",
+                    "either \"KeepCurrent\"/\"Stop\" or a single-entry object {\"Direction\": unit}, {\"Analog\": {direction, magnitude}} or {\"WalkTo\": point}",
                 )
             }
 
@@ -892,7 +1274,7 @@ impl<'de> Deserialize<'de> for MoveIntent {
                     "Stop" => Ok(MoveIntent::Stop),
                     other => Err(de::Error::unknown_variant(
                         other,
-                        &["KeepCurrent", "Direction", "WalkTo", "Stop"],
+                        &["KeepCurrent", "Direction", "Analog", "WalkTo", "Stop"],
                     )),
                 }
             }
@@ -906,6 +1288,13 @@ impl<'de> Deserialize<'de> for MoveIntent {
                     .ok_or_else(|| de::Error::invalid_length(0, &self))?;
                 let intent = match key.as_str() {
                     "Direction" => MoveIntent::Direction(map.next_value::<UnitVector>()?),
+                    "Analog" => {
+                        let payload = map.next_value::<AnalogPayload>()?;
+                        MoveIntent::Analog {
+                            direction: payload.direction,
+                            magnitude: payload.magnitude,
+                        }
+                    }
                     "WalkTo" => MoveIntent::WalkTo(map.next_value::<WorldPoint>()?),
                     "KeepCurrent" | "Stop" => {
                         return Err(de::Error::custom(
@@ -915,7 +1304,7 @@ impl<'de> Deserialize<'de> for MoveIntent {
                     other => {
                         return Err(de::Error::unknown_variant(
                             other,
-                            &["KeepCurrent", "Direction", "WalkTo", "Stop"],
+                            &["KeepCurrent", "Direction", "Analog", "WalkTo", "Stop"],
                         ));
                     }
                 };

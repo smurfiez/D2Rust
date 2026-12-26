@@ -1,45 +1,25 @@
 //! Source-evidenced Sorceress normal open-field movement contract tests.
 //!
-//! The module is included by path while registration of `movement` in
-//! `d2s-sim/src/lib.rs` and `geometry` in `d2s-model/src/lib.rs` is
-//! integration-owned (the same pending-registration pattern as
-//! `crates/d2s-model/tests/geometry.rs`); once the parent registers both, the
-//! exact same public API is exercised. Behavior comes from pinned build
-//! `20261224.1` / `b9cdbd537` (`player.ts`, `config.ts`, `Game.ts`): origin
-//! `(0, 0)`, facing east, `BASE_SPEED = 150`, `TICK = 1 / 30` (exactly 5 world
-//! units / 327_680 raw per tick), open-field `x += dx * speed * dt`, and
-//! click-to-walk stopping at residual distance strictly below
+//! Exercises the registered public `d2s_sim::movement` API and
+//! `d2s_model::geometry` primitives directly. Behavior comes from pinned build
+//! `20261224.1` / `b9cdbd537` (`player.ts`, `config.ts`, `Game.ts`, `input.ts`,
+//! `padControl.ts`, `gamepad.ts`): origin `(0, 0)`, facing east,
+//! `BASE_SPEED = 150`, `TICK = 1 / 30` (exactly 5 world units / 327_680 raw
+//! per full-speed tick), keyboard/touch direction normalized to full speed,
+//! pad analog deflection preserving magnitude (`stickVector` clamped to
+//! `<= 1` full deflection), open-field `x += dx * speed * dt` with normalized
+//! facing, and click-to-walk stopping at residual distance strictly below
 //! `ARRIVE_DISTANCE = 6` world units.
 
-// The movement module is included by path while registration in
-// `d2s-sim/src/lib.rs` and `d2s-model/src/lib.rs` is integration-owned (the
-// same pending-registration pattern as `crates/d2s-model/tests/geometry.rs`).
-// `d2s_model` is aliased locally to the real model crate's canonical types plus
-// the path-included geometry module, so this test exercises the exact same
-// `crate::ids`/`d2s_model::geometry` imports once the parent registers them.
-extern crate d2s_model as real_d2s_model;
-extern crate self as d2s_model;
-
-pub use real_d2s_model::{
-    CommandId, GenerationId, MAX_SAFE_INTEGER, NumericError, SessionId, Tick, TickDuration,
-};
-
-#[path = "../../d2s-model/src/geometry.rs"]
-pub mod geometry;
-#[path = "../src/ids.rs"]
-pub mod ids;
-#[path = "../src/movement.rs"]
-mod movement;
-
-use geometry::{
+use d2s_model::geometry::{
     GeometryError, MAX_WORLD_COORD_RAW, MIN_WORLD_COORD_RAW, Q16_16_SCALE, UnitVector, WorldCoord,
     WorldPoint, WorldVector,
 };
-use movement::{
-    CLICK_STOP_DISTANCE_UNITS, HERO_MOVEMENT_SCHEMA_VERSION, HERO_SPEED_PER_TICK_RAW,
-    HERO_SPEED_PER_TICK_UNITS, HERO_SPEED_UNITS_PER_SECOND, HeroMovement, InvalidMovementState,
-    MotionEligibility, MotionStage, MoveIntent, MovementError, MovementStep, UnsupportedMovement,
-    advance_tick,
+use d2s_sim::movement::{
+    ANALOG_MAGNITUDE_FULL_RAW, AnalogMagnitude, CLICK_STOP_DISTANCE_UNITS,
+    HERO_MOVEMENT_SCHEMA_VERSION, HERO_SPEED_PER_TICK_RAW, HERO_SPEED_PER_TICK_UNITS,
+    HERO_SPEED_UNITS_PER_SECOND, HeroMovement, InvalidMovementState, MotionEligibility,
+    MotionStage, MoveIntent, MovementError, MovementStep, UnsupportedMovement, advance_tick,
 };
 
 fn coord_units(units: i32) -> WorldCoord {
@@ -110,8 +90,50 @@ fn constants_match_pinned_sorceress_source() {
     assert_eq!(HERO_SPEED_PER_TICK_UNITS, 5);
     assert_eq!(HERO_SPEED_PER_TICK_RAW, 327_680);
     assert_eq!(HERO_SPEED_PER_TICK_RAW, 5 * Q16_16_SCALE);
+    assert_eq!(ANALOG_MAGNITUDE_FULL_RAW, 65_536);
     assert_eq!(CLICK_STOP_DISTANCE_UNITS, 6);
     assert_eq!(HERO_MOVEMENT_SCHEMA_VERSION, 1);
+    assert_eq!(AnalogMagnitude::ZERO.raw(), 0);
+    assert_eq!(AnalogMagnitude::FULL.raw(), ANALOG_MAGNITUDE_FULL_RAW);
+    assert_eq!(AnalogMagnitude::default(), AnalogMagnitude::ZERO);
+    assert!(AnalogMagnitude::ZERO.is_zero());
+    assert!(!AnalogMagnitude::FULL.is_zero());
+    assert_eq!(
+        AnalogMagnitude::from_raw(32_768).expect("half").raw(),
+        32_768
+    );
+    assert_eq!(
+        AnalogMagnitude::from_raw(32_768)
+            .expect("half")
+            .effective_step()
+            .expect("step")
+            .raw(),
+        163_840
+    );
+    assert_eq!(
+        AnalogMagnitude::from_raw(16_384)
+            .expect("quarter")
+            .effective_step()
+            .expect("step")
+            .raw(),
+        81_920
+    );
+    assert_eq!(
+        AnalogMagnitude::FULL.effective_step().expect("step").raw(),
+        HERO_SPEED_PER_TICK_RAW
+    );
+    assert_eq!(
+        AnalogMagnitude::ZERO.effective_step().expect("step").raw(),
+        0
+    );
+    assert_eq!(
+        AnalogMagnitude::from_raw(-1),
+        Err(MovementError::AnalogMagnitudeOutOfRange { raw: -1 })
+    );
+    assert_eq!(
+        AnalogMagnitude::from_raw(ANALOG_MAGNITUDE_FULL_RAW + 1),
+        Err(MovementError::AnalogMagnitudeOutOfRange { raw: 65_537 })
+    );
     assert_eq!(
         WorldCoord::from_ratio(150, 30).expect("exact ratio").raw(),
         HERO_SPEED_PER_TICK_RAW
@@ -369,6 +391,57 @@ fn invalid_zero_and_non_unit_raw_directions_fail_typed_without_mutation() {
         Err(MovementError::ZeroDirection)
     );
 
+    // A partial (below full-deflection) vector is never silently normalized
+    // to full keyboard speed. Half stick 32_768 raw is 0.5 world unit; the
+    // keyboard helper must reject it with typed guidance to use analog.
+    for partial in [
+        (32_768, 0),
+        (0, 32_768),
+        (58_982, 0),
+        (16_384, 0),
+        (23_170, 23_170),
+        (-32_768, 0),
+    ] {
+        let error = MoveIntent::direction_from_raw_vector(partial.0, partial.1)
+            .expect_err("partial vector must not become full speed");
+        assert_eq!(
+            error,
+            MovementError::PartialDirection,
+            "partial {partial:?}"
+        );
+        let text = error.to_string();
+        assert!(text.contains("partial"), "{text}");
+        assert!(text.contains("analog_from_raw_vector"), "{text}");
+        assert!(text.contains("preserve magnitude"), "{text}");
+    }
+    assert_eq!(
+        MoveIntent::direction_from_vector(vector_raw(32_768, 0)),
+        Err(MovementError::PartialDirection)
+    );
+    assert_eq!(
+        MoveIntent::direction_from_vector(vector_raw(32_768, 32_768)),
+        Err(MovementError::PartialDirection)
+    );
+    assert_eq!(
+        MoveIntent::direction_from_raw_vector(32_768, 0),
+        Err(MovementError::PartialDirection)
+    );
+    // Half stick through the raw-unit keyboard literal also fails typed
+    // instead of passing as full-speed East.
+    assert_eq!(
+        MoveIntent::direction_from_raw_unit(32_768, 0),
+        Err(MovementError::InvalidDirection)
+    );
+    // Full-deflection direction vectors still normalize to full speed.
+    assert_eq!(
+        MoveIntent::direction_from_raw_vector(65_536, 0),
+        Ok(MoveIntent::Direction(UnitVector::EAST))
+    );
+    assert_eq!(
+        MoveIntent::direction_from_vector(WorldVector::from_units(1, 1).expect("diagonal vector")),
+        Ok(MoveIntent::Direction(diagonal_unit(1, 1)))
+    );
+
     // A raw direction that is not approximately unit length fails typed.
     assert_eq!(
         MoveIntent::direction_from_raw_unit(1, 0),
@@ -483,6 +556,33 @@ fn boundary_overflow_fails_typed_atomically_and_exact_edge_succeeds() {
         MovementError::Overflow
             .to_string()
             .contains("exceeded the bounded world coordinate range")
+    );
+
+    // Analog movement obeys the same checked world bound atomically (no
+    // clamping and no partial mutation), including a half-deflection step.
+    let analog_half = MoveIntent::Analog {
+        direction: UnitVector::EAST,
+        magnitude: AnalogMagnitude::from_raw(32_768).expect("half"),
+    };
+    assert_eq!(
+        advance_tick(&at_edge, analog_half, allowed()),
+        Err(MovementError::Overflow)
+    );
+    assert_eq!(at_edge, snapshot);
+    let one_raw_before_edge = HeroMovement::from_parts(
+        point_raw(MAX_WORLD_COORD_RAW - 1, 0),
+        UnitVector::EAST,
+        MotionStage::Idle,
+    )
+    .expect("one raw before edge");
+    // Even half-pace analog cannot fit in one raw unit at the edge.
+    assert_eq!(
+        advance_tick(&one_raw_before_edge, analog_half, allowed()),
+        Err(MovementError::Overflow)
+    );
+    assert_eq!(
+        one_raw_before_edge.position().x.raw(),
+        MAX_WORLD_COORD_RAW - 1
     );
 
     // Vertical overflow is likewise typed and atomic.
@@ -1089,12 +1189,25 @@ fn blocked_eligibility_prevents_any_position_facing_or_stage_change() {
         )
         .expect("direction")
         .state;
+        let analog = advance_tick(
+            &HeroMovement::new(),
+            MoveIntent::analog_from_raw_vector(32_768, 0).expect("half analog"),
+            allowed(),
+        )
+        .expect("analog")
+        .state;
+        assert_eq!(analog.position(), point_raw(163_840, 0));
 
-        for state in [HeroMovement::new(), walking, directed] {
+        for state in [HeroMovement::new(), walking, directed, analog] {
             let snapshot = state;
             for intent in [
                 MoveIntent::KeepCurrent,
                 MoveIntent::Direction(UnitVector::WEST),
+                MoveIntent::analog_from_raw_vector(16_384, 0).expect("quarter analog"),
+                MoveIntent::Analog {
+                    direction: UnitVector::WEST,
+                    magnitude: AnalogMagnitude::FULL,
+                },
                 MoveIntent::WalkTo(point_units(0, 100)),
                 MoveIntent::Stop,
             ] {
@@ -1124,6 +1237,843 @@ fn blocked_eligibility_prevents_any_position_facing_or_stage_change() {
             .to_string()
             .contains("blocked in state dead")
     );
+}
+
+#[test]
+fn analog_half_and_quarter_preserve_magnitude_and_pace() {
+    let half = AnalogMagnitude::from_raw(32_768).expect("half");
+    let quarter = AnalogMagnitude::from_raw(16_384).expect("quarter");
+
+    // Source input.ts pad vector with preserved magnitude: 32_768 raw is 0.5
+    // world unit of stick deflection -> half speed, not keyboard full speed.
+    assert_eq!(
+        MoveIntent::analog_from_raw_vector(32_768, 0),
+        Ok(MoveIntent::Analog {
+            direction: UnitVector::EAST,
+            magnitude: half,
+        })
+    );
+    let intent = MoveIntent::analog_from_raw_vector(32_768, 0).expect("half analog");
+    match intent {
+        MoveIntent::Analog {
+            direction,
+            magnitude,
+        } => {
+            assert_eq!(direction, UnitVector::EAST);
+            assert_eq!(magnitude.raw(), 32_768);
+            assert_eq!(magnitude, half);
+            assert_ne!(magnitude, AnalogMagnitude::ZERO);
+            assert_ne!(magnitude, AnalogMagnitude::FULL);
+        }
+        other => panic!("expected Analog, got {other:?}"),
+    }
+
+    let first = advance_tick(&HeroMovement::new(), intent, allowed()).expect("half tick");
+    assert!(first.moved);
+    // Exact 2.5 world units = 163_840 raw (not the 327_680 full-speed step).
+    assert_eq!(first.used, vector_raw(163_840, 0));
+    assert_eq!(first.used.dx.raw(), 163_840);
+    assert_eq!(first.used.dx.raw(), 5 * Q16_16_SCALE / 2);
+    assert_ne!(first.used, vector_raw(327_680, 0));
+    assert_eq!(first.used.length_squared(), 163_840u128 * 163_840u128);
+    assert_eq!(first.state.position(), point_raw(163_840, 0));
+    assert_eq!(first.state.position(), point_raw(Q16_16_SCALE * 5 / 2, 0));
+    assert_eq!(first.state.facing(), UnitVector::EAST);
+    assert_eq!(
+        first.state.stage(),
+        MotionStage::Analog {
+            direction: UnitVector::EAST,
+            magnitude: half,
+        }
+    );
+    assert_eq!(first.state.analog(), Some((UnitVector::EAST, half)));
+    assert_eq!(first.state.click_target(), None);
+    assert_eq!(first.state.keyboard_direction(), None);
+
+    // Two half-speed ticks cover exactly the same 5-unit distance as one full
+    // keyboard tick; KeepCurrent continues the analog stage at half pace.
+    let second = advance_tick(&first.state, MoveIntent::KeepCurrent, allowed()).expect("half 2");
+    assert!(second.moved);
+    assert_eq!(second.used, vector_raw(163_840, 0));
+    assert_eq!(second.state.position(), point_raw(327_680, 0));
+    assert_eq!(second.state.position(), point_units(5, 0));
+    assert_eq!(second.state.facing(), UnitVector::EAST);
+    assert_eq!(second.state.stage(), first.state.stage());
+
+    let keyboard = advance_tick(
+        &HeroMovement::new(),
+        MoveIntent::Direction(UnitVector::EAST),
+        allowed(),
+    )
+    .expect("keyboard full tick");
+    assert_eq!(keyboard.used, vector_raw(327_680, 0));
+    assert_eq!(keyboard.state.position(), second.state.position());
+    assert_eq!(keyboard.state.position(), point_units(5, 0));
+    assert_ne!(first.used, keyboard.used);
+    assert_eq!(first.used.dx.raw() * 2, keyboard.used.dx.raw());
+
+    // Quarter deflection 16_384 raw -> 81_920 raw (1.25 world units); four
+    // quarter ticks equal one full-speed tick's position.
+    let quarter_intent = MoveIntent::analog_from_raw_vector(16_384, 0).expect("quarter");
+    assert_eq!(
+        quarter_intent,
+        MoveIntent::Analog {
+            direction: UnitVector::EAST,
+            magnitude: quarter,
+        }
+    );
+    let mut quarter_state = HeroMovement::new();
+    for _ in 0..4 {
+        let step = advance_tick(&quarter_state, quarter_intent, allowed()).expect("quarter tick");
+        assert!(step.moved);
+        assert_eq!(step.used, vector_raw(81_920, 0));
+        assert_eq!(step.used.dx.raw(), 5 * Q16_16_SCALE / 4);
+        assert_eq!(step.state.facing(), UnitVector::EAST);
+        assert_eq!(
+            step.state.stage(),
+            MotionStage::Analog {
+                direction: UnitVector::EAST,
+                magnitude: quarter,
+            }
+        );
+        quarter_state = step.state;
+    }
+    assert_eq!(quarter_state.position(), point_units(5, 0));
+    assert_eq!(quarter_state.position(), keyboard.state.position());
+
+    // Negative deflection walks west at the preserved magnitude, facing west.
+    let west = advance_tick(
+        &HeroMovement::new(),
+        MoveIntent::analog_from_raw_vector(-32_768, 0).expect("west half"),
+        allowed(),
+    )
+    .expect("west half tick");
+    assert!(west.moved);
+    assert_eq!(west.used, vector_raw(-163_840, 0));
+    assert_eq!(west.state.position(), point_raw(-163_840, 0));
+    assert_eq!(west.state.facing(), UnitVector::WEST);
+    assert_eq!(
+        west.state.stage(),
+        MotionStage::Analog {
+            direction: UnitVector::WEST,
+            magnitude: half,
+        }
+    );
+
+    // Full deflection matches the keyboard full step exactly; typed FULL and
+    // raw 65_536 agree.
+    let full = advance_tick(
+        &HeroMovement::new(),
+        MoveIntent::Analog {
+            direction: UnitVector::EAST,
+            magnitude: AnalogMagnitude::FULL,
+        },
+        allowed(),
+    )
+    .expect("full analog");
+    assert_eq!(full.used, keyboard.used);
+    assert_eq!(full.state.position(), keyboard.state.position());
+    assert_eq!(
+        MoveIntent::analog_from_raw_vector(65_536, 0),
+        Ok(MoveIntent::Analog {
+            direction: UnitVector::EAST,
+            magnitude: AnalogMagnitude::FULL,
+        })
+    );
+    // Negative full deflection is bounded west full speed.
+    let full_west = advance_tick(
+        &HeroMovement::new(),
+        MoveIntent::analog_from_raw_vector(-65_536, 0).expect("west full"),
+        allowed(),
+    )
+    .expect("west full tick");
+    assert_eq!(full_west.used, vector_raw(-327_680, 0));
+    assert_eq!(full_west.state.facing(), UnitVector::WEST);
+
+    // Above full deflection and unbounded input fail typed, never speed-boost.
+    assert_eq!(
+        MoveIntent::analog_from_raw_vector(65_537, 0),
+        Err(MovementError::AnalogMagnitudeOutOfRange { raw: 65_537 })
+    );
+    assert_eq!(
+        MoveIntent::analog_from_raw_vector(65_536, 65_536),
+        Err(MovementError::AnalogMagnitudeOutOfRange { raw: 92_681 })
+    );
+    assert_eq!(
+        MoveIntent::analog_from_raw_vector(70_000, 0),
+        Err(MovementError::AnalogMagnitudeOutOfRange { raw: 70_000 })
+    );
+    assert_eq!(
+        MoveIntent::analog_from_raw_vector(i32::MAX, 0),
+        Err(MovementError::OutOfRange)
+    );
+    assert_eq!(
+        MoveIntent::analog_from_raw_vector(i32::MIN, i32::MIN),
+        Err(MovementError::OutOfRange)
+    );
+}
+
+#[test]
+fn analog_zero_is_stop_and_preserves_facing() {
+    // Source zero move vector has no direction: accepted as Stop, not a silent
+    // east reset or full-speed move.
+    assert_eq!(
+        MoveIntent::analog_from_raw_vector(0, 0),
+        Ok(MoveIntent::Stop)
+    );
+
+    // Establish a non-east facing and non-zero position via half analog north
+    // (coordinate +y is down/south, so north is negative dy).
+    let north = advance_tick(
+        &HeroMovement::new(),
+        MoveIntent::analog_from_raw_vector(0, -32_768).expect("half north"),
+        allowed(),
+    )
+    .expect("north tick");
+    assert_eq!(north.used, vector_raw(0, -163_840));
+    assert_eq!(north.state.position(), point_raw(0, -163_840));
+    assert_eq!(north.state.facing(), UnitVector::NORTH);
+    let position = north.state.position();
+
+    let zero_raw = advance_tick(
+        &north.state,
+        MoveIntent::analog_from_raw_vector(0, 0).expect("zero raw"),
+        allowed(),
+    )
+    .expect("zero raw tick");
+    assert!(!zero_raw.moved);
+    assert_eq!(zero_raw.used, WorldVector::ZERO);
+    assert_eq!(zero_raw.state.position(), position);
+    assert_eq!(zero_raw.state.facing(), UnitVector::NORTH);
+    assert_eq!(zero_raw.state.stage(), MotionStage::Idle);
+    assert_eq!(zero_raw.state.analog(), None);
+
+    // Explicit Analog with zero magnitude is accepted and preserves the
+    // previous facing/position even when its direction field is non-north.
+    for direction in [UnitVector::EAST, UnitVector::SOUTH, UnitVector::WEST] {
+        let zero = advance_tick(
+            &north.state,
+            MoveIntent::Analog {
+                direction,
+                magnitude: AnalogMagnitude::ZERO,
+            },
+            allowed(),
+        )
+        .expect("zero analog");
+        assert!(!zero.moved);
+        assert_eq!(zero.used, WorldVector::ZERO);
+        assert_eq!(zero.state.position(), position);
+        assert_eq!(zero.state.facing(), UnitVector::NORTH);
+        assert_eq!(zero.state.stage(), MotionStage::Idle);
+    }
+
+    // Zero analog clears an active click target and keyboard direction while
+    // holding position and facing.
+    let walking = advance_tick(
+        &HeroMovement::new(),
+        MoveIntent::WalkTo(point_units(100, 0)),
+        allowed(),
+    )
+    .expect("walk")
+    .state;
+    let stopped_walk = advance_tick(
+        &walking,
+        MoveIntent::analog_from_raw_vector(0, 0).expect("zero raw"),
+        allowed(),
+    )
+    .expect("zero stops walk");
+    assert!(!stopped_walk.moved);
+    assert_eq!(stopped_walk.state.position(), walking.position());
+    assert_eq!(stopped_walk.state.facing(), UnitVector::EAST);
+    assert_eq!(stopped_walk.state.stage(), MotionStage::Idle);
+    assert_eq!(stopped_walk.state.click_target(), None);
+
+    let directed = advance_tick(
+        &north.state,
+        MoveIntent::Direction(UnitVector::SOUTH),
+        allowed(),
+    )
+    .expect("keyboard south")
+    .state;
+    assert_eq!(directed.facing(), UnitVector::SOUTH);
+    let stopped_direction = advance_tick(
+        &directed,
+        MoveIntent::Analog {
+            direction: UnitVector::EAST,
+            magnitude: AnalogMagnitude::ZERO,
+        },
+        allowed(),
+    )
+    .expect("zero stops direction");
+    assert!(!stopped_direction.moved);
+    assert_eq!(stopped_direction.state.position(), directed.position());
+    assert_eq!(stopped_direction.state.facing(), UnitVector::SOUTH);
+    assert_eq!(stopped_direction.state.stage(), MotionStage::Idle);
+    assert_eq!(stopped_direction.state.keyboard_direction(), None);
+}
+
+#[test]
+fn analog_diagonal_preserves_magnitude_and_bounded_budget() {
+    let diag = diagonal_unit(1, 1);
+    assert_eq!(diag.raw_components(), (46_341, 46_341));
+    let half = AnalogMagnitude::from_raw(32_768).expect("half");
+
+    // Exact typed half diagonal: bounded step (115_852, 115_852), half of the
+    // keyboard diagonal (231_704, 231_704), within the 163_840^2 budget.
+    let half_step = advance_tick(
+        &HeroMovement::new(),
+        MoveIntent::Analog {
+            direction: diag,
+            magnitude: half,
+        },
+        allowed(),
+    )
+    .expect("half diagonal");
+    assert!(half_step.moved);
+    assert_eq!(half_step.used, vector_raw(115_852, 115_852));
+    assert_eq!(half_step.state.position(), point_raw(115_852, 115_852));
+    assert_eq!(half_step.state.facing(), diag);
+    assert_eq!(half_step.state.analog(), Some((diag, half)));
+    let half_budget = 163_840u128 * 163_840u128;
+    assert!(half_step.used.length_squared() <= half_budget);
+    assert_eq!(half_step.used.length_squared(), 26_843_371_808);
+    assert_eq!(
+        half_step.used,
+        diag.bounded_scaled(WorldCoord::from_raw(163_840).expect("half step"))
+            .expect("bounded half")
+    );
+
+    // Keyboard diagonal remains the full bounded 5-unit step, not half and not
+    // double speed; two half diagonal steps equal one full keyboard diagonal.
+    let keyboard_diag = advance_tick(&HeroMovement::new(), MoveIntent::Direction(diag), allowed())
+        .expect("keyboard diagonal");
+    assert_eq!(keyboard_diag.used, vector_raw(231_704, 231_704));
+    assert!(keyboard_diag.used.length_squared() <= 327_680u128 * 327_680u128);
+    let twice_half =
+        advance_tick(&half_step.state, MoveIntent::KeepCurrent, allowed()).expect("second half");
+    assert!(twice_half.moved);
+    assert_eq!(twice_half.used, vector_raw(115_852, 115_852));
+    assert_eq!(twice_half.state.position(), point_raw(231_704, 231_704));
+    assert_eq!(twice_half.state.position(), keyboard_diag.state.position());
+    assert_eq!(twice_half.state.facing(), diag);
+
+    // Quarter diagonal: (57_926, 57_926), within the 81_920^2 budget.
+    let quarter_step = advance_tick(
+        &HeroMovement::new(),
+        MoveIntent::Analog {
+            direction: diag,
+            magnitude: AnalogMagnitude::from_raw(16_384).expect("quarter"),
+        },
+        allowed(),
+    )
+    .expect("quarter diagonal");
+    assert_eq!(quarter_step.used, vector_raw(57_926, 57_926));
+    assert!(quarter_step.used.length_squared() <= 81_920u128 * 81_920u128);
+    assert_eq!(quarter_step.state.facing(), diag);
+
+    // Raw diagonal half stick (23_170, 23_170): exact floor length is 32_767
+    // raw (true length ~32_767.33), never rounded up or normalized to full
+    // speed; the bounded budget uses 5 * 32_767 = 163_835 raw.
+    let raw_intent = MoveIntent::analog_from_raw_vector(23_170, 23_170).expect("raw diag half");
+    match raw_intent {
+        MoveIntent::Analog {
+            direction,
+            magnitude,
+        } => {
+            assert_eq!(direction, diag);
+            assert_eq!(magnitude.raw(), 32_767);
+        }
+        other => panic!("expected Analog, got {other:?}"),
+    }
+    let raw_step =
+        advance_tick(&HeroMovement::new(), raw_intent, allowed()).expect("raw diag tick");
+    assert!(raw_step.moved);
+    assert_eq!(raw_step.used, vector_raw(115_848, 115_848));
+    assert_eq!(raw_step.state.position(), point_raw(115_848, 115_848));
+    assert_eq!(raw_step.state.facing(), diag);
+    let raw_budget = 163_835u128 * 163_835u128;
+    assert!(raw_step.used.length_squared() <= raw_budget);
+    assert_eq!(raw_step.used.length_squared(), 26_841_518_208);
+    assert_ne!(raw_step.used, vector_raw(115_852, 115_852));
+    assert_ne!(raw_step.used, keyboard_diag.used);
+
+    // Directed non-axis diagonal raw vector (46_341, 23_170): preserved
+    // magnitude 51_810 raw (0.79 deflection) and normalized direction
+    // (58_617, 29_308), step 259_050 raw, bounded used (231_700, 115_848).
+    let directed_intent =
+        MoveIntent::analog_from_raw_vector(46_341, 23_170).expect("directed diagonal");
+    let directed_magnitude = AnalogMagnitude::from_raw(51_810).expect("magnitude");
+    assert_eq!(
+        directed_intent,
+        MoveIntent::Analog {
+            direction: UnitVector::from_raw(58_617, 29_308).expect("direction"),
+            magnitude: directed_magnitude,
+        }
+    );
+    let directed = advance_tick(&HeroMovement::new(), directed_intent, allowed())
+        .expect("directed diagonal tick");
+    assert!(directed.moved);
+    assert_eq!(directed.used, vector_raw(231_700, 115_848));
+    assert_eq!(directed.state.position(), point_raw(231_700, 115_848));
+    assert_eq!(
+        directed.state.facing(),
+        UnitVector::from_raw(58_617, 29_308).expect("direction")
+    );
+    assert_eq!(
+        directed.state.facing(),
+        UnitVector::normalize(directed.used).expect("actual facing")
+    );
+    let directed_budget = 259_050u128 * 259_050u128;
+    assert!(directed.used.length_squared() <= directed_budget);
+    assert_eq!(directed.used.length_squared(), 67_105_649_104);
+    assert!(directed.used.length_squared() < 327_680u128 * 327_680u128);
+    assert_eq!(
+        directed.used,
+        directed
+            .state
+            .facing()
+            .bounded_scaled(WorldCoord::from_raw(259_050).expect("step"))
+            .expect("bounded")
+    );
+
+    // Raw geometry-normalized full diagonal (46_341, 46_341) keeps full
+    // magnitude (floor 65_536) and matches keyboard full diagonal exactly.
+    let raw_full = MoveIntent::analog_from_raw_vector(46_341, 46_341).expect("raw full diagonal");
+    assert_eq!(
+        raw_full,
+        MoveIntent::Analog {
+            direction: diag,
+            magnitude: AnalogMagnitude::FULL,
+        }
+    );
+    let raw_full_step = advance_tick(&HeroMovement::new(), raw_full, allowed()).expect("raw full");
+    assert_eq!(raw_full_step.used, keyboard_diag.used);
+    assert_eq!(raw_full_step.state.facing(), diag);
+
+    // Slightly under-full raw diagonal (46_340, 46_340): floor magnitude
+    // 65_534, bounded used (231_697, 231_697), budget (327_670)^2; magnitude is
+    // never rounded up to full.
+    let under_full = MoveIntent::analog_from_raw_vector(46_340, 46_340).expect("under full");
+    match under_full {
+        MoveIntent::Analog { magnitude, .. } => assert_eq!(magnitude.raw(), 65_534),
+        other => panic!("expected Analog, got {other:?}"),
+    }
+    let under_step =
+        advance_tick(&HeroMovement::new(), under_full, allowed()).expect("under full tick");
+    assert_eq!(under_step.used, vector_raw(231_697, 231_697));
+    assert!(under_step.used.length_squared() <= 327_670u128 * 327_670u128);
+    assert_eq!(under_step.state.facing(), diag);
+}
+
+#[test]
+fn analog_reverse_is_immediate_next_tick_without_inertia() {
+    let half = AnalogMagnitude::from_raw(32_768).expect("half");
+    let east = advance_tick(
+        &HeroMovement::new(),
+        MoveIntent::Analog {
+            direction: UnitVector::EAST,
+            magnitude: half,
+        },
+        allowed(),
+    )
+    .expect("east half");
+    assert_eq!(east.used, vector_raw(163_840, 0));
+    assert_eq!(east.state.facing(), UnitVector::EAST);
+    assert_eq!(east.state.position(), point_raw(163_840, 0));
+
+    let west = advance_tick(
+        &east.state,
+        MoveIntent::Analog {
+            direction: UnitVector::WEST,
+            magnitude: half,
+        },
+        allowed(),
+    )
+    .expect("immediate analog reverse");
+    assert!(west.moved);
+    assert_eq!(west.used, vector_raw(-163_840, 0));
+    assert_eq!(west.state.position(), WorldPoint::ZERO);
+    assert_eq!(west.state.facing(), UnitVector::WEST);
+    assert_eq!(west.state.analog(), Some((UnitVector::WEST, half)));
+
+    // No inertia pass-through or smoothing on the following tick either.
+    let west_again =
+        advance_tick(&west.state, MoveIntent::KeepCurrent, allowed()).expect("west half again");
+    assert_eq!(west_again.used, vector_raw(-163_840, 0));
+    assert_eq!(west_again.state.position(), point_raw(-163_840, 0));
+    assert_eq!(west_again.state.facing(), UnitVector::WEST);
+}
+
+#[test]
+fn analog_and_other_intents_clear_each_other() {
+    let half = AnalogMagnitude::from_raw(32_768).expect("half");
+    let analog_south = MoveIntent::Analog {
+        direction: UnitVector::SOUTH,
+        magnitude: half,
+    };
+
+    // WalkTo active, then analog: click target clears, half-speed south.
+    let walking = advance_tick(
+        &HeroMovement::new(),
+        MoveIntent::WalkTo(point_units(100, 0)),
+        allowed(),
+    )
+    .expect("walk");
+    assert_eq!(walking.state.position(), point_units(5, 0));
+    assert_eq!(walking.state.click_target(), Some(point_units(100, 0)));
+
+    let analog = advance_tick(&walking.state, analog_south, allowed()).expect("analog clears walk");
+    assert!(analog.moved);
+    assert_eq!(analog.used, vector_raw(0, 163_840));
+    assert_eq!(
+        analog.state.position(),
+        point_raw(5 * Q16_16_SCALE, 163_840)
+    );
+    assert_eq!(analog.state.facing(), UnitVector::SOUTH);
+    assert_eq!(analog.state.click_target(), None);
+    assert_eq!(analog.state.keyboard_direction(), None);
+    assert_eq!(analog.state.analog(), Some((UnitVector::SOUTH, half)));
+
+    // KeepCurrent continues analog south at half pace.
+    let held =
+        advance_tick(&analog.state, MoveIntent::KeepCurrent, allowed()).expect("held analog");
+    assert!(held.moved);
+    assert_eq!(held.used, vector_raw(0, 163_840));
+    assert_eq!(held.state.position(), point_units(5, 5));
+    assert_eq!(held.state.analog(), Some((UnitVector::SOUTH, half)));
+
+    // WalkTo clears analog and resumes full-speed click walking.
+    let walk_target = point_units(5, 100);
+    let click = advance_tick(&held.state, MoveIntent::WalkTo(walk_target), allowed())
+        .expect("walk clears analog");
+    assert!(click.moved);
+    assert_eq!(click.used, vector_raw(0, 327_680));
+    assert_eq!(click.state.position(), point_units(5, 10));
+    assert_eq!(click.state.facing(), UnitVector::SOUTH);
+    assert_eq!(click.state.stage(), MotionStage::WalkTo(walk_target));
+    assert_eq!(click.state.analog(), None);
+    assert_eq!(click.state.keyboard_direction(), None);
+
+    // Keyboard Direction clears analog and remains full speed (never half).
+    let from_analog = advance_tick(
+        &held.state,
+        MoveIntent::Direction(UnitVector::EAST),
+        allowed(),
+    )
+    .expect("keyboard clears analog");
+    assert!(from_analog.moved);
+    assert_eq!(from_analog.used, vector_raw(327_680, 0));
+    assert_eq!(
+        from_analog.state.stage(),
+        MotionStage::Direction(UnitVector::EAST)
+    );
+    assert_eq!(from_analog.state.analog(), None);
+    assert_eq!(
+        from_analog.state.keyboard_direction(),
+        Some(UnitVector::EAST)
+    );
+
+    let keyboard_to_analog = advance_tick(
+        &from_analog.state,
+        MoveIntent::Analog {
+            direction: UnitVector::WEST,
+            magnitude: half,
+        },
+        allowed(),
+    )
+    .expect("analog clears keyboard");
+    assert!(keyboard_to_analog.moved);
+    assert_eq!(keyboard_to_analog.used, vector_raw(-163_840, 0));
+    assert_eq!(keyboard_to_analog.state.keyboard_direction(), None);
+    assert_eq!(keyboard_to_analog.state.click_target(), None);
+    assert_eq!(
+        keyboard_to_analog.state.analog(),
+        Some((UnitVector::WEST, half))
+    );
+    assert_eq!(keyboard_to_analog.state.facing(), UnitVector::WEST);
+
+    // Direction also clears an active WalkTo target.
+    let direction_clears_walk = advance_tick(
+        &click.state,
+        MoveIntent::Direction(UnitVector::EAST),
+        allowed(),
+    )
+    .expect("direction clears walk");
+    assert_eq!(direction_clears_walk.state.click_target(), None);
+    assert_eq!(
+        direction_clears_walk.state.stage(),
+        MotionStage::Direction(UnitVector::EAST)
+    );
+
+    // Stop clears analog and retains position/facing.
+    let stopped = advance_tick(&keyboard_to_analog.state, MoveIntent::Stop, allowed())
+        .expect("stop clears analog");
+    assert!(!stopped.moved);
+    assert_eq!(
+        stopped.state.position(),
+        keyboard_to_analog.state.position()
+    );
+    assert_eq!(stopped.state.facing(), UnitVector::WEST);
+    assert_eq!(stopped.state.stage(), MotionStage::Idle);
+    assert_eq!(stopped.state.analog(), None);
+}
+
+#[test]
+fn analog_strict_serialization_and_invariants() {
+    let half = AnalogMagnitude::from_raw(32_768).expect("half");
+    let quarter = AnalogMagnitude::from_raw(16_384).expect("quarter");
+
+    // AnalogMagnitude is a bare raw integer and validates 0..=65_536.
+    assert_eq!(serde_json::to_string(&half).expect("mag json"), "32768");
+    assert_eq!(serde_json::to_string(&quarter).expect("mag json"), "16384");
+    assert_eq!(
+        serde_json::to_string(&AnalogMagnitude::ZERO).expect("mag json"),
+        "0"
+    );
+    assert_eq!(
+        serde_json::to_string(&AnalogMagnitude::FULL).expect("mag json"),
+        "65536"
+    );
+    for (raw, value) in [(0, 0i32), (1, 1), (32_768, 32_768), (65_536, 65_536)] {
+        let magnitude = AnalogMagnitude::from_raw(raw).expect("valid magnitude");
+        let json = serde_json::to_string(&magnitude).expect("serialize");
+        assert_eq!(json, raw.to_string());
+        assert_eq!(
+            serde_json::from_str::<AnalogMagnitude>(&json).expect("restore"),
+            magnitude
+        );
+        assert_eq!(magnitude.raw(), value);
+    }
+    for bad in [
+        "-1",
+        "-32768",
+        "65537",
+        "100000",
+        "0.5",
+        "32768.0",
+        "\"32768\"",
+        "null",
+        "true",
+        "4294967296",
+    ] {
+        assert!(
+            serde_json::from_str::<AnalogMagnitude>(bad).is_err(),
+            "invalid analog magnitude must fail: {bad}"
+        );
+    }
+    assert!(
+        serde_json::from_str::<AnalogMagnitude>("-1")
+            .expect_err("negative")
+            .to_string()
+            .contains("outside [0, 65536]")
+    );
+    assert!(
+        serde_json::from_str::<AnalogMagnitude>("65537")
+            .expect_err("above full")
+            .to_string()
+            .contains("outside [0, 65536]")
+    );
+    assert!(
+        serde_json::from_str::<AnalogMagnitude>("0.5")
+            .expect_err("float")
+            .to_string()
+            .contains("invalid type")
+    );
+
+    // Exact canonical MoveIntent / MotionStage / state JSON with raw integers.
+    let half_intent = MoveIntent::analog_from_raw_vector(32_768, 0).expect("half analog");
+    let half_intent_json = r#"{"Analog":{"direction":{"x":65536,"y":0},"magnitude":32768}}"#;
+    assert_eq!(
+        serde_json::to_string(&half_intent).expect("serialize intent"),
+        half_intent_json
+    );
+    assert_eq!(
+        serde_json::from_str::<MoveIntent>(half_intent_json).expect("restore intent"),
+        half_intent
+    );
+
+    let half_stage = MotionStage::Analog {
+        direction: UnitVector::EAST,
+        magnitude: half,
+    };
+    let half_stage_json = r#"{"Analog":{"direction":{"x":65536,"y":0},"magnitude":32768}}"#;
+    assert_eq!(
+        serde_json::to_string(&half_stage).expect("serialize stage"),
+        half_stage_json
+    );
+    assert_eq!(
+        serde_json::from_str::<MotionStage>(half_stage_json).expect("restore stage"),
+        half_stage
+    );
+
+    let half_state = advance_tick(&HeroMovement::new(), half_intent, allowed())
+        .expect("half tick")
+        .state;
+    let half_state_json = concat!(
+        r#"{"schema_version":1,"position":{"x":163840,"y":0},"#,
+        r#""facing":{"x":65536,"y":0},"stage":{"Analog":{"direction":{"x":65536,"y":0},"magnitude":32768}}}"#
+    );
+    assert_eq!(
+        serde_json::to_string(&half_state).expect("serialize state"),
+        half_state_json
+    );
+    assert_eq!(
+        serde_json::from_str::<HeroMovement>(half_state_json).expect("restore state"),
+        half_state
+    );
+    assert_json_integer_only(
+        &serde_json::from_str::<serde_json::Value>(half_state_json).expect("value"),
+    );
+    assert!(!half_state_json.contains('.'));
+
+    // Quarter and full diagonal stage JSON preserve magnitude and direction.
+    let diagonal = diagonal_unit(1, 1);
+    let diag_state = advance_tick(
+        &HeroMovement::new(),
+        MoveIntent::Analog {
+            direction: diagonal,
+            magnitude: AnalogMagnitude::from_raw(16_384).expect("quarter"),
+        },
+        allowed(),
+    )
+    .expect("quarter diagonal")
+    .state;
+    let diag_json = serde_json::to_string(&diag_state).expect("serialize diag");
+    assert_eq!(
+        diag_json,
+        concat!(
+            r#"{"schema_version":1,"position":{"x":57926,"y":57926},"#,
+            r#""facing":{"x":46341,"y":46341},"stage":{"Analog":{"direction":{"x":46341,"y":46341},"magnitude":16384}}}"#
+        )
+    );
+    assert_eq!(
+        serde_json::from_str::<HeroMovement>(&diag_json).expect("restore diag"),
+        diag_state
+    );
+
+    // Zero magnitude is valid as an input Analog intent (Stop semantics) and
+    // roundtrips without being converted to east or full speed.
+    let zero_intent_json = r#"{"Analog":{"direction":{"x":65536,"y":0},"magnitude":0}}"#;
+    let zero_intent: MoveIntent =
+        serde_json::from_str(zero_intent_json).expect("zero analog intent");
+    assert_eq!(
+        zero_intent,
+        MoveIntent::Analog {
+            direction: UnitVector::EAST,
+            magnitude: AnalogMagnitude::ZERO,
+        }
+    );
+    assert_eq!(
+        serde_json::to_string(&zero_intent).expect("serialize zero intent"),
+        zero_intent_json
+    );
+    let zero_step = advance_tick(&half_state, zero_intent, allowed()).expect("zero intent tick");
+    assert!(!zero_step.moved);
+    assert_eq!(zero_step.used, WorldVector::ZERO);
+    assert_eq!(zero_step.state.position(), half_state.position());
+    assert_eq!(zero_step.state.facing(), UnitVector::EAST);
+    assert_eq!(zero_step.state.stage(), MotionStage::Idle);
+
+    // Malformed MoveIntent payloads: strict fields, bounds, no floats/strings.
+    for bad in [
+        r#"{"Analog":{"direction":{"x":65536,"y":0}}}"#,
+        r#"{"Analog":{"magnitude":32768}}"#,
+        r#"{"Analog":{"direction":{"x":65536,"y":0},"magnitude":32768,"extra":0}}"#,
+        r#"{"Analog":{"direction":{"x":65536,"y":0},"direction":{"x":65536,"y":0},"magnitude":32768}}"#,
+        r#"{"Analog":{"direction":{"x":65536,"y":0},"magnitude":32768,"magnitude":32768}}"#,
+        r#"{"Analog":{"direction":{"x":65536,"y":0},"magnitude":65537}}"#,
+        r#"{"Analog":{"direction":{"x":65536,"y":0},"magnitude":-1}}"#,
+        r#"{"Analog":{"direction":{"x":65536,"y":0},"magnitude":0.5}}"#,
+        r#"{"Analog":{"direction":{"x":65536,"y":0},"magnitude":"32768"}}"#,
+        r#"{"Analog":{"direction":{"x":0,"y":0},"magnitude":32768}}"#,
+        r#"{"Analog":{"direction":{"x":32768,"y":32768},"magnitude":32768}}"#,
+        r#"{"Analog":{"direction":{"x":1,"y":0},"magnitude":32768}}"#,
+        r#"{"Analog":{"direction":{"x":65536,"y":0},"magnitude":32768,"Stop":null}}"#,
+        r#"{"Analog":null}"#,
+        r#"{"Analog":[{"x":65536,"y":0},32768]}"#,
+        r#""Analog""#,
+    ] {
+        assert!(
+            serde_json::from_str::<MoveIntent>(bad).is_err(),
+            "malformed analog intent must fail: {bad}"
+        );
+    }
+    for (bad, needle) in [
+        (
+            r#"{"Analog":{"direction":{"x":65536,"y":0},"magnitude":65537}}"#,
+            "outside [0, 65536]",
+        ),
+        (
+            r#"{"Analog":{"direction":{"x":65536,"y":0},"magnitude":-1}}"#,
+            "outside [0, 65536]",
+        ),
+        (
+            r#"{"Analog":{"direction":{"x":65536,"y":0},"magnitude":0.5}}"#,
+            "invalid type",
+        ),
+        (
+            r#"{"Analog":{"direction":{"x":65536,"y":0},"magnitude":32768,"extra":0}}"#,
+            "unknown field",
+        ),
+    ] {
+        let error = serde_json::from_str::<MoveIntent>(bad)
+            .expect_err("malformed")
+            .to_string();
+        assert!(error.contains(needle), "{bad}: unexpected error {error}");
+    }
+
+    // Persisted HeroMovement / MotionStage cannot hold Analog with zero
+    // magnitude (unreachable state) and reject other malformed payloads.
+    let malformed_states = [
+        r#"{"schema_version":1,"position":{"x":0,"y":0},"facing":{"x":65536,"y":0},"stage":{"Analog":{"direction":{"x":65536,"y":0},"magnitude":0}}}"#,
+        r#"{"schema_version":1,"position":{"x":0,"y":0},"facing":{"x":65536,"y":0},"stage":{"Analog":{"direction":{"x":65536,"y":0}}}}"#,
+        r#"{"schema_version":1,"position":{"x":0,"y":0},"facing":{"x":65536,"y":0},"stage":{"Analog":{"magnitude":32768}}}"#,
+        r#"{"schema_version":1,"position":{"x":0,"y":0},"facing":{"x":65536,"y":0},"stage":{"Analog":{"direction":{"x":65536,"y":0},"magnitude":32768,"extra":0}}}"#,
+        r#"{"schema_version":1,"position":{"x":0,"y":0},"facing":{"x":65536,"y":0},"stage":{"Analog":{"direction":{"x":65536,"y":0},"magnitude":65537}}}"#,
+        r#"{"schema_version":1,"position":{"x":0,"y":0},"facing":{"x":65536,"y":0},"stage":{"Analog":{"direction":{"x":65536,"y":0},"magnitude":-1}}}"#,
+        r#"{"schema_version":1,"position":{"x":0,"y":0},"facing":{"x":65536,"y":0},"stage":{"Analog":{"direction":{"x":65536,"y":0},"magnitude":0.5}}}"#,
+        r#"{"schema_version":1,"position":{"x":0,"y":0},"facing":{"x":65536,"y":0},"stage":{"Analog":{"direction":{"x":0,"y":0},"magnitude":32768}}}"#,
+        r#"{"schema_version":1,"position":{"x":0,"y":0},"facing":{"x":65536,"y":0},"stage":{"Analog":{"direction":{"x":32768,"y":32768},"magnitude":32768}}}"#,
+        r#"{"schema_version":1,"position":{"x":0,"y":0},"facing":{"x":65536,"y":0},"stage":{"Analog":null}}"#,
+        r#"{"schema_version":1,"position":{"x":0,"y":0},"facing":{"x":65536,"y":0},"stage":"Analog"}"#,
+        r#"{"schema_version":1,"position":{"x":0,"y":0},"facing":{"x":65536,"y":0},"stage":{"Analog":{"direction":{"x":65536,"y":0},"magnitude":32768},"Idle":null}}"#,
+    ];
+    for bad in malformed_states {
+        assert!(
+            serde_json::from_str::<HeroMovement>(bad).is_err(),
+            "malformed analog movement state must fail: {bad}"
+        );
+    }
+    let zero_stage_error = serde_json::from_str::<HeroMovement>(
+        r#"{"schema_version":1,"position":{"x":0,"y":0},"facing":{"x":65536,"y":0},"stage":{"Analog":{"direction":{"x":65536,"y":0},"magnitude":0}}}"#,
+    )
+    .expect_err("zero analog stage")
+    .to_string();
+    assert!(
+        zero_stage_error.contains("zero magnitude"),
+        "unexpected zero analog error: {zero_stage_error}"
+    );
+
+    // from_parts enforces the same persisted invariant and accepts valid
+    // non-zero analog states.
+    assert_eq!(
+        HeroMovement::from_parts(
+            WorldPoint::ZERO,
+            UnitVector::EAST,
+            MotionStage::Analog {
+                direction: UnitVector::EAST,
+                magnitude: AnalogMagnitude::ZERO,
+            },
+        ),
+        Err(MovementError::InvalidState(
+            InvalidMovementState::ZeroAnalogMagnitude
+        ))
+    );
+    let valid = HeroMovement::from_parts(point_raw(163_840, 0), UnitVector::EAST, half_stage)
+        .expect("valid analog state");
+    assert_eq!(valid, half_state);
+    assert_eq!(valid.validate(), Ok(()));
+    assert_eq!(valid.analog(), Some((UnitVector::EAST, half)));
 }
 
 #[test]
@@ -1412,6 +2362,86 @@ fn known_command_sequence_json_is_stable_across_repeated_executions() {
 }
 
 #[test]
+fn known_analog_and_keyboard_sequence_json_is_stable_across_repeated_executions() {
+    // Golden sequence containing both half/quarter analog steps and a full
+    // keyboard step, so the speed magnitude distinction can never go blind
+    // again. Also covers diagonal analog facing/magnitude, immediate analog
+    // reversal and zero analog clearing to Idle.
+    let run_sequence = || -> Vec<(MovementStep, String, String)> {
+        let mut state = HeroMovement::new();
+        let commands = [
+            MoveIntent::analog_from_raw_vector(32_768, 0).expect("half east"),
+            MoveIntent::KeepCurrent,
+            MoveIntent::analog_from_raw_vector(16_384, 0).expect("quarter east"),
+            MoveIntent::Direction(UnitVector::EAST),
+            MoveIntent::analog_from_raw_vector(23_170, 23_170).expect("raw diagonal"),
+            MoveIntent::analog_from_raw_vector(-32_768, 0).expect("half west"),
+            MoveIntent::analog_from_raw_vector(0, 0).expect("zero"),
+        ];
+        let mut results = Vec::new();
+        for intent in commands {
+            let step = advance_tick(&state, intent, allowed()).expect("sequence tick");
+            let state_json = serde_json::to_string(&step.state).expect("state json");
+            let step_json = serde_json::to_string(&step).expect("step json");
+            let parsed: serde_json::Value = serde_json::from_str(&state_json).expect("state value");
+            assert_json_integer_only(&parsed);
+            let parsed_step: serde_json::Value =
+                serde_json::from_str(&step_json).expect("step value");
+            assert_json_integer_only(&parsed_step);
+            assert_eq!(
+                serde_json::from_str::<HeroMovement>(&state_json).expect("roundtrip"),
+                step.state
+            );
+            results.push((step, state_json, step_json));
+            state = step.state;
+        }
+        results
+    };
+
+    let first = run_sequence();
+    let second = run_sequence();
+    assert_eq!(first, second);
+
+    let expected_state_json = [
+        r#"{"schema_version":1,"position":{"x":163840,"y":0},"facing":{"x":65536,"y":0},"stage":{"Analog":{"direction":{"x":65536,"y":0},"magnitude":32768}}}"#,
+        r#"{"schema_version":1,"position":{"x":327680,"y":0},"facing":{"x":65536,"y":0},"stage":{"Analog":{"direction":{"x":65536,"y":0},"magnitude":32768}}}"#,
+        r#"{"schema_version":1,"position":{"x":409600,"y":0},"facing":{"x":65536,"y":0},"stage":{"Analog":{"direction":{"x":65536,"y":0},"magnitude":16384}}}"#,
+        r#"{"schema_version":1,"position":{"x":737280,"y":0},"facing":{"x":65536,"y":0},"stage":{"Direction":{"x":65536,"y":0}}}"#,
+        r#"{"schema_version":1,"position":{"x":853128,"y":115848},"facing":{"x":46341,"y":46341},"stage":{"Analog":{"direction":{"x":46341,"y":46341},"magnitude":32767}}}"#,
+        r#"{"schema_version":1,"position":{"x":689288,"y":115848},"facing":{"x":-65536,"y":0},"stage":{"Analog":{"direction":{"x":-65536,"y":0},"magnitude":32768}}}"#,
+        r#"{"schema_version":1,"position":{"x":689288,"y":115848},"facing":{"x":-65536,"y":0},"stage":"Idle"}"#,
+    ];
+    let expected_step_json = [
+        r#"{"state":{"schema_version":1,"position":{"x":163840,"y":0},"facing":{"x":65536,"y":0},"stage":{"Analog":{"direction":{"x":65536,"y":0},"magnitude":32768}}},"moved":true,"used":{"dx":163840,"dy":0}}"#,
+        r#"{"state":{"schema_version":1,"position":{"x":327680,"y":0},"facing":{"x":65536,"y":0},"stage":{"Analog":{"direction":{"x":65536,"y":0},"magnitude":32768}}},"moved":true,"used":{"dx":163840,"dy":0}}"#,
+        r#"{"state":{"schema_version":1,"position":{"x":409600,"y":0},"facing":{"x":65536,"y":0},"stage":{"Analog":{"direction":{"x":65536,"y":0},"magnitude":16384}}},"moved":true,"used":{"dx":81920,"dy":0}}"#,
+        r#"{"state":{"schema_version":1,"position":{"x":737280,"y":0},"facing":{"x":65536,"y":0},"stage":{"Direction":{"x":65536,"y":0}}},"moved":true,"used":{"dx":327680,"dy":0}}"#,
+        r#"{"state":{"schema_version":1,"position":{"x":853128,"y":115848},"facing":{"x":46341,"y":46341},"stage":{"Analog":{"direction":{"x":46341,"y":46341},"magnitude":32767}}},"moved":true,"used":{"dx":115848,"dy":115848}}"#,
+        r#"{"state":{"schema_version":1,"position":{"x":689288,"y":115848},"facing":{"x":-65536,"y":0},"stage":{"Analog":{"direction":{"x":-65536,"y":0},"magnitude":32768}}},"moved":true,"used":{"dx":-163840,"dy":0}}"#,
+        r#"{"state":{"schema_version":1,"position":{"x":689288,"y":115848},"facing":{"x":-65536,"y":0},"stage":"Idle"},"moved":false,"used":{"dx":0,"dy":0}}"#,
+    ];
+    for (index, (step, state_json, step_json)) in first.iter().enumerate() {
+        assert_eq!(state_json, expected_state_json[index], "state json {index}");
+        assert_eq!(step_json, expected_step_json[index], "step json {index}");
+        assert_eq!(state_json.len(), expected_state_json[index].len());
+        assert!(step.moved || step.used == WorldVector::ZERO);
+    }
+
+    // Explicitly pin the magnitude distinction: steps 0/1 are half speed
+    // (163_840 raw), step 3 is full keyboard speed (327_680 raw), and step 4
+    // is raw diagonal half deflection (163_835 budget -> 115_848 per axis).
+    assert_eq!(first[0].0.used.dx.raw(), 163_840);
+    assert_eq!(first[1].0.used.dx.raw(), 163_840);
+    assert_eq!(first[2].0.used.dx.raw(), 81_920);
+    assert_eq!(first[3].0.used.dx.raw(), 327_680);
+    assert_ne!(first[0].0.used.dx.raw(), first[3].0.used.dx.raw());
+    assert_eq!(first[4].0.used, vector_raw(115_848, 115_848));
+    assert_eq!(first[5].0.used.dx.raw(), -163_840);
+    assert!(!first[6].0.moved);
+    assert_eq!(first[6].0.state.facing(), UnitVector::WEST);
+}
+
+#[test]
 fn movement_error_display_and_unsupported_boundaries_are_explicit() {
     fn assert_error<E: std::error::Error>() {}
     assert_error::<MovementError>();
@@ -1423,12 +2453,24 @@ fn movement_error_display_and_unsupported_boundaries_are_explicit() {
             "paused",
         ),
         (MovementError::ZeroDirection, "zero direction"),
+        (
+            MovementError::PartialDirection,
+            "partial direction vector is not a full-speed keyboard direction",
+        ),
         (MovementError::InvalidDirection, "unit-length"),
+        (
+            MovementError::AnalogMagnitudeOutOfRange { raw: 65_537 },
+            "outside [0, 65536]",
+        ),
         (MovementError::Overflow, "exceeded the bounded world"),
         (MovementError::OutOfRange, "outside the bounded"),
         (
             MovementError::InvalidState(InvalidMovementState::ClickTargetWithinStopDistance),
             "stop distance",
+        ),
+        (
+            MovementError::InvalidState(InvalidMovementState::ZeroAnalogMagnitude),
+            "zero magnitude",
         ),
         (
             MovementError::UnsupportedSchema {
