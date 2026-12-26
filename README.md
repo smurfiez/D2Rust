@@ -18,6 +18,12 @@ A clean, ground-up Rust/Bevy implementation of D2 Survivors.
 - Repository boundaries: `D2Rust` is the public client-only repo. `/Users/smurf/games/D2RustReplay` and `/Users/smurf/games/D2RustServer` are separate private replay/server projects created when those tracks start; no replay verifier or server code belongs in this client repo.
 - Fresh D2/D2R re-imports are allowed into ignored local staging for provenance; existing installs/saves remain untouched and no third-party media is committed.
 
+## Repositories
+
+- Public client: https://github.com/smurfiez/D2Rust
+- Private replay sibling: https://github.com/smurfiez/D2RustReplay (empty until replay work starts)
+- Private server sibling: https://github.com/smurfiez/D2RustServer (empty until server work starts)
+
 ## Workspace rules
 
 Read [AGENTS.md](AGENTS.md) and [docs/OWNERSHIP.md](docs/OWNERSHIP.md) before editing. Only write within your assigned scope. Do not modify the legacy `d2`, `d2-survivors-web`, `d2rs` or private-server repositories.

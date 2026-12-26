@@ -19,7 +19,7 @@ Native+WASM dependency/render probe is required before selecting the Bevy depend
 
 ## Every integration gate
 
-Record build/content/toolchain provenance, changed scope, independent Kimi review and actual executable evidence. Long jobs use asynchronous completion or bounded artifact/process checks, never self-matching polling patterns.
+Record build/content/toolchain provenance, changed scope, independent Kimi and DeepSeek reviews at max effort, and actual executable evidence. Long jobs use asynchronous completion or bounded artifact/process checks, never self-matching polling patterns.
 
 ## Later behavior gates
 
