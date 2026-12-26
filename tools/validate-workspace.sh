@@ -14,6 +14,9 @@ cargo test --workspace --release --locked
 
 printf '== Host tests and asset policy ==\n'
 node --test web-host/serve.test.mjs
+if [[ -f web-host/serve.pack.test.mjs ]]; then
+  node --test web-host/serve.pack.test.mjs
+fi
 node --test tools/asset-check/check-assets.test.mjs
 node tools/asset-check/check-assets.mjs
 
@@ -54,7 +57,29 @@ if [[ -n "${D2S_REFERENCE_ROOT:-}" ]]; then
   node tools/behavior-reference/validate-fixtures.mjs \
     --fixture fixtures/semantic/barbarian-fresh-start.fixture.json \
     --content artifacts/content/barbarian-fresh-start.content.json
+  if [[ -f fixtures/content/sorceress-fresh-start.input.json ]]; then
+    node tools/content-import/normalize-content.mjs \
+      --input fixtures/content/sorceress-fresh-start.input.json \
+      --out artifacts/content/sorceress-fresh-start.content.json
+    node tools/behavior-reference/validate-fixtures.mjs \
+      --fixture fixtures/semantic/sorceress-timing-boundaries.fixture.json \
+      --content artifacts/content/sorceress-fresh-start.content.json
+  fi
 else
   printf 'SKIP real semantic verification: D2S_REFERENCE_ROOT is unset\n'
+fi
+if [[ -n "${D2S_CLASSIC_ASSETS_ROOT:-}" ]]; then
+  printf '== Local classic assets ==\n'
+  if [[ ! -f crates/d2s-classic-assets/examples/validate_slice.rs ]]; then
+    printf 'A real classic-asset slice was requested but validate_slice is not available\n' >&2
+    exit 1
+  fi
+  provenance="${D2S_CLASSIC_ASSETS_PROVENANCE:-$D2S_CLASSIC_ASSETS_ROOT/../provenance.json}"
+  if [[ ! -f "$provenance" ]]; then
+    printf 'Missing local classic provenance: %s\n' "$provenance" >&2
+    exit 1
+  fi
+  cargo run -p d2s-classic-assets --locked --example validate_slice -- \
+    "$D2S_CLASSIC_ASSETS_ROOT" "$provenance"
 fi
 printf 'Validation complete\n'

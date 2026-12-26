@@ -1,8 +1,92 @@
-//! Local-only classic sprite/audio readers. Behavior arrives in Gate 1.
+//! Validated local classic media/metadata foundation.
+//!
+//! This crate supplies renderer-independent classic sprite manifests, typed
+//! sheet geometry, direction tables, provenance-gated local reads, bounded
+//! PNG page decoding and a safe parser for the decompressed gear `.bin`
+//! layout. It never substitutes unknown media, mutates snapshot contents,
+//! hardcodes a home directory or eagerly loads the whole monster media tree.
+//!
+//! Selected pack roots are canonicalized at open and every nested read rejects
+//! symlink components, non-regular/non-directory types and canonical escapes
+//! before returning bytes; see `provenance` for the immutable-root/
+//! concurrent-mutation contract. `AssetRelPath` rejects `%` and `#` so manifest
+//! strings are never silently URL-decoded or turned into fragments.
+//!
+//! # Real-media opt-in validation
+//!
+//! No real media is embedded or committed. Unit tests use in-memory PNG
+//! fixtures and synthetic metadata. To validate a small bounded slice of a
+//! real local classic snapshot, set `D2S_CLASSIC_ASSETS_ROOT` to the snapshot
+//! directory (the directory containing `monsters.json`); provenance is read
+//! from `D2S_CLASSIC_ASSETS_PROVENANCE` when set, otherwise from
+//! `<root>/../provenance.json` (the import directory layout) or
+//! `<root>/provenance.json`. Then run:
+//!
+//! ```text
+//! D2S_CLASSIC_ASSETS_ROOT=/path/to/snapshot \
+//!   cargo test -p d2s-classic-assets --locked real_snapshot_opt_in -- --nocapture
+//! ```
+//!
+//! or use the example:
+//!
+//! ```text
+//! cargo run -p d2s-classic-assets --locked --example validate_slice -- \
+//!   /path/to/snapshot /path/to/provenance.json
+//! ```
+//!
+//! The slice verifies provenance hashes for `monsters.json`, `timings.json`,
+//! `classes.json` and `missiles.json`, parses the flat missile manifest and
+//! validates the `firebolt` page header (without decoding every missile page),
+//! cross-indexes all `fallen1` modes against declared page RGBA byte totals and
+//! timings, decodes `fallen1` `NU`/`A1`/`DD` pages, and validates and decodes
+//! the Sorceress `NU` class grid page. It performs no writes and no network
+//! access.
 
-pub const SCHEMA_VERSION: u32 = 0;
+#![forbid(unsafe_code)]
+
+pub mod direction;
+pub mod error;
+pub mod gear;
+pub mod geometry;
+pub mod manifest;
+pub mod path;
+pub mod png_decode;
+pub mod provenance;
+pub mod validate;
+
+pub use direction::{
+    DirectionLut, INVERSE_LUT8, INVERSE_LUT16, LUT8, LUT16, clockwise_direction_lut,
+};
+pub use error::{ClassicAssetError, GearBinError, GeometryError, ManifestError};
+pub use gear::{
+    GEAR_BIN_LAYOUT_VERSION, GEAR_BIN_RECORD_BYTES, GearBinFrame, GearBinLimits, GearBinPage,
+    GearBinSheet, compose_gear_frame_rgba8, parse_gear_bin_file,
+};
+pub use geometry::{
+    FrameBox, FrameEvents, GridSheet, PackedFrame, PackedSheet, PixelSize, SheetFrame, SourceRef,
+    URect,
+};
+pub use manifest::{
+    AnimationTiming, FlatGridSheetManifest, GridSheetManifest, MonsterByteTotals, TimingsDocument,
+    parse_grid_sheet, parse_packed_sheet,
+};
+pub use path::{AssetPathError, AssetRelPath, MAX_ASSET_REL_PATH_LEN};
+pub use png_decode::{
+    DecodedPng, PngDecodeLimits, PngInputEncoding, RgbaImage, decode_png_rgba8, read_png_dimensions,
+};
+pub use provenance::{LocalClassicPack, PackProvenance, SourceDigest, sha256_bytes, to_hex};
+pub use validate::{
+    DecodedPageReport, FlatSheetReport, LookReport, SLICE_MAX_FILE_BYTES, SliceReport,
+    decode_grid_sheet_page, decode_packed_page, validate_grid_sheet_page,
+    validate_packed_sheet_totals, validate_slice,
+};
+
+/// Version of this crate's typed asset interface.
+pub const SCHEMA_VERSION: u32 = 1;
 
 #[test]
-fn crate_is_registered_without_claiming_behavior() {
-    assert_eq!(SCHEMA_VERSION, 0);
+fn crate_schema_version_is_pinned() {
+    assert_eq!(SCHEMA_VERSION, 1);
+    assert_eq!(GEAR_BIN_LAYOUT_VERSION, 1);
+    assert_eq!(GEAR_BIN_RECORD_BYTES, 13);
 }
