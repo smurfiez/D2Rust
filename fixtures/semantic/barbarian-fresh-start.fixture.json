@@ -1,0 +1,164 @@
+{
+  "schema": "d2rust.semantic-fixture/1",
+  "fixture_id": "barbarian-fresh-start",
+  "status": "draft",
+  "description": "Draft Gate 0 semantic fixture for a Barbarian fresh start: base attributes, maximum life at level 1, first-hand card structure and initial learned-skill state. Only facts quoted from the pinned build-20261224.1 semantic wiki are asserted; exact RNG, offered cards, mana and starter weapon id are explicitly not asserted. run.first_hand and run.initial_skills are class-generic evidence records (no class_id in record data); the Barbarian class id is container-level fixture context and is class-scoped only in the class attribute/life records.",
+  "reference": {
+    "product": "D2 Survivors",
+    "build": "20261224.1",
+    "commit": "b9cdbd537",
+    "kit_id": "20261224.1-b9cdbd537-2cb7169d4143",
+    "kit_sha256": "2cb7169d4143b226bd4b7f2990aecbb0a39fbad4cf5343d2d342413217ac7b98"
+  },
+  "content": {
+    "schema": "d2rust.content/1",
+    "content_hash": "e406c6ca4d02184802e4895c6439dbace1af39886cbf88e66fbadf9e260ce8d6",
+    "record_ids": [
+      "barbarian.base_attributes",
+      "barbarian.starting_life",
+      "run.first_hand",
+      "run.initial_skills"
+    ]
+  },
+  "initial_state": {
+    "class_id": "barbarian",
+    "attributes": {
+      "strength": 30,
+      "dexterity": 20,
+      "vitality": 25,
+      "energy": 10
+    },
+    "max_life": 110,
+    "learned_skills": [],
+    "first_hand": {
+      "card_count": 3,
+      "one_per_tree": true,
+      "tree_count": 3
+    }
+  },
+  "seed_streams": [
+    {
+      "name": "first_hand.offers",
+      "seed": null,
+      "draws_asserted": false
+    }
+  ],
+  "commands": [],
+  "expected_outcomes": [
+    {
+      "id": "barbarian.attributes.visible",
+      "surface": "visible",
+      "target": "player.attributes",
+      "op": "equals",
+      "value": {
+        "strength": 30,
+        "dexterity": 20,
+        "vitality": 25,
+        "energy": 10
+      },
+      "evidence": [
+        "wiki.attributes.starting_attributes"
+      ]
+    },
+    {
+      "id": "barbarian.max_life.mechanic",
+      "surface": "mechanic",
+      "target": "player.max_life",
+      "op": "equals",
+      "value": 110,
+      "evidence": [
+        "wiki.attributes.starting_life"
+      ]
+    },
+    {
+      "id": "barbarian.learned_skills.mechanic",
+      "surface": "mechanic",
+      "target": "player.learned_skills",
+      "op": "equals",
+      "value": [],
+      "evidence": [
+        "wiki.skill-systems.first-card",
+        "wiki.a-run.level-ups"
+      ]
+    },
+    {
+      "id": "barbarian.first_hand.visible",
+      "surface": "visible",
+      "target": "run.first_hand",
+      "op": "equals",
+      "value": {
+        "card_count": 3,
+        "one_per_tree": true,
+        "tree_count": 3
+      },
+      "evidence": [
+        "wiki.skill-systems.first-card",
+        "wiki.a-run.level-ups"
+      ]
+    }
+  ],
+  "evidence": [
+    {
+      "id": "wiki.attributes.starting_attributes",
+      "path": "d2-survivors-web/extracted/desktop/dist/web/wiki/attributes/index.html",
+      "sha256": "363331ae49aa848e967d9ed50fd3657a1e1237ab51386beb88527e66dfffc9db",
+      "bytes": 84299,
+      "claim": "The class table gives Barbarian starting attributes Strength 30, Dexterity 20, Vitality 25 and Energy 10.",
+      "quote": "Barbarian 야만용사 30 20 25 10 Strength 힘"
+    },
+    {
+      "id": "wiki.attributes.starting_life",
+      "path": "d2-survivors-web/extracted/desktop/dist/web/wiki/attributes/index.html",
+      "sha256": "363331ae49aa848e967d9ed50fd3657a1e1237ab51386beb88527e66dfffc9db",
+      "bytes": 84299,
+      "claim": "The class life table gives Barbarian life at level 1 (maximum life) as 110.",
+      "quote": "Barbarian 야만용사 110 4 8 10 1 1"
+    },
+    {
+      "id": "wiki.skill-systems.first-card",
+      "path": "d2-survivors-web/extracted/desktop/dist/web/wiki/skill-systems/index.html",
+      "sha256": "8df149d59cd756bded1d17cce9cddb66d28b968318934f32ce692350163d725f",
+      "bytes": 135161,
+      "claim": "A new run starts with no learned skill, and its first card arrives at once with one card for each of the class's three trees.",
+      "quote": "A new run starts with no skill, as a Diablo II character starts with no skill point spent. Its first card comes at once: one card for each of your class’s three trees."
+    },
+    {
+      "id": "wiki.a-run.level-ups",
+      "path": "d2-survivors-web/extracted/desktop/dist/web/wiki/a-run/index.html",
+      "sha256": "29c84faf7e165821693a2d44105e51e2e1140bb1737ade0c5837c7749cd657d6",
+      "bytes": 171457,
+      "claim": "A new hero starts at level 1 with no skill and receives the first card at once, one first skill of each tree.",
+      "quote": "A new hero’s first run starts at level 1 with no skill, only Diablo II’s Attack with your class’s starting weapon, which takes no slot. Your first card comes at once: one first skill of each tree."
+    }
+  ],
+  "not_asserted": [
+    {
+      "topic": "player.mana",
+      "reason": "Mana at level 1 appears in the wiki table but is outside these Gate 0 asserted facts; no mana value is asserted."
+    },
+    {
+      "topic": "starter_weapon.item_id",
+      "reason": "The wiki confirms a class starting weapon exists, but no portable starter weapon item id is pinned; no specific starter weapon id is asserted."
+    },
+    {
+      "topic": "first_hand.exact_offered_cards",
+      "reason": "Exact offered cards and random per-tree selection are not asserted; only three cards, one per tree, are asserted."
+    },
+    {
+      "topic": "rng.exact_draws",
+      "reason": "No first-hand RNG seed, draw count or offered-card outcome is asserted."
+    },
+    {
+      "topic": "skill_rules.itemstats",
+      "reason": "itemstats.json and its skills section are Diablo II metadata, not Survivors skill rules; they are never used to derive skill level caps or effects."
+    },
+    {
+      "topic": "legacy_js_world_hash",
+      "reason": "Legacy JavaScript world hashes and replay verdict bytes are out of scope for D2Rust and are never asserted."
+    },
+    {
+      "topic": "run.class_id_per_class_evidence",
+      "reason": "The first-hand and initial-skill rules come from class-generic wiki evidence; run.first_hand and run.initial_skills records carry no class_id, and no class-specific run record is derived from that generic evidence."
+    }
+  ]
+}

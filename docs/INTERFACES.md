@@ -1,79 +1,106 @@
 # Gate 1 client/simulation interface contract
 
-Status: integration draft for Gate 1. Static facade APIs and data-only shapes may be implemented in parallel by assigned crate owners. Gameplay behavior is deliberately separate and reviewed independently.
+Status: contract candidate for Gate 1 review. It defines data contracts, not an implemented or accepted simulation. Subject to Kimi and DeepSeek review before delegation. No gameplay, replay verification or platform acceptance is claimed.
 
-## Ownership
+## 1. Ownership and direction
 
-- `d2s-model`: stable typed state/entity/command/content IDs and versioned models.
-- `d2s-content`: content schemas/loaders, hashes and validation, never gameplay logic or media bytes.
-- `d2s-sim`: fixed-tick authoritative simulation and read-only accessors. No Bevy or presentation dependency.
-- `d2s-client-api`: versioned commands, presentation/UI projections, keyframe/delta validation. It may adapt a read-only `d2s-sim` view; simulation never depends on it.
-- `d2s-classic-assets`: local-only validated media/metadata access for classic presentation. It does not supply gameplay stat values or JS bundle fields.
-- `d2s-bevy`: Bevy entities, render passes, interpolation, cameras, media playback and layout. It consumes client-api data only.
+- `d2s-model`: typed entities/state, IDs, canonical command payloads and `SaveState`. It has no renderer dependency.
+- `d2s-content`: numeric/statistical content, content schemas, provenance and loaders. It is not a Survivors skill/card definitions database by itself.
+- `d2s-sim`: authoritative fixed-tick simulation and the mutable **host-owned controller** of `Game`. It consumes `d2s-model`/`d2s-content` primitives and owns validation and mutations. It never imports Bevy, `d2s-client-api`, web-host or replay I/O.
+- `d2s-client-api`: versioned presentation commands, **read-only** projections, keyframe/delta validators and UI snapshots. It may wrap or re-export model/sim types but does not own canonical gameplay mutations or provide `Game` to Bevy.
+- `d2s-classic-assets`: validated local classic media/metadata. It supplies appearance/sprite payloads, not gameplay stat values or archived JS fields.
+- `d2s-bevy`: consumes `d2s-client-api` projections plus `d2s-classic-assets` media/metadata adapters. It never sees the mutable `Game` controller or authoritative state.
 
-Arrow notation in docs remains consumption-direction (`A` is consumed by `B`). Do not reverse an interface to introduce a dependency cycle: a simulation owns its authoritative state; a projection reads it through intentionally exposed read-only methods.
+Canonical ownership:
 
-## Deterministic clock and ordering
+```text
+content → model → sim/controller
+client-api/projections + classic-assets → Bevy presentation
+```
 
-- `Tick(u64)` is one authoritative `1/30 s` step, evidenced by `/src/game/config.ts`. There is no 60 Hz assumption.
-- Public systems take explicit game state and optionally one tick's intent. They never receive variable frame-time deltas.
-- Hosts accumulate at most `MAX_FRAME = 1/5 s` when selecting fixed ticks. Hosts stop emitting catch-up ticks as soon as a tick leaves `Playing`; paused/level-up/menu time does not advance. Carry and interpolation reset on resume.
-- System order is an explicit ordered pipeline, not a list of Bevy plugin schedules.
-- Commands have stable contiguous `seq: u32` and nondecreasing `tick` order. Unknown session/generation, duplicate entity/command IDs and malformed payloads are rejected before state changes.
-- Cooldowns/timers use the conversion chosen for each mechanic, not float accumulation. Due timers run in stable FIFO order at their declared phase; timer/cooldown overshoot and insertion during phase follow tested semantic fixtures.
-- `CardGrace` and other UI milliseconds are presentation concerns, not ticks or RNG inputs.
+`A → B` means `A` is consumed by `B`. There is no `sim → client-api` dependency. Host applications own the controller and route raw input into typed commands; projection adapters read the controller only through designated read-only views.
 
-Detailed current-evidence constraints live in `docs/DETERMINISM.md` and the `db37a026` timing research result. `Game::step_tick()` must work without a window, timer loop or Bevy event loop, allowing semantic and deterministic direct-tick tests on native and WASM.
+New-game/load validation failures are typed controller-construction errors and are surfaced by the host, not swallowed by a rendering fallback.
 
-## Commands/facade
+## 2. Tick, commands and step boundaries
 
-The initial `d2s-client-api` facade is a projection, not another game engine:
+The pinned `/src/game/config.ts` defines `TICK = 1/30` (30 Hz), with `MAX_FRAME = 1/5` for host accumulation.
+
+- `Tick(u64)` is a post-step boundary: successful step `N` ends at `N / 30` seconds. `N=0` is initial construction/keyframe state. The first `step_tick` starts at `N=1`.
+- Public simulation systems receive state and at most one tick of intent, never variable frame deltas. Hosts accumulate up to 0.2 s per host frame and emit complete ticks. Numeric time units/conversion are documented per mechanic rather than implicitly accumulating `f64`.
+- Hosts stop emitting catch-up ticks as soon as a tick leaves `Playing`. Paused/level-up/menu time does not advance; remaining carry and render interpolation reset on resume.
+- A direct-tick call when not `Playing` returns a typed `NoAdvance { state }` and does not advance time, timers or RNG.
+
+`CommandEnvelope` owns an explicit deduplication identity:
 
 ```rust
-Game::new(initial_state, content, seed)
-Game::apply_commands(&mut self, commands) -> Result<CommandReceipt, SimError>
+struct CommandEnvelope {
+    id: CommandId,
+    session: SessionId,
+    generation: GenerationId,
+    target_tick: Tick,
+    seq: u32,
+    expected_ui_revision: Option<u64>,
+    payload: ClientCommand,
+}
+```
+
+- `target_tick = N` is processed immediately before step `N`. `N=1` is the first gameplay step. A frameObserved at N describes state after those commands and step have run.
+- `seq` is contiguous starting at zero per `(session, target_tick)`. Each admitted command stream has one sequencer; client-native sources are ordered by the host before admission. Duplicate `CommandId`s within the session scope are stable rejections or idempotent returns by contract, never silently duplicated actions.
+- `GenerationId` increments on each new act/class remount or presentation lifecycle reset. Sequence overflow is a typed error, never wrapping or random reuse. Stale generation/session commands are rejected.
+- `apply_commands` validates and enqueues a batch; it does not immediately mutate. Each batch is **all-or-nothing**: if any envelope is invalid, nothing in the batch is queued and `CommandRejection { command_ids, reasons }` reports them. Valid input returns an admission receipt, not a claim the batch has executed.
+- Each target must be the next expected tick. Past, future/out-of-order or already-consumed targets return typed `CommandOrder` errors. Scheduled future events use a separately validated typed queue in simulation, not renderer-constructed deadline modifications.
+- Optional `expected_ui_revision` is checked by the projection wrapper against the current already-produced UI snapshot. A stale value rejects the command. Presentation widgets never produce hidden mutation paths or mutate authoritative state to make it match.
+- Unknown payload variants, state inconsistent with the command and unimplemented actions are explicit typed errors before state changes. `step_tick` applies admitted commands in `(target_tick, seq)` order and advances once.
+
+"Timestamped commands" always means **tick plus typed sequence**, never wall-clock timestamps or UI performance counters. CardGrace and similar UI millisecond guards never advance simulation or consume its RNG.
+
+### Timer/pause discipline
+
+Due timers are evaluated at the stated tick/phase with explicit inclusive expiry and insertion ordering. Same-tick due timers use stable FIFO. Timers scheduled from within the timer phase wait for the correct later phase. Skill cooldowns use explicit decrement/overshoot fixtures instead of accumulating floating time or running through `MAX_FRAME` while paused.
+
+Detailed sequencing research is `/src/game/config.ts`, `/src/game/Game.ts`, `/src/game/simRandom.ts`, `/src/game/effects.ts`, `/src/game/skills.ts`, `/src/game/attack.ts`, `/src/game/experience.ts` and `/src/game/upgrades.ts` in the local `modules.json.gz` kit, with `tools/replay/worker.mjs` confirming direct authoritative fixed-tick updates.
+
+## 3. Save and construction
+
+The host-facing `d2s-sim` controller exposes typed construction/admittance, not a raw state injector:
+
+```rust
+Game::new(initial_state, content, seed) -> Result<Game, GameInitError>
+Game::apply_commands(&mut self, batch) -> Result<CommandReceipt, CommandRejection>
 Game::step_tick(&mut self) -> Result<TickOutcome, SimError>
 Game::export_save(&self) -> Result<SaveState, SaveError>
 ```
 
-Inputs use explicit seed values and versioned content/state. Save/status implementations must explicitly say whether the requested state is resumable. Do not invent mid-act checkpoint semantics: the evidenced initial Act I has no resumable checkpoint while a later act can use the reference's act-start behavior versioned deliberately for D2Rust.
+A supported resumable save contains the tick and phase, authoritative state, content/save-schema versions, all named RNG stream states and any pending validated scheduled commands. A missing component is an explicit unsupported save result. Do not pretend initial Act I has a resumable checkpoint; the currently evidenced behavior there is no resumable run. Later act-start behavior gets a deliberate new D2Rust version and semantic fixture rather than silently extending Act I.
 
-Typed commands include a session, generation, target tick, sequence, and optionally the expected UI revision. Mutations require at most state plus a typed command. UI actions never directly inject arbitrary renderer fields. Unsupported actions return an explicit typed error without side effects.
+`d2s-client-api` may re-export inspection of these results, but it never turns save construction/command mutation into a renderer-level operation.
 
-## Seed and random streams
+## 4. RNG and content identity
 
-- `u32` is the basic evidence-backed RNG output; identity values in JSON schemas are deliberately bounded to safe integer representations for their format rather than relying on a generic JavaScript number.
-- Core RNG uses wrapping arithmetic; add only owned tests sourced from current `simRandom` semantics. Do not copy legacy job/state files.
-- Seeded streams have stable names/purposes. Draw counts are part of scenarios for cards, spawn selection, loot, and any reseeding/act begin behavior.
-- Cosmetic streams never affect authoritative state or draw counts. Item IDs and other special-purpose streams must not move ordinary gameplay draws. Splitting streams for isolation is a new design decision and needs explicit semantic-fixture migration, not accidental rule reseeding.
+- Core RNG uses wrapping 32-bit arithmetic; original seeded-state is the explicit new-game input, never copied from legacy replay job files.
+- `/src/game/simRandom.ts` uses wrapping mulberry32 generation and fmix32-style seed mixing. `actBegan` inputs are the run seed, act and begin count, with versioned fixtures rather than inferred defaults.
+- Seeded named domains track name and draw count for seed repro/cases. Special-purpose streams for item IDs (`0x1d5eed`) and Shattered Light (`5951975`) cannot shift ordinary gameplay streams. Cosmetic RNG cannot shift authoritative output or hashes.
+- Optional finer-grained stream isolation is a new design migration tested as such; never claim unchanged results without accounting for reference draw ordering.
 
-## Snapshot versioning and identity
+External text/JSON representations of tick/seed/counter IDs must use a safe explicit encoding. For this reference-to-Rust contract, values stay within defined numeric bounds. Identity counters are not hostile arbitrary-precision guesses; overflow is a typed error.
+
+## 5. Presentation identity and keyframes
 
 ```rust
 struct SessionId(u64);
 struct GenerationId(u32);
-struct PresentationEntityId { slot: u32, generation: u32 };
-struct SnapshotId { generation: GenerationId, seq: u64 };
+struct PresentationEntityId { slot: u32, generation: GenerationId };
+struct SnapshotId { session: SessionId, generation: GenerationId, seq: u64 };
 ```
 
-- Session changes occur on a new game/load.
-- Generation changes on acts, class/hero remounts or any reset requiring presentation identity invalidation. The corresponding generation counter is not a simulation outcome by itself; it is lifecycle metadata.
-- Snapshot `seq` starts at 1 per generation, never derives from wall-clock time.
-- Stable ordering is `(slot, generation)` for entities and original typed order for visual/event streams.
-- IDs do not identify Bevy entities or reference internal pointers/maps by address.
+`SessionId` changes on a fresh game/load. `GenerationId` increments when an act/class/reset requires replacement of all presentation lifetimes. These IDs are lifecycle metadata, not gameplay outcomes and must match exactly. Slots are allocated monotonically within a generation and never reused within it; their tombstones survive to generation reset, preventing ABA ambiguity. Overflow is explicitly an allocation error. IDs never become Bevy handles or pointer addresses.
 
-Coordinates use an explicitly converted fixed-point wire encoding that preserves deterministic transport. This imposes no arithmetic/model representation on simulation. Authoritative facing and semantic animation values are included so clients need not infer them from previous-frame mutation detection.
+Snapshot numbers start at 1 for each generation and increase by **one for every published frame**, including empty frames and keyframes. They do not derive from wall-clock time. Position/coordinate transport uses an explicitly converted and bounded fixed-point encoding with defined rounding; this is a wire/compat requirement reviewed separately from each sim's numeric rule.
+
+Presentation entities carry stable visual IDs, valid variants, semantic animation, current facing, position and timing:
 
 ```rust
-struct PresentationEntity {
-    id: PresentationEntityId,
-    kind: EntityKind,
-    appearance: AppearanceRef, // interned VisualId + variant, not bytes/path
-    position: WorldPos,
-    facing: Facing,
-    animation: AnimState,
-}
-
 struct AnimState {
     semantic: AnimSemantic,
     variant: u16,
@@ -83,22 +110,22 @@ struct AnimState {
 }
 ```
 
-`AnimSemantic` covers state such as idle/move/attack/cast/hit/death/dead/spawn/interaction and can be extended compatibly with versioned discriminants. Client-specific clip/weapon/direction indices are resolved by presentation asset maps, not unvalidated free-form strings in state. Animation completion never causes combat outcomes.
+Core animation semantics include idle/move/attack/cast/hit/death/dead/spawn/interact and are versioned discriminants. Human-facing weapon, direction and clip mappings belong in presentation asset resolution, not ad-hoc raw strings. Presentation changes do not cause combat results.
 
-## Frame protocol
+## 6. Frame protocol and recovery
 
 ```rust
-enum FrameBody {
-    Keyframe { entities: Vec<PresentationEntity>, ui: Option<UiSnapshot> },
-    Delta(Delta),
-}
-
 struct FrameHeader {
     schema: u16,
     snapshot: SnapshotId,
     base: Option<SnapshotId>, // None iff keyframe
-    tick: Tick,
+    tick: Tick,               // post-step boundary
     tick_duration: TickDuration,
+}
+
+struct Keyframe {
+    entities: Vec<PresentationEntity>,
+    ui: UiSnapshot,           // screen None, or complete current UI; never "unchanged"
 }
 
 struct Delta {
@@ -107,45 +134,58 @@ struct Delta {
     appearances: Vec<AppearanceUpdate>,
     retired: Vec<PresentationEntityId>,
     cosmetic_events: Vec<PresentationEvent>,
-    ui: Option<UiSnapshot>,
+    ui: Option<UiSnapshot>,   // None means no change from last keyframe/full UI revision
 }
 ```
 
-- Keyframes can initialize everything with no prior world. They are created on lifecycle resets and periodically at deterministic intervals, including before an over-capacity renderer must rejoin.
-- Deltas apply atomically only if schema/session/generation/base match and `snapshot.seq == base.seq + 1`; otherwise reject everything and require a keyframe. Never partially apply a delta.
-- Same entity appears at most once in motion, appearance or retired per delta. Apply retire → spawn/updates → appearance → cosmetic events → UI.
-- UI revisions separate changes to screens/UI commands from visual interpolation. Static UI is not interpolated.
-- Cosmetic events provide presentation/audio hints only. They are safe to drop for replay/bots and never determine gameplay state transitions.
-- A renderer can read immutable shared buffers without cloning or mutating authoritative state. Publishing/advancing simulation must not wait for rendering or transport acknowledgment.
+A keyframe can initialize everything absent any prior input. New lifecycle generations produce them at reset and every 300 ticks thereafter (an initial bounded cadence to revise by measured integration results). A self-contained keyframe always carries whole UI even if that UI is the explicitly empty `UiScreen::None`.
 
-Generation reset discards entities, animation identities, appearance caches, interpolation buffers, UI revision, and stale commands. A new generation's self-contained keyframe is then required. Boss spawns, new actions and new animation sequences reset presentation-local transitions, but simulation timing continues unchanged.
+For a valid delta the reader requires matching schema/session/generation/base plus `snapshot.seq == base.seq + 1`. Every structural and semantic invariant is validated before applying any part. Wrong base, missing history, wrong generation or invalid data rejects all candidate changes and latches `needs_keyframe`.
 
-## Attributes/content
+Recovery:
 
-- Simulation content is typed IDs/ranges/rules, including provenance/version hashes. No media paths, pixel buffers or `itemstats.json` `skills` rows are Survivors skill/card definitions.
-- `d2s-client-api` may expose semantic `VisualId`s and numeric geometry. Asset paths/raw bytes remain local/host adapters.
-- `d2s-classic-assets` validates manifests/pages/shape/provenance and rejects incorrect/missing/unsupported input. It never mutates reference packs or guesses a replacement asset.
-- Typed hero/class/weapon-look/mode IDs are resolved through presentation maps. Missing mappings are errors, not a route to unknown sprite substitutions.
+- Non-adjacent or expired base means discard pending deltas and request/mandatory await a self-contained keyframe. Do not fill gaps with guessed history.
+- A self-contained valid keyframe clears `needs_keyframe`, resets the accepted base and permits normal deltas afterward. Replaying an identical accepted frame (schema/session/generation/hash-match) is idempotent. A stale frame or an update to an unknown existing entity, duplicate spawn or retire is rejected.
+- Each entity appears at most once across all `spawns`, `motion`, `appearances` and `retired` in one delta. A new spawn cannot coexist with a motion/appearance entry for it later in the same delta. An existing entity may have at most one movement/state update and at most one appearance change; choose the canonical merged projection before serialization. Retirement plus spawn of the same slot means replacement in a later delta or at generation reset, not an ambiguous re-use in the current one.
+- Apply retire → spawn/updates → appearance → cosmetic events → UI only after full validation. Cosmetic events retain their explicit source order and are droppable presentation/audio hints, never game state transitions.
+- FPS-independent reader interpolation resets on session/generation changes and on animation sequence changes. UI revisions never interpolate.
 
-## Classic asset geometry and media contracts
+## 7. Bounded immutable buffers
 
-The read-only Classic study confirms the following rules that the Gate 1 loader must model (full detail is `6cea05bb`):
+Every assignment publishes a complete immutable buffer/owner handle. Writers cannot mutate a published allocation, and readers cannot observe partial history. Controller advance never waits for rendering, a reader acknowledgement or a GPU fence.
 
-- Grid rows are directions; columns are frame indices. `framesPerDirection`, frame width/height and origin match each page/sheet. Anchor derives from origin / frame dimension and empty-frame values are explicit.
-- Packed frame records are direction-major with page index, source rect and trim offsets. Supporting multiple pages is required. Initial slice tables use one page but the loader must not globally assume one.
-- Pixel-indexed PNG + tRNS and RGBA inputs exist. Palette/tint remapping keeps index 0 transparent. Gear `.bin` media has versioned packed layout and must be validated before indexing payload offsets.
-- File/list schema identifiers are semantic IDs, not arbitrary strings for asset filenames. Path construction is relative, uses `/`, and rejects `..`, NUL, roots, drive prefixes and scheme separators.
-- Index/timing cross-validation includes per-page area-byte totals and matching frame counts/fps. Missing hash/provenance implies explicit unverified status, not silently current content.
+Producer retains at most 256 historical frames by default. Consumer-visible cursor lag beyond that bound is lost history, so producer **must publish a complete fresh keyframe immediately** rather than emitting an indelible unrecoverable delta. Eviction discards the oldest committed frame only if it is not being read; readers with an expired base latch `needs_keyframe`. Sequence allocation still advances for every published frame to preserve strict-base verification.
 
-All-read-only media can remain in `.local/imports/` or another explicitly selected ignored path. Native uses an asset root argument/environment. Web uses a same-origin pack URL mapped by the thin host; do not hardcode an install/home path or use an unrestricted static-file bypass.
+These are reviewed starting limits, not a promise of performance or an instruction to uncap memory. Alternative frame-lag limits or reusable pool strategies require measured integration evidence plus review. Missing keyframes/overflow/resource exhaustion produce typed failure rather than leaked growth, unchecked aliasing or assumed renderer coordination.
 
-## Required foundation tests
+## 8. Classic asset and presentation mapping
 
-1. Fixed-accumulator/direct-tick equivalence, capped stalls, pause/resume and stop-on-level-up.
-2. Opening tick/card count and between-tick commands, then cooldown-zero first cast on the next eligible tick, with exact currently-evidenced skill values.
-3. Timer order/cooldown overshoot and pickup→event→offer ordering.
-4. Known RNG vectors/seeds/draw counts; item and cosmetic streams cannot perturb ordinary gameplay.
-5. Keyframe/delta round-trip, integer overflow/bounds, out-of-order/base rejection and generation recovery.
-6. Save/content version mismatch, impossible claims and explicit unsupported result types.
-7. Asset-safe relative-path fixtures, grid/packed-frame/tint tests, hash/dimension failures and source/build mismatch.
-8. Deterministic native and WASM semantic outputs; benchmark separately 450+ changed entities and multiple change densities for allocation/buffer growth. Do not pass compilation off as platform acceptance or infer frontend cost from a microbenchmark alone.
+Simulation content includes IDs/ranges/rules with content hashes, not media paths or pixel buffers. `itemstats.json.skills` is Diablo II/legacy metadata, not Survivors skill/card definitions. `d2s-client-api` supplies semantic `VisualId`/geometry; host-local presentation maps connect those to validated local asset paths.
+
+`d2s-classic-assets` verifies direction-major grid/packed frames, page/source/trim rects, frame/animation dimensions, per-page RGBA area totals, frame counts/fps, palette remap index 0 transparency, valid packed gear layout, source hashes/versions and manifest relative URIs. It supports multi-page records, indexed PNG+tRNS and RGBA inputs. It never substitutes unknown media or turns existing media into new semantic content.
+
+Path construction is relative with `/` and rejects root/drive/scheme/absolute components, `..`, NUL and backslash. Native pack roots are explicit CLI/environment selection, not hardcoded home paths. Web packs use an explicitly mounted same-origin URL prefix, never an unrestricted static filesystem route.
+
+Missing required content is a typed `MissingRequiredContent` failure at a defined boundary. Excluded snapshot groups cannot be silently replaced by fabricated manifests, guessed sprites or omitted behaviors. Provenance-less data is for local inspection only; `UnverifiedContent` cannot be treated as a verified input.
+
+## 9. Validated repository evidence
+
+Use source packet/module evidence directly, rather than bare worker request IDs:
+
+- `d2-survivors-web/extracted/desktop/dist/replay-kit/modules.json.gz`: `/src/game/config.ts`, `/src/game/Game.ts`, `/src/game/skills.ts`, `/src/game/simRandom.ts`, `/src/game/effects.ts`, `/src/game/attack.ts`, `/src/game/experience.ts`, `/src/game/upgrades.ts`, `/src/game/resume.ts`, `/src/game/runSave.ts` and `tools/replay/worker.mjs`.
+- `d2rs/web/hero3d/hero3d.js`, `actor-runtime.js`, `actor-registry.js`, `gear3d.js`, `d2rs/web/enemies3d/enemies3d.js`: coordinate mapping, clip/weapon semantics, calibration, bone attachment and pooling. Reference only, not Bevy code to copy.
+- Current pinned game wiki pages and fresh local extraction provenance in `.local/imports/`: numerical/statistical facts plus media-only input distinctions. Do not confuse D2 data tables with Survivors-specific rules, or D2R-only groups with a classic source.
+
+Warp research results `db37a026-f197-4825-8401-9e533396a768` and `6cea05bb-9432-46e7-9e82-93bd58257d4a` also document the evidence and proposed new design. They are reports about the above sources, not runtime references or legacy code imports.
+
+## 10. Required foundation tests
+
+1. Fixed-accumulator/direct-tick equivalence for jitter, cap-exceeding stalls and three ordering classes; next-tick/post-step details including the initial tick-zero frame.
+2. Opening tick/card offer, between-tick card command, next eligible cooldown-zero cast, pause/carry reset and direct non-playing no-advance outcomes.
+3. Due timer ordering/overshoot, card/pickup/event sequencing and timer insertion during an active timer phase.
+4. Known RNG vectors/seeds/draw counts and special/cosmetic-stream isolation.
+5. Command deduplication/admission/all-or-nothing failures, target ordering, sequence overflow and save-version/content-version mismatches.
+6. Keyframe initialization, idempotency, delta order, duplicate/spawn/unknown-entity and stale-session rejection, generation recovery and mandatory-keyframe capacity recovery.
+7. Cursor lag/eviction/allocation integrity proving published buffers do not mutate and capped producers recover without waiting for readers.
+8. Asset-safe relative paths, grid/packed/tint/dimension/hash validation, actual local PNG/Packed `.bin` smoke where allowed, and blocked missing/provenance-mismatched data.
+9. Deterministic native and WASM outputs. Separately benchmark 450+ changed actors at several densities and recovery rates, measuring bytes, allocations, retained capacity, recovery latency and p50/p95/p99. Compile success alone is not platform acceptance or proof of frame-rate performance.

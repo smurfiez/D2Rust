@@ -40,4 +40,4 @@ Simulation exposes stable presentation IDs and semantic events through `d2s-clie
 
 ## Recording readiness
 
-The command path is established before replay work. Later recordings contain a D2Rust build/content version, seed, initial save and timestamped commands. New checkpoints are deterministic D2Rust state hashes, not JavaScript world hashes.
+The command path is established before replay work. Later recordings contain a D2Rust build/content version, seed, initial save and **tick-plus-sequence addressed commands**, never wall-clock timestamps. New checkpoints are deterministic D2Rust state hashes, not JavaScript world hashes.

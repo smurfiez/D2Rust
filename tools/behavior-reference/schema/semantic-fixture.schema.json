@@ -1,0 +1,282 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:d2rust:semantic-fixture:v1",
+  "title": "D2Rust Gate 0 semantic fixture",
+  "description": "Documentation schema for tools/behavior-reference/lib/validate-fixture.mjs. The validator is authoritative and additionally checks reference pins, evidence hashes/quotes, content hashes, strict manifest structure/policy, command ordering, safe-integer identity fields, seed-stream consistency and forbidden legacy/media fields. Non-integer stat values in expected_outcomes remain allowed; RNG seeds, command seq/tick and byte counts are exact safe integers (maximum Number.MAX_SAFE_INTEGER).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "fixture_id",
+    "status",
+    "reference",
+    "content",
+    "initial_state",
+    "seed_streams",
+    "commands",
+    "expected_outcomes",
+    "evidence",
+    "not_asserted"
+  ],
+  "properties": {
+    "schema": {
+      "const": "d2rust.semantic-fixture/1"
+    },
+    "fixture_id": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$"
+    },
+    "status": {
+      "enum": [
+        "draft",
+        "proposed",
+        "accepted",
+        "superseded"
+      ]
+    },
+    "description": {
+      "type": "string",
+      "minLength": 1
+    },
+    "reference": {
+      "$ref": "#/$defs/reference"
+    },
+    "content": {
+      "$ref": "#/$defs/contentBinding"
+    },
+    "initial_state": {
+      "type": "object",
+      "minProperties": 1
+    },
+    "seed_streams": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "seed",
+          "draws_asserted"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_]*(?:\\.[a-z0-9_]+)*$"
+          },
+          "seed": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "draws_asserted": {
+            "type": "boolean"
+          }
+        }
+      }
+    },
+    "commands": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "seq",
+          "tick",
+          "type",
+          "payload"
+        ],
+        "properties": {
+          "seq": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991,
+            "description": "Contiguous command step index; exact safe integer."
+          },
+          "tick": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991,
+            "description": "Non-negative non-decreasing command tick; exact safe integer."
+          },
+          "type": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_]*(?:\\.[a-z0-9_]+)+$"
+          },
+          "payload": {
+            "type": "object"
+          }
+        }
+      }
+    },
+    "expected_outcomes": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "surface",
+          "target",
+          "op",
+          "value"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_]*(?:\\.[a-z0-9_]+)+$"
+          },
+          "surface": {
+            "enum": [
+              "visible",
+              "mechanic"
+            ]
+          },
+          "target": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_]*(?:\\.[a-z0-9_]+)+$"
+          },
+          "op": {
+            "enum": [
+              "equals",
+              "contains",
+              "count_equals"
+            ]
+          },
+          "value": {},
+          "evidence": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    },
+    "evidence": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "path",
+          "sha256",
+          "claim"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_-]*(?:\\.[a-z0-9_-]+)+$"
+          },
+          "path": {
+            "type": "string",
+            "minLength": 1
+          },
+          "sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "bytes": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "claim": {
+            "type": "string",
+            "minLength": 1
+          },
+          "quote": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "not_asserted": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "topic",
+          "reason"
+        ],
+        "properties": {
+          "topic": {
+            "type": "string",
+            "minLength": 1
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "reference": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "product",
+        "build",
+        "commit",
+        "kit_id",
+        "kit_sha256"
+      ],
+      "properties": {
+        "product": {
+          "const": "D2 Survivors"
+        },
+        "build": {
+          "const": "20261224.1"
+        },
+        "commit": {
+          "const": "b9cdbd537"
+        },
+        "kit_id": {
+          "const": "20261224.1-b9cdbd537-2cb7169d4143"
+        },
+        "kit_sha256": {
+          "const": "2cb7169d4143b226bd4b7f2990aecbb0a39fbad4cf5343d2d342413217ac7b98"
+        }
+      }
+    },
+    "contentBinding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema",
+        "content_hash",
+        "record_ids"
+      ],
+      "properties": {
+        "schema": {
+          "const": "d2rust.content/1"
+        },
+        "content_hash": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "record_ids": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_]*(?:\\.[a-z0-9_]+)+$"
+          }
+        }
+      }
+    }
+  }
+}

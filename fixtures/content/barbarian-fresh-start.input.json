@@ -1,0 +1,78 @@
+{
+  "schema": "d2rust.content-input/1",
+  "mode": "normalize",
+  "description": "Gate 0 barbarian fresh-start permitted-content input: extracts typed records only from the pinned D2 Survivors semantic wiki pages. Class-scoped records carry class_id args; run.first_hand and run.initial_skills are class-generic evidence and take no args.",
+  "reference": {
+    "product": "D2 Survivors",
+    "build": "20261224.1",
+    "commit": "b9cdbd537",
+    "kit_id": "20261224.1-b9cdbd537-2cb7169d4143",
+    "kit_sha256": "2cb7169d4143b226bd4b7f2990aecbb0a39fbad4cf5343d2d342413217ac7b98"
+  },
+  "require_build_match": true,
+  "sources": [
+    {
+      "id": "wiki.attributes",
+      "kind": "wiki-html",
+      "uri": "d2-survivors-web/extracted/desktop/dist/web/wiki/attributes/index.html",
+      "sha256": "363331ae49aa848e967d9ed50fd3657a1e1237ab51386beb88527e66dfffc9db",
+      "bytes": 84299
+    },
+    {
+      "id": "wiki.skill-systems",
+      "kind": "wiki-html",
+      "uri": "d2-survivors-web/extracted/desktop/dist/web/wiki/skill-systems/index.html",
+      "sha256": "8df149d59cd756bded1d17cce9cddb66d28b968318934f32ce692350163d725f",
+      "bytes": 135161
+    },
+    {
+      "id": "wiki.a-run",
+      "kind": "wiki-html",
+      "uri": "d2-survivors-web/extracted/desktop/dist/web/wiki/a-run/index.html",
+      "sha256": "29c84faf7e165821693a2d44105e51e2e1140bb1737ade0c5837c7749cd657d6",
+      "bytes": 171457
+    }
+  ],
+  "records": [
+    {
+      "id": "barbarian.base_attributes",
+      "type": "class.base_attributes",
+      "extractor": "wiki.class_table.attributes",
+      "sources": [
+        "wiki.attributes"
+      ],
+      "args": {
+        "class_id": "barbarian"
+      }
+    },
+    {
+      "id": "barbarian.starting_life",
+      "type": "class.starting_life",
+      "extractor": "wiki.class_table.starting_life",
+      "sources": [
+        "wiki.attributes"
+      ],
+      "args": {
+        "class_id": "barbarian"
+      }
+    },
+    {
+      "id": "run.first_hand",
+      "type": "run.first_hand",
+      "extractor": "wiki.run.first_hand",
+      "sources": [
+        "wiki.skill-systems",
+        "wiki.a-run"
+      ]
+    },
+    {
+      "id": "run.initial_skills",
+      "type": "run.initial_skills",
+      "extractor": "wiki.run.initial_skills",
+      "sources": [
+        "wiki.skill-systems",
+        "wiki.a-run"
+      ]
+    }
+  ]
+}
