@@ -370,6 +370,18 @@ mod tests {
         assert!(text.contains("<html><body>nope"));
         assert!(!text.contains("innerHTML"));
 
+        // Displayed Classic scene failures are digest-redacted, sanitized and
+        // bounded, so a server-supplied provenance path value cannot flood the
+        // status element.
+        let oversized_scene =
+            ClassicBootstrapError::Scene(d2s_bevy::ClassicSceneError::InvalidPreparedScene {
+                reason: format!("{} {}", "a".repeat(4096), "b\u{1}".repeat(64)),
+            })
+            .to_string();
+        assert!(oversized_scene.len() <= 46 + 512 + 3);
+        assert!(oversized_scene.contains("classic scene failure:"));
+        assert!(!oversized_scene.contains('\u{1}'));
+
         let err = ClassicBootstrapError::LimitExceeded {
             path: "/pack/gear.json".to_string(),
             limit: 4,

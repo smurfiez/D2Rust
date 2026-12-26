@@ -17,6 +17,8 @@ const MAX_HEADER_MESSAGE_CHARS: usize = 64;
 /// Longest relative path echoed in a typed error message (the path guard
 /// already bounds asset paths to 1024 bytes).
 const MAX_PATH_MESSAGE_CHARS: usize = 1024;
+/// Longest sanitized Classic scene error text shown in the status label.
+const MAX_SCENE_MESSAGE_CHARS: usize = 512;
 
 /// Expected media type for one bounded pack transport payload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -177,7 +179,7 @@ impl std::fmt::Display for ClassicBootstrapError {
                 actual,
             } => write!(
                 f,
-                "GET {path} payload of {actual} bytes exceeds the plan budget of {limit} bytes"
+                "GET {path} payload of at least {actual} bytes exceeds the bounded transfer budget of {limit} bytes"
             ),
             Self::BudgetExhausted { path, limit } => write!(
                 f,
@@ -225,10 +227,14 @@ impl std::fmt::Display for ClassicBootstrapError {
                 "GET {path} failed or was rejected by the browser (network error or redirected response)"
             ),
             Self::Scene(error) => {
+                // Bound and sanitize: provenance parse errors can embed a
+                // server-supplied raw path value, so the displayed text keeps
+                // typed meaning and relative paths only within a fixed cap.
+                let redacted = redact_hex_digests(&error.to_string());
                 write!(
                     f,
                     "classic scene failure: {}",
-                    redact_hex_digests(&error.to_string())
+                    sanitize_for_message(&redacted, MAX_SCENE_MESSAGE_CHARS)
                 )
             }
             Self::AppStartupFailed => write!(f, "Classic scene application did not start cleanly"),

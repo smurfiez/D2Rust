@@ -167,7 +167,7 @@ async fn start_validated_scene(
     let elapsed_ms = (now_ms() - started_ms).max(0.0);
     set_canvas_attribute("data-classic-elapsed-ms", &format!("{elapsed_ms:.1}"))?;
     set_canvas_attribute("data-classic-started", "true")?;
-    hide_status();
+    hide_status()?;
     Ok(())
 }
 
@@ -194,13 +194,19 @@ fn set_status(text: &str) {
     element.set_text_content(Some(text));
 }
 
-fn hide_status() {
+fn hide_status() -> Result<(), ClassicBootstrapError> {
     let Some(element) = document_element(STATUS_ELEMENT_ID) else {
-        return;
+        return Err(ClassicBootstrapError::BrowserEnvironment {
+            reason: "status element #shell-status is missing",
+        });
     };
-    if let Ok(html) = element.dyn_into::<HtmlElement>() {
-        html.set_hidden(true);
-    }
+    let html = element.dyn_into::<HtmlElement>().map_err(|_| {
+        ClassicBootstrapError::BrowserEnvironment {
+            reason: "status element #shell-status is not an HTMLElement",
+        }
+    })?;
+    html.set_hidden(true);
+    Ok(())
 }
 
 fn set_canvas_attribute(name: &str, value: &str) -> Result<(), ClassicBootstrapError> {
@@ -419,7 +425,7 @@ async fn fetch_bounded(
     let reader: ReadableStreamDefaultReader = match body.get_reader().dyn_into() {
         Ok(reader) => reader,
         Err(_) => {
-            let _ = body.cancel();
+            absorb_promise(body.cancel());
             controller.abort();
             return Err(ClassicBootstrapError::InvalidStreamChunk { path });
         }
@@ -440,11 +446,21 @@ async fn fetch_bounded(
     result
 }
 
+/// Cancel a response body without leaving an unhandled rejection behind; the
+/// typed error is reported by the caller regardless.
 fn cancel_response(response: &Response, controller: &AbortController) {
     if let Some(body) = response.body() {
-        let _ = body.cancel();
+        absorb_promise(body.cancel());
     }
     controller.abort();
+}
+
+/// Drive a cancellation promise to completion through `JsFuture` so a
+/// rejection is consumed rather than surfacing as console noise.
+fn absorb_promise(promise: js_sys::Promise) {
+    wasm_bindgen_futures::spawn_local(async move {
+        let _ = JsFuture::from(promise).await;
+    });
 }
 
 async fn read_stream_bounded(
@@ -459,7 +475,7 @@ async fn read_stream_bounded(
     match &result {
         Ok(_) => reader.release_lock(),
         Err(_) => {
-            let _ = reader.cancel();
+            absorb_promise(reader.cancel());
             controller.abort();
         }
     }
@@ -480,13 +496,13 @@ async fn read_stream_inner(
     };
     let mut read_count = 0usize;
     loop {
-        if read_count >= MAX_STREAM_READS_PER_FILE {
+        read_count += 1;
+        if read_count > MAX_STREAM_READS_PER_FILE {
             return Err(ClassicBootstrapError::StreamReadLimit {
                 path: path_owned,
                 limit: MAX_STREAM_READS_PER_FILE,
             });
         }
-        read_count += 1;
         let read_result = match JsFuture::from(reader.read()).await {
             Ok(value) => value,
             Err(_) => {
