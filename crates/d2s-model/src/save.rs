@@ -301,6 +301,11 @@ pub enum SaveStateError {
     PendingGenerationMismatch { command_id: CommandId },
     /// A pending command id is duplicated in the saved queue.
     DuplicatePendingCommandId { id: CommandId },
+    /// Two pending envelopes target the same `(target_tick, seq)` coordinate
+    /// even though they carry distinct command ids. The saved pending queue is
+    /// an admitted contiguous order, so one coordinate cannot hold two queued
+    /// commands.
+    DuplicatePendingSequence { target_tick: Tick, seq: u32 },
     /// A pending admitted envelope's id is not present in the command ledger
     /// (the ledger is an admission ledger, so pending commands must be
     /// covered by its seen `CommandId`s).
@@ -346,6 +351,11 @@ impl fmt::Display for SaveStateError {
             Self::DuplicatePendingCommandId { id } => {
                 write!(f, "pending command id {} appears more than once", id.get())
             }
+            Self::DuplicatePendingSequence { target_tick, seq } => write!(
+                f,
+                "pending command sequence {seq} for tick {} appears more than once",
+                target_tick.get()
+            ),
             Self::PendingCommandNotInLedger { command_id } => write!(
                 f,
                 "pending command {} is not covered by the saved command ledger",
@@ -407,6 +417,8 @@ impl From<CommandLedgerSnapshotError> for SaveStateError {
 ///
 /// - pending commands and the command ledger belong to the preserved session;
 /// - pending commands match the preserved generation and have unique ids;
+/// - pending commands have unique `(target_tick, seq)` coordinates (two
+///   distinct commands cannot occupy the same queued sequence coordinate);
 /// - every pending id is covered by the ledger's seen ids (pending commands
 ///   must not be re-recorded on load; they are already admitted);
 /// - for each pending envelope's target tick, the ledger's `next_seq` cursor is
@@ -460,6 +472,7 @@ impl SaveStateHeader {
         command_ledger.snapshot().map_err(SaveStateError::from)?;
 
         let mut ids = BTreeSet::new();
+        let mut sequences = BTreeSet::new();
         for envelope in &pending_commands {
             if envelope.session() != identity.session() {
                 return Err(SaveStateError::PendingSessionMismatch {
@@ -473,6 +486,12 @@ impl SaveStateHeader {
             }
             if !ids.insert(envelope.id()) {
                 return Err(SaveStateError::DuplicatePendingCommandId { id: envelope.id() });
+            }
+            if !sequences.insert((envelope.target_tick(), envelope.seq())) {
+                return Err(SaveStateError::DuplicatePendingSequence {
+                    target_tick: envelope.target_tick(),
+                    seq: envelope.seq(),
+                });
             }
         }
         // Admission-ledger consistency: every pending admitted command is
@@ -1550,6 +1569,104 @@ mod tests {
             accepted.command_ledger().check_batch(&pending),
             Err(CommandSequenceError::DuplicateCommandId { id: command_id(2) })
         );
+    }
+
+    #[test]
+    fn save_rejects_duplicate_pending_tick_sequence_coordinates() {
+        let s = session(7);
+        let g = generation(2);
+        let id = identity(s, g, tick(11));
+        let t12 = tick(12);
+        let t13 = tick(13);
+
+        // Authentic admitted ledger for tick 12: ids 1 and 2 already admitted at
+        // seq 0 and seq 1, so next_seq = 2. Both pending ids are covered, but
+        // two distinct pending commands at tick=12 seq=0 are two commands for
+        // one admitted queue coordinate and must fail explicitly.
+        let mut ledger = CommandLedger::new(s);
+        ledger
+            .record_batch(&[pending_env(1, s, g, t12, 0), pending_env(2, s, g, t12, 1)])
+            .unwrap();
+        assert_eq!(ledger.next_expected_seq(t12), Ok(2));
+
+        assert_eq!(
+            SaveStateHeader::new(
+                SaveSchemaVersion::CURRENT,
+                content(),
+                id,
+                ResumeSupport::Resumable,
+                vec![pending_env(1, s, g, t12, 0), pending_env(2, s, g, t12, 0),],
+                ledger.clone(),
+                empty_slots(g),
+            ),
+            Err(SaveStateError::DuplicatePendingSequence {
+                target_tick: t12,
+                seq: 0,
+            })
+        );
+
+        // Normal distinct pending coordinates are accepted faithfully in order.
+        let normal = SaveStateHeader::new(
+            SaveSchemaVersion::CURRENT,
+            content(),
+            id,
+            ResumeSupport::Resumable,
+            vec![pending_env(1, s, g, t12, 0), pending_env(2, s, g, t12, 1)],
+            ledger.clone(),
+            empty_slots(g),
+        )
+        .unwrap();
+        assert_eq!(normal.pending_commands().len(), 2);
+        assert_eq!(normal.pending_commands()[0].id(), command_id(1));
+        assert_eq!(normal.pending_commands()[1].id(), command_id(2));
+        assert_eq!(normal.pending_commands()[0].seq(), 0);
+        assert_eq!(normal.pending_commands()[1].seq(), 1);
+
+        // The same apply must reject a JSON-tampered pending queue whose ids,
+        // ledger membership and cursor coverage are all valid, but whose
+        // pending entries collide on tick=12 seq=0.
+        let valid_save = SaveState::new(normal, test_state("playing"));
+        let encoded = serde_json::to_string(&valid_save).unwrap();
+        let second_pending_coord =
+            "\"id\":2,\"session\":7,\"generation\":2,\"target_tick\":12,\"seq\":1";
+        assert_eq!(encoded.matches(second_pending_coord).count(), 1);
+        let tampered = encoded.replacen(
+            second_pending_coord,
+            "\"id\":2,\"session\":7,\"generation\":2,\"target_tick\":12,\"seq\":0",
+            1,
+        );
+        assert_ne!(tampered, encoded);
+        let error = serde_json::from_str::<SaveState<TestSimState>>(&tampered)
+            .expect_err("tampered duplicate pending coordinate must fail deserialization");
+        assert!(
+            error
+                .to_string()
+                .contains("pending command sequence 0 for tick 12 appears more than once"),
+            "unexpected deserialization error: {error}"
+        );
+
+        // The same seq value is legal at different target ticks.
+        let mut cross_ledger = CommandLedger::new(s);
+        cross_ledger
+            .record_batch(&[pending_env(1, s, g, t12, 0), pending_env(2, s, g, t13, 0)])
+            .unwrap();
+        let cross_tick = SaveStateHeader::new(
+            SaveSchemaVersion::CURRENT,
+            content(),
+            identity(s, g, tick(11)),
+            ResumeSupport::Resumable,
+            vec![pending_env(1, s, g, t12, 0), pending_env(2, s, g, t13, 0)],
+            cross_ledger,
+            empty_slots(g),
+        )
+        .unwrap();
+        assert_eq!(cross_tick.pending_commands().len(), 2);
+        assert_eq!(cross_tick.pending_commands()[0].target_tick(), t12);
+        assert_eq!(cross_tick.pending_commands()[1].target_tick(), t13);
+        let cross_save = SaveState::new(cross_tick, test_state("playing"));
+        let cross_encoded = serde_json::to_string(&cross_save).unwrap();
+        let cross_decoded: SaveState<TestSimState> = serde_json::from_str(&cross_encoded).unwrap();
+        assert_eq!(cross_decoded, cross_save);
     }
 
     #[test]
