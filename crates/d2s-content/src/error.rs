@@ -87,6 +87,9 @@ pub enum ContentError {
     },
     /// Stored portable content SHA-256 does not match the manifest.
     ContentHashMismatch { expected: String, actual: String },
+    /// Exclusive creation of a temporary output file collided with an
+    /// existing path (regular file, symlink, dangling symlink or directory).
+    TemporaryFileExists { path: String, detail: String },
     /// Canonical JSON cannot be produced (non-finite numbers, bad data).
     CanonicalJson { detail: String },
     /// JSON text is malformed or contains duplicate object keys.
@@ -127,6 +130,7 @@ impl ContentError {
             ContentError::ForbiddenContent { code, .. } => code,
             ContentError::RecordHashMismatch { .. } => "RECORD_HASH_MISMATCH",
             ContentError::ContentHashMismatch { .. } => "CONTENT_HASH_MISMATCH",
+            ContentError::TemporaryFileExists { .. } => "TEMPORARY_FILE_EXISTS",
             ContentError::CanonicalJson { .. } => "CANONICAL_JSON_INVALID",
             ContentError::Json { .. } => "JSON_INVALID",
         }
@@ -232,6 +236,9 @@ impl fmt::Display for ContentError {
                 f,
                 "content_hash {actual} does not match canonical {expected}"
             ),
+            ContentError::TemporaryFileExists { path, detail } => {
+                write!(f, "temporary output file {path:?} already exists: {detail}")
+            }
             ContentError::CanonicalJson { detail } => {
                 write!(f, "canonical JSON error: {detail}")
             }

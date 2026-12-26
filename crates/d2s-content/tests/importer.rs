@@ -10,12 +10,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde_json::{Value, json};
 
 use d2s_content::{
-    CLI_USAGE, CliOutcome, ContentError, ContentManifest, ImportOptions, InputBytesProvider,
-    MAX_SOURCE_BYTES, MemoryInputProvider, NativeFsProvider, REFERENCE_APP_RELEASE,
-    REFERENCE_BUILD, REFERENCE_COMMIT, REFERENCE_KIT_ID, REFERENCE_KIT_SHA256, REFERENCE_PRODUCT,
-    SourceKind, SourceReport, canonical_json, import_content_text, parse_cli_args,
-    parse_content_input, parse_strict_json, read_input_spec_file, read_input_spec_text,
-    resolve_artifact_output_path, run_native_cli, sha256_hex, write_canonical_output,
+    CLI_USAGE, CliOutcome, ContentError, ContentManifest, ImportOptions, ImportedContent,
+    InputBytesProvider, MAX_SOURCE_BYTES, MemoryInputProvider, NativeFsProvider,
+    REFERENCE_APP_RELEASE, REFERENCE_BUILD, REFERENCE_COMMIT, REFERENCE_KIT_ID,
+    REFERENCE_KIT_SHA256, REFERENCE_PRODUCT, SourceKind, SourceReport, canonical_json,
+    import_content_text, parse_cli_args, parse_content_input, parse_strict_json,
+    read_input_spec_file, read_input_spec_text, resolve_artifact_output_path, run_native_cli,
+    sha256_hex, write_canonical_output,
 };
 
 const WIKI_ATTRIBUTES: &str =
@@ -1443,6 +1444,10 @@ fn output_boundary_rejects_traversal_drive_and_symlink_escapes() {
         "foo/artifacts/x.json",
         "C:\\artifacts\\x.json",
         "\\\\server\\share\\x.json",
+        "file:///tmp/artifacts/x.json",
+        "file:///Users/example/artifacts/x.json",
+        "~/artifacts/x.json",
+        "artifacts/../../artifacts/x.json",
     ];
     for bad in bad_outputs {
         let error = resolve_artifact_output_path(repo.path(), bad).unwrap_err();
@@ -1518,6 +1523,205 @@ fn output_boundary_rejects_artifacts_and_parent_symlink_escapes() {
         write_canonical_output(repo2.path(), "artifacts/content/x.json", &imported).unwrap_err();
     assert_code(&error, "OUTPUT_OUTSIDE_ARTIFACTS");
     assert!(!outside2.path().join("x.json").exists());
+}
+
+fn imported_manifest_fixture() -> (ReferenceFixture, ImportedContent) {
+    let fixture = ReferenceFixture::new();
+    let imported = import_content_text(
+        &fixture.standard_input(),
+        &make_provider(Some(fixture.root.path()), None),
+        ImportOptions::default(),
+    )
+    .unwrap();
+    (fixture, imported)
+}
+
+fn temp_collision_path(destination: &Path) -> PathBuf {
+    let file_name = destination
+        .file_name()
+        .and_then(|name| name.to_str())
+        .expect("destination file name");
+    destination.with_file_name(format!("{file_name}.{}.tmp", std::process::id()))
+}
+
+#[test]
+fn output_temporary_path_file_and_directory_collisions_are_typed_and_untouched() {
+    let (fixture, imported) = imported_manifest_fixture();
+    let original_source_bytes = fs::read(
+        fixture
+            .root
+            .path()
+            .join("d2-survivors-web/extracted/desktop/dist/web/wiki/attributes/index.html"),
+    )
+    .unwrap();
+    let repo = TempDir::new("output-collision-repo");
+    let content_dir = repo.path().join("artifacts/content");
+    fs::create_dir_all(&content_dir).unwrap();
+    let destination = content_dir.join("x.json");
+    let temp_path = temp_collision_path(&destination);
+
+    // Pre-existing regular file at the temporary path: typed collision,
+    // never truncated, clobbered or removed; no destination is created.
+    fs::write(&temp_path, b"existing temp file content").unwrap();
+    let error = write_canonical_output(repo.path(), "artifacts/content/x.json", &imported)
+        .expect_err("temp collision must fail");
+    assert!(
+        matches!(&error, ContentError::TemporaryFileExists { path, detail }
+            if path.ends_with(&format!("x.json.{}.tmp", std::process::id()))
+                && detail.contains("already exists")),
+        "unexpected error: {error:?}"
+    );
+    assert_eq!(error.code(), "TEMPORARY_FILE_EXISTS");
+    assert_eq!(fs::read(&temp_path).unwrap(), b"existing temp file content");
+    assert!(!destination.exists());
+    fs::remove_file(&temp_path).unwrap();
+
+    // Pre-existing directory at the temporary path: typed collision, the
+    // directory and its contents are not removed, and no destination appears.
+    fs::create_dir(&temp_path).unwrap();
+    let marker = temp_path.join("keep.txt");
+    fs::write(&marker, b"keep directory marker").unwrap();
+    let error = write_canonical_output(repo.path(), "artifacts/content/x.json", &imported)
+        .expect_err("directory collision must fail");
+    assert!(matches!(error, ContentError::TemporaryFileExists { .. }));
+    assert_eq!(error.code(), "TEMPORARY_FILE_EXISTS");
+    assert!(temp_path.is_dir());
+    assert_eq!(fs::read(&marker).unwrap(), b"keep directory marker");
+    assert!(!destination.exists());
+    fs::remove_file(&marker).unwrap();
+    fs::remove_dir(&temp_path).unwrap();
+
+    // Source/reference bytes and the original fixture remain read-only.
+    assert_eq!(
+        fs::read(
+            fixture
+                .root
+                .path()
+                .join("d2-survivors-web/extracted/desktop/dist/web/wiki/attributes/index.html")
+        )
+        .unwrap(),
+        original_source_bytes
+    );
+    assert!(!fixture.root.path().join("artifacts").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn output_temporary_symlink_collisions_never_follow_or_clobber_outside_sentinel() {
+    use std::os::unix::fs::symlink;
+
+    let (fixture, imported) = imported_manifest_fixture();
+    let repo = TempDir::new("output-temp-symlink-repo");
+    let outside = TempDir::new("output-temp-symlink-outside");
+    let content_dir = repo.path().join("artifacts/content");
+    fs::create_dir_all(&content_dir).unwrap();
+    let destination = content_dir.join("x.json");
+    let temp_path = temp_collision_path(&destination);
+    let source_path = fixture
+        .root
+        .path()
+        .join("d2-survivors-web/extracted/desktop/dist/web/wiki/attributes/index.html");
+    let original_source_bytes = fs::read(&source_path).unwrap();
+
+    // Planted symlink from the deterministic temp path to an outside sentinel.
+    let sentinel = outside.path().join("sentinel.txt");
+    let sentinel_bytes = b"outside sentinel must stay unchanged";
+    fs::write(&sentinel, sentinel_bytes).unwrap();
+    symlink(&sentinel, &temp_path).unwrap();
+    let error = write_canonical_output(repo.path(), "artifacts/content/x.json", &imported)
+        .expect_err("symlink temp collision must fail");
+    assert!(matches!(error, ContentError::TemporaryFileExists { .. }));
+    assert_eq!(error.code(), "TEMPORARY_FILE_EXISTS");
+    assert_eq!(fs::read(&sentinel).unwrap(), sentinel_bytes);
+    assert!(
+        fs::symlink_metadata(&temp_path)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(fs::read_link(&temp_path).unwrap(), sentinel);
+    assert!(!destination.exists());
+    assert_eq!(fs::read(&source_path).unwrap(), original_source_bytes);
+    fs::remove_file(&temp_path).unwrap();
+
+    // Dangling symlink to a non-existent outside path: still typed collision,
+    // no outside file is created and the dangling link is not removed.
+    let dangling_target = outside.path().join("never-created.json");
+    assert!(!dangling_target.exists());
+    symlink(&dangling_target, &temp_path).unwrap();
+    let error = write_canonical_output(repo.path(), "artifacts/content/x.json", &imported)
+        .expect_err("dangling symlink temp collision must fail");
+    assert!(matches!(error, ContentError::TemporaryFileExists { .. }));
+    assert_eq!(error.code(), "TEMPORARY_FILE_EXISTS");
+    assert!(!dangling_target.exists());
+    assert!(
+        fs::symlink_metadata(&temp_path)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert!(!destination.exists());
+    assert_eq!(fs::read(&source_path).unwrap(), original_source_bytes);
+    fs::remove_file(&temp_path).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn output_final_target_symlink_is_rejected_without_touching_outside_sentinel() {
+    use std::os::unix::fs::symlink;
+
+    let (_fixture, imported) = imported_manifest_fixture();
+    let repo = TempDir::new("output-target-symlink-repo");
+    let outside = TempDir::new("output-target-symlink-outside");
+    let content_dir = repo.path().join("artifacts/content");
+    fs::create_dir_all(&content_dir).unwrap();
+    let destination = content_dir.join("x.json");
+    let temp_path = temp_collision_path(&destination);
+    let sentinel = outside.path().join("target-sentinel.txt");
+    let sentinel_bytes = b"final target sentinel unchanged";
+    fs::write(&sentinel, sentinel_bytes).unwrap();
+    symlink(&sentinel, &destination).unwrap();
+
+    let error = write_canonical_output(repo.path(), "artifacts/content/x.json", &imported)
+        .expect_err("final target symlink must be rejected");
+    assert_code(&error, "OUTPUT_OUTSIDE_ARTIFACTS");
+    assert_eq!(fs::read(&sentinel).unwrap(), sentinel_bytes);
+    assert!(
+        fs::symlink_metadata(&destination)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    // The exclusively created temp file was cleaned up safely; the planted
+    // final symlink and outside sentinel are untouched.
+    assert!(!temp_path.exists());
+    assert!(fs::symlink_metadata(&temp_path).is_err());
+}
+
+#[test]
+fn output_valid_exclusive_temp_and_atomic_rename_overwrites_regular_file() {
+    let (_fixture, imported) = imported_manifest_fixture();
+    let repo = TempDir::new("output-valid-repo");
+    let expected = imported.to_canonical_json_line().unwrap();
+    let first = write_canonical_output(repo.path(), "artifacts/content/x.json", &imported).unwrap();
+    assert_eq!(fs::read_to_string(&first).unwrap(), expected);
+    let temp_path = temp_collision_path(&first);
+    assert!(fs::symlink_metadata(&temp_path).is_err());
+    assert_eq!(
+        fs::read_dir(first.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<Vec<_>>(),
+        vec![std::ffi::OsString::from("x.json")]
+    );
+
+    // A normal rerun overwrites the validated regular file through the same
+    // exclusive temp + atomic rename path and leaves no temp behind.
+    let second =
+        write_canonical_output(repo.path(), "artifacts/content/x.json", &imported).unwrap();
+    assert_eq!(second, first);
+    assert_eq!(fs::read_to_string(&second).unwrap(), expected);
+    assert!(fs::symlink_metadata(&temp_path).is_err());
 }
 
 #[test]

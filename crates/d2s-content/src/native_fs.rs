@@ -4,12 +4,40 @@
 //! (`importer`) is transport-independent and accepts raw [`InputBytes`]
 //! through [`InputBytesProvider`], which keeps async/WASM hosts possible
 //! without baking filesystem or environment access into the core.
+//!
+//! # Mutable output directory threat model
+//!
+//! Output is restricted to the repository's ignored `artifacts/` directory.
+//! The repository root is canonicalized and every output parent directory is
+//! required to be a real directory chain (no symlink components) inside the
+//! canonical `artifacts/` directory. Before writing, this module validates
+//! that chain and the final target path; the temporary file is created
+//! adjacent to the destination with `OpenOptions::create_new(true)` only.
+//! A pre-existing path at the temporary name — regular file, symlink,
+//! dangling symlink or directory — fails with
+//! [`ContentError::TemporaryFileExists`] without following, truncating or
+//! removing it. After exclusive creation, the open handle is checked to be a
+//! regular file and the temporary path is canonicalized/containment-checked
+//! both before writing and again after flushing; the final destination is
+//! checked not to be a symlink or directory and to canonicalize inside
+//! `artifacts/` before the atomic rename.
+//!
+//! Same-user concurrent mutation of the output directory is outside the
+//! guarantee: an attacker who can create or replace directory entries in
+//! `artifacts/` while an import runs can still race path checks between the
+//! validation and syscalls. The practical contract is that `artifacts/` and
+//! its subdirectories are trusted/immutable for the duration of a write (not
+//! shared with untrusted writers), and the final rename is atomic. Cleanup
+//! after a failed write removes only the temporary regular file that this
+//! process created, after re-verifying it is not a symlink and still resolves
+//! inside the expected canonical parent directory; it never removes through
+//! a symlink or deletes a pre-existing collision.
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::error::ContentError;
 use crate::importer::{
@@ -538,9 +566,67 @@ pub fn resolve_artifact_output_path(
     finish_output_path(&artifacts_dir, &candidate, &portable, out_arg)
 }
 
-/// Verify/create the ignored artifacts directory and output parents without
-/// following symlinks outside the repository artifacts boundary.
-pub fn ensure_output_parent(repo_root: &Path, out_path: &Path) -> Result<(), ContentError> {
+/// Validate that `out_path` is a portable file path lexically under
+/// `artifacts_dir` (no `.`/`..`/root/prefix escape) and return its validated
+/// relative `Normal` components.
+fn portable_output_components(
+    artifacts_dir: &Path,
+    out_path: &Path,
+) -> Result<Vec<String>, ContentError> {
+    let relative = out_path.strip_prefix(artifacts_dir).map_err(|_| {
+        native_error(
+            "OUTPUT_OUTSIDE_ARTIFACTS",
+            format!(
+                "output path {:?} is not lexically under the canonical artifacts directory",
+                out_path.display()
+            ),
+        )
+    })?;
+    let mut components = Vec::new();
+    for component in relative.components() {
+        match component {
+            Component::Normal(value) => {
+                let text = value.to_str().ok_or_else(|| {
+                    native_error(
+                        "OUTPUT_OUTSIDE_ARTIFACTS",
+                        "output path contains a non-portable non-UTF-8 segment",
+                    )
+                })?;
+                if text.is_empty() || text == "." || text == ".." {
+                    return Err(native_error(
+                        "OUTPUT_OUTSIDE_ARTIFACTS",
+                        "output path contains an empty, '.' or '..' segment",
+                    ));
+                }
+                components.push(text.to_owned());
+            }
+            _ => {
+                return Err(native_error(
+                    "OUTPUT_OUTSIDE_ARTIFACTS",
+                    format!(
+                        "output path {:?} must contain only normal relative segments",
+                        out_path.display()
+                    ),
+                ));
+            }
+        }
+    }
+    if components.is_empty() {
+        return Err(native_error(
+            "OUTPUT_OUTSIDE_ARTIFACTS",
+            "output path must name a file under artifacts/",
+        ));
+    }
+    Ok(components)
+}
+
+/// Verify/create `artifacts/` and the output parent as a real, symlink-free
+/// directory chain under the canonical repository root. Returns the canonical
+/// artifacts root and canonical parent directory.
+fn prepare_output_parent(
+    repo_root: &Path,
+    out_path: &Path,
+) -> Result<(PathBuf, PathBuf), ContentError> {
     let repo_real = fs::canonicalize(repo_root).map_err(|error| {
         native_error(
             "OUTPUT_OUTSIDE_ARTIFACTS",
@@ -568,12 +654,34 @@ pub fn ensure_output_parent(repo_root: &Path, out_path: &Path) -> Result<(), Con
             "artifacts/ must be a real directory inside the repository, not a symlink",
         ));
     }
+    let relative_components = portable_output_components(&artifacts_real, out_path)?;
+    let Some(file_name) = relative_components.last() else {
+        return Err(native_error(
+            "OUTPUT_OUTSIDE_ARTIFACTS",
+            "output path must name a file under artifacts/",
+        ));
+    };
+    if !file_name.to_ascii_lowercase().ends_with(".json") {
+        return Err(native_error(
+            "OUTPUT_EXTENSION",
+            "--out must be a .json file",
+        ));
+    }
     let Some(parent) = out_path.parent() else {
         return Err(native_error(
             "OUTPUT_OUTSIDE_ARTIFACTS",
             "output path has no parent directory",
         ));
     };
+    if !path_is_within(parent, &artifacts_real) {
+        return Err(native_error(
+            "OUTPUT_OUTSIDE_ARTIFACTS",
+            format!(
+                "output parent directory is not under ignored artifacts/: {}",
+                parent.display()
+            ),
+        ));
+    }
     if !parent.exists() {
         fs::create_dir_all(parent).map_err(|error| {
             native_error(
@@ -588,6 +696,15 @@ pub fn ensure_output_parent(repo_root: &Path, out_path: &Path) -> Result<(), Con
             format!("cannot resolve output parent directory: {error}"),
         )
     })?;
+    if !path_equals(&parent_real, parent) {
+        return Err(native_error(
+            "OUTPUT_OUTSIDE_ARTIFACTS",
+            format!(
+                "output parent directory chain must contain only real directories, not symlinks: {}",
+                parent.display()
+            ),
+        ));
+    }
     if !path_is_within(&parent_real, &artifacts_real) {
         return Err(native_error(
             "OUTPUT_OUTSIDE_ARTIFACTS",
@@ -597,36 +714,385 @@ pub fn ensure_output_parent(repo_root: &Path, out_path: &Path) -> Result<(), Con
             ),
         ));
     }
+    Ok((artifacts_real, parent_real))
+}
+
+/// Verify/create the ignored artifacts directory and output parents as a real
+/// directory chain inside the repository artifacts boundary.
+pub fn ensure_output_parent(repo_root: &Path, out_path: &Path) -> Result<(), ContentError> {
+    prepare_output_parent(repo_root, out_path).map(|_| ())
+}
+
+fn temporary_file_exists(path: &Path, detail: impl Into<String>) -> ContentError {
+    ContentError::TemporaryFileExists {
+        path: path.display().to_string(),
+        detail: detail.into(),
+    }
+}
+
+fn output_write_failed(detail: impl Into<String>) -> ContentError {
+    native_error("OUTPUT_WRITE_FAILED", detail)
+}
+
+/// Validate that a path created under the canonical output parent is still a
+/// canonical regular-file path directly inside that parent and artifacts root.
+fn validate_created_temp_path(
+    temp_path: &Path,
+    artifacts_real: &Path,
+    parent_real: &Path,
+    expected_name: &str,
+) -> Result<(), ContentError> {
+    let canonical = fs::canonicalize(temp_path).map_err(|error| {
+        output_write_failed(format!(
+            "cannot resolve temporary output {}: {error}",
+            temp_path.display()
+        ))
+    })?;
+    let expected = parent_real.join(expected_name);
+    if !path_is_within(&canonical, artifacts_real) || !path_equals(&canonical, &expected) {
+        return Err(native_error(
+            "OUTPUT_OUTSIDE_ARTIFACTS",
+            format!(
+                "temporary output path resolved outside the expected artifacts output parent: {}",
+                temp_path.display()
+            ),
+        ));
+    }
+    let metadata = fs::symlink_metadata(&canonical).map_err(|error| {
+        output_write_failed(format!(
+            "cannot inspect temporary output {}: {error}",
+            temp_path.display()
+        ))
+    })?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(native_error(
+            "OUTPUT_OUTSIDE_ARTIFACTS",
+            format!(
+                "temporary output path is not a regular non-symlink file: {}",
+                temp_path.display()
+            ),
+        ));
+    }
     Ok(())
 }
 
-fn write_atomic(out_path: &Path, payload: &[u8]) -> Result<(), ContentError> {
+/// Remove only the temporary regular file created by this process, after
+/// re-checking it is not a symlink and still resolves directly inside the
+/// expected canonical artifacts parent. Collisions or suspicious replacements
+/// are never removed.
+fn cleanup_created_temp(artifacts_real: &Path, parent_real: &Path, temp_path: &Path) {
+    let Ok(metadata) = fs::symlink_metadata(temp_path) else {
+        return;
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return;
+    }
+    let Ok(canonical) = fs::canonicalize(temp_path) else {
+        return;
+    };
+    if !path_is_within(&canonical, artifacts_real) {
+        return;
+    }
+    if canonical
+        .parent()
+        .is_none_or(|parent| !path_equals(parent, parent_real))
+    {
+        return;
+    }
+    let _ = fs::remove_file(temp_path);
+}
+
+fn verify_final_target_parent(
+    artifacts_real: &Path,
+    parent_real: &Path,
+) -> Result<(), ContentError> {
+    let parent_now = fs::canonicalize(parent_real).map_err(|error| {
+        output_write_failed(format!(
+            "cannot re-resolve output parent {}: {error}",
+            parent_real.display()
+        ))
+    })?;
+    if !path_equals(&parent_now, parent_real) || !path_is_within(&parent_now, artifacts_real) {
+        return Err(native_error(
+            "OUTPUT_OUTSIDE_ARTIFACTS",
+            format!(
+                "output parent changed or resolves outside artifacts/ before rename: {}",
+                parent_real.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn verify_final_target_before_rename(
+    artifacts_real: &Path,
+    parent_real: &Path,
+    out_path: &Path,
+) -> Result<(), ContentError> {
+    verify_final_target_parent(artifacts_real, parent_real)?;
+    let expected_target =
+        parent_real.join(out_path.file_name().ok_or_else(|| {
+            native_error("OUTPUT_OUTSIDE_ARTIFACTS", "output path has no file name")
+        })?);
+    if !path_is_within(&expected_target, artifacts_real) {
+        return Err(native_error(
+            "OUTPUT_OUTSIDE_ARTIFACTS",
+            format!(
+                "final output target is outside ignored artifacts/: {}",
+                out_path.display()
+            ),
+        ));
+    }
+    match fs::symlink_metadata(out_path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() {
+                return Err(native_error(
+                    "OUTPUT_OUTSIDE_ARTIFACTS",
+                    format!(
+                        "final output path must not be a symlink: {}",
+                        out_path.display()
+                    ),
+                ));
+            }
+            if !metadata.is_file() {
+                return Err(output_write_failed(format!(
+                    "final output path is not a regular file: {}",
+                    out_path.display()
+                )));
+            }
+            let canonical_target = fs::canonicalize(out_path).map_err(|error| {
+                output_write_failed(format!(
+                    "cannot resolve final output target {}: {error}",
+                    out_path.display()
+                ))
+            })?;
+            if !path_is_within(&canonical_target, artifacts_real)
+                || !path_equals(&canonical_target, &expected_target)
+            {
+                return Err(native_error(
+                    "OUTPUT_OUTSIDE_ARTIFACTS",
+                    format!(
+                        "final output target resolves outside its canonical artifacts parent: {}",
+                        out_path.display()
+                    ),
+                ));
+            }
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(output_write_failed(format!(
+                "cannot inspect final output target {}: {error}",
+                out_path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn finish_created_temp_and_rename(
+    mut file: File,
+    artifacts_real: &Path,
+    parent_real: &Path,
+    out_path: &Path,
+    temp_path: &Path,
+    temp_name: &str,
+    payload: &[u8],
+) -> Result<(), ContentError> {
+    let file_metadata = file.metadata().map_err(|error| {
+        output_write_failed(format!(
+            "cannot inspect newly created temporary output {}: {error}",
+            temp_path.display()
+        ))
+    })?;
+    if !file_metadata.is_file() {
+        return Err(output_write_failed(format!(
+            "newly created temporary output is not a regular file: {}",
+            temp_path.display()
+        )));
+    }
+    validate_created_temp_path(temp_path, artifacts_real, parent_real, temp_name)?;
+    file.write_all(payload).map_err(|error| {
+        output_write_failed(format!(
+            "cannot write temporary output {}: {error}",
+            temp_path.display()
+        ))
+    })?;
+    file.flush().map_err(|error| {
+        output_write_failed(format!(
+            "cannot flush temporary output {}: {error}",
+            temp_path.display()
+        ))
+    })?;
+    drop(file);
+    // Re-validate after the bytes are written and the handle is closed.
+    validate_created_temp_path(temp_path, artifacts_real, parent_real, temp_name)?;
+    verify_final_target_before_rename(artifacts_real, parent_real, out_path)?;
+    fs::rename(temp_path, out_path).map_err(|error| {
+        output_write_failed(format!(
+            "cannot atomically rename temporary output onto {}: {error}",
+            out_path.display()
+        ))
+    })?;
+    // Post-rename verification: the destination must be a real regular file
+    // directly under the canonical artifacts parent. Do not delete the
+    // destination if this fails; a later writer may already own it.
+    let destination_metadata = fs::symlink_metadata(out_path).map_err(|error| {
+        output_write_failed(format!(
+            "cannot inspect written output {}: {error}",
+            out_path.display()
+        ))
+    })?;
+    if destination_metadata.file_type().is_symlink() || !destination_metadata.is_file() {
+        return Err(native_error(
+            "OUTPUT_OUTSIDE_ARTIFACTS",
+            format!(
+                "written output is not a regular non-symlink file: {}",
+                out_path.display()
+            ),
+        ));
+    }
+    let canonical_destination = fs::canonicalize(out_path).map_err(|error| {
+        output_write_failed(format!(
+            "cannot resolve written output {}: {error}",
+            out_path.display()
+        ))
+    })?;
+    let expected_destination =
+        parent_real.join(out_path.file_name().ok_or_else(|| {
+            native_error("OUTPUT_OUTSIDE_ARTIFACTS", "output path has no file name")
+        })?);
+    if !path_is_within(&canonical_destination, artifacts_real)
+        || !path_equals(&canonical_destination, &expected_destination)
+    {
+        return Err(native_error(
+            "OUTPUT_OUTSIDE_ARTIFACTS",
+            format!(
+                "written output resolved outside its canonical artifacts parent: {}",
+                out_path.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn write_atomic(
+    artifacts_real: &Path,
+    parent_real: &Path,
+    out_path: &Path,
+    payload: &[u8],
+) -> Result<(), ContentError> {
     let Some(file_name) = out_path.file_name().and_then(|name| name.to_str()) else {
         return Err(native_error(
             "OUTPUT_OUTSIDE_ARTIFACTS",
             "output path must name a UTF-8 .json file",
         ));
     };
-    let temp_path = out_path.with_file_name(format!("{file_name}.{}.tmp", std::process::id()));
-    let write_result = (|| -> std::io::Result<()> {
-        let mut file = File::create(&temp_path)?;
-        file.write_all(payload)?;
-        file.flush()?;
-        fs::rename(&temp_path, out_path)?;
-        Ok(())
-    })();
-    if let Err(error) = write_result {
-        let _ = fs::remove_file(&temp_path);
+    if file_name.is_empty()
+        || file_name == "."
+        || file_name == ".."
+        || file_name.contains(['/', '\\', ':'])
+    {
         return Err(native_error(
-            "OUTPUT_WRITE_FAILED",
-            format!("cannot write output {}: {error}", out_path.display()),
+            "OUTPUT_OUTSIDE_ARTIFACTS",
+            "output path must name a simple UTF-8 .json file",
         ));
+    }
+    if out_path
+        .parent()
+        .is_none_or(|parent| !path_equals(parent, parent_real))
+        || !path_is_within(out_path, artifacts_real)
+    {
+        return Err(native_error(
+            "OUTPUT_OUTSIDE_ARTIFACTS",
+            format!(
+                "final output path is outside its canonical artifacts parent: {}",
+                out_path.display()
+            ),
+        ));
+    }
+    let temp_name = format!("{file_name}.{}.tmp", std::process::id());
+    let temp_path = parent_real.join(&temp_name);
+    // Defensive write-boundary containment: the temporary path must be a
+    // sibling of the final target inside the canonical artifacts root, with
+    // the same canonical parent.
+    if temp_path
+        .parent()
+        .is_none_or(|parent| !path_equals(parent, parent_real))
+        || !path_is_within(&temp_path, artifacts_real)
+    {
+        return Err(native_error(
+            "OUTPUT_OUTSIDE_ARTIFACTS",
+            format!(
+                "temporary output path is outside the canonical artifacts parent: {}",
+                temp_path.display()
+            ),
+        ));
+    }
+    // Explicit pre-check: a collision (regular file, symlink, dangling
+    // symlink or directory) is reported typed and never followed/truncated.
+    // create_new below is the authoritative atomic guard against a race.
+    match fs::symlink_metadata(&temp_path) {
+        Ok(_) => {
+            return Err(temporary_file_exists(
+                &temp_path,
+                "exclusive temporary output path already exists (file, symlink, dangling symlink or directory); refusing to follow, truncate or remove it",
+            ));
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(output_write_failed(format!(
+                "cannot inspect temporary output {}: {error}",
+                temp_path.display()
+            )));
+        }
+    }
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    let file = match options.open(&temp_path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+            return Err(temporary_file_exists(
+                &temp_path,
+                "exclusive create collided with an existing path; refusing to follow, truncate or remove it",
+            ));
+        }
+        Err(error) => {
+            return Err(output_write_failed(format!(
+                "cannot exclusively create temporary output {}: {error}",
+                temp_path.display()
+            )));
+        }
+    };
+    let result = finish_created_temp_and_rename(
+        file,
+        artifacts_real,
+        parent_real,
+        out_path,
+        &temp_path,
+        &temp_name,
+        payload,
+    );
+    if let Err(error) = result {
+        // Cleanup only the regular temp file this process created, and only
+        // after re-verifying its canonical containment and non-symlink type.
+        cleanup_created_temp(artifacts_real, parent_real, &temp_path);
+        return Err(error);
     }
     Ok(())
 }
 
 /// Write an imported product as canonical JSON plus newline, only within
 /// `<repo_root>/artifacts`. Nothing is written when validation fails.
+///
+/// The destination's parent directory chain must be real (non-symlink)
+/// directories inside the canonical repository `artifacts/` directory. The
+/// temporary sibling `<dest>.<pid>.tmp` is created exclusively with
+/// `create_new(true)`; an existing file/symlink/dangling link/directory there
+/// fails with [`ContentError::TemporaryFileExists`] and is left untouched.
+/// On success the validated temporary file is atomically renamed onto the
+/// validated non-symlink regular destination. Same-user concurrent mutation
+/// of the trusted output directory during the write is outside this
+/// guarantee; see the module threat-model notes.
 pub fn write_canonical_output(
     repo_root: &Path,
     out_arg: &str,
@@ -634,8 +1100,8 @@ pub fn write_canonical_output(
 ) -> Result<PathBuf, ContentError> {
     let payload = imported.to_canonical_json_line()?;
     let out_path = resolve_artifact_output_path(repo_root, out_arg)?;
-    ensure_output_parent(repo_root, &out_path)?;
-    write_atomic(&out_path, payload.as_bytes())?;
+    let (artifacts_real, parent_real) = prepare_output_parent(repo_root, &out_path)?;
+    write_atomic(&artifacts_real, &parent_real, &out_path, payload.as_bytes())?;
     Ok(out_path)
 }
 
