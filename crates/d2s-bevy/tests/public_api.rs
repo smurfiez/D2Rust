@@ -61,3 +61,27 @@ fn public_bridge_accepts_a_keyframe_without_simulation_types() {
     assert!(bridge.apply_frame(delta).is_ok());
     assert_eq!(bridge.entity_count(), 1);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn native_classic_frame_resolver_bare_default_and_reader_signatures_compile() {
+    use std::path::Path;
+
+    use d2s_bevy::{
+        ClassicFrameResolver, ClassicSceneError, PreparedClassicScene, prepare_classic_probe_scene,
+        prepare_classic_probe_scene_from_pack,
+    };
+    use d2s_classic_assets::LocalClassicPack;
+
+    // Bare `ClassicFrameResolver` means `ClassicFrameResolver<LocalClassicPack>`
+    // on native targets, preserving the previously public API.
+    let _: Option<ClassicFrameResolver> = None;
+    let _: fn(&Path, &Path) -> Result<ClassicFrameResolver, ClassicSceneError> =
+        ClassicFrameResolver::open;
+    let _: fn(LocalClassicPack) -> ClassicFrameResolver = ClassicFrameResolver::from_pack;
+    let _: fn(&ClassicFrameResolver) -> &LocalClassicPack = ClassicFrameResolver::pack;
+    let _: fn(&Path, &Path) -> Result<PreparedClassicScene, ClassicSceneError> =
+        prepare_classic_probe_scene;
+    let _: fn(LocalClassicPack) -> Result<PreparedClassicScene, ClassicSceneError> =
+        prepare_classic_probe_scene_from_pack::<LocalClassicPack>;
+}

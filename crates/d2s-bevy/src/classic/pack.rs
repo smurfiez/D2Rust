@@ -97,15 +97,31 @@ struct FallenState {
 const MONSTERS_MANIFEST_PATH: &str = "monsters.json";
 const TIMINGS_MANIFEST_PATH: &str = "timings.json";
 
+/// Target-default pack reader for a bare `ClassicFrameResolver`.
+///
+/// On native targets bare `ClassicFrameResolver` means
+/// `ClassicFrameResolver<LocalClassicPack>` exactly as before; on WASM (where
+/// `LocalClassicPack` is not compiled) it means
+/// `ClassicFrameResolver<MemoryClassicPack>`. Explicit generic parameters
+/// (`ClassicFrameResolver<MemoryClassicPack>`, `ClassicFrameResolver<&MemoryClassicPack>`)
+/// always work on both targets.
+#[cfg(not(target_arch = "wasm32"))]
+pub type ClassicDefaultPackReader = LocalClassicPack;
+/// Target-default pack reader for a bare `ClassicFrameResolver` (WASM).
+#[cfg(target_arch = "wasm32")]
+pub type ClassicDefaultPackReader = MemoryClassicPack;
+
 /// Renderer-local Classic probe frame resolver with lazy bounded caches.
 ///
-/// Generic over the synchronous read-only [`ClassicPackReader`] seam: native
-/// hosts infer `ClassicFrameResolver<LocalClassicPack>` through
-/// [`ClassicFrameResolver::from_pack`] / `ClassicFrameResolver::open` while
-/// browser hosts drive a sealed `MemoryClassicPack` through
-/// [`ClassicBrowserPackPlan`]. Loading/caching behavior is identical for every
-/// reader; no filesystem, network, clock or simulation state is touched here.
-pub struct ClassicFrameResolver<P: ClassicPackReader> {
+/// Generic over the synchronous read-only [`ClassicPackReader`] seam with a
+/// target-specific default: native bare `ClassicFrameResolver` is
+/// `ClassicFrameResolver<LocalClassicPack>` (preserving `open`/`pack`), while
+/// browser hosts use explicit `ClassicFrameResolver<MemoryClassicPack>` /
+/// `ClassicFrameResolver<&MemoryClassicPack>` or drive a sealed
+/// `MemoryClassicPack` through [`ClassicBrowserPackPlan`]. Loading/caching
+/// behavior is identical for every reader; no filesystem, network, clock or
+/// simulation state is touched here.
+pub struct ClassicFrameResolver<P: ClassicPackReader = ClassicDefaultPackReader> {
     pack: P,
     gear: Option<GearState>,
     fallen: Option<FallenState>,
@@ -820,11 +836,17 @@ pub enum ClassicBrowserPackPhase {
 ///    and never a guessed tree). Stage/parse errors propagate as typed
 ///    [`ClassicSceneError`] values with no placeholder fallback.
 /// 3. When `pending_requests` returns an empty list,
-///    [`finish`](Self::finish) calls `MemoryClassicPack::seal()` and builds the
-///    [`PreparedClassicScene`]. A failed `finish` (missing request, parse or
-///    scene error) leaves the unsealed pack resumable; a supply/request after a
-///    successful seal is the typed `SourceAfterSeal` failure, and the resolver
-///    rejects any newly needed path with `SourceAfterSeal` instead of
+///    [`finish`](Self::finish) validates the complete build from the staged
+///    bytes through a requested-path reader, and only then calls
+///    `MemoryClassicPack::seal()` and returns the [`PreparedClassicScene`].
+///    A failed `finish` (missing request, decode/gear/scene error) propagates
+///    the original typed error, returns no scene/pixels, leaves the plan
+///    unsealed (phase `Ready`, staged bytes and state unchanged for inspection
+///    and repeated failure) so the host can correct the upstream source and
+///    perform an explicit full [`reset`](Self::reset); re-supplying an
+///    already-staged path in place remains `DuplicateSource`. A supply/request
+///    after a successful seal is the typed `SourceAfterSeal` failure, and the
+///    resolver rejects any newly needed path with `SourceAfterSeal` instead of
 ///    requesting ambient bytes.
 ///
 /// The default budgets are [`MemoryPackLimits::default()`]: 4 MiB per file
@@ -964,13 +986,23 @@ impl ClassicBrowserPackPlan {
         Ok(())
     }
 
-    /// Seal the memory pack once all derived requests are staged and build the
-    /// bounded probe scene from the sealed bytes.
+    /// Validate and build the bounded probe scene from the staged bytes, then
+    /// seal the memory pack.
     ///
     /// Refuses typed before seal when any request is still pending
-    /// (`MissingRequiredContent` for the first pending path), preserves the
-    /// resumable unsealed state, and builds through the same resolver as the
-    /// native pack so image bytes, geometry, placement and depth match.
+    /// (`MissingRequiredContent` for the first pending path), preserving the
+    /// resumable unsealed state. When every request is staged, the complete
+    /// scene is built through a requested-path reader over the unsealed
+    /// `MemoryClassicPack` (whose read methods are valid before seal), so any
+    /// corrupt retained bytes, decode/gear failure or geometry error surfaces
+    /// as the original typed error with no scene/pixels and `is_sealed()` still
+    /// `false`, phase `Ready`, and staged bytes unchanged. Only after a
+    /// successful build is `MemoryClassicPack::seal()` called; a repeated
+    /// successful `finish` is idempotent and returns the same scene.
+    ///
+    /// Recovery from a failed `finish` is the explicit full
+    /// [`reset`](Self::reset) (fresh immutable bytes), never in-place mutation
+    /// of already-staged buffers.
     pub fn finish(&mut self) -> Result<PreparedClassicScene, ClassicSceneError> {
         let pending = self.pending_requests()?;
         if let Some(request) = pending.first() {
@@ -980,19 +1012,52 @@ impl ClassicBrowserPackPlan {
                 },
             ));
         }
-        self.pack.seal()?;
-        let requested: BTreeSet<AssetRelPath> = self
-            .pack
-            .requests()
-            .into_iter()
-            .map(|request| request.path)
-            .collect();
-        let reader = SealedPlanReader {
-            pack: &self.pack,
-            requested,
+        let scene = {
+            let requested: BTreeSet<AssetRelPath> = self
+                .pack
+                .requests()
+                .into_iter()
+                .map(|request| request.path)
+                .collect();
+            let reader = PlanReader {
+                pack: &self.pack,
+                requested,
+            };
+            let mut resolver = ClassicFrameResolver::from_pack(reader);
+            resolver.build_probe_scene()?
         };
-        let mut resolver = ClassicFrameResolver::from_pack(reader);
-        resolver.build_probe_scene()
+        self.pack.seal()?;
+        Ok(scene)
+    }
+
+    /// Explicitly discard the entire current plan and start over from
+    /// `provenance_bytes` with the same [`MemoryPackLimits`].
+    ///
+    /// This is the recovery path after a failed [`finish`](Self::finish)
+    /// (corrupt retained bytes, decode or gear failure) or to restart from
+    /// scratch: already-staged immutable bytes, derived manifest metadata and
+    /// sealed state are dropped together and never mutated in place. The
+    /// candidate is built and verified first; its parsed provenance must equal
+    /// the active plan's provenance (probe, build identity, manifest digests,
+    /// media roots), so a reset cannot silently switch to a different pack.
+    /// On any validation or provenance-mismatch error the active plan is left
+    /// completely untouched and the typed error is returned. On success the
+    /// plan is `TopLevelManifests`, unsealed, holds zero staged bytes and
+    /// requests exactly the four hashed top-level manifests again; previously
+    /// retained-only paths must be rediscovered through the normal
+    /// manifest -> retained -> leaf sequence before they can be staged, and no
+    /// prior image/scene state survives. Valid reset is idempotent.
+    pub fn reset(&mut self, provenance_bytes: &[u8]) -> Result<(), ClassicSceneError> {
+        let candidate =
+            Self::from_provenance_bytes_with_limits(provenance_bytes, self.pack.limits())?;
+        if candidate.pack.provenance() != self.pack.provenance() {
+            return Err(ClassicSceneError::Asset(ClassicAssetError::UnverifiedPack {
+                reason: "reset provenance differs from the active plan provenance (build/content identity)"
+                    .to_string(),
+            }));
+        }
+        *self = candidate;
+        Ok(())
     }
 
     fn read_manifest(&self, path: &str) -> Result<Vec<u8>, ClassicSceneError> {
@@ -1123,25 +1188,31 @@ impl ClassicBrowserPackPlan {
     }
 }
 
-/// Post-seal reader view over the plan's memory pack: any resolver read for a
-/// path that was not requested before seal is the typed `SourceAfterSeal`
-/// failure rather than a silent request or ambient fallback.
-struct SealedPlanReader<'a> {
+/// Requested-path reader view over the plan's memory pack.
+///
+/// Used by [`ClassicBrowserPackPlan::finish`] while the pack is still
+/// unsealed (staged bytes are readable before seal) and after success while
+/// sealed. Reads only paths Rust requested before build; a newly needed path
+/// is `MissingRequiredContent` before seal and the typed `SourceAfterSeal`
+/// failure after seal, never a silent request or ambient fallback.
+struct PlanReader<'a> {
     pack: &'a MemoryClassicPack,
     requested: BTreeSet<AssetRelPath>,
 }
 
-impl SealedPlanReader<'_> {
+impl PlanReader<'_> {
     fn ensure_requested(&self, rel: &AssetRelPath) -> Result<(), ClassicAssetError> {
         if self.requested.contains(rel) {
             Ok(())
-        } else {
+        } else if self.pack.is_sealed() {
             Err(ClassicAssetError::SourceAfterSeal { path: rel.clone() })
+        } else {
+            Err(ClassicAssetError::MissingRequiredContent { path: rel.clone() })
         }
     }
 }
 
-impl ClassicPackReader for SealedPlanReader<'_> {
+impl ClassicPackReader for PlanReader<'_> {
     fn provenance(&self) -> &PackProvenance {
         self.pack.provenance()
     }
@@ -1255,6 +1326,20 @@ pub fn prepare_classic_probe_scene_from_pack<P: ClassicPackReader>(
     let mut resolver = ClassicFrameResolver::from_pack(pack);
     resolver.build_probe_scene()
 }
+
+// WASM compile-time contract: the explicit memory reader and browser plan are
+// constructible without `LocalClassicPack` or any native filesystem factory.
+#[cfg(target_arch = "wasm32")]
+const _: fn(&[u8]) -> Result<ClassicBrowserPackPlan, ClassicSceneError> =
+    ClassicBrowserPackPlan::from_provenance_bytes;
+#[cfg(target_arch = "wasm32")]
+const _: fn(MemoryClassicPack) -> ClassicFrameResolver<MemoryClassicPack> =
+    ClassicFrameResolver::<MemoryClassicPack>::from_pack;
+#[cfg(target_arch = "wasm32")]
+const _: Option<ClassicFrameResolver> = None;
+#[cfg(target_arch = "wasm32")]
+const _: fn(MemoryClassicPack) -> Result<PreparedClassicScene, ClassicSceneError> =
+    prepare_classic_probe_scene_from_pack::<MemoryClassicPack>;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
@@ -1401,38 +1486,87 @@ mod tests {
     }
 
     #[test]
-    fn sealed_plan_reader_rejects_paths_not_requested_before_seal() {
+    fn plan_reader_reads_requested_paths_before_and_after_seal_and_rejects_new_paths() {
         let prov = provenance_bytes_multi(&[("gear.json", b"{}")], &[("tiles", 1)]);
         let mut pack = d2s_classic_assets::MemoryClassicPack::from_provenance_bytes(&prov).unwrap();
         let gear_rel = AssetRelPath::parse("gear.json").unwrap();
+        let tile_rel = AssetRelPath::parse("tiles/scene.png").unwrap();
         pack.require_manifest(&gear_rel).unwrap();
+        pack.require_retained_file(&tile_rel).unwrap();
         pack.stage_file(&gear_rel, b"{}").unwrap();
-        pack.seal().unwrap();
+        pack.stage_file(&tile_rel, b"png-bytes").unwrap();
+        assert!(!pack.is_sealed());
 
-        let extra = AssetRelPath::parse("tiles/new.png").unwrap();
-        match pack.require_retained_file(&extra).unwrap_err() {
-            ClassicAssetError::SourceAfterSeal { path } => assert_eq!(path, extra),
+        let requested = BTreeSet::from([gear_rel.clone(), tile_rel.clone()]);
+        let reader = PlanReader {
+            pack: &pack,
+            requested: requested.clone(),
+        };
+        // Staged bytes are readable through the requested-path reader before
+        // seal, so finish can validate the full build before sealing.
+        assert_eq!(
+            reader
+                .read_verified_manifest(&gear_rel, SLICE_MAX_FILE_BYTES)
+                .unwrap(),
+            b"{}"
+        );
+        assert_eq!(
+            reader
+                .read_retained_file(&tile_rel, SLICE_MAX_FILE_BYTES)
+                .unwrap(),
+            b"png-bytes"
+        );
+        let before_seal_extra = AssetRelPath::parse("tiles/other.png").unwrap();
+        match reader
+            .read_retained_file(&before_seal_extra, SLICE_MAX_FILE_BYTES)
+            .unwrap_err()
+        {
+            ClassicAssetError::MissingRequiredContent { path } => {
+                assert_eq!(path, before_seal_extra);
+            }
+            other => panic!("expected MissingRequiredContent before seal, got {other:?}"),
+        }
+        assert!(matches!(
+            reader
+                .read_verified_manifest(&tile_rel, SLICE_MAX_FILE_BYTES)
+                .unwrap_err(),
+            ClassicAssetError::MissingHash { .. }
+        ));
+        drop(reader);
+
+        pack.seal().unwrap();
+        match pack.require_retained_file(&before_seal_extra).unwrap_err() {
+            ClassicAssetError::SourceAfterSeal { path } => assert_eq!(path, before_seal_extra),
             other => panic!("expected SourceAfterSeal from require, got {other:?}"),
         }
-        match pack.stage_file(&extra, b"x").unwrap_err() {
-            ClassicAssetError::SourceAfterSeal { path } => assert_eq!(path, extra),
+        match pack.stage_file(&before_seal_extra, b"x").unwrap_err() {
+            ClassicAssetError::SourceAfterSeal { path } => assert_eq!(path, before_seal_extra),
             other => panic!("expected SourceAfterSeal from stage, got {other:?}"),
         }
 
-        let requested = BTreeSet::from([gear_rel.clone()]);
-        let reader = SealedPlanReader {
+        let reader = PlanReader {
             pack: &pack,
             requested,
         };
-        let manifest = reader
-            .read_verified_manifest(&gear_rel, SLICE_MAX_FILE_BYTES)
-            .unwrap();
-        assert_eq!(manifest, b"{}");
+        assert_eq!(
+            reader
+                .read_verified_manifest(&gear_rel, SLICE_MAX_FILE_BYTES)
+                .unwrap(),
+            b"{}"
+        );
+        assert_eq!(
+            reader
+                .read_retained_file(&tile_rel, SLICE_MAX_FILE_BYTES)
+                .unwrap(),
+            b"png-bytes"
+        );
         match reader
-            .read_retained_file(&extra, SLICE_MAX_FILE_BYTES)
+            .read_retained_file(&before_seal_extra, SLICE_MAX_FILE_BYTES)
             .unwrap_err()
         {
-            ClassicAssetError::SourceAfterSeal { path } => assert_eq!(path, extra),
+            ClassicAssetError::SourceAfterSeal { path } => {
+                assert_eq!(path, before_seal_extra);
+            }
             other => panic!("expected SourceAfterSeal from sealed reader, got {other:?}"),
         }
     }
