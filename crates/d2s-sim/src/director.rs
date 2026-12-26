@@ -199,8 +199,11 @@
 //!   is what source `countField` would count; removal never frees or reuses an id.
 //!   **Tick 1 must be stepped before any opening-hand or other gameplay draw** (history
 //!   validation requires the tick-1 start at exactly 20 draws); later director steps may
-//!   start after any number of intervening world draws, which are recorded in the audited
-//!   step history and bounded by the total-draw ceiling.
+//!   start after any number of legitimate intervening world-phase draws (for example the
+//!   opening hand's three draws, which make tick 2 start at 71), recorded in the audited
+//!   step history and bounded by the total-draw ceiling. See "Scope of the director's
+//!   history audit" below: this is a consistency audit, not authentication of other
+//!   world-phase draw history.
 //! - Map each [`SpawnRequest`] to a bounded `MonsterActor` through the validated
 //!   [`DirectorContent::definition`] with the request's id, position and facing. Scenery
 //!   requests are explicit breakable placements, not ordinary actor requests, and allocate
@@ -266,11 +269,20 @@
 //!   its recorded `start_draws` (the gameplay state is a pure function of draw count from
 //!   the fresh act begin) and requires exact draw delta, allocation counts, cumulative
 //!   counters, owed and held flag, and the draw chain (`tick 1` starts at exactly 20 draws
-//!   before the opening hand; each later tick's start draws are >= the previous end draws).
-//!   Bounds on `alive_before`/`ranged_before`/`scenery_live_before` follow the prior live
-//!   counts. Thus cumulative monster/pack/scenery counters cannot be rewound after tick 1:
-//!   full erasure (`0/1`), partial rollback (e.g. tick-1 counts at tick 2) or edited history
-//!   fail typed (`StepHistoryInvalid`, `StepReplayMismatch`).
+//!   before the opening hand; each later tick's start draws are >= the previous end draws
+//!   and <= the bound RNG snapshot draws, bounded by [`MAX_TOTAL_BOUND_DRAWS`]).
+//! - Live-count history is closed against the checkpoint's final live sets. For every
+//!   tick `k`, `alive_before` must be >= the number of **final live actors** with
+//!   `spawned_tick < k` (they existed at tick `k`'s start and were never respawned or
+//!   tombstoned), `alive_before <=` the previous recorded live-after, and
+//!   `scenery_live_before` is bounded the same way by final live scenery with
+//!   `spawned_tick < k` and the previous live-after. After the last tick the final live
+//!   actor/scenery counts must not exceed the last history live-after counts (only removals
+//!   may follow). This rejects restoring an older live actor/prop snapshot while clearing
+//!   its tombstones and keeping an undercounted `*_before` (impossible `countField`), and
+//!   likewise over-cap hidden scenery; legitimate removals remain supported.
+//! - Fresh tick 0 requires `owed == 0` and `ranged_held == false` directly at validation and
+//!   deserialization (not only when tick 1 is replayed).
 //! - Cumulative allocation counters `monster_allocated`, `pack_allocated`,
 //!   `scenery_allocated` (starts at 5) are persisted independently of live tables and
 //!   satisfy `next_* == *_allocated + 1`; removals never decrement them. Every allocation
@@ -285,6 +297,29 @@
 //!   are additionally checked against the replayed provenance (anchor, kind, membership,
 //!   spawn tick, placement position/kind/turn/radius/draw) so records cannot be substituted
 //!   independently of the history. Timers must also match the 30-tick cadence for `ticks`.
+//!
+//! **Scope of the director's history audit (and world-draw qualification):** the audit
+//! above validates a coherent director history against a caller-supplied quiescent
+//! `RngStreams` snapshot and authoritative actor list: for the recorded step intervals it
+//! re-derives every director draw (selection, packs, positions, `placeProps`), allocation,
+//! cumulative counter, owed/held state, draw delta and live-count relation, so with the
+//! same recorded RNG snapshot and history, erased/rewound counters, forged scenery, or
+//! older surviving actors undercounted by `alive_before`/`scenery_live_before` fail typed
+//! (`StepHistoryInvalid`, `StepReplayMismatch`, provenance errors). It does **not**
+//! authenticate gameplay draws consumed by other world phases between director ticks.
+//! Because the gameplay generator state is a pure function of its draw count, legitimate
+//! world-phase draws (opening-hand card draws, monster/skill phases, etc.) change the
+//! RNG state a later director tick starts from and therefore legitimately alter that
+//! tick's selection: the same public API can reach, for example, a tick 2 starting at 71
+//! draws after the three opening-hand draws or at a larger draw count where all picks are
+//! held and a tick allocates nothing. A checkpoint whose recorded start/end draws and RNG
+//! snapshot describe such a reachable alternate draw sequence is a valid alternate
+//! history, not proof of tampering (any intervening draw count up to the bounded delta and
+//! total-draw ceiling may be legitimate). Cross-phase tamper resistance (binding known
+//! opening-hand/monster/skill draw phases and a world-owned per-phase draw ledger into
+//! the world checkpoint) belongs to the Game/world integration, not this standalone
+//! director; this module neither requires fixed world draw deltas nor claims to
+//! distinguish an authenticated world log from a consistent alternate one.
 //!
 //! A [`DirectorCheckpoint`] also binds the director to its authoritative world context:
 //! - its [`DirectorRngBinding`] stores the run seed, gameplay stream seed, Act I begin
@@ -303,7 +338,9 @@
 //!   deserialization re-validates director <-> RNG <-> authoritative actors. The gameplay
 //!   state is also re-derived from the pinned construction point (`20` draws after
 //!   `actBegan(5)`) up to the checkpoint draw count (bounded by
-//!   [`MAX_TOTAL_BOUND_DRAWS`]), so an unrelated or edited counterpart is rejected typed.
+//!   [`MAX_TOTAL_BOUND_DRAWS`]), so an unrelated or inconsistent counterpart is rejected
+//!   typed; a consistent alternate world-draw history remains an accepted alternate (see
+//!   "Scope of the director's history audit" above).
 //!   [`DirectorCheckpoint::validate_against`] verifies a loaded checkpoint against the
 //!   caller's live RNG/actor context before installation.
 //!
@@ -2665,8 +2702,12 @@ fn plan_tick(
 /// replays every tick from `start_draws` and requires the exact allocation counts, draw
 /// delta, owed counter and held flag recorded here, in addition to the draw chain between
 /// consecutive ticks (`start_draws >= previous end_draws`, first tick start exactly `20`).
-/// This makes rewinding cumulative monster/pack/scenery counters or fabricating a tick's
-/// allocations detectable for every tick, not only tick 1.
+/// For that recorded history, fabricating a tick's allocations or lowering cumulative
+/// monster/pack/scenery counters fails typed for every tick, not only tick 1, and live
+/// counts are closed against the checkpoint's final live actor/scenery sets and the last
+/// recorded live-after counts. A different draw interval whose RNG state/allocations form
+/// another fully consistent reachable sequence is an accepted alternate world-draw
+/// history (see the module-level "Scope of the director's history audit").
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StepRecord {
@@ -3077,6 +3118,15 @@ impl Director {
                     InvalidDirectorState::StepHistoryInvalid("fresh tick-0 RNG/history").into(),
                 );
             }
+            // Fresh tick-0 state has no step history behind it: the owed batch-debt counter
+            // and the latched `rangedFull` flag must be their constructor values here, not
+            // only rejected later by tick-1 replay.
+            if self.owed != 0 || self.ranged_held {
+                return Err(InvalidDirectorState::StepHistoryInvalid(
+                    "fresh tick-0 owed must be 0 and ranged_held false",
+                )
+                .into());
+            }
             let fresh_initial = self.scenery.len() == INITIAL_PROPS as usize
                 && self.scenery.iter().enumerate().all(|(index, record)| {
                     record.scenery_id.get() == index as u32 + 1
@@ -3117,6 +3167,45 @@ impl Director {
         let mut prev_live_after: u32 = 0;
         let mut prev_scenery_live_after: u32 = INITIAL_PROPS;
         let mut expected_tick = 1u64;
+        // Lower bounds from the checkpoint's FINAL live sets: any actor/prop that is live
+        // in the final state must already have been live at the start of every later tick
+        // (ids are unique and never respawned; removed ids are disjoint from final live
+        // ids by the partition check). This closes histories whose recorded live counts
+        // undercount older survivors, which replay alone cannot see because replay only
+        // checks allocations/draws for the recorded `alive_before`.
+        let history_len = self.ticks as usize + 1;
+        let mut final_actors_by_tick = vec![0u32; history_len];
+        for actor in &self.actors {
+            if actor.spawned_tick > self.ticks {
+                return Err(InvalidDirectorState::StepHistoryInvalid(
+                    "final live actor spawned beyond checkpoint ticks",
+                )
+                .into());
+            }
+            let slot = &mut final_actors_by_tick[actor.spawned_tick as usize];
+            *slot = slot
+                .checked_add(1)
+                .ok_or(InvalidDirectorState::StepHistoryInvalid(
+                    "final live actor count overflow",
+                ))?;
+        }
+        let mut final_scenery_by_tick = vec![0u32; history_len];
+        for record in &self.scenery {
+            if record.spawned_tick > self.ticks {
+                return Err(InvalidDirectorState::StepHistoryInvalid(
+                    "final live scenery spawned beyond checkpoint ticks",
+                )
+                .into());
+            }
+            let slot = &mut final_scenery_by_tick[record.spawned_tick as usize];
+            *slot = slot
+                .checked_add(1)
+                .ok_or(InvalidDirectorState::StepHistoryInvalid(
+                    "final live scenery count overflow",
+                ))?;
+        }
+        let mut required_alive_before: u32 = 0;
+        let mut required_scenery_before: u32 = 0;
         for record in &self.step_history {
             if record.tick != expected_tick {
                 return Err(InvalidDirectorState::StepHistoryInvalid(
@@ -3139,11 +3228,37 @@ impl Director {
                     )
                     .into());
                 }
+                if record.start_draws > self.rng_binding.draws {
+                    return Err(InvalidDirectorState::StepHistoryInvalid(
+                        "tick start draws exceed the bound RNG snapshot",
+                    )
+                    .into());
+                }
                 advance_gameplay_state(prev_end_state, record.start_draws - prev_end_draws)
             };
+            // Final live actors/props spawned before this tick must have been present at
+            // its start (the ids are never respawned and tombstones are disjoint). Accumulate
+            // the tick `expected_tick - 1` final survivors before applying the bound.
+            let previous_tick = (expected_tick - 1) as usize;
+            required_alive_before = required_alive_before
+                .checked_add(final_actors_by_tick[previous_tick])
+                .ok_or(InvalidDirectorState::StepHistoryInvalid(
+                    "surviving live actor lower bound overflow",
+                ))?;
+            required_scenery_before = required_scenery_before
+                .checked_add(final_scenery_by_tick[previous_tick])
+                .ok_or(InvalidDirectorState::StepHistoryInvalid(
+                    "surviving live scenery lower bound overflow",
+                ))?;
             if record.alive_before > prev_live_after || record.alive_before > MAX_ENEMIES {
                 return Err(InvalidDirectorState::StepHistoryInvalid(
                     "alive_before exceeds live bound",
+                )
+                .into());
+            }
+            if record.alive_before < required_alive_before {
+                return Err(InvalidDirectorState::StepHistoryInvalid(
+                    "alive_before undercounts final live actors spawned on earlier ticks",
                 )
                 .into());
             }
@@ -3157,6 +3272,12 @@ impl Director {
             {
                 return Err(InvalidDirectorState::StepHistoryInvalid(
                     "scenery_live_before exceeds prior live bound",
+                )
+                .into());
+            }
+            if record.scenery_live_before < required_scenery_before {
+                return Err(InvalidDirectorState::StepHistoryInvalid(
+                    "scenery_live_before undercounts final live scenery placed on earlier ticks",
                 )
                 .into());
             }
@@ -3302,7 +3423,7 @@ impl Director {
         }
         // At tick 1 the audited first-tick allocations are exact; after that counters may
         // only be advanced beyond the audited high-water (with matching tombstones in the
-        // partition checks), never rewound below it.
+        // partition checks), never lowered relative to this recorded step history.
         if self.ticks == 1
             && (self.monster_allocated != prev_monster
                 || self.pack_allocated != prev_pack
@@ -3339,6 +3460,25 @@ impl Director {
         if self.rng_binding.state != expected_state {
             return Err(InvalidDirectorState::StepReplayMismatch(
                 "RNG binding state does not continue the audited step history",
+            )
+            .into());
+        }
+        // Age of the final live tables against the last recorded live-after counts: after
+        // the last director tick only removals may occur before a quiescent checkpoint, so
+        // final live actors/props can never exceed the last history's live-after counts.
+        let final_actor_count = u32::try_from(self.actors.len())
+            .map_err(|_| InvalidDirectorState::StepHistoryInvalid("final live actor count"))?;
+        if final_actor_count > prev_live_after {
+            return Err(InvalidDirectorState::StepHistoryInvalid(
+                "final live actors exceed the last history live count",
+            )
+            .into());
+        }
+        let final_scenery_count = u32::try_from(self.scenery.len())
+            .map_err(|_| InvalidDirectorState::StepHistoryInvalid("final live scenery count"))?;
+        if final_scenery_count > prev_scenery_live_after {
+            return Err(InvalidDirectorState::StepHistoryInvalid(
+                "final live scenery exceeds the last history live count",
             )
             .into());
         }
