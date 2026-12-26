@@ -34,6 +34,16 @@ D2Rust must reproduce D2 Survivors mechanics, not emulate its JavaScript runtime
 
 Arithmetic precision is selected and tested per mechanic. This is not a legacy-JavaScript f64 emulation project. Any change of type, rounding mode or evaluation order on an implemented rule requires a semantic fixture and review. Platform- or toolchain-dependent transcendental functions require owned deterministic behavior before they enter authoritative state transitions.
 
+### Early world geometry
+
+The ordinary-world contract is in [EARLY-ENCOUNTER.md](EARLY-ENCOUNTER.md). Authoritative positions and vectors are newly implemented bounded Q16.16 integers in `d2s-model`, with explicit construction, arithmetic, normalization, and conversion guards. The raw transport coordinate representation happens to match `d2s-client-api`'s presentation coordinates, but simulation arithmetic and conversion into presentation remain separate steps.
+
+- Position deltas and distance-squared comparisons use checked integer arithmetic. Exact squared comparisons decide range/collision; no presentation interpolation or approximate screen-derived length enters gameplay.
+- Unit direction vectors normalize through deterministic integer division and integer square root with documented rounding. An empty input is a typed error; the caller retains the previous facing when no input is received.
+- Projectile headings and fan/jitter rotations use owned integer angular/vector operations and an explicit, tested rounding/error policy. Host `sin`, `cos`, `atan2`, `hypot`, Bevy transforms and runtime-generated trigonometric lookup values are not part of authoritative state.
+- The ordinary movement/skill lifetime/cooldown rules use tick or rational sub-tick units, not accumulating approximate seconds. Projectiles use two explicitly ordered movement half-steps per tick where their evidenced mechanic requires it. No tick-based mechanic rounds a duration only through `ceil(seconds*30)`.
+- A whole tick with simulation/content/projection errors fails before the controller commits any state. Precise integer geometry is a deliberate D2Rust rule, not JavaScript `fdlibm` emulation or a claim of legacy full-world equivalence.
+
 ## Presentation boundary
 
 Simulation exposes stable presentation IDs and semantic events through `d2s-client-api`. Native and web clients must derive equivalent authoritative output from identical commands even if minor pure-presentation interpolation differs. Cosmetic randomness, particles, animation blending and GPU handles remain outside the simulation.

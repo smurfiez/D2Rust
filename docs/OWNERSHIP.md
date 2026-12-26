@@ -7,7 +7,7 @@ The integration parent assigns exclusive write scopes per thread. A worker must 
 - `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.gitignore`, `AGENTS.md`, `README.md` and this DAG
 - Cross-crate interfaces and shared save/content formats before they are frozen
 - Common `lib.rs`/`mod.rs` files that re-export assigned modules
-- `docs/OWNERSHIP.md`, `docs/COVERAGE.md`, `docs/SWARM.md`, `docs/BUILD-PIN.md`, `docs/DETERMINISM.md`, `docs/MECHANICS.md` and `docs/VALIDATION.md`
+- `docs/OWNERSHIP.md`, `docs/COVERAGE.md`, `docs/SWARM.md`, `docs/BUILD-PIN.md`, `docs/DETERMINISM.md`, `docs/MECHANICS.md`, `docs/EARLY-ENCOUNTER.md`, `docs/VALIDATION.md` and other shared root contract documents
 - Shared `tools/`, `fixtures/`, `oracle/` and foundation `apps/` unless a named worker has explicit ownership
 - Plan task statuses and accepted gate reports
 - Final integration branches and merges
@@ -59,4 +59,4 @@ Shared schema/API changes must finish and be reviewed before dependent waves sta
 
 ## Build capacity
 
-Worker worktrees and target caches consume substantial disk/RSS; the host currently has 10 CPU cores, 34 GB RAM and roughly 68 GiB free disk. The integration parent must account for these resources and provider limits before choosing wave size. A target of 24–48 writers is a post-vertical-slice maximum, not permission for uncontrolled compilation or duplicate media/target caches. Share reference data read-only; keep D2/D2R staging under the single ignored `.local/imports/` root in the appropriate worktree or a documented shared read-only location.
+Worker worktrees and target caches consume substantial disk/RSS; the host currently has 10 CPU cores and 34 GB RAM. Check the actual current free disk before each build/review wave rather than treating this document's earlier free-space figure as permanent. The integration parent must account for these resources and provider limits before choosing wave size. A target of 24–48 writers is a post-vertical-slice maximum, not permission for uncontrolled compilation or duplicate media/target caches. Clean unused reproducible `target/` outputs without deleting local import/provenance data. Share reference data read-only; keep D2/D2R staging under the single ignored `.local/imports/` root in the appropriate worktree or a documented shared read-only location.
