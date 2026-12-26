@@ -97,6 +97,21 @@
         "image/gif",
         "image/svg+xml",
       ];
+      // Rust `char::is_whitespace` (Unicode White_Space) equivalent. Used for
+      // both quoted-content classification and unquoted token splitting so
+      // JS and Rust tokenize identically (notably U+0085 is whitespace and
+      // U+FEFF is not).
+      const RUST_WS_PATTERN = /[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]/;
+      function isRustWhitespace(ch) {
+        return RUST_WS_PATTERN.test(ch);
+      }
+      function containsRustWhitespace(text) {
+        if (!text.includes("/")) return false;
+        for (const ch of text) {
+          if (isRustWhitespace(ch)) return true;
+        }
+        return false;
+      }
       function isMimeEssence(text) {
         const lower = text.toLowerCase();
         return KNOWN_MEDIA_TYPE_ESSENCES.includes(lower);
@@ -142,13 +157,7 @@
       }
       function redactedQuotedContent(content) {
         if (content === "" || content === "/" || isMimeLike(content)) return null;
-        if (
-          isPathLikeToken(content) ||
-          (content.includes("/") &&
-            /[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]/.test(
-              content,
-            ))
-        ) {
+        if (isPathLikeToken(content) || (content.includes("/") && containsRustWhitespace(content))) {
           return REDACTED_PATH;
         }
         const rescanned = redactPathLikeTokens(content);
@@ -272,13 +281,13 @@
             i = close + 1;
             continue;
           }
-          if (/\s/.test(ch)) {
+          if (isRustWhitespace(ch)) {
             out += ch;
             i += 1;
             continue;
           }
           let j = i;
-          while (j < raw.length && !/[\s"']/.test(raw[j])) j += 1;
+          while (j < raw.length && !isRustWhitespace(raw[j]) && !/["']/.test(raw[j])) j += 1;
           pushUnquotedToken(raw.slice(i, j), { push: (piece) => (out += piece) });
           i = j;
         }
@@ -353,8 +362,17 @@
         // safe to redact independently (a filename after whitespace could be
         // exposed once its slash-bearing prefix was cut away). Keep only
         // context-free tails; otherwise head + "...".
+        // A quoted token or path may open in the head or the dropped middle
+        // and continue into the tail, so a head or RAW tail containing
+        // quote/path context makes any retained tail unsafe (check the raw
+        // tail before whitespace alignment, not only the aligned suffix).
+        const headHasQuoteContext = /["']/.test(head);
+        const rawTailUnsafe = /[\/\\"'~]/.test(tailRaw);
         const tailSafe =
-          tailAligned !== "" && !/[\/\\"'~]/.test(tailAligned);
+          !headHasQuoteContext &&
+          !rawTailUnsafe &&
+          tailAligned !== "" &&
+          !/[\/\\"'~]/.test(tailAligned);
         const headClean = sanitizeDiagnosticPiece(head);
         const tailClean = tailSafe ? sanitizeDiagnosticPiece(tailAligned) : "";
         const tailBudget = Math.min(MAX_ERROR_TAIL_BUDGET, Math.floor(MAX_ERROR_TEXT / 4));

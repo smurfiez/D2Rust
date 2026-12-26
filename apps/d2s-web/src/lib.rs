@@ -874,6 +874,40 @@ mod tests {
             browser_diagnostic("\"secret\u{2028}dir/file\""),
             "\"<redacted-path>\""
         );
+        // U+FEFF is whitespace in JS \s but not in Rust; U+0085 is the
+        // reverse. Both implementations must tokenize identically.
+        assert_eq!(
+            browser_diagnostic("\"CONTROLLED-SOURCE-PATH\u{feff}dir/file.json\""),
+            "\"<redacted-path>\""
+        );
+        assert_eq!(
+            browser_diagnostic("\"CONTROLLED-SOURCE-PATH\u{85}dir/file.json\""),
+            "\"<redacted-path>\""
+        );
+        // Over-window UNTERMINATED quoted path: the opening quote and path
+        // prefix are in the head, so no tail may be retained and the filename
+        // must not leak.
+        {
+            let input = format!(
+                "{}\"\"/Users/smurf/private CONTROLLED-UNTERMINATED-TAIL.json",
+                "x".repeat(9000)
+            );
+            let bounded = browser_diagnostic(&input);
+            assert!(
+                !bounded.contains("CONTROLLED-UNTERMINATED-TAIL"),
+                "leaked: {bounded}"
+            );
+            assert!(!bounded.contains("smurf"), "leaked: {bounded}");
+            assert!(bounded.ends_with("..."), "marker: {bounded}");
+        }
+        // Over-window input with balanced quotes in the head also drops the
+        // tail conservatively.
+        {
+            let input = format!("\"key\" {} final failure detail", "z".repeat(9000));
+            let bounded = browser_diagnostic(&input);
+            assert!(bounded.ends_with("..."), "marker: {bounded}");
+            assert!(!bounded.contains("final failure detail"));
+        }
 
         // An embedded delimiter before a slash is honored before the
         // safe-relative check, even for all-lowercase leftovers.

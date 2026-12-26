@@ -56,6 +56,7 @@ struct HostSignal {
 
 thread_local! {
     static HOST_SIGNAL: RefCell<Option<HostSignal>> = const { RefCell::new(None) };
+    static HOST_FAILURE_LATCH: RefCell<Option<String>> = const { RefCell::new(None) };
     static ACTIVE_ROUTE_LABEL: RefCell<&'static str> = const { RefCell::new("D2Rust browser presentation") };
     static CONTEXT_LISTENERS: RefCell<Vec<ContextListener>> = const { RefCell::new(Vec::new()) };
     static CONTEXT_LOST: RefCell<bool> = const { RefCell::new(false) };
@@ -324,6 +325,7 @@ fn preflight_webgl2() -> Result<(), ClassicBootstrapError> {
 /// Register a promise resolved by the app's readiness system or rejected by
 /// the panic hook / readiness timeout.
 fn register_host_signal() -> Promise {
+    HOST_FAILURE_LATCH.with(|latch| *latch.borrow_mut() = None);
     Promise::new(&mut |resolve: Function, reject: Function| {
         HOST_SIGNAL.with(|cell| {
             *cell.borrow_mut() = Some(HostSignal {
@@ -333,6 +335,13 @@ fn register_host_signal() -> Promise {
             });
         });
     })
+}
+
+/// The host failure reported since the readiness signal was registered, if
+/// any. A failure that races the readiness resolution still prevents the
+/// continuation from publishing ready state or hiding the status.
+fn host_failure_latched() -> Option<String> {
+    HOST_FAILURE_LATCH.with(|latch| latch.borrow().clone())
 }
 
 fn signal_host_ready() {
@@ -356,6 +365,11 @@ fn signal_host_ready() {
 /// canvas.
 fn report_host_failure(raw: &str) {
     let detail = browser_diagnostic_with_limit(raw, MAX_HOST_FAILURE_CHARS);
+    HOST_FAILURE_LATCH.with(|latch| {
+        if latch.borrow().is_none() {
+            *latch.borrow_mut() = Some(detail.clone());
+        }
+    });
     clear_scene_attributes();
     let label = ACTIVE_ROUTE_LABEL.with(|label| *label.borrow());
     set_status(&format!("{label} failed: {detail}"));
@@ -408,6 +422,12 @@ fn clear_scene_attributes() {
 /// surfaces an explicit state and never silently revives stale readiness; an
 /// explicit page reload rebuilds the renderer and Classic scene from scratch.
 fn install_context_listeners() -> Result<(), ClassicBootstrapError> {
+    // Listeners are process-global per canvas for this single-route page;
+    // re-installing would drop the retained closures while leaving the old JS
+    // callbacks attached.
+    if CONTEXT_LISTENERS.with(|listeners| !listeners.borrow().is_empty()) {
+        return Ok(());
+    }
     let window = browser_window()?;
     let document = window
         .document()
@@ -465,10 +485,8 @@ fn install_context_listeners() -> Result<(), ClassicBootstrapError> {
         })?;
     CONTEXT_LISTENERS.with(|listeners| {
         let mut slot = listeners.borrow_mut();
-        if slot.is_empty() {
-            slot.push(lost_listener);
-            slot.push(restored_listener);
-        }
+        slot.push(lost_listener);
+        slot.push(restored_listener);
     });
     Ok(())
 }
@@ -489,7 +507,15 @@ async fn await_host_ready(promise: Promise, limit_ms: u32) -> Result<(), Classic
     // arrives, fail visibly instead of leaving the page waiting forever.
     schedule_host_timeout(limit_ms);
     match JsFuture::from(promise).await {
-        Ok(_) => Ok(()),
+        Ok(_) => {
+            // A failure may have been reported after on_ready() resolved but
+            // before this continuation ran: never treat that as ready.
+            if let Some(detail) = host_failure_latched() {
+                Err(ClassicBootstrapError::HostFailure { detail })
+            } else {
+                Ok(())
+            }
+        }
         Err(value) => {
             // The readiness promise may reject with a JsError object (string
             // coercion loses `.message`) or with a plain string.

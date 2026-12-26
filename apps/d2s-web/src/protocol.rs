@@ -442,7 +442,17 @@ pub(crate) fn browser_diagnostic_with_limit(raw: &str, max_chars: usize) -> Stri
     // unsafe to redact independently (a filename after whitespace could be
     // exposed once its slash-bearing prefix was cut away). Only tails without
     // such context are kept; otherwise the diagnostic is head + "...".
-    let tail_safe = !tail_aligned.is_empty()
+    // A quoted token or path may open in the head or the dropped middle and
+    // continue into the tail, so a head or raw-tail containing quote/path
+    // context makes any retained tail unsafe. Check the RAW tail (before
+    // whitespace alignment), not only the aligned suffix.
+    let head_has_quote_context = head.contains('"') || head.contains('\'');
+    let raw_tail_unsafe = tail_raw
+        .chars()
+        .any(|c| matches!(c, '/' | '\\' | '"' | '\'' | '~'));
+    let tail_safe = !head_has_quote_context
+        && !raw_tail_unsafe
+        && !tail_aligned.is_empty()
         && !tail_aligned
             .chars()
             .any(|c| matches!(c, '/' | '\\' | '"' | '\'' | '~'));

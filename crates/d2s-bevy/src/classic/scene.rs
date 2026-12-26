@@ -29,6 +29,7 @@ use bevy::asset::RenderAssetUsages;
 use bevy::camera::ScalingMode;
 use bevy::image::ImageSampler;
 use bevy::prelude::*;
+use bevy::render::error_handler::{RenderError, RenderErrorHandler, RenderErrorPolicy};
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use bevy::render::renderer::{RenderAdapterInfo, RenderDevice};
 #[cfg(not(target_arch = "wasm32"))]
@@ -280,6 +281,41 @@ pub fn classic_host_readiness(
     }
 }
 
+/// Pure post-ready invalidation decision: once readiness has been reported for
+/// a render-startup revision and loaded scene, the report is stale if a new
+/// device/render startup replaced the revision, renderer resources vanished,
+/// or the previously loaded Classic scene became unavailable.
+pub fn classic_host_post_ready_invalidated(
+    device_replaced: bool,
+    renderer_missing: bool,
+    require_classic_scene: bool,
+    ready_scene_loaded: bool,
+    classic_scene_loaded: bool,
+) -> bool {
+    device_replaced
+        || renderer_missing
+        || (require_classic_scene && ready_scene_loaded && !classic_scene_loaded)
+}
+
+/// Renderer error handler installed by [`ClassicHostReadinessPlugin`]. Bevy's
+/// default handler writes an error `AppExit` during the render sub-app extract
+/// (after the main schedule ran), so the main-world `AppExit` observer cannot
+/// see it before the winit runner exits. This handler preserves the default
+/// quit-on-render-error policy and calls the host failure hook directly so a
+/// post-ready renderer error always updates the visible page state.
+fn classic_render_error_handler(
+    error: &RenderError,
+    main_world: &mut World,
+    _render_world: &mut World,
+) -> RenderErrorPolicy {
+    if let Some(hooks) = main_world.get_resource::<ClassicHostHooks>() {
+        let reason = format!("renderer error {:?}", error.ty);
+        (hooks.on_failure)(&reason);
+    }
+    main_world.write_message(AppExit::error());
+    RenderErrorPolicy::StopRendering
+}
+
 /// Plugin that runs the host readiness gate in the normal `Update` schedule.
 /// Add it to the app (after inserting [`ClassicHostHooks`] when a callback is
 /// wanted); both the classic probe app and the demonstration shell may use it.
@@ -289,9 +325,15 @@ pub struct ClassicHostReadinessPlugin;
 impl Plugin for ClassicHostReadinessPlugin {
     fn build(&self, app: &mut App) {
         let gpu_startup = ClassicGpuStartupState::default();
-        app.insert_resource(gpu_startup.clone())
+        app.insert_resource(RenderErrorHandler(classic_render_error_handler))
+            .insert_resource(gpu_startup.clone())
             .init_resource::<ClassicHostSignalState>()
-            .add_systems(Update, classic_host_signal_system);
+            // Observe readiness in Update and also in Last so an error
+            // AppExit written later in the same tick (for example in
+            // PostUpdate) is caught before the winit runner evaluates
+            // should_exit() and exits.
+            .add_systems(Update, classic_host_signal_system)
+            .add_systems(Last, classic_host_signal_system);
         // Late in plugin registration: require this app's render world to run
         // its RenderStartup schedule before readiness can be signalled. The
         // latch is per app instance, so a second app in the same process can
@@ -361,9 +403,14 @@ fn classic_host_signal_system(
     // earlier ready state is stale and must be reported as a failure.
     let device_replaced = gpu_startup_revision != signal_state.ready_revision;
     let renderer_missing = !renderer_resources_ready;
-    let scene_invalidated =
-        hooks.require_classic_scene && signal_state.ready_scene_loaded && !classic_scene_loaded;
-    if device_replaced || renderer_missing || scene_invalidated {
+    let scene_invalidated = classic_host_post_ready_invalidated(
+        device_replaced,
+        renderer_missing,
+        hooks.require_classic_scene,
+        signal_state.ready_scene_loaded,
+        classic_scene_loaded,
+    );
+    if scene_invalidated {
         signal_state.failed = true;
         (hooks.on_failure)(
             "renderer device or Classic scene became unavailable after startup readiness",
@@ -1052,6 +1099,25 @@ mod tests {
             classic_host_readiness(true, true, true, true),
             ClassicHostReadiness::Ready
         );
+        // Post-ready invalidation decision.
+        assert!(classic_host_post_ready_invalidated(
+            true, false, false, false, false
+        ));
+        assert!(classic_host_post_ready_invalidated(
+            false, true, false, false, false
+        ));
+        assert!(classic_host_post_ready_invalidated(
+            false, false, true, true, false
+        ));
+        assert!(!classic_host_post_ready_invalidated(
+            false, false, true, true, true
+        ));
+        assert!(!classic_host_post_ready_invalidated(
+            false, false, true, false, false
+        ));
+        assert!(!classic_host_post_ready_invalidated(
+            false, false, false, true, false
+        ));
 
         // A headless world without RenderDevice/RenderAdapterInfo must never
         // signal readiness even when the Classic scene loaded, and the signal
@@ -1125,6 +1191,40 @@ mod tests {
         failing.update();
         assert_eq!(ready_fail.load(Ordering::SeqCst), 0);
         assert_eq!(failure_fail.load(Ordering::SeqCst), 1);
+
+        // Same-tick late AppExit: an error exit written in PostUpdate must be
+        // observed in the same update before the runner exits.
+        {
+            let mut late = App::new();
+            late.add_plugins(MinimalPlugins);
+            let late_ready = Arc::new(AtomicUsize::new(0));
+            let late_fail = Arc::new(AtomicUsize::new(0));
+            let lr = late_ready.clone();
+            let lf = late_fail.clone();
+            late.insert_resource(ClassicHostHooks::new(
+                true,
+                move || {
+                    lr.fetch_add(1, Ordering::SeqCst);
+                },
+                move |_reason| {
+                    lf.fetch_add(1, Ordering::SeqCst);
+                },
+            ));
+            late.add_plugins(ClassicHostReadinessPlugin);
+            late.add_systems(PostUpdate, |mut exit: MessageWriter<AppExit>| {
+                exit.write(AppExit::error());
+            });
+            late.update();
+            assert_eq!(late_ready.load(Ordering::SeqCst), 0);
+            assert_eq!(
+                late_fail.load(Ordering::SeqCst),
+                1,
+                "PostUpdate error AppExit must be reported in the same tick"
+            );
+            // A second update must not report the failure again.
+            late.update();
+            assert_eq!(late_fail.load(Ordering::SeqCst), 1);
+        }
 
         // Without hooks the plugin is inert (no resource, no callbacks).
         let mut inert = App::new();
