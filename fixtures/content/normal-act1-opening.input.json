@@ -1,0 +1,68 @@
+{
+  "schema": "d2rust.encounter-input/1",
+  "mode": "normalize",
+  "description": "Pinned Normal Act I level 1 Sorceress opening encounter slice for build 20261224.1 (commit b9cdbd537) - typed fallen1 and zombie1 Normal rows derived from the hash-verified snapshot monster catalog, exact timing looks, Sorceress 16-direction frame metadata, and the replay-kit build descriptor. Scope is ordinary staged opening actors only - no raw catalog or media bytes, no absolute or machine paths, no Nightmare or Hell rows, no boss rows, no director or spawn artifact and no hit-miss formula.",
+  "reference": {
+    "product": "D2 Survivors",
+    "build": "20261224.1",
+    "commit": "b9cdbd537",
+    "kit_id": "20261224.1-b9cdbd537-2cb7169d4143",
+    "kit_sha256": "2cb7169d4143b226bd4b7f2990aecbb0a39fbad4cf5343d2d342413217ac7b98"
+  },
+  "require_build_match": true,
+  "sources": [
+    {
+      "id": "snapshot.monster-catalog",
+      "kind": "reference-json",
+      "uri": "snapshot/monster-catalog.json",
+      "sha256": "08115ef44c636c395b7b98c602afd1c23734cb6114ce6e1aa0516d3e51ae81ea",
+      "bytes": 1373770,
+      "provenance_part": "Monsters"
+    },
+    {
+      "id": "snapshot.timings",
+      "kind": "reference-json",
+      "uri": "snapshot/timings.json",
+      "sha256": "c70e05609781bab14c7dd6b4355c65b63a4478d41e9b7c54e3fa90a48bac51ba",
+      "bytes": 240876,
+      "provenance_part": "Units"
+    },
+    {
+      "id": "snapshot.heroes",
+      "kind": "reference-json",
+      "uri": "snapshot/classes.json",
+      "sha256": "0a588a7bdcf69889334b808a8719b7c906acf3831fb51d9c46dd9592a406a617",
+      "bytes": 176858,
+      "provenance_part": "Heroes"
+    },
+    {
+      "id": "kit.descriptor",
+      "kind": "kit-descriptor",
+      "uri": "replay-kit/kit.json",
+      "sha256": "310e4febd399bd93f40be89e16d868d3042114190356a5c2653178010852e3a6",
+      "bytes": 71,
+      "provenance_part": "build_pin"
+    }
+  ],
+  "records": [
+    {
+      "id": "run.normal_opening_encounter",
+      "type": "run.normal_opening_encounter",
+      "extractor": "kit.normal_opening_encounter",
+      "sources": [
+        "kit.descriptor",
+        "snapshot.heroes",
+        "snapshot.monster-catalog",
+        "snapshot.timings"
+      ],
+      "args": {
+        "class_id": "sorceress",
+        "monster_keys": [
+          "fallen1",
+          "zombie1"
+        ],
+        "scope": "normal_act1_level1"
+      }
+    }
+  ]
+}
