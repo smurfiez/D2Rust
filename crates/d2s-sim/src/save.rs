@@ -48,7 +48,10 @@ use serde::{Deserialize, Serialize};
 use crate::command::ClientCommand;
 use crate::content::{HeroAttributes, VerifiedContent};
 use crate::cooldown::Cooldown;
-use crate::game::{ActionState, Game, HeroState, LevelUpOffer, PlayState};
+use crate::game::{
+    ActionState, Game, GameMode, HeroState, LevelUpOffer, NormalModeState, NormalProfileIdentity,
+    PlayState, movement_intent_from_command,
+};
 use crate::opening::{SORCERESS_OPENING_HAND, SORCERESS_TREE_COUNT, is_sorceress_opening_skill};
 use crate::projection::UiRevision;
 use crate::rng::{RngError, RngStreams};
@@ -129,13 +132,24 @@ impl ContentIdentity {
 #[serde(deny_unknown_fields)]
 pub struct SimSavePayload {
     pub state: PlayState,
-    pub rules: SyntheticRules,
+    /// Synthetic prototype rules. Present for synthetic saves (including old v1
+    /// saves/round-trips unchanged); `None` for Normal mode, which never
+    /// fabricates synthetic combat/cooldown/XP defaults.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rules: Option<SyntheticRules>,
     pub hero: HeroState,
     pub foes: Vec<FoeState>,
     pub pickups: Vec<SyntheticPickup>,
     pub timers: TimerQueue<GameTimer>,
     pub rng: RngStreams,
     pub opening_pick_pending: bool,
+    /// Normal-mode substate (movement pose/facing/stage, verified profile
+    /// identity, mana/level/gold/kills). Absent (`None`, omitted from JSON) for
+    /// synthetic saves so old payloads stay unchanged; a Normal save carries
+    /// no synthetic rules/foes/pickups/timers and serializes typed-unsupported
+    /// status/modifiers never as fields.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normal: Option<NormalModeState>,
 }
 
 /// Typed save/load errors; version/identity mismatches and unsupported resume fail explicitly.
@@ -440,6 +454,16 @@ fn validate_saved_state_shape(payload: &SimSavePayload, save_tick: Tick) -> Resu
         });
     }
 
+    if let Some(normal) = &payload.normal {
+        return validate_saved_normal_state_shape(payload, normal, save_tick);
+    }
+
+    if payload.rules.is_none() {
+        return Err(SaveError::InvalidPayload {
+            reason: "synthetic save must carry synthetic rules",
+        });
+    }
+
     if save_tick == Tick::INITIAL {
         if !matches!(state, PlayState::Playing | PlayState::Paused) {
             return Err(SaveError::InvalidPayload {
@@ -546,6 +570,123 @@ fn validate_saved_state_shape(payload: &SimSavePayload, save_tick: Tick) -> Resu
     Ok(())
 }
 
+/// Strict Normal-slice save shape validation. Rejects mixed synthetic payload
+/// fields, invalid normal movement/profile data and unreachable normal states.
+fn validate_saved_normal_state_shape(
+    payload: &SimSavePayload,
+    normal: &NormalModeState,
+    save_tick: Tick,
+) -> Result<(), SaveError> {
+    normal
+        .validate()
+        .map_err(|reason| SaveError::InvalidPayload { reason })?;
+    if payload.rules.is_some() {
+        return Err(SaveError::InvalidPayload {
+            reason: "normal save must not carry synthetic rules",
+        });
+    }
+    if !payload.foes.is_empty() {
+        return Err(SaveError::InvalidPayload {
+            reason: "normal save must not carry synthetic foes",
+        });
+    }
+    if !payload.pickups.is_empty() {
+        return Err(SaveError::InvalidPayload {
+            reason: "normal save must not carry synthetic pickups",
+        });
+    }
+    if payload.timers != TimerQueue::new() {
+        return Err(SaveError::InvalidPayload {
+            reason: "normal save must not carry synthetic timers",
+        });
+    }
+    let hero = &payload.hero;
+    if hero.health.max() != normal.profile.max_life {
+        return Err(SaveError::InvalidPayload {
+            reason: "normal saved hero maximum life does not match profile",
+        });
+    }
+    if hero.attributes != Some(normal.profile.attributes) {
+        return Err(SaveError::InvalidPayload {
+            reason: "normal saved hero attributes do not match profile",
+        });
+    }
+    if hero.currency != 0 {
+        return Err(SaveError::InvalidPayload {
+            reason: "normal saved hero synthetic cast currency must be 0",
+        });
+    }
+    if hero.xp != 0 {
+        return Err(SaveError::InvalidPayload {
+            reason: "normal slice saved hero XP must be 0",
+        });
+    }
+    if hero.pending_level_ups != 0 {
+        return Err(SaveError::InvalidPayload {
+            reason: "normal slice saved hero pending level-ups must be 0",
+        });
+    }
+    if payload.opening_pick_pending {
+        if save_tick != Tick::INITIAL {
+            return Err(SaveError::InvalidPayload {
+                reason: "opening pick pending after tick zero",
+            });
+        }
+        if !matches!(payload.state, PlayState::Playing | PlayState::Paused) {
+            return Err(SaveError::InvalidPayload {
+                reason: "tick zero must be pre-offer playing or paused",
+            });
+        }
+        if hero.action.is_some() {
+            return Err(SaveError::InvalidPayload {
+                reason: "tick zero must not have a chosen action",
+            });
+        }
+        return Ok(());
+    }
+    if save_tick == Tick::INITIAL {
+        return Err(SaveError::InvalidPayload {
+            reason: "tick zero must have opening pick pending",
+        });
+    }
+    match &payload.state {
+        PlayState::Playing | PlayState::Paused => {
+            let Some(action) = hero.action.as_ref() else {
+                return Err(SaveError::InvalidPayload {
+                    reason: "playing or paused after opening without a chosen action",
+                });
+            };
+            validate_opening_action(action)?;
+            if action.cooldown != Cooldown::ZERO {
+                return Err(SaveError::InvalidPayload {
+                    reason: "normal slice chosen action cooldown must remain zero",
+                });
+            }
+        }
+        PlayState::LevelUp(level) => {
+            if level.offer != LevelUpOffer::OpeningFirstPick
+                || level.offer_tick != Tick::FIRST
+                || save_tick != Tick::FIRST
+            {
+                return Err(SaveError::InvalidPayload {
+                    reason: "normal slice only supports the tick-1 opening first-pick offer",
+                });
+            }
+            if hero.action.is_some() {
+                return Err(SaveError::InvalidPayload {
+                    reason: "opening level-up has a chosen action already set",
+                });
+            }
+            if level.cards != SORCERESS_OPENING_HAND {
+                return Err(SaveError::InvalidPayload {
+                    reason: "opening level-up cards must be the canonical ordered Sorceress hand",
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Build the canonical header, explicitly propagating the ledger snapshot boundary first.
 fn build_header(game: &Game, pending: Vec<CommandEnvelope>) -> Result<SaveStateHeader, SaveError> {
     // Explicit exhausted-cursor boundary: never hide a non-snapshottable ledger as tick-zero or a
@@ -596,6 +737,9 @@ enum SaveContentCheck<'a> {
         attributes: HeroAttributes,
         max_life: u32,
     },
+    /// Normal-mode save: payload must carry the validated Normal profile and
+    /// matching base content version, with no synthetic payload mixing.
+    Normal(&'a NormalProfileIdentity),
 }
 
 /// Validate all load/export invariants shared by `load_*_save` and `export_save` so export can
@@ -676,6 +820,21 @@ fn validate_payload_for_save(
         validate_pending_suffix(pending, next_cursor)?;
     }
 
+    match (&payload.normal, &content) {
+        (Some(_), SaveContentCheck::Normal(_)) => {}
+        (Some(_), _) => {
+            return Err(SaveError::InvalidPayload {
+                reason: "normal save payload requires normal save loader/context",
+            });
+        }
+        (None, SaveContentCheck::Normal(_)) => {
+            return Err(SaveError::InvalidPayload {
+                reason: "normal save loader requires a normal save payload",
+            });
+        }
+        (None, _) => {}
+    }
+
     payload.rng.validate_saved()?;
     validate_saved_state_shape(payload, tick)?;
 
@@ -710,6 +869,34 @@ fn validate_payload_for_save(
                 });
             }
             if payload.hero.health.max() != max_life {
+                return Err(SaveError::InvalidPayload {
+                    reason: "saved hero maximum life does not match verified content",
+                });
+            }
+        }
+        SaveContentCheck::Normal(profile) => {
+            if header.content_version() != &profile.base_content_version {
+                return Err(SaveError::ContentVersion {
+                    found: header.content_version().clone(),
+                    expected: profile.base_content_version.clone(),
+                });
+            }
+            let Some(normal) = payload.normal.as_ref() else {
+                return Err(SaveError::InvalidPayload {
+                    reason: "normal content context requires a normal payload",
+                });
+            };
+            if normal.profile != *profile {
+                return Err(SaveError::InvalidPayload {
+                    reason: "saved normal profile does not match verified content",
+                });
+            }
+            if payload.hero.attributes != Some(profile.attributes) {
+                return Err(SaveError::InvalidPayload {
+                    reason: "saved hero attributes do not match verified content",
+                });
+            }
+            if payload.hero.health.max() != profile.max_life {
                 return Err(SaveError::InvalidPayload {
                     reason: "saved hero maximum life does not match verified content",
                 });
@@ -756,11 +943,33 @@ fn validate_payload_for_save(
                     reason: "unsupported command in pending save queue",
                 });
             }
+            ClientCommand::MoveDirection { .. }
+            | ClientCommand::MoveAnalog { .. }
+            | ClientCommand::WalkTo { .. }
+            | ClientCommand::StopMovement => {
+                if payload.normal.is_none() {
+                    return Err(SaveError::InvalidPayload {
+                        reason: "movement command in synthetic pending save queue",
+                    });
+                }
+                if !matches!(payload.state, PlayState::Playing | PlayState::Paused) {
+                    return Err(SaveError::InvalidPayload {
+                        reason: "pending movement command outside normal playing or paused state",
+                    });
+                }
+                if let Some(Err(_)) = movement_intent_from_command(env.payload()) {
+                    return Err(SaveError::InvalidPayload {
+                        reason: "invalid movement command in pending save queue",
+                    });
+                }
+            }
         }
     }
 
     // Validate payload rules/timers/pickups/foes with construction-equivalent semantics.
-    payload.rules.validate()?;
+    if let Some(rules) = &payload.rules {
+        rules.validate()?;
+    }
     payload
         .timers
         .validate_saved_with(validate_saved_timer_entry)
@@ -808,12 +1017,17 @@ fn restore_game(
     for env in pending {
         commands.push_back(env);
     }
+    let Some(rules) = payload.rules else {
+        return Err(SaveError::InvalidPayload {
+            reason: "synthetic save must carry synthetic rules",
+        });
+    };
     Ok(Game {
         session_id: session,
         generation_id: generation,
         tick,
         state: payload.state,
-        rules: payload.rules,
+        rules,
         hero: payload.hero,
         foes,
         pickups,
@@ -825,6 +1039,58 @@ fn restore_game(
         ledger,
         presentation_slots,
         content,
+        mode: GameMode::Synthetic,
+    })
+}
+
+/// Restore a validated Normal-slice save with its verified profile identity.
+fn restore_normal_game(
+    header: SaveStateHeader,
+    payload: SimSavePayload,
+    expected: &NormalProfileIdentity,
+) -> Result<Game, SaveError> {
+    let session = header.session();
+    let generation = header.generation();
+    let tick = header.tick();
+    let ui_revision = UiRevision::new(header.ui_revision())?;
+    let presentation_slots: PresentationSlotAllocator = header.presentation_slots().clone();
+    let ledger: CommandLedger = header.command_ledger().clone();
+    let pending: Vec<CommandEnvelope> = header.pending_commands().to_vec();
+    validate_payload_for_save(&header, &payload, SaveContentCheck::Normal(expected))?;
+
+    let Some(normal) = payload.normal else {
+        return Err(SaveError::InvalidPayload {
+            reason: "normal save loader requires a normal save payload",
+        });
+    };
+    let content = ContentIdentity::verified(
+        expected.base_content_version.clone(),
+        expected.attributes,
+        expected.max_life,
+    );
+    let mut commands = std::collections::VecDeque::new();
+    for env in pending {
+        commands.push_back(env);
+    }
+    Ok(Game {
+        session_id: session,
+        generation_id: generation,
+        tick,
+        state: payload.state,
+        // Normal mode never consults synthetic rules; see export_save (rules omit).
+        rules: SyntheticRules::default(),
+        hero: payload.hero,
+        foes: BTreeMap::new(),
+        pickups: BTreeMap::new(),
+        timers: payload.timers,
+        rng: payload.rng,
+        ui_revision,
+        opening_pick_pending: payload.opening_pick_pending,
+        commands,
+        ledger,
+        presentation_slots,
+        content,
+        mode: GameMode::Normal(normal),
     })
 }
 
@@ -838,26 +1104,43 @@ impl Game {
     pub fn export_save(&self) -> Result<SaveState<SimSavePayload>, SaveError> {
         let pending_commands: Vec<CommandEnvelope> = self.commands.iter().cloned().collect();
         let header = build_header(self, pending_commands)?;
-        let payload = SimSavePayload {
-            state: self.state.clone(),
-            rules: self.rules.clone(),
-            hero: self.hero.clone(),
-            foes: self.foes.values().cloned().collect(),
-            pickups: self.pickups.values().cloned().collect(),
-            timers: self.timers.clone(),
-            rng: self.rng.clone(),
-            opening_pick_pending: self.opening_pick_pending,
+        let payload = match &self.mode {
+            GameMode::Synthetic => SimSavePayload {
+                state: self.state.clone(),
+                rules: Some(self.rules.clone()),
+                hero: self.hero.clone(),
+                foes: self.foes.values().cloned().collect(),
+                pickups: self.pickups.values().cloned().collect(),
+                timers: self.timers.clone(),
+                rng: self.rng.clone(),
+                opening_pick_pending: self.opening_pick_pending,
+                normal: None,
+            },
+            GameMode::Normal(normal) => SimSavePayload {
+                state: self.state.clone(),
+                rules: None,
+                hero: self.hero.clone(),
+                foes: Vec::new(),
+                pickups: Vec::new(),
+                timers: self.timers.clone(),
+                rng: self.rng.clone(),
+                opening_pick_pending: self.opening_pick_pending,
+                normal: Some(normal.clone()),
+            },
         };
         // Never return a save state that the load path would reject: validate the complete
         // payload/header contract (state shape, RNG, safe bounded cooldown/rules, timer counters
         // and effects, pickups/foes, pending/ledger/UI revision, MAX_SAFE tick boundary) with the
         // same validator the loader uses. Validation never clamps/wraps or rewrites values.
-        let content_check = match self.content.verified_facts() {
-            Some((attributes, max_life)) => SaveContentCheck::VerifiedShape {
-                attributes,
-                max_life,
+        let content_check = match &self.mode {
+            GameMode::Normal(normal) => SaveContentCheck::Normal(&normal.profile),
+            GameMode::Synthetic => match self.content.verified_facts() {
+                Some((attributes, max_life)) => SaveContentCheck::VerifiedShape {
+                    attributes,
+                    max_life,
+                },
+                None => SaveContentCheck::Synthetic,
             },
-            None => SaveContentCheck::Synthetic,
         };
         validate_payload_for_save(&header, &payload, content_check)?;
         Ok(SaveState::new(header, payload))
@@ -872,6 +1155,11 @@ impl Game {
     /// allocator are preserved exactly; pending commands are never re-recorded.
     pub fn load_synthetic_save(save: SaveState<SimSavePayload>) -> Result<Game, SaveError> {
         let (header, payload) = save.into_parts();
+        if payload.normal.is_some() {
+            return Err(SaveError::InvalidPayload {
+                reason: "normal save cannot load on the synthetic path",
+            });
+        }
         check_schema_and_resume(&header)?;
         let expected =
             ContentVersion::new(SYNTHETIC_CONTENT_VERSION).expect("synthetic token non-empty");
@@ -896,6 +1184,11 @@ impl Game {
             .validate_game_initial()
             .map_err(SaveError::Content)?;
         let (header, payload) = save.into_parts();
+        if payload.normal.is_some() {
+            return Err(SaveError::InvalidPayload {
+                reason: "normal save requires load_normal_save with normal manifests",
+            });
+        }
         check_schema_and_resume(&header)?;
         if header.content_version() != verified.content_version() {
             return Err(SaveError::ContentVersion {
@@ -904,6 +1197,28 @@ impl Game {
             });
         }
         restore_game(header, payload, Some(&verified))
+    }
+
+    /// Load a Normal-mode save, validating the canonical header and payload
+    /// against both verified manifests. The Normal profile proof (base and
+    /// opening content versions, Sorceress attributes/life, 35/35 mana with
+    /// zero ordinary cast cost) must match the saved payload exactly; mixed
+    /// synthetic fields and invalid normal movement state are rejected typed.
+    pub fn load_normal_save(
+        save: SaveState<SimSavePayload>,
+        base_manifest: &ContentManifest,
+        opening_manifest: &ContentManifest,
+    ) -> Result<Game, SaveError> {
+        let profile = NormalProfileIdentity::from_content(base_manifest, opening_manifest)
+            .map_err(SaveError::Content)?;
+        let (header, payload) = save.into_parts();
+        check_schema_and_resume(&header)?;
+        if payload.normal.is_none() {
+            return Err(SaveError::InvalidPayload {
+                reason: "normal save loader requires a normal save payload",
+            });
+        }
+        restore_normal_game(header, payload, &profile)
     }
 }
 
@@ -1062,15 +1377,20 @@ mod tests {
         tick: Tick,
         mutate: impl FnOnce(&mut SimSavePayload),
     ) -> SaveState<SimSavePayload> {
+        let (rules, normal) = match &game.mode {
+            GameMode::Synthetic => (Some(game.rules.clone()), None),
+            GameMode::Normal(normal) => (None, Some(normal.clone())),
+        };
         let mut payload = SimSavePayload {
             state: game.state.clone(),
-            rules: game.rules.clone(),
+            rules,
             hero: game.hero.clone(),
             foes: game.foes.values().cloned().collect(),
             pickups: game.pickups.values().cloned().collect(),
             timers: game.timers.clone(),
             rng: game.rng.clone(),
             opening_pick_pending: game.opening_pick_pending,
+            normal,
         };
         mutate(&mut payload);
         let identity = SaveIdentity::new(

@@ -7,6 +7,7 @@
 use std::fmt;
 
 use crate::ids::{CommandId, GenerationId, SessionId, Tick};
+use crate::movement::MovementError;
 
 pub use d2s_model::ClientCommand;
 pub use d2s_model::CommandEnvelope;
@@ -18,6 +19,10 @@ pub const fn command_name(command: &ClientCommand) -> &'static str {
         ClientCommand::RerollCards => "reroll_cards",
         ClientCommand::SkipCards => "skip_cards",
         ClientCommand::BanishCard { .. } => "banish_card",
+        ClientCommand::MoveDirection { .. } => "move_direction",
+        ClientCommand::MoveAnalog { .. } => "move_analog",
+        ClientCommand::WalkTo { .. } => "walk_to",
+        ClientCommand::StopMovement => "stop_movement",
     }
 }
 
@@ -92,6 +97,11 @@ pub enum CommandRejectKind {
     UnsupportedCommand {
         command: &'static str,
     },
+    /// A normal movement payload failed typed movement validation at admission.
+    InvalidMovement {
+        command: &'static str,
+        error: MovementError,
+    },
     TickOverflow,
 }
 
@@ -145,6 +155,9 @@ impl fmt::Display for CommandRejectKind {
             }
             CommandRejectKind::UnsupportedCommand { command } => {
                 write!(f, "command {command} is not implemented in this prototype")
+            }
+            CommandRejectKind::InvalidMovement { command, error } => {
+                write!(f, "command {command} has invalid movement value: {error}")
             }
             CommandRejectKind::TickOverflow => f.write_str("tick overflow"),
         }
