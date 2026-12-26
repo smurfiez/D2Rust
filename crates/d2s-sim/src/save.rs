@@ -46,7 +46,7 @@ pub use d2s_model::{ResumeSupport, SaveSchemaVersion};
 use serde::{Deserialize, Serialize};
 
 use crate::command::ClientCommand;
-use crate::content::VerifiedContent;
+use crate::content::{HeroAttributes, VerifiedContent};
 use crate::cooldown::Cooldown;
 use crate::game::{ActionState, Game, HeroState, LevelUpOffer, PlayState};
 use crate::opening::{SORCERESS_OPENING_HAND, SORCERESS_TREE_COUNT, is_sorceress_opening_skill};
@@ -70,8 +70,13 @@ pub const SYNTHETIC_CONTENT_VERSION: &str = "d2s-sim-synthetic-prototype/1";
 pub(crate) enum ContentIdentity {
     /// Explicitly synthetic prototype test content token.
     SyntheticTestOnly { version: ContentVersion },
-    /// Verified `d2s-content` token bound to a manifest content hash.
-    Verified { version: ContentVersion },
+    /// Verified `d2s-content` token bound to a manifest content hash plus the initial hero facts
+    /// needed to keep export/load symmetric without re-reading the manifest at export time.
+    Verified {
+        version: ContentVersion,
+        attributes: HeroAttributes,
+        max_life: u32,
+    },
 }
 
 impl ContentIdentity {
@@ -82,18 +87,37 @@ impl ContentIdentity {
         }
     }
 
-    pub(crate) fn verified(version: ContentVersion) -> Self {
-        Self::Verified { version }
+    pub(crate) fn verified(
+        version: ContentVersion,
+        attributes: HeroAttributes,
+        max_life: u32,
+    ) -> Self {
+        Self::Verified {
+            version,
+            attributes,
+            max_life,
+        }
     }
 
     pub(crate) fn version(&self) -> &ContentVersion {
         match self {
-            Self::SyntheticTestOnly { version } | Self::Verified { version } => version,
+            Self::SyntheticTestOnly { version } | Self::Verified { version, .. } => version,
         }
     }
 
     pub(crate) fn is_verified(&self) -> bool {
         matches!(self, Self::Verified { .. })
+    }
+
+    pub(crate) fn verified_facts(&self) -> Option<(HeroAttributes, u32)> {
+        match self {
+            Self::SyntheticTestOnly { .. } => None,
+            Self::Verified {
+                attributes,
+                max_life,
+                ..
+            } => Some((*attributes, *max_life)),
+        }
     }
 }
 
@@ -387,6 +411,10 @@ fn validate_opening_action(action: &ActionState) -> Result<(), SaveError> {
             reason: "chosen action skill is not a Sorceress opening hand skill",
         });
     }
+    action
+        .cooldown
+        .validate_saved()
+        .map_err(|reason| SaveError::InvalidPayload { reason })?;
     Ok(())
 }
 
@@ -556,35 +584,50 @@ fn check_schema_and_resume(header: &SaveStateHeader) -> Result<(), SaveError> {
     Ok(())
 }
 
-fn restore_game(
-    header: SaveStateHeader,
-    payload: SimSavePayload,
-    verified: Option<&VerifiedContent>,
-) -> Result<Game, SaveError> {
+/// Content-identity expectation applied while validating a save payload.
+enum SaveContentCheck<'a> {
+    /// Explicit synthetic prototype save: must not carry verified content attributes.
+    Synthetic,
+    /// Verified load against a validated `d2s-content` manifest: hero attributes/life must match.
+    Verified(&'a VerifiedContent),
+    /// Export from a verified controller: payload must match the verified facts bound to the
+    /// controller's content identity.
+    VerifiedShape {
+        attributes: HeroAttributes,
+        max_life: u32,
+    },
+}
+
+/// Validate all load/export invariants shared by `load_*_save` and `export_save` so export can
+/// never produce a state its loader rejects.
+fn validate_payload_for_save(
+    header: &SaveStateHeader,
+    payload: &SimSavePayload,
+    content: SaveContentCheck<'_>,
+) -> Result<(), SaveError> {
     let session = header.session();
     let generation = header.generation();
     let tick = header.tick();
-    let ui_revision = UiRevision::new(header.ui_revision())?;
-    let presentation_slots: PresentationSlotAllocator = header.presentation_slots().clone();
-    if presentation_slots.generation() != generation {
+    if header.presentation_slots().generation() != generation {
         return Err(SaveError::InvalidPayload {
             reason: "saved presentation slot allocator generation does not match save generation",
         });
     }
-    let ledger: CommandLedger = header.command_ledger().clone();
+    let ledger = header.command_ledger();
     if ledger.session() != session {
         return Err(SaveError::InvalidPayload {
             reason: "saved command ledger session does not match save session",
         });
     }
-    let pending: Vec<CommandEnvelope> = header.pending_commands().to_vec();
-    let next_tick = tick.checked_next().map_err(|_| SaveError::InvalidPayload {
-        reason: "tick overflow at next target",
-    })?;
+    let pending = header.pending_commands();
+    // A settled `Tick(MAX_SAFE_INTEGER)` is a valid saved boundary; there is no next tick and no
+    // pending future command can target one. Do not invent a wrapped target or require an
+    // unreachable next tick construction. Legal recorded ledger history stays preserved.
+    let next_tick = tick.checked_next().ok();
 
     // Semantic pending-envelope checks beyond canonical structural header validation.
     // (Header already validated session/generation/unique id/unique (tick,seq)/ledger coverage.)
-    for env in &pending {
+    for env in pending {
         if env.session() != session {
             return Err(SaveError::SaveHeader(
                 SaveStateError::PendingSessionMismatch {
@@ -599,34 +642,46 @@ fn restore_game(
                 },
             ));
         }
-        if env.target_tick() != next_tick {
-            return Err(SaveError::PendingTarget {
-                command_id: env.id(),
-                expected: next_tick,
-                found: env.target_tick(),
-            });
+        match next_tick {
+            Some(expected) => {
+                if env.target_tick() != expected {
+                    return Err(SaveError::PendingTarget {
+                        command_id: env.id(),
+                        expected,
+                        found: env.target_tick(),
+                    });
+                }
+            }
+            None => {
+                return Err(SaveError::InvalidPayload {
+                    reason: "pending command cannot target a tick beyond MAX_SAFE_INTEGER",
+                });
+            }
         }
     }
-    // The canonical ledger cursor for the next target tick; an exhausted cursor is not
-    // representable in a validated save header, but map the canonical error explicitly.
-    let next_cursor = match ledger.next_expected_seq(next_tick) {
-        Ok(next) => next,
-        Err(CommandSequenceError::SequenceOverflow { target_tick }) => {
-            return Err(SaveError::UnsupportedExhaustedSequence { target_tick });
-        }
-        Err(_) => {
-            return Err(SaveError::InvalidPayload {
-                reason: "saved command ledger cursor is invalid for next tick",
-            });
-        }
-    };
-    validate_pending_suffix(&pending, next_cursor)?;
+    if let Some(next_tick) = next_tick {
+        // The canonical ledger cursor for the next target tick; an exhausted cursor is not
+        // representable in a validated save header, but map the canonical error explicitly.
+        let next_cursor = match ledger.next_expected_seq(next_tick) {
+            Ok(next) => next,
+            Err(CommandSequenceError::SequenceOverflow { target_tick }) => {
+                return Err(SaveError::UnsupportedExhaustedSequence { target_tick });
+            }
+            Err(_) => {
+                return Err(SaveError::InvalidPayload {
+                    reason: "saved command ledger cursor is invalid for next tick",
+                });
+            }
+        };
+        validate_pending_suffix(pending, next_cursor)?;
+    }
+
     payload.rng.validate_saved()?;
-    validate_saved_state_shape(&payload, tick)?;
+    validate_saved_state_shape(payload, tick)?;
 
     // Verified/synthetic content consistency of the payload.
-    match verified {
-        Some(verified) => {
+    match content {
+        SaveContentCheck::Verified(verified) => {
             if payload.hero.attributes != Some(verified.attributes()) {
                 return Err(SaveError::InvalidPayload {
                     reason: "saved hero attributes do not match verified content",
@@ -638,10 +693,25 @@ fn restore_game(
                 });
             }
         }
-        None => {
+        SaveContentCheck::Synthetic => {
             if payload.hero.attributes.is_some() {
                 return Err(SaveError::InvalidPayload {
                     reason: "synthetic save must not carry verified content attributes",
+                });
+            }
+        }
+        SaveContentCheck::VerifiedShape {
+            attributes,
+            max_life,
+        } => {
+            if payload.hero.attributes != Some(attributes) {
+                return Err(SaveError::InvalidPayload {
+                    reason: "saved hero attributes do not match verified content",
+                });
+            }
+            if payload.hero.health.max() != max_life {
+                return Err(SaveError::InvalidPayload {
+                    reason: "saved hero maximum life does not match verified content",
                 });
             }
         }
@@ -650,7 +720,7 @@ fn restore_game(
     // Validate pending payloads against the saved state, controller UI revision and
     // at-most-one card-pick intent policy.
     let mut pick_count = 0usize;
-    for env in &pending {
+    for env in pending {
         if let Some(expected_revision) = env.expected_ui_revision()
             && expected_revision != header.ui_revision()
         {
@@ -689,8 +759,7 @@ fn restore_game(
         }
     }
 
-    // Validate payload rules/timers/pickups/foes with construction-equivalent semantics and
-    // rebuild deterministic ordered maps.
+    // Validate payload rules/timers/pickups/foes with construction-equivalent semantics.
     payload.rules.validate()?;
     payload
         .timers
@@ -698,6 +767,26 @@ fn restore_game(
         .map_err(|reason| SaveError::InvalidPayload { reason })?;
     validate_saved_foes(&payload.foes)?;
     validate_saved_pickups(&payload.pickups)?;
+    Ok(())
+}
+
+fn restore_game(
+    header: SaveStateHeader,
+    payload: SimSavePayload,
+    verified: Option<&VerifiedContent>,
+) -> Result<Game, SaveError> {
+    let session = header.session();
+    let generation = header.generation();
+    let tick = header.tick();
+    let ui_revision = UiRevision::new(header.ui_revision())?;
+    let presentation_slots: PresentationSlotAllocator = header.presentation_slots().clone();
+    let ledger: CommandLedger = header.command_ledger().clone();
+    let pending: Vec<CommandEnvelope> = header.pending_commands().to_vec();
+    let content_check = match verified {
+        Some(verified) => SaveContentCheck::Verified(verified),
+        None => SaveContentCheck::Synthetic,
+    };
+    validate_payload_for_save(&header, &payload, content_check)?;
 
     let mut foes = BTreeMap::new();
     for foe in payload.foes {
@@ -708,7 +797,11 @@ fn restore_game(
         pickups.insert(pickup.id, pickup);
     }
     let content = match verified {
-        Some(verified) => ContentIdentity::verified(verified.content_version().clone()),
+        Some(verified) => ContentIdentity::verified(
+            verified.content_version().clone(),
+            verified.attributes(),
+            verified.max_life(),
+        ),
         None => ContentIdentity::synthetic_test_only(),
     };
     let mut commands = std::collections::VecDeque::new();
@@ -755,18 +848,18 @@ impl Game {
             rng: self.rng.clone(),
             opening_pick_pending: self.opening_pick_pending,
         };
-        // Never return a save state that the load path would reject: keep export/load symmetric
-        // on payload serialization invariants (safe timer counters/ordering/effects, RNG
-        // derivation/counters, rules, foes and pickups). This is a validation guard only; it
-        // never clamps/wraps or rewrites values.
-        payload.rules.validate()?;
-        payload
-            .timers
-            .validate_saved_with(validate_saved_timer_entry)
-            .map_err(|reason| SaveError::InvalidPayload { reason })?;
-        payload.rng.validate_saved()?;
-        validate_saved_foes(&payload.foes)?;
-        validate_saved_pickups(&payload.pickups)?;
+        // Never return a save state that the load path would reject: validate the complete
+        // payload/header contract (state shape, RNG, safe bounded cooldown/rules, timer counters
+        // and effects, pickups/foes, pending/ledger/UI revision, MAX_SAFE tick boundary) with the
+        // same validator the loader uses. Validation never clamps/wraps or rewrites values.
+        let content_check = match self.content.verified_facts() {
+            Some((attributes, max_life)) => SaveContentCheck::VerifiedShape {
+                attributes,
+                max_life,
+            },
+            None => SaveContentCheck::Synthetic,
+        };
+        validate_payload_for_save(&header, &payload, content_check)?;
         Ok(SaveState::new(header, payload))
     }
 
@@ -833,9 +926,10 @@ mod tests {
         ActionState, GameInit, GameInitError, LevelUpOffer, LevelUpState, PlayState, SimError,
         TickOutcome,
     };
-    use crate::ids::{FoeId, MAX_SAFE_INTEGER, PickupId, RunSeed, Tick};
+    use crate::host::HostFrameAccumulator;
+    use crate::ids::{FoeId, MAX_SAFE_INTEGER, NumericError, PickupId, RunSeed, Tick};
     use crate::opening::{Card, OpeningSkill, SORCERESS_OPENING_HAND};
-    use crate::projection::{ProjectionUnavailable, UiProjectionScreen};
+    use crate::projection::{ProjectionUnavailable, UiProjectionScreen, UiRevision};
     use crate::rng::RngStreams;
     use crate::synthetic::{
         GameTimer, Health, PickupEffect, SyntheticFoe, SyntheticPickup, SyntheticScenario,
@@ -958,6 +1052,44 @@ mod tests {
     ) -> SaveState<SimSavePayload> {
         let (header, mut payload) = game.export_save().unwrap().into_parts();
         mutate(&mut payload);
+        SaveState::new(header, payload)
+    }
+
+    /// Build a save directly from controller fields without the export validator (tests that
+    /// intentionally construct unreachable/invalid payloads to prove the loader rejects them).
+    fn raw_save_from_game(
+        game: &Game,
+        tick: Tick,
+        mutate: impl FnOnce(&mut SimSavePayload),
+    ) -> SaveState<SimSavePayload> {
+        let mut payload = SimSavePayload {
+            state: game.state.clone(),
+            rules: game.rules.clone(),
+            hero: game.hero.clone(),
+            foes: game.foes.values().cloned().collect(),
+            pickups: game.pickups.values().cloned().collect(),
+            timers: game.timers.clone(),
+            rng: game.rng.clone(),
+            opening_pick_pending: game.opening_pick_pending,
+        };
+        mutate(&mut payload);
+        let identity = SaveIdentity::new(
+            game.session_id,
+            game.generation_id,
+            tick,
+            game.ui_revision.get(),
+        )
+        .unwrap();
+        let header = SaveStateHeader::new(
+            SAVE_SCHEMA_VERSION,
+            game.content.version().clone(),
+            identity,
+            ResumeSupport::Resumable,
+            Vec::new(),
+            game.ledger.clone(),
+            game.presentation_slots.clone(),
+        )
+        .unwrap();
         SaveState::new(header, payload)
     }
 
@@ -1207,6 +1339,7 @@ mod tests {
         assert_eq!(game.view().pending_command_count(), 1);
 
         let save = game.export_save().unwrap();
+        assert_all_json_numbers_safe(&serde_json::to_value(&save).unwrap());
         assert_eq!(save.schema_version(), SAVE_SCHEMA_VERSION);
         assert_eq!(save.content_version().as_str(), SYNTHETIC_CONTENT_VERSION);
         assert_eq!(save.resume_support(), ResumeSupport::Resumable);
@@ -1463,6 +1596,7 @@ mod tests {
         let _ = game.apply_between_tick_commands().unwrap();
         let paused = game.pause().unwrap();
         let save = game.export_save().unwrap();
+        assert_all_json_numbers_safe(&serde_json::to_value(&save).unwrap());
         assert_eq!(save.tick(), tick(1));
         assert_eq!(save.ui_revision(), paused.ui_revision.get());
         assert!(matches!(save.state().state, PlayState::Paused));
@@ -2131,7 +2265,15 @@ mod tests {
             skill: OpeningSkill::FireBolt,
             cooldown: Cooldown::ZERO,
         });
-        let malformed_tick0_save = malformed_game.export_save().unwrap();
+        // Export now refuses loader-rejected states; build the malformed snapshot directly to
+        // prove the loader still rejects it and to prove the illicit step without export.
+        assert_eq!(
+            malformed_game.export_save().unwrap_err(),
+            SaveError::InvalidPayload {
+                reason: "tick zero must have opening pick pending"
+            }
+        );
+        let malformed_tick0_save = raw_save_from_game(&malformed_game, tick(0), |_| {});
         assert!(matches!(
             Game::load_synthetic_save(malformed_tick0_save),
             Err(SaveError::InvalidPayload {
@@ -2144,7 +2286,13 @@ mod tests {
         assert_eq!(illicit.tick, tick(1));
         assert!(matches!(illicit.post_state, PlayState::Playing));
         assert_eq!(malformed_game.view().gameplay_draws(), 0);
-        let malformed_tick1_save = malformed_game.export_save().unwrap();
+        assert_eq!(
+            malformed_game.export_save().unwrap_err(),
+            SaveError::InvalidPayload {
+                reason: "saved RNG state does not match opening lifecycle draws"
+            }
+        );
+        let malformed_tick1_save = raw_save_from_game(&malformed_game, tick(1), |_| {});
         assert!(matches!(
             Game::load_synthetic_save(malformed_tick1_save),
             Err(SaveError::InvalidPayload {
@@ -2274,7 +2422,7 @@ mod tests {
                 .action
                 .as_mut()
                 .expect("chosen action")
-                .cooldown = Cooldown::from_remaining_units(1_000);
+                .cooldown = Cooldown::from_remaining_units(1_000).unwrap();
         });
         assert!(matches!(
             Game::load_synthetic_save(nonzero_cooldown),
@@ -2833,7 +2981,7 @@ mod tests {
                 reason: "saved hero attributes do not match verified content"
             })
         ));
-        let tampered_life = mutate_payload(save, |payload| {
+        let tampered_life = mutate_payload(save.clone(), |payload| {
             payload.hero.health = Health::full(99).unwrap();
         });
         assert!(matches!(
@@ -2842,6 +2990,28 @@ mod tests {
                 reason: "saved hero maximum life does not match verified content"
             })
         ));
+        // Export from a verified controller is equally symmetric: internal tampering of the
+        // verified facts cannot produce a save the loader would reject.
+        let (header, payload) = save.clone().into_parts();
+        let mut bad_attrs_game =
+            Game::load_verified_save(SaveState::new(header.clone(), payload.clone()), &manifest)
+                .unwrap();
+        bad_attrs_game.hero.attributes = Some(crate::content::HeroAttributes::new(1, 2, 3, 4));
+        assert_eq!(
+            bad_attrs_game.export_save().unwrap_err(),
+            SaveError::InvalidPayload {
+                reason: "saved hero attributes do not match verified content"
+            }
+        );
+        let mut bad_life_game =
+            Game::load_verified_save(SaveState::new(header, payload), &manifest).unwrap();
+        bad_life_game.hero.health = Health::full(99).unwrap();
+        assert_eq!(
+            bad_life_game.export_save().unwrap_err(),
+            SaveError::InvalidPayload {
+                reason: "saved hero maximum life does not match verified content"
+            }
+        );
     }
 
     #[test]
@@ -3332,6 +3502,438 @@ mod tests {
             SaveError::InvalidPayload {
                 reason: "saved timer due tick + delay overflows"
             }
+        );
+    }
+
+    fn picked_playing_game_at_tick1() -> Game {
+        let mut game = game();
+        let _ = game.step_tick().unwrap();
+        game.apply_commands(vec![pick_env(&game, 1, 0)]).unwrap();
+        let _ = game.apply_between_tick_commands().unwrap();
+        game
+    }
+
+    fn assert_all_json_numbers_safe(value: &Value) {
+        match value {
+            Value::Number(number) => {
+                if let Some(unsigned) = number.as_u64() {
+                    assert!(unsigned <= MAX_SAFE_INTEGER, "unsafe JSON u64 {unsigned}");
+                } else if let Some(signed) = number.as_i64() {
+                    assert!(
+                        signed >= -(MAX_SAFE_INTEGER as i64) && signed <= MAX_SAFE_INTEGER as i64,
+                        "unsafe JSON i64 {signed}"
+                    );
+                } else {
+                    panic!("unexpected non-integer JSON number {number}");
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    assert_all_json_numbers_safe(item);
+                }
+            }
+            Value::Object(map) => {
+                for item in map.values() {
+                    assert_all_json_numbers_safe(item);
+                }
+            }
+            Value::Null | Value::Bool(_) | Value::String(_) => {}
+        }
+    }
+
+    #[test]
+    fn safe_bounds_reject_unsafe_integers_on_serde_construct_and_export() {
+        // `SyntheticRules`: MAX_SAFE + 1 and i64::MAX serialize/deserialize/construct failures.
+        for bad_base in [MAX_SAFE_INTEGER as i64 + 1, i64::MAX, i64::MIN] {
+            let mut bad_game = game();
+            bad_game.rules = SyntheticRules::unchecked_base_cooldown_for_test(bad_base);
+            assert_eq!(
+                bad_game.export_save().unwrap_err(),
+                SaveError::InvalidScenario(ScenarioError::InvalidBaseCooldownUnits(bad_base))
+            );
+        }
+        let base_save = game().export_save().unwrap();
+        assert_all_json_numbers_safe(&serde_json::to_value(&base_save).unwrap());
+        for bad in [
+            json!(MAX_SAFE_INTEGER + 1),
+            json!(i64::MAX),
+            json!(i64::MIN),
+            json!(0),
+            json!(-5),
+            json!("2500"),
+            json!(2500.5),
+        ] {
+            let mut value = serde_json::to_value(&base_save).unwrap();
+            value["state"]["rules"]["base_cooldown_units"] = bad.clone();
+            assert!(
+                serde_json::from_value::<SaveState<SimSavePayload>>(value).is_err(),
+                "rules base_cooldown_units must reject {bad:?}"
+            );
+        }
+
+        // `Cooldown`: safe bounded construct/arithmetic/serde/export, including negative overshoot.
+        let mut tick2_game = picked_playing_game_at_tick1();
+        let _ = tick2_game.step_tick().unwrap(); // tick 2 Playing, action cooldown may be nonzero
+        let tick2_save = tick2_game.export_save().unwrap();
+        assert_all_json_numbers_safe(&serde_json::to_value(&tick2_save).unwrap());
+        let json = serde_json::to_string(&tick2_save).unwrap();
+        let decoded: SaveState<SimSavePayload> = serde_json::from_str(&json).unwrap();
+        let loaded = Game::load_synthetic_save(decoded).unwrap();
+        assert_eq!(loaded.export_save().unwrap(), tick2_save);
+        for bad in [
+            json!(MAX_SAFE_INTEGER + 1),
+            json!(i64::MAX),
+            json!(i64::MIN),
+            json!(-(MAX_SAFE_INTEGER as i64) - 1),
+            json!("1000"),
+            json!(1.5),
+            json!(null),
+        ] {
+            let mut value = serde_json::to_value(&tick2_save).unwrap();
+            value["state"]["hero"]["action"]["cooldown"] = bad.clone();
+            assert!(
+                serde_json::from_value::<SaveState<SimSavePayload>>(value).is_err(),
+                "cooldown must reject {bad:?} on deserialize"
+            );
+        }
+        // Internal out-of-range cooldown/serialization is rejected explicitly, never emitted as
+        // unsafe JSON.
+        assert!(serde_json::to_string(&Cooldown::unchecked_for_test(i64::MAX)).is_err());
+        let mut bad_cooldown_game = picked_playing_game_at_tick1();
+        let _ = bad_cooldown_game.step_tick().unwrap();
+        bad_cooldown_game.hero.action.as_mut().unwrap().cooldown =
+            Cooldown::unchecked_for_test(MAX_SAFE_INTEGER as i64 + 1);
+        assert_eq!(
+            bad_cooldown_game.export_save().unwrap_err(),
+            SaveError::InvalidPayload {
+                reason: "saved cooldown units exceed the safe bounded range"
+            }
+        );
+
+        // RNG draw counters are bounded safe integers on deserialize/load/export; out-of-range
+        // counters are rejected, never truncated/wrapped.
+        for stream in ["gameplay", "item_ids", "shattered_light"] {
+            for bad in [json!(MAX_SAFE_INTEGER + 1), json!(u64::MAX)] {
+                let mut value = serde_json::to_value(&base_save).unwrap();
+                value["state"]["rng"][stream]["draws"] = bad.clone();
+                assert!(
+                    serde_json::from_value::<SaveState<SimSavePayload>>(value).is_err(),
+                    "RNG {stream} draws must reject {bad:?}"
+                );
+            }
+        }
+
+        // Timer sequence/id counters and effects remain bounded on load; representable delay
+        // addition is checked (existing tests cover semantics; this asserts safe integer export).
+        let timer_scenario = SyntheticScenario {
+            timers: vec![SyntheticTimer {
+                due_tick: tick(1),
+                effect: GameTimer::ScheduleDeferred {
+                    delay_ticks: 2,
+                    tag: 1,
+                },
+            }],
+            ..SyntheticScenario::default()
+        };
+        let mut init = GameInit::synthetic(0x1234_5678, session(42));
+        init.generation = generation(3);
+        init.scenario = timer_scenario;
+        let timer_game = Game::new(init).unwrap();
+        let timer_save = timer_game.export_save().unwrap();
+        assert_all_json_numbers_safe(&serde_json::to_value(&timer_save).unwrap());
+        let decoded: SaveState<SimSavePayload> =
+            serde_json::from_str(&serde_json::to_string(&timer_save).unwrap()).unwrap();
+        assert_eq!(
+            Game::load_synthetic_save(decoded)
+                .unwrap()
+                .export_save()
+                .unwrap(),
+            timer_save
+        );
+    }
+
+    #[test]
+    fn settled_tick_max_safe_roundtrips_and_rejects_further_step_atomically() {
+        let picked = picked_playing_game_at_tick1();
+        let base_save = picked.export_save().unwrap();
+        let max_tick = tick(MAX_SAFE_INTEGER);
+        let identity = SaveIdentity::new(
+            base_save.session(),
+            base_save.generation(),
+            max_tick,
+            base_save.ui_revision(),
+        )
+        .unwrap();
+        // Preserve legal recorded command history at the settled boundary: an executed command
+        // for the final target tick (MAX_SAFE_INTEGER) alongside earlier-tick history, no pending.
+        let boundary_history_ledger =
+            ledger_from_parts(session(42), &[1, 2], &[(2, 1), (MAX_SAFE_INTEGER, 1)]);
+        let max_save = rebuild_with(
+            &base_save,
+            SAVE_SCHEMA_VERSION,
+            base_save.content_version().clone(),
+            identity,
+            ResumeSupport::Resumable,
+            Vec::new(),
+            boundary_history_ledger,
+            base_save.presentation_slots().clone(),
+        )
+        .unwrap();
+        assert_eq!(max_save.tick(), max_tick);
+        let value = serde_json::to_value(&max_save).unwrap();
+        assert_all_json_numbers_safe(&value);
+        let decoded: SaveState<SimSavePayload> =
+            serde_json::from_str(&serde_json::to_string(&max_save).unwrap()).unwrap();
+        assert_eq!(decoded, max_save);
+
+        let mut loaded = Game::load_synthetic_save(decoded).unwrap();
+        assert_eq!(loaded.view().tick(), max_tick);
+        assert_eq!(loaded.view().next_tick(), None);
+        assert_eq!(loaded.view().next_expected_seq(), None);
+        assert_eq!(loaded.view().session_id(), session(42));
+        assert_eq!(loaded.view().generation_id(), generation(3));
+        assert_eq!(loaded.view().ui_revision().get(), max_save.ui_revision());
+        assert_eq!(loaded.view().content_version(), max_save.content_version());
+        // Recorded ledger history (executed command id + per-tick cursor) and slot allocator
+        // identity are preserved exactly at the boundary.
+        assert!(
+            loaded
+                .view()
+                .command_ledger()
+                .contains_command_id(CommandId::new(1).unwrap())
+        );
+        assert_eq!(loaded.view().next_expected_seq_for_tick(tick(2)), Some(1));
+        assert_eq!(loaded.view().next_expected_seq_for_tick(max_tick), Some(1));
+        assert!(
+            loaded
+                .view()
+                .command_ledger()
+                .contains_command_id(CommandId::new(2).unwrap())
+        );
+        assert_eq!(
+            loaded.export_save().unwrap(),
+            max_save,
+            "settled Tick(MAX_SAFE_INTEGER) must round-trip unchanged"
+        );
+
+        // A further step fails explicitly and atomically; no pretend invalid tick advances, no
+        // wrap to 0, RNG/pending/ledger/state remain exactly as before.
+        let before = loaded.export_save().unwrap();
+        let rng_before = loaded.view().rng_snapshots();
+        let hero_before = loaded.view().hero().clone();
+        let foes_before: Vec<_> = loaded.view().foes().cloned().collect();
+        assert_eq!(
+            loaded.step_tick().unwrap_err(),
+            SimError::TickOverflow(NumericError::Overflow)
+        );
+        assert_eq!(loaded.export_save().unwrap(), before);
+        assert_eq!(loaded.view().tick(), max_tick);
+        assert_eq!(loaded.view().rng_snapshots(), rng_before);
+        assert_eq!(loaded.view().hero(), &hero_before);
+        assert_eq!(
+            loaded.view().foes().cloned().collect::<Vec<_>>(),
+            foes_before
+        );
+        assert_eq!(loaded.view().pending_command_count(), 0);
+
+        // Between-tick command resolution and host frame catch-up fail explicitly/atomically too.
+        assert_eq!(
+            loaded.apply_between_tick_commands().unwrap_err(),
+            SimError::TickOverflow(NumericError::Overflow)
+        );
+        assert_eq!(loaded.export_save().unwrap(), before);
+        let mut acc = HostFrameAccumulator::new();
+        assert_eq!(
+            loaded.advance_host_frame(&mut acc, 0.2).unwrap_err(),
+            SimError::TickOverflow(NumericError::Overflow)
+        );
+        assert_eq!(loaded.export_save().unwrap(), before);
+        assert_eq!(loaded.view().tick(), max_tick);
+        assert_eq!(acc.carry_seconds(), 0.0);
+        assert!(!acc.interpolation().active);
+        assert!(acc.interpolation().reset_this_frame);
+
+        // Pending future command admission fails explicitly with the model/controller boundary
+        // error; no fake wrapped u64 target is recorded or serialized.
+        let rejected_env = envelope(
+            &loaded,
+            99,
+            0,
+            None,
+            max_tick,
+            ClientCommand::PickCard { index: 0 },
+        );
+        let rejection = loaded
+            .apply_commands(vec![rejected_env.clone()])
+            .unwrap_err();
+        assert_eq!(rejection.command_ids, vec![rejected_env.id()]);
+        assert!(matches!(
+            rejection.reasons[0].kind,
+            CommandRejectKind::TickOverflow
+        ));
+        assert_eq!(loaded.export_save().unwrap(), before);
+        assert!(
+            !loaded
+                .view()
+                .command_ledger()
+                .contains_command_id(rejected_env.id())
+        );
+
+        // A save containing a pending future command at the settled boundary is explicitly
+        // rejected rather than requiring/conjuring a wrapped target tick.
+        let pending_env = CommandEnvelope::new(
+            CommandId::new(77).unwrap(),
+            session(42),
+            generation(3),
+            max_tick,
+            0,
+            None,
+            ClientCommand::PickCard { index: 0 },
+        )
+        .unwrap();
+        let pending_ledger = ledger_from_parts(session(42), &[77], &[(MAX_SAFE_INTEGER, 1)]);
+        let pending_header = SaveStateHeader::new(
+            SAVE_SCHEMA_VERSION,
+            max_save.content_version().clone(),
+            SaveIdentity::new(session(42), generation(3), max_tick, max_save.ui_revision())
+                .unwrap(),
+            ResumeSupport::Resumable,
+            vec![pending_env.clone()],
+            pending_ledger,
+            max_save.presentation_slots().clone(),
+        )
+        .unwrap();
+        let pending_save = SaveState::new(pending_header, max_save.state().clone());
+        assert_eq!(
+            Game::load_synthetic_save(pending_save).unwrap_err(),
+            SaveError::InvalidPayload {
+                reason: "pending command cannot target a tick beyond MAX_SAFE_INTEGER"
+            }
+        );
+        // Manually injected internal pending at the boundary cannot be exported either. Use a
+        // command id already recorded in the preserved boundary history (id 2) with pending
+        // seq 0 covered by that tick's cursor; the boundary check still rejects it before any
+        // header serialization.
+        let mut injected = Game::load_synthetic_save(max_save.clone()).unwrap();
+        let injected_env = CommandEnvelope::new(
+            CommandId::new(2).unwrap(),
+            session(42),
+            generation(3),
+            max_tick,
+            0,
+            None,
+            ClientCommand::PickCard { index: 0 },
+        )
+        .unwrap();
+        injected.commands.push_back(injected_env);
+        assert_eq!(
+            injected.export_save().unwrap_err(),
+            SaveError::InvalidPayload {
+                reason: "pending command cannot target a tick beyond MAX_SAFE_INTEGER"
+            }
+        );
+    }
+
+    #[test]
+    fn ordinary_tick_ui_revision_matches_save_header_and_restored_controller() {
+        let mut game = picked_playing_game_at_tick1();
+        let revision_after_pick = game.view().ui_revision();
+        let mut previous_view = game.view().ui_projection();
+        for step in 1..=3u64 {
+            let _ = game.step_tick().unwrap();
+            let current_view = game.view().ui_projection();
+            assert_eq!(
+                current_view.revision,
+                UiRevision::new(previous_view.revision.get() + 1).unwrap(),
+                "ordinary tick {step} must bump revision exactly once"
+            );
+            match (&previous_view.screen, &current_view.screen) {
+                (UiProjectionScreen::Hud(prev), UiProjectionScreen::Hud(cur)) => {
+                    assert_ne!(prev, cur, "HUD content must differ when revision changes");
+                    assert_eq!(cur.elapsed_ticks, prev.elapsed_ticks + 1);
+                }
+                other => panic!("expected HUD->HUD for ordinary tick, got {other:?}"),
+            }
+            previous_view = current_view;
+        }
+        assert!(game.view().ui_revision() > revision_after_pick);
+
+        // Header identity UI revision exactly matches the authoritative controller view.
+        let save = game.export_save().unwrap();
+        assert_eq!(save.ui_revision(), game.view().ui_revision().get());
+        assert_eq!(save.header().ui_revision(), game.view().ui_revision().get());
+        let json = serde_json::to_string(&save).unwrap();
+        let decoded: SaveState<SimSavePayload> = serde_json::from_str(&json).unwrap();
+        let loaded = Game::load_synthetic_save(decoded).unwrap();
+        assert_eq!(
+            loaded.view().ui_revision().get(),
+            loaded.export_save().unwrap().header().ui_revision()
+        );
+        assert_eq!(loaded.view().ui_revision().get(), save.ui_revision());
+        assert_eq!(loaded.export_save().unwrap(), save);
+        // Loading itself does not bump the revision; the next ordinary tick does once.
+        let reloaded_revision = loaded.view().ui_revision();
+        let mut loaded = loaded;
+        let _ = loaded.step_tick().unwrap();
+        assert_eq!(
+            loaded.view().ui_revision(),
+            UiRevision::new(reloaded_revision.get() + 1).unwrap()
+        );
+    }
+
+    #[test]
+    fn deferred_timer_delay_at_tick_boundary_fails_atomically_without_unsafe_addition() {
+        let mut game = picked_playing_game_at_tick1();
+        {
+            let mut phase = game.timers.tick_phase();
+            phase
+                .schedule(
+                    tick(MAX_SAFE_INTEGER - 1),
+                    GameTimer::ScheduleDeferred {
+                        delay_ticks: 1,
+                        tag: 5,
+                    },
+                )
+                .unwrap();
+        }
+        let base_save = game.export_save().unwrap();
+        // Rewind/settle the saved tick at MAX_SAFE_INTEGER - 1: the timer is due at the next
+        // executable tick (MAX_SAFE_INTEGER), and its due + delay is representable (MAX_SAFE).
+        let identity = SaveIdentity::new(
+            session(42),
+            generation(3),
+            tick(MAX_SAFE_INTEGER - 1),
+            base_save.ui_revision(),
+        )
+        .unwrap();
+        let boundary_save = rebuild_with(
+            &base_save,
+            SAVE_SCHEMA_VERSION,
+            base_save.content_version().clone(),
+            identity,
+            ResumeSupport::Resumable,
+            Vec::new(),
+            base_save.command_ledger().clone(),
+            base_save.presentation_slots().clone(),
+        )
+        .unwrap();
+        let mut loaded = Game::load_synthetic_save(boundary_save.clone()).unwrap();
+        assert_eq!(loaded.view().tick(), tick(MAX_SAFE_INTEGER - 1));
+        assert_eq!(loaded.view().next_tick(), Some(tick(MAX_SAFE_INTEGER)));
+        let before = loaded.export_save().unwrap();
+        // At the timer phase now_tick=MAX_SAFE and tick + delay would be MAX_SAFE + 1; must fail
+        // explicitly and atomically instead of wrapping or silently scheduling an unsafe tick.
+        assert_eq!(
+            loaded.step_tick().unwrap_err(),
+            SimError::TickOverflow(NumericError::AboveMaxSafeInteger)
+        );
+        assert_eq!(loaded.export_save().unwrap(), before);
+        assert_eq!(loaded.view().tick(), tick(MAX_SAFE_INTEGER - 1));
+        assert_eq!(loaded.view().pending_timers(), 1);
+        assert_eq!(loaded.view().hero().currency, 10);
+        assert_eq!(
+            loaded.view().foe(FoeId::new(1)).unwrap().health.current(),
+            30
         );
     }
 }

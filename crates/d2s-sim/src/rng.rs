@@ -20,7 +20,8 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use serde::{Deserialize, Serialize};
+use serde::de::Error as DeError;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::ids::MAX_SAFE_INTEGER;
 
@@ -89,13 +90,64 @@ pub const fn mix32(mut h: u32) -> u32 {
 }
 
 /// Wrapping 32-bit mulberry32 generator with seed, state and draw bookkeeping.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+///
+/// `draws` is a serialized payload counter and is validated against the canonical safe-integer
+/// bound on deserialization/serialization (and in `RngStreams::validate_saved`), never silently
+/// truncated or wrapped.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SimRandom {
     seed: u32,
     state: u32,
     begun: BTreeMap<u32, u32>,
     draws: u64,
+}
+
+impl Serialize for SimRandom {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        if self.draws > MAX_SAFE_INTEGER {
+            return Err(<S::Error as serde::ser::Error>::custom(
+                "RNG draw counter exceeds the exact safe-integer bound",
+            ));
+        }
+        use serde::ser::SerializeStruct;
+        let mut state = serializer.serialize_struct("SimRandom", 4)?;
+        state.serialize_field("seed", &self.seed)?;
+        state.serialize_field("state", &self.state)?;
+        state.serialize_field("begun", &self.begun)?;
+        state.serialize_field("draws", &self.draws)?;
+        state.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for SimRandom {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct RawSimRandom {
+            seed: u32,
+            state: u32,
+            begun: BTreeMap<u32, u32>,
+            draws: u64,
+        }
+        let raw = RawSimRandom::deserialize(deserializer)?;
+        if raw.draws > MAX_SAFE_INTEGER {
+            return Err(D::Error::custom(
+                "RNG draw counter exceeds the exact safe-integer bound",
+            ));
+        }
+        Ok(SimRandom {
+            seed: raw.seed,
+            state: raw.state,
+            begun: raw.begun,
+            draws: raw.draws,
+        })
+    }
 }
 
 impl SimRandom {

@@ -36,8 +36,10 @@
 //!   pending validated commands, canonical command ledger history/cursors, slot allocator
 //!   high-water/tombstones, typed `UiRevision`, reachable opening lifecycle validation and
 //!   explicit unsupported handling (including the exhausted-ledger snapshot boundary);
-//! - atomic `pause`/`resume` revision checks, so a UI-revision overflow leaves state and
-//!   controller unchanged;
+//! - UI revision increases exactly when the projected UI screen content changes (ordinary tick
+//!   HUD `elapsed_ticks`/life, modal offer/card, pause/resume), never on NoAdvance/failed
+//!   transactions; atomic checked bumps roll back the complete controller on overflow, and
+//!   atomic `pause`/`resume` revision checks leave state and controller unchanged;
 //! - read-only `GameView` + [`projection`] inputs for a future `d2s-client-api` adapter (stable
 //!   generation-scoped domain keys, typed UI revision, hero/foe stats/action, typed unavailable
 //!   positions/facings/mana rather than fabricated values).
@@ -65,7 +67,7 @@ pub use command::{
     CommandRejection, command_name,
 };
 pub use content::{HeroAttributes, SORCERESS_SLICE_RECORD_IDS, VerifiedContent};
-pub use cooldown::{Cooldown, CooldownError};
+pub use cooldown::{Cooldown, CooldownError, MAX_COOLDOWN_UNITS, MIN_COOLDOWN_UNITS};
 pub use d2s_model::{
     CommandLedger, CommandLedgerSnapshot, ContentVersion, ResumeSupport, SaveIdentity, SaveState,
     SaveStateError, SaveStateHeader,

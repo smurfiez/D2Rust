@@ -58,7 +58,8 @@ use crate::ids::{
 use crate::opening::{Card, OpeningSkill, roll_opening_cards};
 use crate::projection::{
     DomainEntityId, DomainEntityKey, EntityProjectionInput, FoeProjectionInput,
-    HeroProjectionInput, ProjectionField, ProjectionUnavailable, UiProjectionInput, UiRevision,
+    HeroProjectionInput, ProjectionField, ProjectionUnavailable, UiProjectionInput,
+    UiProjectionScreen, UiRevision, project_ui_screen,
 };
 use crate::rng::{RngStreams, StreamSnapshot};
 use crate::save::ContentIdentity;
@@ -455,11 +456,14 @@ impl GameView<'_> {
         self.game.rng.gameplay_draws()
     }
 
-    /// Controller-owned authoritative model-level UI revision. It increments only when
-    /// authoritative modal/content state changes in this prototype (opening offer opened, card
-    /// picked, pause/resume) — never on host/renderer frames or presentation-only "breath"
-    /// counters. It is bounded to the canonical safe-integer range so every valid game state has
-    /// a saveable identity; overflow is an explicit typed error.
+    /// Controller-owned authoritative model-level UI revision. It increases exactly when the
+    /// projected [`UiProjectionScreen`] content changes: every successful tick whose HUD
+    /// `elapsed_ticks`/life content changes, modal offer/card transitions and pause/resume when
+    /// the screen differs. It never increments for a `NoAdvance` tick, a failed transaction or a
+    /// host/renderer frame, and unchanged screen content keeps the same revision so the client
+    /// adapter's "same screen => same revision, changed screen => greater revision" contract
+    /// holds. It is bounded to the canonical safe-integer range; overflow is an explicit typed
+    /// error rolled back with the whole controller transaction.
     pub fn ui_revision(&self) -> UiRevision {
         self.game.ui_revision
     }
@@ -546,7 +550,7 @@ impl GameView<'_> {
             id: foe.id,
             health: foe.health,
             distance: foe.distance,
-            target_eligible: foe.is_target_eligible(self.game.rules.cast_range),
+            target_eligible: foe.is_target_eligible(self.game.rules.cast_range()),
             position: ProjectionField::Unavailable(ProjectionUnavailable::PositionNotModelled),
             facing: ProjectionField::Unavailable(ProjectionUnavailable::FacingNotModelled),
             animation: ProjectionField::Unavailable(
@@ -656,7 +660,11 @@ impl Game {
             init,
             verified.max_life(),
             Some(verified.attributes()),
-            ContentIdentity::verified(verified.content_version().clone()),
+            ContentIdentity::verified(
+                verified.content_version().clone(),
+                verified.attributes(),
+                verified.max_life(),
+            ),
         )
     }
 
@@ -738,6 +746,29 @@ impl Game {
             .map_err(|_| SimError::UiRevisionOverflow)?;
         self.ui_revision = next;
         Ok(self.ui_revision)
+    }
+
+    fn projected_ui_screen(&self) -> UiProjectionScreen {
+        project_ui_screen(
+            self.tick,
+            &self.state,
+            &self.hero,
+            &self.rules,
+            self.hero.xp,
+            self.hero.pending_level_ups,
+        )
+    }
+
+    /// Bump exactly once if the projected UI screen content changed from `before`.
+    fn bump_if_screen_changed(
+        &mut self,
+        before: &UiProjectionScreen,
+    ) -> Result<UiRevision, SimError> {
+        if &self.projected_ui_screen() != before {
+            self.bump_ui_revision()
+        } else {
+            Ok(self.ui_revision)
+        }
     }
 
     /// Admit a command batch all-or-nothing. Valid input enqueues envelopes; no mutation occurs
@@ -901,6 +932,7 @@ impl Game {
     /// silently lost and the controller is not poisoned.
     pub fn apply_between_tick_commands(&mut self) -> Result<BetweenTickOutcome, SimError> {
         let next_tick = self.tick.checked_next()?;
+        let before_screen = self.projected_ui_screen();
         let snapshot = self.clone();
         let result = (|| -> Result<BetweenTickOutcome, SimError> {
             let mut applied = Vec::new();
@@ -927,10 +959,11 @@ impl Game {
                 self.apply_pick(card, index, &mut events)?;
                 applied.push(env.id());
             }
+            let ui_revision = self.bump_if_screen_changed(&before_screen)?;
             Ok(BetweenTickOutcome {
                 tick: self.tick,
                 state: self.state.clone(),
-                ui_revision: self.ui_revision,
+                ui_revision,
                 applied,
                 events,
             })
@@ -967,7 +1000,6 @@ impl Game {
             cooldown: Cooldown::ZERO,
         });
         self.state = PlayState::Playing;
-        self.bump_ui_revision()?;
         events.push(SimEvent::CardPicked { card, index });
         Ok(())
     }
@@ -1061,6 +1093,7 @@ impl Game {
     /// `advance_host_frame`. Private: any error is rolled back by the owning transaction.
     fn step_tick_in_place(&mut self) -> Result<StepReport, SimError> {
         let next_tick = self.tick.checked_next()?;
+        let before_screen = self.projected_ui_screen();
         let mut events = Vec::new();
 
         // Commands targeting the next tick would be applied immediately before the step. The only
@@ -1088,6 +1121,11 @@ impl Game {
         self.offer_phase(next_tick, &mut events)?;
 
         self.tick = next_tick;
+        // The projected UI content changed (HUD elapsed_ticks/life on an ordinary step, or an
+        // offer transition). Bump the authoritative revision exactly once for the one screen
+        // content change; overflow fails here before the staged transaction commits, so the
+        // whole tick (RNG/queue/ledger/timers/pickups/state/tick) rolls back atomically.
+        self.bump_if_screen_changed(&before_screen)?;
         // The canonical session ledger keeps every tick's cursor and global seen-id history.
         // The next target tick simply has no cursor yet, so `next_expected_seq` maps to
         // `Some(0)` until commands are admitted for it; nothing is reset or forgotten here.
@@ -1101,7 +1139,7 @@ impl Game {
     fn select_eligible_target(&self) -> Option<FoeId> {
         self.foes
             .values()
-            .filter(|foe| foe.is_target_eligible(self.rules.cast_range))
+            .filter(|foe| foe.is_target_eligible(self.rules.cast_range()))
             .min_by_key(|foe| (foe.distance, foe.id))
             .map(|foe| foe.id)
     }
@@ -1119,21 +1157,22 @@ impl Game {
                 // No target: cast does not fire; cooldown remains at its decremented value.
                 return Ok(());
             };
-            let cost = self.rules.cast_currency_cost;
+            let cost = self.rules.cast_currency_cost();
             if self.hero.currency < cost {
                 // Insufficient synthetic cast currency: no cast, cooldown continues decrementing.
                 return Ok(());
             }
-            let cooldown_after = action
-                .cooldown
-                .start_after_successful_cast(self.rules.base_cooldown_units, TIME_UNITS_PER_TICK)?;
+            let cooldown_after = action.cooldown.start_after_successful_cast(
+                self.rules.base_cooldown_units(),
+                TIME_UNITS_PER_TICK,
+            )?;
             self.hero.currency -= cost;
             let applied = {
                 let foe = self
                     .foes
                     .get_mut(&target_id)
                     .expect("target chosen from foes");
-                foe.health.apply_damage(self.rules.cast_damage)
+                foe.health.apply_damage(self.rules.cast_damage())
             };
             events.push(SimEvent::CastStarted {
                 skill: action.skill,
@@ -1226,7 +1265,7 @@ impl Game {
                 PickupEffect::AddXp(amount) => {
                     let old_xp = self.hero.xp;
                     let new_xp = old_xp.checked_add(amount).ok_or(SimError::XpOverflow)?;
-                    let threshold = self.rules.level_up_xp;
+                    let threshold = self.rules.level_up_xp();
                     let old_levels = old_xp / threshold;
                     let new_levels = new_xp / threshold;
                     let gained = new_levels - old_levels;
@@ -1251,7 +1290,6 @@ impl Game {
             self.opening_pick_pending = false;
             let cards = roll_opening_cards(self.rng.gameplay_mut());
             self.state = PlayState::LevelUp(LevelUpState::opening(now_tick, cards));
-            self.bump_ui_revision()?;
             events.push(SimEvent::OfferOpened {
                 offer_tick: now_tick,
                 offer: LevelUpOffer::OpeningFirstPick,
@@ -1265,7 +1303,6 @@ impl Game {
             // prototype; expose a visible typed LevelUp state rather than fabricating cards.
             self.hero.pending_level_ups -= 1;
             self.state = PlayState::LevelUp(LevelUpState::unsupported_non_opening(now_tick));
-            self.bump_ui_revision()?;
             events.push(SimEvent::OfferOpened {
                 offer_tick: now_tick,
                 offer: LevelUpOffer::UnsupportedNonOpeningLevelUp,
@@ -1357,7 +1394,7 @@ mod tests {
     use crate::host::HostFrameAccumulator;
     use crate::ids::{GenerationId, SessionId, TICKS_PER_SECOND};
     use crate::opening::OpeningSkill;
-    use crate::save::SimSavePayload;
+    use crate::save::{SaveError, SimSavePayload};
     use crate::synthetic::GameTimer;
     use crate::synthetic::PickupEffect;
     use crate::synthetic::{SyntheticFoe, SyntheticPickup, SyntheticRules, SyntheticTimer};
@@ -1512,9 +1549,9 @@ mod tests {
         let cmd = pick_command(&game, 1, 0); // Fire Bolt
         game.apply_commands(vec![cmd]).unwrap();
         let _ = game.apply_between_tick_commands().unwrap();
-        let base_cooldown = game.view().rules().base_cooldown_units;
-        let cost = game.view().rules().cast_currency_cost;
-        let damage = game.view().rules().cast_damage;
+        let base_cooldown = game.view().rules().base_cooldown_units();
+        let cost = game.view().rules().cast_currency_cost();
+        let damage = game.view().rules().cast_damage();
         let currency_before = game.view().hero().currency;
         let foe_before = game.view().foe(FoeId::new(1)).unwrap().health.current();
 
@@ -1655,7 +1692,7 @@ mod tests {
             cast,
             Some((
                 FoeId::new(2),
-                game.view().rules().base_cooldown_units - TIME_UNITS_PER_TICK
+                game.view().rules().base_cooldown_units() - TIME_UNITS_PER_TICK
             ))
         );
         assert_eq!(game.view().foe(FoeId::new(2)).unwrap().health.current(), 23);
@@ -2146,21 +2183,27 @@ mod tests {
             Err(GameInitError::Scenario(ScenarioError::ZeroHeroHealth))
         ));
 
-        let scenario = SyntheticScenario {
-            rules: SyntheticRules {
-                base_cooldown_units: 0,
-                ..SyntheticRules::default()
-            },
-            ..SyntheticScenario::default()
-        };
-        let mut init = GameInit::synthetic(0, session());
-        init.scenario = scenario;
-        assert!(matches!(
-            Game::new(init),
-            Err(GameInitError::Scenario(
-                ScenarioError::InvalidBaseCooldownUnits(0)
-            ))
-        ));
+        // SyntheticRules cannot be constructed with a zero/negative/unsafe base cooldown at all.
+        assert_eq!(
+            SyntheticRules::new(
+                SyntheticRules::default().cast_damage(),
+                SyntheticRules::default().cast_range(),
+                SyntheticRules::default().cast_currency_cost(),
+                0,
+                SyntheticRules::default().level_up_xp(),
+            ),
+            Err(ScenarioError::InvalidBaseCooldownUnits(0))
+        );
+        assert_eq!(
+            SyntheticRules::new(
+                SyntheticRules::default().cast_damage(),
+                SyntheticRules::default().cast_range(),
+                SyntheticRules::default().cast_currency_cost(),
+                i64::MAX,
+                SyntheticRules::default().level_up_xp(),
+            ),
+            Err(ScenarioError::InvalidBaseCooldownUnits(i64::MAX))
+        );
 
         let mut scenario = SyntheticScenario::default();
         scenario.foes.push(scenario.foes[0].clone());
@@ -2531,8 +2574,9 @@ mod tests {
         let before = game.export_save().unwrap();
         assert_eq!(game.step_tick().unwrap_err(), SimError::UiRevisionOverflow);
         let after = game.export_save().unwrap();
-        // Offer phase already rolled opening cards (3 RNG draws) before bump_ui_revision failed;
-        // the whole transaction must restore RNG state, opening flag, timer, pickup and tick.
+        // The staged tick phases already rolled opening cards (3 RNG draws) and opened the offer
+        // before the end-of-tick screen-change revision bump failed; the whole transaction must
+        // restore RNG state, opening flag, timer, pickup, state and tick.
         assert_eq!(after, before);
         assert_eq!(game.view().gameplay_draws(), 0);
         assert_eq!(game.view().tick(), tick(0));
@@ -2576,9 +2620,20 @@ mod tests {
     fn between_tick_pick_error_rolls_back_queue_pop_and_state_without_poisoning() {
         let mut game = game_default(0);
         let _ = game.step_tick().unwrap(); // LevelUp opening, ui_revision 2
-        game.apply_commands(vec![pick_command(&game, 1, 0)])
-            .unwrap();
-        // Force the next ui_revision bump inside apply_pick to fail after the queue pop.
+        // Admit a pick with no expected revision so the artificial failed-bump state below is
+        // still a saveable state (a matching Some(revision) would correctly be rejected by export
+        // once the revision is forced for the overflow test).
+        let cmd = envelope(
+            &game,
+            1,
+            0,
+            None,
+            game.view().next_tick().unwrap(),
+            ClientCommand::PickCard { index: 0 },
+        );
+        game.apply_commands(vec![cmd]).unwrap();
+        // Force the next ui_revision bump inside apply_between_tick_commands to fail after the
+        // queue pop.
         game.ui_revision = UiRevision::MAX;
         let before = game.export_save().unwrap();
         assert_eq!(
@@ -2614,13 +2669,26 @@ mod tests {
             .record_batch(std::slice::from_ref(&env))
             .expect("admit test envelope into canonical ledger");
         game.commands.push_back(env);
-        let before = game.export_save().unwrap();
+        // Export correctly refuses this artificial loader-rejected state; use the complete
+        // controller debug snapshot (all fields) to prove step rollback leaves everything intact.
+        assert!(matches!(
+            game.export_save(),
+            Err(SaveError::InvalidPayload {
+                reason: "pending pick outside opening level-up state"
+            })
+        ));
+        let before = format!("{:?}", game);
         assert!(matches!(
             game.step_tick(),
             Err(SimError::CommandExecution { .. })
         ));
-        let after = game.export_save().unwrap();
-        assert_eq!(after, before);
+        assert_eq!(format!("{:?}", game), before);
+        assert!(matches!(
+            game.export_save(),
+            Err(SaveError::InvalidPayload {
+                reason: "pending pick outside opening level-up state"
+            })
+        ));
         assert_eq!(game.view().pending_command_count(), 1);
         assert_eq!(game.view().tick(), tick(0));
         assert_eq!(game.view().gameplay_draws(), 0);
@@ -2785,5 +2853,96 @@ mod tests {
                 .unwrap(),
             save
         );
+    }
+
+    #[test]
+    fn ordinary_tick_ui_revision_overflow_rolls_back_complete_controller_atomically() {
+        let scenario = SyntheticScenario {
+            timers: vec![SyntheticTimer {
+                due_tick: tick(2),
+                effect: GameTimer::AddCurrency { amount: 1 },
+            }],
+            pickups: vec![SyntheticPickup {
+                id: PickupId::new(3),
+                collect_tick: tick(2),
+                effect: PickupEffect::AddCurrency(1),
+            }],
+            ..SyntheticScenario::default()
+        };
+        let mut game = game_with(scenario, 0x1234_5678);
+        let _ = game.step_tick().unwrap(); // tick 1 opening LevelUp (rev 2)
+        game.apply_commands(vec![pick_command(&game, 1, 0)])
+            .unwrap();
+        let _ = game.apply_between_tick_commands().unwrap(); // tick 1 Playing (rev 3)
+        assert_eq!(
+            game.view().hero().action.as_ref().unwrap().skill,
+            OpeningSkill::FireBolt
+        );
+        assert_eq!(game.view().pending_timers(), 1);
+        assert_eq!(game.view().pending_pickups(), 1);
+
+        // Force the HUD-change revision bump on ordinary tick 2 to overflow. Tick 2 phases would
+        // otherwise cast (currency/cooldown/foe health), fire the timer and collect the pickup;
+        // the whole controller transaction must roll back atomically.
+        game.ui_revision = UiRevision::MAX;
+        let before = game.export_save().unwrap();
+        let before_rng = game.view().rng_snapshots();
+        let before_ledger = game.view().command_ledger().clone();
+        let before_pending: Vec<_> = game.view().pending_commands().cloned().collect();
+        assert_eq!(game.step_tick().unwrap_err(), SimError::UiRevisionOverflow);
+        assert_eq!(game.export_save().unwrap(), before);
+        assert_eq!(game.view().tick(), tick(1));
+        assert_eq!(game.view().next_tick(), Some(tick(2)));
+        assert_eq!(game.view().ui_revision(), UiRevision::MAX);
+        assert_eq!(game.view().state(), &PlayState::Playing);
+        assert_eq!(game.view().hero().currency, 10);
+        assert_eq!(
+            game.view().hero().action.as_ref().unwrap().cooldown,
+            Cooldown::ZERO
+        );
+        assert_eq!(game.view().foe(FoeId::new(1)).unwrap().health.current(), 30);
+        assert_eq!(game.view().pending_timers(), 1);
+        assert_eq!(game.view().pending_pickups(), 1);
+        assert_eq!(game.view().rng_snapshots(), before_rng);
+        assert_eq!(game.view().command_ledger(), &before_ledger);
+        assert_eq!(
+            game.view().pending_commands().cloned().collect::<Vec<_>>(),
+            before_pending
+        );
+
+        // Host-frame catch-up under the same failure rolls back the whole frame atomically too.
+        let mut frame_game = game.clone();
+        let mut accumulator = HostFrameAccumulator::new();
+        let before_frame = frame_game.export_save().unwrap();
+        assert_eq!(
+            frame_game
+                .advance_host_frame(&mut accumulator, 0.2)
+                .unwrap_err(),
+            SimError::UiRevisionOverflow
+        );
+        assert_eq!(frame_game.export_save().unwrap(), before_frame);
+        assert_eq!(frame_game.view().tick(), tick(1));
+        assert_eq!(frame_game.view().ui_revision(), UiRevision::MAX);
+        assert_eq!(accumulator.carry_seconds(), 0.0);
+        assert!(!accumulator.interpolation().active);
+        assert!(accumulator.interpolation().reset_this_frame);
+
+        // Restore a valid revision: the still-unused next tick executes exactly once, applies the
+        // retained staged inputs and bumps the revision once for the visible HUD change.
+        let valid_revision = UiRevision::new(3).unwrap();
+        game.ui_revision = valid_revision;
+        let TickOutcome::Stepped(report) = game.step_tick().unwrap() else {
+            panic!("tick 2 should step after restoring a valid revision");
+        };
+        assert_eq!(report.tick, tick(2));
+        assert!(matches!(report.post_state, PlayState::Playing));
+        assert_eq!(
+            game.view().ui_revision(),
+            UiRevision::new(valid_revision.get() + 1).unwrap()
+        );
+        assert_eq!(game.view().hero().currency, 10); // 10 - 2 cast + 1 timer + 1 pickup
+        assert_eq!(game.view().foe(FoeId::new(1)).unwrap().health.current(), 23);
+        assert_eq!(game.view().pending_timers(), 0);
+        assert_eq!(game.view().pending_pickups(), 0);
     }
 }

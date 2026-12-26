@@ -33,10 +33,12 @@ use crate::synthetic::Health;
 
 /// Controller-owned model-level UI revision, bounded to the canonical JSON-safe integer range.
 ///
-/// It increments only on authoritative modal/content state changes, never on host/renderer
-/// frames, and is rendered/validated by projection. The canonical save identity stores its raw
-/// value, so the type enforces the same safe-integer bound instead of allowing an unsaveable
-/// revision.
+/// It increases exactly when the projected UI screen content changes (including ordinary tick
+/// HUD `elapsed_ticks`/life updates, modal offer/card transitions and pause/resume), never on
+/// host/renderer frames, failed transactions or NoAdvance calls. Unchanged screen content keeps
+/// the same revision, matching the client-api adapter/keyframe comparison contract. The
+/// canonical save identity stores its raw value, so the type enforces the same safe-integer
+/// bound instead of allowing an unsaveable revision.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct UiRevision(u64);
 
@@ -361,37 +363,47 @@ impl UiProjectionInput {
         hero: &crate::game::HeroState,
         rules: &crate::synthetic::SyntheticRules,
         synthetic_xp: u32,
-        _pending_level_ups: u32,
+        pending_level_ups: u32,
     ) -> Self {
-        match state {
-            PlayState::Playing => Self {
-                revision,
-                screen: UiProjectionScreen::Hud(hud_input(tick, hero, rules, synthetic_xp)),
-            },
-            PlayState::Paused => Self {
-                revision,
-                screen: UiProjectionScreen::Pause,
-            },
-            PlayState::LevelUp(level) => Self {
-                revision,
-                screen: UiProjectionScreen::LevelUp(LevelUpProjectionInput {
-                    offer: level.offer,
-                    offer_tick: level.offer_tick,
-                    offers: level
-                        .cards
-                        .iter()
-                        .copied()
-                        .map(OfferedCardProjection::from_card)
-                        .collect(),
-                    unsupported_non_opening: level.offer
-                        == LevelUpOffer::UnsupportedNonOpeningLevelUp,
-                }),
-            },
+        Self {
+            revision,
+            screen: project_ui_screen(tick, state, hero, rules, synthetic_xp, pending_level_ups),
         }
         // `synthetic_xp` and `pending_level_ups` are intentionally not used by the HUD
-        // experience fields above: the synthetic prototype amounts are not D2 experience rules.
+        // experience fields: the synthetic prototype amounts are not D2 experience rules.
         // Keep them out of presentation until evidenced; hero/synthetic controls are exposed on
         // HeroProjectionInput for prototype tests.
+    }
+}
+
+/// Project the authoritative UI screen content for controller state.
+///
+/// The controller compares this pure projection before and after every authoritative transition
+/// and bumps its UI revision exactly when the screen content changes. Client-api adapters map
+/// the returned screen to a versioned `UiSnapshot`; two different `UiProjectionScreen` values
+/// always map to different client-api screens, and equal screens map to equal client-api screens.
+pub(crate) fn project_ui_screen(
+    tick: Tick,
+    state: &PlayState,
+    hero: &crate::game::HeroState,
+    rules: &crate::synthetic::SyntheticRules,
+    synthetic_xp: u32,
+    _pending_level_ups: u32,
+) -> UiProjectionScreen {
+    match state {
+        PlayState::Playing => UiProjectionScreen::Hud(hud_input(tick, hero, rules, synthetic_xp)),
+        PlayState::Paused => UiProjectionScreen::Pause,
+        PlayState::LevelUp(level) => UiProjectionScreen::LevelUp(LevelUpProjectionInput {
+            offer: level.offer,
+            offer_tick: level.offer_tick,
+            offers: level
+                .cards
+                .iter()
+                .copied()
+                .map(OfferedCardProjection::from_card)
+                .collect(),
+            unsupported_non_opening: level.offer == LevelUpOffer::UnsupportedNonOpeningLevelUp,
+        }),
     }
 }
 
@@ -425,7 +437,7 @@ mod tests {
     use d2s_model::{CommandEnvelope, CommandId};
 
     use crate::command::ClientCommand;
-    use crate::game::{Game, GameInit};
+    use crate::game::{Game, GameInit, TickOutcome};
     use crate::ids::{FoeId, SessionId};
 
     fn session() -> SessionId {
@@ -669,5 +681,265 @@ mod tests {
         let ui = game.view().ui_projection();
         assert_eq!(ui.revision, paused.ui_revision);
         assert!(matches!(ui.screen, UiProjectionScreen::Pause));
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum MirroredUiRuleError {
+        RevisionRegressed,
+        RevisionNotIncreased,
+        WithoutScreenChange,
+        UnchangedInDelta,
+    }
+
+    type UiSnapshotLike = (u64, UiProjectionScreen);
+
+    fn view_ui(game: &Game) -> UiSnapshotLike {
+        let ui = game.view().ui_projection();
+        (ui.revision.get(), ui.screen)
+    }
+
+    /// Mirrors the current `d2s-client-api/src/projection.rs` `reconcile_staged` UI comparison
+    /// rules exactly (no production or test dependency sim -> client-api; ownership DAG kept).
+    fn client_api_adapter_rule(
+        previous: &UiSnapshotLike,
+        incoming: &UiSnapshotLike,
+    ) -> Result<bool, MirroredUiRuleError> {
+        if incoming == previous {
+            Ok(false)
+        } else {
+            if incoming.0 < previous.0 {
+                return Err(MirroredUiRuleError::RevisionRegressed);
+            }
+            if incoming.1 == previous.1 {
+                return Err(MirroredUiRuleError::WithoutScreenChange);
+            }
+            if incoming.0 <= previous.0 {
+                return Err(MirroredUiRuleError::RevisionNotIncreased);
+            }
+            Ok(true)
+        }
+    }
+
+    /// Mirrors `d2s-client-api/src/state.rs` `accept_keyframe` UI comparison rules.
+    fn client_api_keyframe_rule(
+        previous: &UiSnapshotLike,
+        incoming: &UiSnapshotLike,
+    ) -> Result<(), MirroredUiRuleError> {
+        if incoming.0 < previous.0 {
+            return Err(MirroredUiRuleError::RevisionRegressed);
+        }
+        if incoming.1 != previous.1 {
+            if incoming.0 <= previous.0 {
+                return Err(MirroredUiRuleError::RevisionNotIncreased);
+            }
+        } else if incoming.0 != previous.0 {
+            return Err(MirroredUiRuleError::WithoutScreenChange);
+        }
+        Ok(())
+    }
+
+    /// Mirrors `d2s-client-api/src/state.rs` `validate_delta` UI comparison rules.
+    fn client_api_delta_rule(
+        previous: &UiSnapshotLike,
+        incoming: &UiSnapshotLike,
+    ) -> Result<(), MirroredUiRuleError> {
+        if incoming.0 <= previous.0 {
+            return Err(MirroredUiRuleError::RevisionNotIncreased);
+        }
+        if incoming.1 == previous.1 {
+            return Err(MirroredUiRuleError::UnchangedInDelta);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ui_revision_mirror_rules_proof_detects_each_violation() {
+        let game = game_default();
+        let hud = view_ui(&game);
+        assert!(matches!(hud.1, UiProjectionScreen::Hud(_)));
+        let pause = (hud.0, UiProjectionScreen::Pause);
+        assert_ne!(hud.1, pause.1);
+
+        // Identical snapshot: adapter sees no change, keyframe accepts unchanged UI.
+        assert_eq!(client_api_adapter_rule(&hud, &hud), Ok(false));
+        assert_eq!(client_api_keyframe_rule(&hud, &hud), Ok(()));
+
+        // Changed screen with same revision: rejected as stale revision (both adapter/keyframe),
+        // and delta rejects non-increased revision too.
+        let changed_same_rev = (hud.0, pause.1.clone());
+        assert_eq!(
+            client_api_adapter_rule(&hud, &changed_same_rev),
+            Err(MirroredUiRuleError::RevisionNotIncreased)
+        );
+        assert_eq!(
+            client_api_keyframe_rule(&hud, &changed_same_rev),
+            Err(MirroredUiRuleError::RevisionNotIncreased)
+        );
+        assert_eq!(
+            client_api_delta_rule(&hud, &changed_same_rev),
+            Err(MirroredUiRuleError::RevisionNotIncreased)
+        );
+
+        // Increased revision on unchanged screen: rejected (adapter WithoutScreenChange,
+        // keyframe WithoutScreenChange, delta UnchangedInDelta).
+        let same_screen_bumped = (hud.0 + 1, hud.1.clone());
+        assert_eq!(
+            client_api_adapter_rule(&hud, &same_screen_bumped),
+            Err(MirroredUiRuleError::WithoutScreenChange)
+        );
+        assert_eq!(
+            client_api_keyframe_rule(&hud, &same_screen_bumped),
+            Err(MirroredUiRuleError::WithoutScreenChange)
+        );
+        assert_eq!(
+            client_api_delta_rule(&hud, &same_screen_bumped),
+            Err(MirroredUiRuleError::UnchangedInDelta)
+        );
+
+        // Regression with changed screen is rejected before/at the stale check.
+        let changed_lower_rev = (hud.0 - 1, pause.1.clone());
+        assert_eq!(
+            client_api_adapter_rule(&hud, &changed_lower_rev),
+            Err(MirroredUiRuleError::RevisionRegressed)
+        );
+        assert_eq!(
+            client_api_keyframe_rule(&hud, &changed_lower_rev),
+            Err(MirroredUiRuleError::RevisionRegressed)
+        );
+        assert_eq!(
+            client_api_delta_rule(&hud, &changed_lower_rev),
+            Err(MirroredUiRuleError::RevisionNotIncreased)
+        );
+
+        // Changed screen with increased revision passes every current client-api comparison.
+        let changed_bumped = (hud.0 + 1, pause.1.clone());
+        assert_eq!(client_api_adapter_rule(&hud, &changed_bumped), Ok(true));
+        assert_eq!(client_api_keyframe_rule(&hud, &changed_bumped), Ok(()));
+        assert_eq!(client_api_delta_rule(&hud, &changed_bumped), Ok(()));
+    }
+
+    #[test]
+    fn projected_ui_sequence_over_ticks_pause_resume_satisfies_client_api_rules() {
+        let mut game = game_default();
+        let mut views: Vec<UiSnapshotLike> = vec![view_ui(&game)];
+        assert_eq!(views[0].0, 1, "initial UI revision");
+        match &views[0].1 {
+            UiProjectionScreen::Hud(hud) => {
+                assert_eq!(hud.elapsed_ticks, 0);
+                assert_eq!(hud.life, 100);
+            }
+            other => panic!("expected initial HUD, got {other:?}"),
+        }
+
+        // Opening successful tick: HUD -> LevelUp, exactly one checked bump.
+        let _ = game.step_tick().unwrap();
+        let opening = view_ui(&game);
+        assert_eq!(opening.0, views[0].0 + 1);
+        assert!(matches!(opening.1, UiProjectionScreen::LevelUp(_)));
+        views.push(opening);
+
+        // NoAdvance while LevelUp emits no revision bump and identical projected state.
+        let before_no_advance = view_ui(&game);
+        let TickOutcome::NoAdvance(no_advance) = game.step_tick().unwrap() else {
+            panic!("expected NoAdvance while level-up is open");
+        };
+        assert_eq!(no_advance.ui_revision.get(), before_no_advance.0);
+        assert_eq!(view_ui(&game), before_no_advance);
+
+        // Between-tick pick: LevelUp -> HUD, exactly one checked bump.
+        game.apply_commands(vec![pick_command(&game, 1, 1)])
+            .unwrap();
+        let between = game.apply_between_tick_commands().unwrap();
+        assert_eq!(between.ui_revision.get(), before_no_advance.0 + 1);
+        let picked_view = view_ui(&game);
+        assert_eq!(picked_view.0, between.ui_revision.get());
+        assert!(matches!(picked_view.1, UiProjectionScreen::Hud(_)));
+        views.push(picked_view);
+
+        // Multiple ordinary successful ticks: HUD elapsed_ticks changes and revision must
+        // increase by exactly one each tick; all other projected HUD fields stay unchanged.
+        let mut previous_hud = match &views.last().unwrap().1 {
+            UiProjectionScreen::Hud(hud) => hud.clone(),
+            other => panic!("expected HUD after pick, got {other:?}"),
+        };
+        for expected_tick in 2..=6u64 {
+            let _ = game.step_tick().unwrap();
+            let current = view_ui(&game);
+            assert_eq!(current.0, views.last().unwrap().0 + 1);
+            let UiProjectionScreen::Hud(hud) = &current.1 else {
+                panic!("ordinary tick {expected_tick} must remain HUD");
+            };
+            assert_eq!(hud.elapsed_ticks, expected_tick);
+            assert_eq!(hud.life, previous_hud.life);
+            assert_eq!(hud.max_life, previous_hud.max_life);
+            assert_eq!(hud.mana, previous_hud.mana);
+            assert_eq!(hud.max_mana, previous_hud.max_mana);
+            assert_eq!(hud.level, previous_hud.level);
+            assert_eq!(hud.experience, previous_hud.experience);
+            assert_eq!(hud.experience_to_next, previous_hud.experience_to_next);
+            assert_eq!(hud.gold, previous_hud.gold);
+            assert_eq!(hud.kills, previous_hud.kills);
+            assert_eq!(
+                hud.elapsed_ticks,
+                previous_hud.elapsed_ticks + 1,
+                "ordinary tick changes only elapsed_ticks among HUD fields"
+            );
+            assert_ne!(current.1, views.last().unwrap().1);
+            previous_hud = hud.clone();
+            views.push(current);
+        }
+
+        // Pause: HUD -> Pause exactly one bump; paused NoAdvance emits no bump.
+        let paused = game.pause().unwrap();
+        let pause_view = view_ui(&game);
+        assert_eq!(pause_view.0, paused.ui_revision.get());
+        assert_eq!(pause_view.0, views.last().unwrap().0 + 1);
+        assert!(matches!(pause_view.1, UiProjectionScreen::Pause));
+        views.push(pause_view);
+        let paused_before = view_ui(&game);
+        let TickOutcome::NoAdvance(no_advance) = game.step_tick().unwrap() else {
+            panic!("paused direct tick must be NoAdvance");
+        };
+        assert_eq!(no_advance.ui_revision.get(), paused_before.0);
+        assert_eq!(view_ui(&game), paused_before);
+
+        // Resume: Pause -> HUD exactly one bump, then an ordinary tick bumps once.
+        let resumed = game.resume().unwrap();
+        let resumed_view = view_ui(&game);
+        assert_eq!(resumed_view.0, resumed.ui_revision.get());
+        assert_eq!(resumed_view.0, paused_before.0 + 1);
+        assert!(matches!(resumed_view.1, UiProjectionScreen::Hud(_)));
+        views.push(resumed_view);
+        let _ = game.step_tick().unwrap();
+        let after_tick = view_ui(&game);
+        assert_eq!(after_tick.0, views.last().unwrap().0 + 1);
+        assert!(matches!(after_tick.1, UiProjectionScreen::Hud(_)));
+        views.push(after_tick);
+
+        // Every adjacent published frame satisfies the real client-api adapter/keyframe rules;
+        // changed screens are always accompanied by a strictly greater revision.
+        for pair in views.windows(2) {
+            let changed = pair[0] != pair[1];
+            assert_eq!(
+                client_api_adapter_rule(&pair[0], &pair[1]),
+                Ok(changed),
+                "adapter rule for {pair:?}"
+            );
+            assert_eq!(
+                client_api_keyframe_rule(&pair[0], &pair[1]),
+                Ok(()),
+                "keyframe/cursor rule for {pair:?}"
+            );
+            if changed {
+                assert!(pair[1].0 > pair[0].0, "revision must increase on change");
+                assert_ne!(pair[1].1, pair[0].1, "screen must differ on revision bump");
+                assert_eq!(
+                    client_api_delta_rule(&pair[0], &pair[1]),
+                    Ok(()),
+                    "delta rule for {pair:?}"
+                );
+            }
+        }
+        assert_eq!(views.len(), 1 + 1 + 1 + 5 + 1 + 1 + 1);
     }
 }
