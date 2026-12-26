@@ -1192,8 +1192,15 @@ fn save_bundle_preserves_game_export_and_resumes_stream_from_checkpoint() {
     );
     bundle.validate().unwrap();
 
+    let (base, opening) = manifests();
     let mut resumed_cursor = api::FrameCursor::new();
-    bundle.resume_cursor(&mut resumed_cursor).unwrap();
+    let mut loaded = NormalController::load_normal_save_resuming_cursor(
+        bundle.clone(),
+        &mut resumed_cursor,
+        base,
+        opening,
+    )
+    .unwrap();
     assert_eq!(resumed_cursor.active_session(), Some(client_session(42)));
     assert_eq!(
         resumed_cursor.fence_snapshot().unwrap().seq,
@@ -1211,8 +1218,6 @@ fn save_bundle_preserves_game_export_and_resumes_stream_from_checkpoint() {
     assert!(resumed_cursor.needs_keyframe());
     assert!(resumed_cursor.snapshot().is_none());
 
-    let (base, opening) = manifests();
-    let mut loaded = NormalController::load_normal_save(bundle.clone(), base, opening).unwrap();
     // Restored publication stream: producer history empty but sequence/tick/UI
     // and slot ledger preserved; the next publication must be a fresh keyframe
     // at saved sequence + 1, never a generic sequence-1 publisher.
@@ -1762,9 +1767,16 @@ fn resumed_stream_rejects_stale_post_save_delta_and_keeps_loaded_ui() {
     assert_eq!(old_cursor.ui().unwrap().revision, 3);
 
     let (base, opening) = manifests();
-    // Recover a new consumer cursor from the saved paired checkpoint.
+    // Recover a new consumer cursor atomically with the restored host; cursor
+    // mutation only happens after the authoritative save is loaded/validated.
     let mut resumed_cursor = api::FrameCursor::new();
-    bundle.resume_cursor(&mut resumed_cursor).unwrap();
+    let mut loaded = NormalController::load_normal_save_resuming_cursor(
+        bundle.clone(),
+        &mut resumed_cursor,
+        base,
+        opening,
+    )
+    .unwrap();
     assert_eq!(resumed_cursor.active_session(), Some(client_session(42)));
     assert_eq!(
         resumed_cursor.fence_snapshot().unwrap(),
@@ -1789,9 +1801,8 @@ fn resumed_stream_rejects_stale_post_save_delta_and_keeps_loaded_ui() {
     ));
     assert!(resumed_cursor.snapshot().is_none());
 
-    // Load the original save from its bundle: restored stream continues at
-    // saved sequence + 1 and requires a complete fresh keyframe.
-    let mut loaded = NormalController::load_normal_save(bundle.clone(), base, opening).unwrap();
+    // The atomically loaded host restored the stream at saved sequence + 1
+    // and requires a complete fresh keyframe.
     assert_eq!(loaded.view().tick(), tick(1));
     assert_eq!(loaded.view().ui_revision().get(), 2);
     assert!(matches!(loaded.view().state(), sim::PlayState::LevelUp(_)));
@@ -2175,6 +2186,427 @@ fn save_bundle_preserves_tombstones_and_highwater_without_slot_alias() {
             .entity(api::PresentationEntityId::new(1, client_generation(0)))
             .is_none()
     );
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct CursorState {
+    active_session: Option<api::SessionId>,
+    fence_snapshot: Option<api::SnapshotId>,
+    snapshot: Option<api::SnapshotId>,
+    digest: Option<api::PayloadDigest>,
+    ui: Option<api::UiSnapshot>,
+    needs_keyframe: bool,
+    entities: Vec<api::PresentationEntity>,
+}
+
+fn snapshot_cursor(cursor: &api::FrameCursor) -> CursorState {
+    CursorState {
+        active_session: cursor.active_session(),
+        fence_snapshot: cursor.fence_snapshot(),
+        snapshot: cursor.snapshot(),
+        digest: cursor.digest(),
+        ui: cursor.ui().cloned(),
+        needs_keyframe: cursor.needs_keyframe(),
+        entities: cursor.entities().cloned().collect(),
+    }
+}
+
+fn normal_hero_key(generation: u32) -> sim::DomainEntityKey {
+    sim::DomainEntityKey::new(
+        sim::GenerationId::new(generation),
+        sim::DomainEntityId::Hero,
+    )
+}
+
+fn normal_foe_key(generation: u32, foe: u32) -> sim::DomainEntityKey {
+    sim::DomainEntityKey::new(
+        sim::GenerationId::new(generation),
+        sim::DomainEntityId::Foe(sim::FoeId::new(foe)),
+    )
+}
+
+#[test]
+fn forged_live_hero_domain_key_is_rejected_before_load_and_cursor_unchanged() {
+    // Exact public repro from review: swap the live projection key from the
+    // authoritative hero to generation-9 foe while keeping slot 0 and the
+    // presentation entity unchanged. The generic client pair validator accepts
+    // this structurally; the bounded Normal host must reject it on validate
+    // and on both load entry points before loading Game or mutating a cursor.
+    let (level_host, _facts, level_bundle) = level_up_bundle(0);
+    let (base, opening) = manifests();
+    let save = level_bundle.save().clone();
+    let valid_pair = level_bundle.presentation().clone();
+    let hero_key = normal_hero_key(0);
+    let gen9_foe = normal_foe_key(9, 1);
+    let hero_id = api::PresentationEntityId::new(0, client_generation(0));
+    assert_eq!(
+        valid_pair.projection.live,
+        vec![(hero_key, hero_id)],
+        "export binds the live map to the actual authoritative Normal hero key"
+    );
+    assert_eq!(
+        valid_pair.projection.live[0].0,
+        level_host.view().hero_key()
+    );
+
+    let mut forged_pair = valid_pair.clone();
+    forged_pair.projection.live[0].0 = gen9_foe;
+    assert_eq!(
+        forged_pair.validate(),
+        Ok(()),
+        "generic pair validation alone cannot prove sibling simulator domain identity"
+    );
+    let expected_error = NormalHostError::LiveHeroKeyMismatch {
+        expected: hero_key,
+        found: gen9_foe,
+    };
+    let forged_bundle = NormalSaveBundle::new(save.clone(), forged_pair.clone()).unwrap();
+    assert_eq!(forged_bundle.validate().unwrap_err(), expected_error);
+
+    // Empty cursor stays byte/state-identical (empty) on both load routes.
+    let mut empty_cursor = api::FrameCursor::new();
+    let empty_state = snapshot_cursor(&empty_cursor);
+    assert_eq!(empty_state.active_session, None);
+    assert_eq!(empty_state.fence_snapshot, None);
+    assert_eq!(empty_state.snapshot, None);
+    assert_eq!(empty_state.digest, None);
+    assert_eq!(empty_state.ui, None);
+    assert!(empty_state.needs_keyframe);
+    assert!(empty_state.entities.is_empty());
+    assert_eq!(
+        NormalController::load_normal_save(forged_bundle.clone(), base, opening).unwrap_err(),
+        expected_error
+    );
+    assert_eq!(snapshot_cursor(&empty_cursor), empty_state);
+    assert_eq!(
+        NormalController::load_normal_save_resuming_cursor(
+            forged_bundle.clone(),
+            &mut empty_cursor,
+            base,
+            opening
+        )
+        .unwrap_err(),
+        expected_error
+    );
+    assert_eq!(snapshot_cursor(&empty_cursor), empty_state);
+
+    // An already-consumed cursor with accepted LevelUp state is also unchanged.
+    let level_frame = level_host.latest_frame().unwrap();
+    let mut consumed_cursor = api::FrameCursor::new();
+    consumed_cursor.apply(level_frame).unwrap();
+    let consumed_state = snapshot_cursor(&consumed_cursor);
+    assert_eq!(consumed_state.snapshot.unwrap().seq, 1);
+    assert!(!consumed_state.needs_keyframe);
+    assert_eq!(consumed_state.entities.len(), 1);
+    assert_eq!(
+        NormalController::load_normal_save_resuming_cursor(
+            forged_bundle,
+            &mut consumed_cursor,
+            base,
+            opening
+        )
+        .unwrap_err(),
+        expected_error
+    );
+    assert_eq!(snapshot_cursor(&consumed_cursor), consumed_state);
+
+    // A valid bundle with unchanged live hero key still loads and resumes the
+    // stream from saved seq + 1 with the accepted fresh keyframe.
+    let mut resumed_cursor = api::FrameCursor::new();
+    let mut loaded = NormalController::load_normal_save_resuming_cursor(
+        level_bundle,
+        &mut resumed_cursor,
+        base,
+        opening,
+    )
+    .unwrap();
+    assert_eq!(
+        resumed_cursor.fence_snapshot().unwrap(),
+        valid_pair.publisher.snapshot
+    );
+    assert!(resumed_cursor.needs_keyframe());
+    assert!(resumed_cursor.snapshot().is_none());
+    let loaded_facts = hero_facts(&loaded);
+    let resumed_keyframe = loaded.publish_frame(&loaded_facts).unwrap();
+    assert!(resumed_keyframe.is_keyframe());
+    assert_eq!(resumed_keyframe.snapshot().seq, 2);
+    let api::FrameBody::Keyframe(resumed_kf) = resumed_keyframe.body() else {
+        panic!("expected resumed keyframe");
+    };
+    assert_eq!(resumed_kf.entities[0].id, hero_id);
+    let receipt = resumed_cursor.apply(resumed_keyframe).unwrap();
+    assert_eq!(receipt.outcome, api::ApplyOutcome::KeyframeApplied);
+    assert_eq!(resumed_cursor.snapshot().unwrap().seq, 2);
+    assert_eq!(resumed_cursor.ui().unwrap().revision, 2);
+}
+
+#[test]
+fn forged_live_map_additional_missing_duplicate_and_bad_generation_are_typed_rejections() {
+    let (_level_host, _facts, level_bundle) = level_up_bundle(0);
+    let (base, opening) = manifests();
+    let save = level_bundle.save().clone();
+    let valid_pair = level_bundle.presentation().clone();
+    let hero_key = normal_hero_key(0);
+    let hero_id = api::PresentationEntityId::new(0, client_generation(0));
+
+    // Structurally valid pair with an additional foreign live entry in slot 1
+    // (tombstone/high-water and both entity lists kept internally consistent).
+    let mut publisher_add = valid_pair.publisher.clone();
+    let mut projection_add = valid_pair.projection.clone();
+    let mut extra_entity = publisher_add.entities[0].clone();
+    extra_entity.id = api::PresentationEntityId::new(1, client_generation(0));
+    publisher_add.entities.push(extra_entity.clone());
+    publisher_add.used_slots.push(1);
+    publisher_add.max_used_slot = Some(1);
+    projection_add.next_slot = 2;
+    projection_add.presentation.push(extra_entity);
+    let foreign_key = normal_foe_key(0, 1);
+    projection_add.live.push((
+        foreign_key,
+        api::PresentationEntityId::new(1, client_generation(0)),
+    ));
+    let add_pair = api::PresentationResumeCheckpoint::new(publisher_add, projection_add).unwrap();
+    assert_eq!(add_pair.validate(), Ok(()));
+    let add_bundle = NormalSaveBundle::new(save.clone(), add_pair).unwrap();
+    let add_error = add_bundle.validate().unwrap_err();
+    assert_eq!(
+        add_error,
+        NormalHostError::AdditionalLiveKey {
+            expected: hero_key,
+            found: foreign_key
+        }
+    );
+    let mut empty_cursor = api::FrameCursor::new();
+    let before = snapshot_cursor(&empty_cursor);
+    assert_eq!(
+        NormalController::load_normal_save_resuming_cursor(
+            add_bundle.clone(),
+            &mut empty_cursor,
+            base,
+            opening
+        )
+        .unwrap_err(),
+        add_error
+    );
+    assert_eq!(snapshot_cursor(&empty_cursor), before);
+    assert_eq!(
+        NormalController::load_normal_save(add_bundle, base, opening).unwrap_err(),
+        add_error
+    );
+
+    // Structurally valid tombstone-only pair with the hero live mapping removed.
+    let mut publisher_missing = valid_pair.publisher.clone();
+    publisher_missing.entities.clear();
+    let mut projection_missing = valid_pair.projection.clone();
+    projection_missing.live.clear();
+    projection_missing.presentation.clear();
+    let missing_pair =
+        api::PresentationResumeCheckpoint::new(publisher_missing, projection_missing).unwrap();
+    assert_eq!(missing_pair.validate(), Ok(()));
+    let missing_bundle = NormalSaveBundle::new(save.clone(), missing_pair).unwrap();
+    let missing_error = missing_bundle.validate().unwrap_err();
+    assert_eq!(
+        missing_error,
+        NormalHostError::LiveHeroMissing { expected: hero_key }
+    );
+    assert_eq!(
+        NormalController::load_normal_save(missing_bundle.clone(), base, opening).unwrap_err(),
+        missing_error
+    );
+    assert_eq!(
+        NormalController::load_normal_save_resuming_cursor(
+            missing_bundle,
+            &mut empty_cursor,
+            base,
+            opening
+        )
+        .unwrap_err(),
+        missing_error
+    );
+    assert_eq!(snapshot_cursor(&empty_cursor), before);
+
+    // Different hero generation (gen 9 hero instead of actual gen 0 hero).
+    let gen9_hero = normal_hero_key(9);
+    let mut wrong_hero_generation_pair = valid_pair.clone();
+    wrong_hero_generation_pair.projection.live[0].0 = gen9_hero;
+    assert_eq!(wrong_hero_generation_pair.validate(), Ok(()));
+    let wrong_hero_generation_bundle =
+        NormalSaveBundle::new(save.clone(), wrong_hero_generation_pair).unwrap();
+    let wrong_generation_error = wrong_hero_generation_bundle.validate().unwrap_err();
+    assert_eq!(
+        wrong_generation_error,
+        NormalHostError::LiveHeroKeyMismatch {
+            expected: hero_key,
+            found: gen9_hero
+        }
+    );
+    assert_eq!(
+        NormalController::load_normal_save(wrong_hero_generation_bundle, base, opening)
+            .unwrap_err(),
+        wrong_generation_error
+    );
+
+    // Wrong checkpoint generation pair (projection claims generation 9).
+    let mut bad_generation_pair = valid_pair.clone();
+    bad_generation_pair.projection.generation = client_generation(9);
+    let bad_generation_error =
+        NormalSaveBundle::new(save.clone(), bad_generation_pair).unwrap_err();
+    assert!(matches!(
+        bad_generation_error,
+        NormalHostError::IncompatibleCheckpoint { .. } | NormalHostError::Resume(_)
+    ));
+
+    // Duplicate hero live key entry is rejected structurally and typed.
+    let mut duplicate_pair = valid_pair.clone();
+    duplicate_pair.projection.live.push((hero_key, hero_id));
+    let duplicate_error = NormalSaveBundle::new(save.clone(), duplicate_pair).unwrap_err();
+    assert!(matches!(
+        duplicate_error,
+        NormalHostError::Resume(_) | NormalHostError::LiveHeroDuplicate { .. }
+    ));
+    // A direct duplicate check via validate is unreachable through `new`
+    // because generic pair validation rejects duplicate live keys first; the
+    // typed host boundary is still rejected before any load or cursor change.
+    assert_eq!(snapshot_cursor(&empty_cursor), before);
+
+    // Valid bundle with unchanged hero key still loads with exact saved data.
+    let loaded = NormalController::load_normal_save(level_bundle, base, opening).unwrap();
+    assert_same_save(&loaded.export_save().unwrap(), &save);
+    assert_eq!(loaded.publisher().next_sequence().unwrap(), 2);
+}
+
+#[test]
+fn incompatible_same_revision_screen_and_tampered_live_map_leave_poisoned_cursor_identical_then_resume_continues()
+ {
+    let (level_host, _facts, level_bundle) = level_up_bundle(0);
+    let (base, opening) = manifests();
+    let save = level_bundle.save().clone();
+    let valid_pair = level_bundle.presentation().clone();
+    let hero_id = api::PresentationEntityId::new(0, client_generation(0));
+    let hero_key = normal_hero_key(0);
+    let gen9_foe = normal_foe_key(9, 1);
+
+    // Consumer cursor has legitimately accepted the saved LevelUp keyframe.
+    let level_frame = level_host.latest_frame().unwrap();
+    let mut cursor = api::FrameCursor::new();
+    cursor.apply(level_frame.clone()).unwrap();
+    let accepted_state = snapshot_cursor(&cursor);
+    assert_eq!(accepted_state.snapshot.unwrap().seq, 1);
+    assert!(!accepted_state.needs_keyframe);
+    assert_eq!(accepted_state.entities.len(), 1);
+
+    // Same revision (2) but different screen (Pause vs authoritative LevelUp)
+    // passes bundle structural validation and header metadata, yet must be
+    // rejected by the authoritative load before any cursor mutation.
+    let pause_ui = api::UiSnapshot::new(2, api::UiScreen::Pause);
+    let mut pause_pair = valid_pair.clone();
+    pause_pair.publisher.ui = pause_ui.clone();
+    pause_pair.projection.last_ui = Some(pause_ui);
+    let pause_bundle = NormalSaveBundle::new(save.clone(), pause_pair).unwrap();
+    assert_eq!(pause_bundle.validate(), Ok(()));
+    let pause_error = NormalController::load_normal_save_resuming_cursor(
+        pause_bundle.clone(),
+        &mut cursor,
+        base,
+        opening,
+    )
+    .unwrap_err();
+    assert_eq!(
+        pause_error,
+        NormalHostError::IncompatibleCheckpoint {
+            reason: "authoritative UI screen changed without a newer revision relative to the presentation checkpoint"
+        }
+    );
+    assert_eq!(snapshot_cursor(&cursor), accepted_state);
+    assert_eq!(
+        NormalController::load_normal_save(pause_bundle, base, opening).unwrap_err(),
+        pause_error
+    );
+
+    // Latch the cursor (poisoned needs_keyframe) while retaining its accepted
+    // snapshot/state so we prove incompatible bundles preserve poisoned-cursor
+    // behavior instead of resetting or only working on fresh objects.
+    let forged_delta = api::Frame {
+        header: api::FrameHeader {
+            schema: api::FRAME_SCHEMA_VERSION,
+            snapshot: api::SnapshotId::new(client_session(42), client_generation(0), 3),
+            base: Some(api::SnapshotId::new(
+                client_session(42),
+                client_generation(0),
+                2,
+            )),
+            tick: client_tick(1),
+            tick_duration: api::CANONICAL_TICK_DURATION,
+        },
+        body: api::FrameBody::Delta(api::Delta::empty()),
+    }
+    .seal();
+    assert!(matches!(
+        cursor.apply(forged_delta).unwrap_err(),
+        api::CursorError::Protocol(api::ProtocolError::BaseNotAccepted { .. })
+    ));
+    let poisoned_state = snapshot_cursor(&cursor);
+    assert!(poisoned_state.needs_keyframe);
+    assert_eq!(poisoned_state.snapshot.unwrap().seq, 1);
+    assert_eq!(poisoned_state.fence_snapshot.unwrap().seq, 1);
+    assert_eq!(poisoned_state.entities.len(), 1);
+
+    // Tampered live mapping bundle is rejected with the cursor still identical.
+    let mut forged_live_pair = valid_pair.clone();
+    forged_live_pair.projection.live[0].0 = gen9_foe;
+    let forged_live_bundle = NormalSaveBundle::new(save.clone(), forged_live_pair).unwrap();
+    let forged_live_error = NormalController::load_normal_save_resuming_cursor(
+        forged_live_bundle,
+        &mut cursor,
+        base,
+        opening,
+    )
+    .unwrap_err();
+    assert_eq!(
+        forged_live_error,
+        NormalHostError::LiveHeroKeyMismatch {
+            expected: hero_key,
+            found: gen9_foe
+        }
+    );
+    assert_eq!(snapshot_cursor(&cursor), poisoned_state);
+
+    // Compatible bundle: authoritative load completes, then the same cursor is
+    // explicitly resumed to the saved boundary; fresh resumed keyframe at
+    // saved seq + 1 is accepted and keeps the hero presentation id.
+    let mut loaded = NormalController::load_normal_save_resuming_cursor(
+        level_bundle,
+        &mut cursor,
+        base,
+        opening,
+    )
+    .unwrap();
+    assert_eq!(cursor.active_session(), Some(client_session(42)));
+    assert_eq!(
+        cursor.fence_snapshot().unwrap(),
+        valid_pair.publisher.snapshot
+    );
+    assert!(cursor.needs_keyframe());
+    assert!(cursor.snapshot().is_none());
+    let loaded_facts = hero_facts(&loaded);
+    let resumed_keyframe = loaded.publish_frame(&loaded_facts).unwrap();
+    assert!(resumed_keyframe.is_keyframe());
+    assert_eq!(resumed_keyframe.header().base, None);
+    assert_eq!(resumed_keyframe.snapshot().seq, 2);
+    let api::FrameBody::Keyframe(resumed_kf) = resumed_keyframe.body() else {
+        panic!("expected resumed keyframe");
+    };
+    assert_eq!(resumed_kf.entities[0].id, hero_id);
+    assert_eq!(resumed_kf.entities.len(), 1);
+    let receipt = cursor.apply(resumed_keyframe).unwrap();
+    assert_eq!(receipt.outcome, api::ApplyOutcome::KeyframeApplied);
+    assert!(!cursor.needs_keyframe());
+    assert_eq!(cursor.snapshot().unwrap().seq, 2);
+    assert_eq!(cursor.ui().unwrap().revision, 2);
+    assert!(matches!(
+        cursor.ui().unwrap().screen,
+        api::UiScreen::LevelUp(_)
+    ));
 }
 
 // Keep the documented semantic hero appearance helper exercised without
