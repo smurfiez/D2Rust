@@ -1,0 +1,510 @@
+//! Stable renderer-facing view of accepted client-api presentation frames.
+//!
+//! `d2s-client-api` owns validation of the authoritative wire protocol. Until
+//! its per-tick validated cursor is available to this crate, the display bridge
+//! consumes this small, renderer-local view through [`super::PresentationFrameCursor`].
+//! The view deliberately defines its own schema constant and semantic types so
+//! no cross-crate constant has to move when the client-api protocol evolves:
+//! an adapter in the host/client-api layer maps an already-validated,
+//! self-contained keyframe or delta into these values (including the verified
+//! whole-payload SHA-256 digest).
+//!
+//! There is no command, authoritative input or simulation reference in this
+//! module. Renderer state is presentation-only and never written back.
+
+use std::time::Duration;
+
+/// Version checked by [`super::PresentationBridge`] for this stable view.
+///
+/// This is intentionally local to `d2s-bevy`; it is not the `d2s-client-api`
+/// wire schema constant. A host adapter translates validated client-api frames
+/// into this view.
+pub const PRESENTATION_VIEW_SCHEMA_VERSION: u16 = 1;
+
+/// Session identity used by the presentation lifecycle.
+///
+/// A fresh game/load changes this. It is lifecycle metadata only, never a
+/// command identity or renderer handle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SessionId(pub u64);
+
+/// Presentation generation identity.
+///
+/// Authoritative generation transitions are controller-owned. The renderer
+/// only observes them, plus its own local recovery epoch, and never increments
+/// a generation or changes command acceptance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct GenerationId(pub u32);
+
+/// Stable presentation entity identity (slot + generation).
+///
+/// Slots are never converted into Bevy handles or pointer addresses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PresentationEntityId {
+    /// Monotonic presentation slot within a generation.
+    pub slot: u32,
+    /// Generation that owns this slot.
+    pub generation: GenerationId,
+}
+
+/// Snapshot identity including its strict per-generation sequence number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SnapshotId {
+    /// Session of the snapshot.
+    pub session: SessionId,
+    /// Presentation generation of the snapshot.
+    pub generation: GenerationId,
+    /// Sequence number starting at 1 for each generation.
+    pub seq: u64,
+}
+
+impl SnapshotId {
+    /// Constructs a snapshot identity.
+    pub const fn new(session: SessionId, generation: GenerationId, seq: u64) -> Self {
+        Self {
+            session,
+            generation,
+            seq,
+        }
+    }
+}
+
+/// Post-step simulation tick boundary carried by a frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Tick(pub u64);
+
+/// Renderer-side 2D position already converted from the protocol transport.
+///
+/// Fixed-point transport decoding belongs to the client-api adapter; this view
+/// carries finite `f32` render coordinates.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct PositionView {
+    /// Horizontal render coordinate.
+    pub x: f32,
+    /// Vertical render coordinate.
+    pub y: f32,
+}
+
+impl PositionView {
+    /// Origin position.
+    pub const ORIGIN: Self = Self { x: 0.0, y: 0.0 };
+
+    /// Creates a position from components.
+    pub const fn new(x: f32, y: f32) -> Self {
+        Self { x, y }
+    }
+
+    pub(crate) fn is_valid(self) -> bool {
+        self.x.is_finite() && self.y.is_finite()
+    }
+}
+
+/// Renderer-side facing value carried opaquely until classic asset mapping.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct FacingView {
+    /// Horizontal facing component.
+    pub x: f32,
+    /// Vertical facing component.
+    pub y: f32,
+}
+
+impl FacingView {
+    /// Creates a facing value from components.
+    pub const fn new(x: f32, y: f32) -> Self {
+        Self { x, y }
+    }
+
+    pub(crate) fn is_valid(self) -> bool {
+        self.x.is_finite() && self.y.is_finite()
+    }
+}
+
+/// Stable semantic visual ID supplied by the client-api projection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct VisualIdView(pub u32);
+
+/// Procedural appearance placeholder until classic asset adapters resolve real media.
+///
+/// The current Classic 2D presentation has no external assets; each appearance
+/// is drawn as a colored square. A later `d2s-classic-assets` adapter replaces
+/// this resolution while keeping spawn/static appearance update semantics.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AppearanceView {
+    /// Stable semantic visual ID.
+    pub visual: VisualIdView,
+    /// Fill color in sRGB channels (0.0..=1.0).
+    pub color_srgb: [f32; 3],
+    /// Square edge length in logical pixels (both components > 0).
+    pub size: [f32; 2],
+}
+
+impl AppearanceView {
+    /// Creates a procedural placeholder appearance.
+    pub const fn placeholder(visual: u32, color_srgb: [f32; 3], size: [f32; 2]) -> Self {
+        Self {
+            visual: VisualIdView(visual),
+            color_srgb,
+            size,
+        }
+    }
+
+    pub(crate) fn is_valid(self) -> bool {
+        self.color_srgb
+            .iter()
+            .all(|c| c.is_finite() && (0.0..=1.0).contains(c))
+            && self.size.iter().all(|edge| edge.is_finite() && *edge > 0.0)
+    }
+}
+
+/// Versioned core animation semantics mirrored from the presentation contract.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AnimSemanticView {
+    /// Idle loop.
+    Idle,
+    /// Movement loop.
+    Move,
+    /// Attack action.
+    Attack,
+    /// Cast action.
+    Cast,
+    /// Hit reaction.
+    Hit,
+    /// Death start.
+    Death,
+    /// Dead pose.
+    Dead,
+    /// Spawn action.
+    Spawn,
+    /// Interact action.
+    Interact,
+}
+
+/// Semantic animation state with presentation-only timing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct AnimStateView {
+    /// Semantic animation.
+    pub semantic: AnimSemanticView,
+    /// Versioned visual variant.
+    pub variant: u16,
+    /// Sequence number; a change resets reader interpolation.
+    pub sequence: u32,
+    /// Elapsed ticks supplied by the projection.
+    pub elapsed_ticks: u32,
+    /// Optional duration ticks; zero is rejected as invalid.
+    pub duration_ticks: Option<u32>,
+}
+
+impl AnimStateView {
+    /// Creates an idle animation state with zero elapsed ticks.
+    pub const fn idle(sequence: u32) -> Self {
+        Self {
+            semantic: AnimSemanticView::Idle,
+            variant: 0,
+            sequence,
+            elapsed_ticks: 0,
+            duration_ticks: None,
+        }
+    }
+
+    pub(crate) fn is_valid(self) -> bool {
+        self.duration_ticks != Some(0)
+    }
+}
+
+/// Complete presentation entity carried by a keyframe or delta spawn.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PresentationEntityView {
+    /// Stable presentation identity.
+    pub id: PresentationEntityId,
+    /// Current accepted position.
+    pub position: PositionView,
+    /// Current facing.
+    pub facing: FacingView,
+    /// Current semantic animation state.
+    pub animation: AnimStateView,
+    /// Current appearance.
+    pub appearance: AppearanceView,
+}
+
+impl PresentationEntityView {
+    /// Creates an entity with default zero facing.
+    pub const fn new(
+        id: PresentationEntityId,
+        position: PositionView,
+        animation: AnimStateView,
+        appearance: AppearanceView,
+    ) -> Self {
+        Self {
+            id,
+            position,
+            facing: FacingView { x: 0.0, y: 0.0 },
+            animation,
+            appearance,
+        }
+    }
+
+    /// Sets facing on this view entity.
+    pub const fn with_facing(mut self, facing: FacingView) -> Self {
+        self.facing = facing;
+        self
+    }
+}
+
+/// One canonical nested update for an existing entity.
+///
+/// Exactly one `EntityUpdateView` may appear per entity in a delta. Optional
+/// facets replace only that facet; absent facets keep the last accepted value.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EntityUpdateView {
+    /// Existing entity to update.
+    pub id: PresentationEntityId,
+    /// Optional replacement position.
+    pub position: Option<PositionView>,
+    /// Optional replacement facing.
+    pub facing: Option<FacingView>,
+    /// Optional replacement animation; sequence changes reset interpolation.
+    pub animation: Option<AnimStateView>,
+    /// Optional replacement appearance.
+    pub appearance: Option<AppearanceView>,
+}
+
+impl EntityUpdateView {
+    /// Creates an empty update for an existing entity.
+    pub const fn new(id: PresentationEntityId) -> Self {
+        Self {
+            id,
+            position: None,
+            facing: None,
+            animation: None,
+            appearance: None,
+        }
+    }
+
+    /// Sets the position facet.
+    pub const fn with_position(mut self, position: PositionView) -> Self {
+        self.position = Some(position);
+        self
+    }
+
+    /// Sets the facing facet.
+    pub const fn with_facing(mut self, facing: FacingView) -> Self {
+        self.facing = Some(facing);
+        self
+    }
+
+    /// Sets the animation facet.
+    pub const fn with_animation(mut self, animation: AnimStateView) -> Self {
+        self.animation = Some(animation);
+        self
+    }
+
+    /// Sets the appearance facet.
+    pub const fn with_appearance(mut self, appearance: AppearanceView) -> Self {
+        self.appearance = Some(appearance);
+        self
+    }
+}
+
+/// Opaque cosmetic presentation event token.
+///
+/// Cosmetic events are droppable ordering hints, never game state. Their source
+/// order is preserved in [`DeltaView::cosmetic_events`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct CosmeticEventView(pub u32);
+
+/// Complete current UI screen carried by a keyframe or full UI revision.
+///
+/// The bridge stores the latest screen directly and never interpolates UI.
+/// `UiScreenView::None` is the explicit empty screen, distinct from a delta's
+/// `ui: None` meaning "no UI change".
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UiSnapshotView {
+    /// Controller-owned UI revision projected read-only into this snapshot.
+    pub revision: u64,
+    /// Complete screen; `None` models the empty `UiScreen::None` screen.
+    pub screen: UiScreenView,
+}
+
+impl UiSnapshotView {
+    /// The explicit empty UI screen.
+    pub const fn none() -> Self {
+        Self {
+            revision: 0,
+            screen: UiScreenView::None,
+        }
+    }
+
+    /// A complete opaque UI screen with a projected revision.
+    pub const fn screen(revision: u64, screen_id: u32) -> Self {
+        Self {
+            revision,
+            screen: UiScreenView::Present { screen_id },
+        }
+    }
+}
+
+impl Default for UiSnapshotView {
+    fn default() -> Self {
+        Self::none()
+    }
+}
+
+/// Renderer-side opaque UI screen placeholder.
+///
+/// UI widgets are not implemented while Bevy UI is intentionally disabled; the
+/// bridge only tracks complete contiguous UI replacements without interpolation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UiScreenView {
+    /// Explicitly empty screen.
+    None,
+    /// A present screen identified by the projection.
+    Present {
+        /// Opaque screen identifier from client-api projection.
+        screen_id: u32,
+    },
+}
+
+/// Self-contained keyframe payload.
+#[derive(Clone, Debug, PartialEq)]
+pub struct KeyframeView {
+    /// Complete set of presentation entities for this snapshot.
+    pub entities: Vec<PresentationEntityView>,
+    /// Complete current UI, including the explicit empty screen.
+    pub ui: UiSnapshotView,
+}
+
+impl KeyframeView {
+    /// Creates a keyframe payload.
+    pub const fn new(entities: Vec<PresentationEntityView>, ui: UiSnapshotView) -> Self {
+        Self { entities, ui }
+    }
+}
+
+/// Incremental delta payload.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeltaView {
+    /// Newly allocated presentation entities.
+    pub spawns: Vec<PresentationEntityView>,
+    /// Exactly one canonical update per existing entity.
+    pub updates: Vec<EntityUpdateView>,
+    /// Retired entity IDs (removed before spawns/updates are applied).
+    pub retired: Vec<PresentationEntityId>,
+    /// Ordered, droppable cosmetic hints.
+    pub cosmetic_events: Vec<CosmeticEventView>,
+    /// `Some` replaces the complete UI; `None` keeps the last keyframe/update UI.
+    pub ui: Option<UiSnapshotView>,
+}
+
+impl DeltaView {
+    /// Creates an empty delta with no UI change.
+    pub const fn empty() -> Self {
+        Self {
+            spawns: Vec::new(),
+            updates: Vec::new(),
+            retired: Vec::new(),
+            cosmetic_events: Vec::new(),
+            ui: None,
+        }
+    }
+}
+
+/// Header of a presentation frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameHeaderView {
+    /// Stable view schema version, checked against [`PRESENTATION_VIEW_SCHEMA_VERSION`].
+    pub schema: u16,
+    /// Snapshot identity produced by this frame.
+    pub snapshot: SnapshotId,
+    /// Accepted base snapshot; `None` iff this frame is a keyframe.
+    pub base: Option<SnapshotId>,
+    /// Post-step tick boundary.
+    pub tick: Tick,
+    /// Duration of one authoritative tick, used only for presentation interpolation.
+    pub tick_duration: Duration,
+}
+
+impl FrameHeaderView {
+    /// Creates a keyframe header with the current view schema version.
+    pub fn keyframe(snapshot: SnapshotId, tick: Tick, tick_duration: Duration) -> Self {
+        Self {
+            schema: PRESENTATION_VIEW_SCHEMA_VERSION,
+            snapshot,
+            base: None,
+            tick,
+            tick_duration,
+        }
+    }
+
+    /// Creates a delta header with the current view schema version.
+    pub fn delta(
+        snapshot: SnapshotId,
+        base: SnapshotId,
+        tick: Tick,
+        tick_duration: Duration,
+    ) -> Self {
+        Self {
+            schema: PRESENTATION_VIEW_SCHEMA_VERSION,
+            snapshot,
+            base: Some(base),
+            tick,
+            tick_duration,
+        }
+    }
+}
+
+/// Payload carried by a presentation frame.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PresentationPayloadView {
+    /// Self-contained keyframe.
+    Keyframe(KeyframeView),
+    /// Incremental delta.
+    Delta(DeltaView),
+}
+
+/// Validated presentation frame view handed to the display bridge.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PresentationFrameView {
+    /// Frame header including snapshot and base identity.
+    pub header: FrameHeaderView,
+    /// Self-contained keyframe or incremental delta.
+    pub payload: PresentationPayloadView,
+    /// Whole-payload SHA-256 digest verified by the client-api/frame adapter.
+    ///
+    /// The renderer compares this digest for idempotent replay and conflicting
+    /// duplicate identity; it never invents a digest or treats a bare snapshot
+    /// ID as sufficient.
+    pub payload_digest: [u8; 32],
+}
+
+impl PresentationFrameView {
+    /// Creates a keyframe frame view with schema set to the local view version.
+    pub fn keyframe(
+        snapshot: SnapshotId,
+        tick: Tick,
+        tick_duration: Duration,
+        payload_digest: [u8; 32],
+        keyframe: KeyframeView,
+    ) -> Self {
+        Self {
+            header: FrameHeaderView::keyframe(snapshot, tick, tick_duration),
+            payload: PresentationPayloadView::Keyframe(keyframe),
+            payload_digest,
+        }
+    }
+
+    /// Creates a delta frame view with schema set to the local view version.
+    pub fn delta(
+        snapshot: SnapshotId,
+        base: SnapshotId,
+        tick: Tick,
+        tick_duration: Duration,
+        payload_digest: [u8; 32],
+        delta: DeltaView,
+    ) -> Self {
+        Self {
+            header: FrameHeaderView::delta(snapshot, base, tick, tick_duration),
+            payload: PresentationPayloadView::Delta(delta),
+            payload_digest,
+        }
+    }
+}
