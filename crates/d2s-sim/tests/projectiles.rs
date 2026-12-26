@@ -24,7 +24,7 @@ use d2s_model::geometry::{
 };
 use serde_json::{Value, json};
 
-use crate::ids::{FoeId, MAX_SAFE_INTEGER, Tick};
+use crate::ids::{FoeId, MAX_SAFE_INTEGER, TIME_UNITS_PER_TICK, Tick};
 use crate::projectiles::*;
 use crate::rng::{RngStreams, SimRandom};
 use crate::skill_casts::*;
@@ -103,6 +103,24 @@ fn step(
             targets,
         },
     )
+}
+
+fn store_with_timer(
+    store: &ProjectileStore,
+    id: ProjectileId,
+    timer_units: i64,
+) -> ProjectileStore {
+    let mut value = serde_json::to_value(store).unwrap();
+    let projectiles = value["projectiles"].as_array_mut().unwrap();
+    let mut found = false;
+    for projectile in projectiles {
+        if projectile["id"] == json!(id.get()) {
+            projectile["timer_units"] = json!(timer_units);
+            found = true;
+        }
+    }
+    assert!(found, "projectile {id:?} present in snapshot");
+    serde_json::from_value(value).expect("timer-only fixture remains a valid snapshot")
 }
 
 fn assert_json_integer_only(value: &Value) {
@@ -664,16 +682,20 @@ fn fractional_halfsteps_preserve_exact_long_term_rate_and_remainders() {
     let rules = rules();
     let origin = point_units(0, 0);
     let mut store = ProjectileStore::new();
-    let mut fire = spawn_for(rules.fire_bolt(), origin, Turn::ZERO);
-    let mut charged = spawn_for(rules.charged_bolt(), origin, Turn::ZERO);
-    charged.jitter = None; // isolate exact straight-line rate
-    let mut ice = spawn_for(rules.ice_bolt(), origin, Turn::ZERO);
-    fire.lifetime_units = 1_000_000;
-    charged.lifetime_units = 1_000_000;
-    ice.lifetime_units = 1_000_000;
-    store.spawn(fire).unwrap();
-    store.spawn(charged).unwrap();
-    store.spawn(ice).unwrap();
+    store
+        .spawn(spawn_for(rules.fire_bolt(), origin, Turn::ZERO))
+        .unwrap();
+    store
+        .spawn(spawn_for(rules.charged_bolt(), origin, Turn::ZERO))
+        .unwrap();
+    store
+        .spawn(spawn_for(rules.ice_bolt(), origin, Turn::ZERO))
+        .unwrap();
+    // Straight-line rate proof for Charged Bolt without discarding its
+    // verified jitter rule: a test-only JSON snapshot fixture sets only the
+    // bounded timer high enough that no jitter reset fires during 30 ticks.
+    // Charged jitter's own cadence and directions are covered separately.
+    let mut store = store_with_timer(&store, ProjectileId::new(2), 1_000_000);
     let mut streams = rng(11);
     let empty: [TargetActor; 0] = [];
 
@@ -706,25 +728,32 @@ fn fractional_halfsteps_preserve_exact_long_term_rate_and_remainders() {
     let fire_p = store.get_required(ProjectileId::new(1)).unwrap();
     assert_eq!(fire_p.position(), point_units(420, 0));
     assert_eq!(fire_p.residual_x(), 0);
+    assert_eq!(fire_p.timer_units(), -30_000);
     let charged_p = store.get_required(ProjectileId::new(2)).unwrap();
     assert_eq!(charged_p.position(), point_units(252, 0));
     assert_eq!(charged_p.residual_x(), 0);
+    assert_eq!(charged_p.timer_units(), 970_000);
     let ice_p = store.get_required(ProjectileId::new(3)).unwrap();
     assert_eq!(ice_p.position(), point_units(320, 0));
     assert_eq!(ice_p.residual_x(), 0);
+    assert_eq!(ice_p.timer_units(), -30_000);
     for live in store.projectiles() {
-        assert_eq!(live.timer_units(), -30_000);
         assert_eq!(live.residual_y(), 0);
     }
+    assert_eq!(streams.gameplay().draw_count(), 0);
+    // The updated store stays a valid, serializable snapshot.
+    let roundtrip: ProjectileStore =
+        serde_json::from_str(&serde_json::to_string(&store).unwrap()).unwrap();
+    assert_eq!(roundtrip, store);
 
     // Arbitrary quantized diagonal angle with fractional components: after
     // 60 halfsteps each axis advances exactly unit_component_raw * speed.
     let mut store = ProjectileStore::new();
     let turn = Turn::from_raw(8192);
-    let mut charged = spawn_for(rules.charged_bolt(), origin, turn);
-    charged.jitter = None;
-    charged.lifetime_units = 1_000_000;
-    store.spawn(charged).unwrap();
+    store
+        .spawn(spawn_for(rules.charged_bolt(), origin, turn))
+        .unwrap();
+    let mut store = store_with_timer(&store, ProjectileId::new(1), 1_000_000);
     let mut streams = rng(11);
     for tick_raw in 0..30 {
         let result = step(&mut store, &mut streams, tick_raw, &empty).unwrap();
@@ -740,6 +769,7 @@ fn fractional_halfsteps_preserve_exact_long_term_rate_and_remainders() {
     assert_eq!(live.position(), expected);
     assert_eq!(live.residual_x(), 0);
     assert_eq!(live.residual_y(), 0);
+    assert_eq!(streams.gameplay().draw_count(), 0);
 }
 
 #[test]
@@ -783,11 +813,13 @@ fn lifetime_expires_before_motion_on_exact_time_units() {
     assert!(store.is_empty());
 
     // Charged Bolt life 2.744 s = 82_320 units: moves on updates 1..=82
-    // (life 320 > 0), expires before motion on update 83.
+    // (life 320 > 0), expires before motion on update 83. Its verified
+    // jitter rule stays attached and draws at its 3-tick cadence before the
+    // expiry check, but the lifetime boundary itself is unchanged.
     let mut store = ProjectileStore::new();
-    let mut charged = spawn_for(rules.charged_bolt(), origin, Turn::ZERO);
-    charged.jitter = None;
-    store.spawn(charged).unwrap();
+    store
+        .spawn(spawn_for(rules.charged_bolt(), origin, Turn::ZERO))
+        .unwrap();
     let mut streams = rng(13);
     for update in 0..82u64 {
         let result = step(&mut store, &mut streams, update, &empty).unwrap();
@@ -795,11 +827,6 @@ fn lifetime_expires_before_motion_on_exact_time_units() {
     }
     let live = store.get_required(ProjectileId::new(1)).unwrap();
     assert_eq!(live.life_units(), 320);
-    let expected_raw = 164i64 * (65_536i64 * 252) / 60;
-    assert_eq!(
-        live.position(),
-        WorldPoint::from_raw(i32::try_from(expected_raw).unwrap(), 0).unwrap()
-    );
     let result = step(&mut store, &mut streams, 82, &empty).unwrap();
     assert_eq!(result.events.len(), 1);
     assert!(matches!(
@@ -809,6 +836,7 @@ fn lifetime_expires_before_motion_on_exact_time_units() {
             ..
         })
     ));
+    assert!(result.hits.is_empty());
     assert!(store.is_empty());
 }
 
@@ -1008,16 +1036,16 @@ fn update_rolls_back_atomically_on_world_bounds_target_and_radius_errors() {
     let empty: [TargetActor; 0] = [];
 
     // Moving beyond the bounded Q16.16 world coordinate range fails typed and
-    // leaves the live projectile and RNG exactly unchanged. A slow step just
-    // past MAX_WORLD_COORD_RAW still fits i32 raw and fails the Q16.16 world
-    // bound (Math OutOfRange); a fast step crosses i32 AND the gameplay bound
+    // leaves the live projectile and RNG exactly unchanged. A Fire Bolt
+    // starting 400_000 raw below MAX_WORLD_COORD_RAW steps 458_752 raw into
+    // the i32 headroom above the gameplay bound, so `WorldCoord::from_raw`
+    // fails OutOfRange; a step from MAX_WORLD_COORD_RAW itself crosses i32
     // and fails explicit Bounds.
-    let slow_edge = WorldPoint::from_raw(MAX_WORLD_COORD_RAW - 500, 0).unwrap();
+    let slow_edge = WorldPoint::from_raw(MAX_WORLD_COORD_RAW - 400_000, 0).unwrap();
     let mut store = ProjectileStore::new();
-    let mut slow = spawn_for(rules.charged_bolt(), slow_edge, Turn::ZERO);
-    slow.speed_units_per_second = 1;
-    slow.jitter = None;
-    store.spawn(slow).unwrap();
+    store
+        .spawn(spawn_for(rules.fire_bolt(), slow_edge, Turn::ZERO))
+        .unwrap();
     let mut streams = rng(23);
     let store_before = store.clone();
     let rng_before = streams.clone();
@@ -1192,6 +1220,606 @@ fn quantization_helpers_have_explicit_bounded_semantics() {
     assert_eq!(half_step_denominator(), 60);
 }
 
+fn valid_store(rule: &SkillRule) -> ProjectileStore {
+    let mut store = ProjectileStore::new();
+    store
+        .spawn(spawn_for(rule, point_units(0, 0), Turn::ZERO))
+        .unwrap();
+    store
+}
+
+fn snapshot_deserialize_error(value: Value) -> String {
+    let text = serde_json::to_string(&value).expect("tampered value serializes for parse test");
+    serde_json::from_str::<ProjectileStore>(&text)
+        .expect_err("tampered snapshot must be rejected")
+        .to_string()
+}
+
+#[test]
+fn per_skill_spawn_invariants_reject_typed_before_allocation_and_rng() {
+    let rules = rules();
+    let origin = point_units(0, 0);
+    let fire = spawn_for(rules.fire_bolt(), origin, Turn::ZERO);
+    let charged = spawn_for(rules.charged_bolt(), origin, Turn::ZERO);
+    let ice = spawn_for(rules.ice_bolt(), origin, Turn::ZERO);
+    let wrong_veer = JitterSpec {
+        veer_half_turn: CHARGED_BOLT_VEER_HALF_TURN - 1,
+        ..CHARGED_BOLT_JITTER
+    };
+    let invalid_cases: Vec<(&str, ProjectileSpawn, &'static str)> = vec![
+        (
+            "Fire Bolt must reject the Charged jitter rule",
+            ProjectileSpawn {
+                jitter: Some(CHARGED_BOLT_JITTER),
+                ..fire.clone()
+            },
+            "spawn.jitter",
+        ),
+        (
+            "Fire Bolt must reject jitter even with mismatched veer",
+            ProjectileSpawn {
+                jitter: Some(wrong_veer),
+                ..fire.clone()
+            },
+            "spawn.jitter",
+        ),
+        (
+            "Fire Bolt must reject chill units",
+            ProjectileSpawn {
+                chill_units: 36_000,
+                ..fire.clone()
+            },
+            "spawn.chill_units",
+        ),
+        (
+            "Fire Bolt must reject pierce 1",
+            ProjectileSpawn {
+                pierce_count: 1,
+                ..fire.clone()
+            },
+            "spawn.pierce_count",
+        ),
+        (
+            "Charged Bolt requires its verified jitter rule",
+            ProjectileSpawn {
+                jitter: None,
+                ..charged.clone()
+            },
+            "spawn.jitter",
+        ),
+        (
+            "Charged Bolt rejects a different veer half-turn",
+            ProjectileSpawn {
+                jitter: Some(JitterSpec {
+                    veer_half_turn: CHARGED_BOLT_VEER_HALF_TURN - 1,
+                    ..CHARGED_BOLT_JITTER
+                }),
+                ..charged.clone()
+            },
+            "spawn.jitter",
+        ),
+        (
+            "Charged Bolt rejects a different reset timer",
+            ProjectileSpawn {
+                jitter: Some(JitterSpec {
+                    timer_reset_units: 2_401,
+                    ..CHARGED_BOLT_JITTER
+                }),
+                ..charged.clone()
+            },
+            "spawn.jitter",
+        ),
+        (
+            "Charged Bolt must reject chill units",
+            ProjectileSpawn {
+                chill_units: 36_000,
+                ..charged.clone()
+            },
+            "spawn.chill_units",
+        ),
+        (
+            "Charged Bolt must reject pierce 1",
+            ProjectileSpawn {
+                pierce_count: 1,
+                ..charged.clone()
+            },
+            "spawn.pierce_count",
+        ),
+        (
+            "Ice Bolt must reject jitter",
+            ProjectileSpawn {
+                jitter: Some(CHARGED_BOLT_JITTER),
+                ..ice.clone()
+            },
+            "spawn.jitter",
+        ),
+        (
+            "Ice Bolt must reject zero chill",
+            ProjectileSpawn {
+                chill_units: 0,
+                ..ice.clone()
+            },
+            "spawn.chill_units",
+        ),
+        (
+            "Ice Bolt must reject chill off by one unit",
+            ProjectileSpawn {
+                chill_units: 35_999,
+                ..ice.clone()
+            },
+            "spawn.chill_units",
+        ),
+        (
+            "Ice Bolt must reject pierce 0",
+            ProjectileSpawn {
+                pierce_count: 0,
+                ..ice.clone()
+            },
+            "spawn.pierce_count",
+        ),
+        (
+            "Ice Bolt must reject pierce 2",
+            ProjectileSpawn {
+                pierce_count: 2,
+                ..ice.clone()
+            },
+            "spawn.pierce_count",
+        ),
+    ];
+
+    let mut store = ProjectileStore::new();
+    let streams = rng(0x1234_5678);
+    let rng_before = streams.clone();
+    for (label, bad, expected_field) in invalid_cases {
+        let error = store.spawn(bad).unwrap_err();
+        assert!(
+            matches!(error, ProjectileError::Bounds { field, .. } if field == expected_field),
+            "{label}: expected {expected_field}, got {error:?}"
+        );
+        assert!(store.is_empty(), "{label}: no projectile allocated");
+        assert_eq!(store.next_id(), 1, "{label}: id not consumed");
+        assert_eq!(streams, rng_before, "{label}: rng untouched");
+    }
+
+    // Repeating an invalid spawn and then a valid one allocates the exact
+    // same first id/position as a fresh store with no RNG drift.
+    let error = store
+        .spawn(ProjectileSpawn {
+            jitter: Some(CHARGED_BOLT_JITTER),
+            chill_units: 36_000,
+            ..fire.clone()
+        })
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        ProjectileError::Bounds {
+            field: "spawn.jitter",
+            ..
+        }
+    ));
+    let created_fire = store.spawn(fire.clone()).unwrap();
+    assert_eq!(created_fire.id, ProjectileId::new(1));
+    assert_eq!(created_fire.position, origin);
+    assert_eq!(created_fire.hits_remaining, 1);
+    assert_eq!(created_fire.chill_units, 0);
+    assert_eq!(created_fire.jitter, None);
+    assert_eq!(store.next_id(), 2);
+    let created_charged = store.spawn(charged.clone()).unwrap();
+    assert_eq!(created_charged.id, ProjectileId::new(2));
+    assert_eq!(created_charged.hits_remaining, 1);
+    assert_eq!(created_charged.chill_units, 0);
+    assert_eq!(created_charged.jitter, Some(CHARGED_BOLT_JITTER));
+    let created_ice = store.spawn(ice.clone()).unwrap();
+    assert_eq!(created_ice.id, ProjectileId::new(3));
+    assert_eq!(created_ice.hits_remaining, 2);
+    assert_eq!(created_ice.chill_units, ICE_BOLT_CHILL_UNITS);
+    assert_eq!(created_ice.jitter, None);
+    assert_eq!(streams, rng_before);
+    assert_eq!(store.len(), 3);
+}
+
+#[test]
+fn per_skill_snapshot_invariants_reject_tampering_and_min_timer_is_typed() {
+    let rules = rules();
+    let fire = serde_json::to_value(valid_store(rules.fire_bolt())).unwrap();
+    let charged = serde_json::to_value(valid_store(rules.charged_bolt())).unwrap();
+    let ice = serde_json::to_value(valid_store(rules.ice_bolt())).unwrap();
+    let jitter_json = json!(CHARGED_BOLT_JITTER);
+
+    let invalid: Vec<(&str, Value)> = vec![
+        ("Fire with valid jitter", {
+            let mut v = fire.clone();
+            v["projectiles"][0]["jitter"] = jitter_json.clone();
+            v
+        }),
+        ("Fire with chill", {
+            let mut v = fire.clone();
+            v["projectiles"][0]["chill_units"] = json!(36_000);
+            v
+        }),
+        ("Fire with hits_remaining 2", {
+            let mut v = fire.clone();
+            v["projectiles"][0]["hits_remaining"] = json!(2);
+            v
+        }),
+        ("Fire with hit history", {
+            let mut v = fire.clone();
+            v["projectiles"][0]["hit_ids"] = json!([7]);
+            v
+        }),
+        ("Charged without jitter", {
+            let mut v = charged.clone();
+            v["projectiles"][0]["jitter"] = json!(null);
+            v
+        }),
+        ("Charged with chill", {
+            let mut v = charged.clone();
+            v["projectiles"][0]["chill_units"] = json!(36_000);
+            v
+        }),
+        ("Charged with hits_remaining 2", {
+            let mut v = charged.clone();
+            v["projectiles"][0]["hits_remaining"] = json!(2);
+            v
+        }),
+        ("Charged with hit history", {
+            let mut v = charged.clone();
+            v["projectiles"][0]["hit_ids"] = json!([7]);
+            v
+        }),
+        ("Ice with jitter", {
+            let mut v = ice.clone();
+            v["projectiles"][0]["jitter"] = jitter_json.clone();
+            v
+        }),
+        ("Ice with zero chill", {
+            let mut v = ice.clone();
+            v["projectiles"][0]["chill_units"] = json!(0);
+            v
+        }),
+        ("Ice with chill off by one", {
+            let mut v = ice.clone();
+            v["projectiles"][0]["chill_units"] = json!(35_999);
+            v
+        }),
+        ("Ice with two remaining hits and one history id", {
+            let mut v = ice.clone();
+            v["projectiles"][0]["hits_remaining"] = json!(2);
+            v["projectiles"][0]["hit_ids"] = json!([7]);
+            v
+        }),
+        ("Ice with one remaining hit and empty history", {
+            let mut v = ice.clone();
+            v["projectiles"][0]["hits_remaining"] = json!(1);
+            v["projectiles"][0]["hit_ids"] = json!([]);
+            v
+        }),
+        ("Ice with one remaining hit and two history ids", {
+            let mut v = ice.clone();
+            v["projectiles"][0]["hits_remaining"] = json!(1);
+            v["projectiles"][0]["hit_ids"] = json!([7, 8]);
+            v
+        }),
+        ("Fire with i64::MIN timer", {
+            let mut v = fire.clone();
+            v["projectiles"][0]["timer_units"] = json!(i64::MIN);
+            v
+        }),
+        ("Fire with i64::MAX timer", {
+            let mut v = fire.clone();
+            v["projectiles"][0]["timer_units"] = json!(i64::MAX);
+            v
+        }),
+        ("Fire with timer below -MAX", {
+            let mut v = fire.clone();
+            v["projectiles"][0]["timer_units"] = json!(-MAX_PROJECTILE_TIME_UNITS - 1);
+            v
+        }),
+        ("Fire with timer above MAX", {
+            let mut v = fire.clone();
+            v["projectiles"][0]["timer_units"] = json!(MAX_PROJECTILE_TIME_UNITS + 1);
+            v
+        }),
+        ("Fire with i64::MIN chill", {
+            let mut v = fire.clone();
+            v["projectiles"][0]["chill_units"] = json!(i64::MIN);
+            v
+        }),
+        ("Fire with i64::MIN life", {
+            let mut v = fire.clone();
+            v["projectiles"][0]["life_units"] = json!(i64::MIN);
+            v
+        }),
+        ("Ice with i64::MIN timer", {
+            let mut v = ice.clone();
+            v["projectiles"][0]["timer_units"] = json!(i64::MIN);
+            v
+        }),
+        ("Charged with i64::MIN timer", {
+            let mut v = charged.clone();
+            v["projectiles"][0]["timer_units"] = json!(i64::MIN);
+            v
+        }),
+    ];
+    // Boundary values that remain valid snapshots: timer exactly -MAX and
+    // -MAX+1000 are accepted; Ice middle history states are exact.
+    let mut valid = Vec::new();
+    let mut min_timer = fire.clone();
+    min_timer["projectiles"][0]["timer_units"] = json!(-MAX_PROJECTILE_TIME_UNITS);
+    valid.push(("Fire with timer -MAX", min_timer));
+    let mut near_min = fire.clone();
+    near_min["projectiles"][0]["timer_units"] = json!(-MAX_PROJECTILE_TIME_UNITS + 1000);
+    valid.push(("Fire with timer -MAX+1000", near_min));
+    let mut ice_mid = ice.clone();
+    ice_mid["projectiles"][0]["hits_remaining"] = json!(1);
+    ice_mid["projectiles"][0]["hit_ids"] = json!([7]);
+    valid.push(("Ice with one remaining hit and one history id", ice_mid));
+    let mut ice_fresh = ice.clone();
+    ice_fresh["projectiles"][0]["hits_remaining"] = json!(2);
+    ice_fresh["projectiles"][0]["hit_ids"] = json!([]);
+    valid.push(("Ice with two remaining hits and empty history", ice_fresh));
+
+    for (label, value) in invalid {
+        let message = snapshot_deserialize_error(value);
+        assert!(
+            message.contains("invalid projectile snapshot"),
+            "{label}: expected typed InvalidSnapshot, got {message}"
+        );
+        if label.contains("timer") {
+            assert!(
+                message.contains("timer units"),
+                "{label}: expected typed timer bound detail, got {message}"
+            );
+        }
+        if label.contains("life") {
+            assert!(
+                message.contains("life units"),
+                "{label}: expected typed life bound detail, got {message}"
+            );
+        }
+    }
+    for (label, value) in valid {
+        let text = serde_json::to_string(&value).unwrap();
+        let restored: ProjectileStore = serde_json::from_str(&text)
+            .unwrap_or_else(|error| panic!("{label} must stay valid: {error}"));
+        restored.validate_snapshot().unwrap();
+    }
+}
+
+#[test]
+fn tampered_fire_jitter_chill_is_rejected_without_rotation_or_rng_change() {
+    let rules = rules();
+    let fire_store = valid_store(rules.fire_bolt());
+    let fire_text = serde_json::to_string(&fire_store).unwrap();
+    let mut streams = rng(0x1234_5678);
+    let rng_before = streams.clone();
+    let mut tampered = serde_json::to_value(&fire_store).unwrap();
+    tampered["projectiles"][0]["jitter"] = json!(CHARGED_BOLT_JITTER);
+    tampered["projectiles"][0]["chill_units"] = json!(36_000);
+    let error = snapshot_deserialize_error(tampered);
+    assert!(error.contains("invalid projectile snapshot"), "got {error}");
+    // Rejection did not touch the original store, its bytes or RNG.
+    assert_eq!(serde_json::to_string(&fire_store).unwrap(), fire_text);
+    assert_eq!(streams, rng_before);
+    assert_eq!(
+        fire_store
+            .get_required(ProjectileId::new(1))
+            .unwrap()
+            .direction(),
+        Turn::ZERO
+    );
+    // Stepping the valid Fire projectile neither rotates it nor draws RNG.
+    let mut store = fire_store;
+    let empty: [TargetActor; 0] = [];
+    let result = step(&mut store, &mut streams, 0, &empty).unwrap();
+    assert_eq!(streams, rng_before);
+    assert_eq!(result.alive.len(), 1);
+    assert_eq!(result.alive[0].direction(), Turn::ZERO);
+    assert_eq!(result.alive[0].position(), point_units(14, 0));
+    assert_eq!(
+        result
+            .events
+            .iter()
+            .filter(|event| matches!(event, ProjectileEvent::Jitter(_)))
+            .count(),
+        0
+    );
+}
+
+#[test]
+fn timer_units_decrement_is_bounds_checked_before_assignment_with_rollback() {
+    let rules = rules();
+    let empty: [TargetActor; 0] = [];
+    let fire_store = valid_store(rules.fire_bolt());
+    let fire_id = ProjectileId::new(1);
+
+    for (label, timer) in [
+        ("exact -MAX", -MAX_PROJECTILE_TIME_UNITS),
+        ("-MAX + 999", -MAX_PROJECTILE_TIME_UNITS + 999),
+    ] {
+        let mut store = store_with_timer(&fire_store, fire_id, timer);
+        assert_eq!(
+            store.get_required(fire_id).unwrap().timer_units(),
+            timer,
+            "{label}: pre-decrement valid snapshot"
+        );
+        let bytes_before = serde_json::to_string(&store).unwrap();
+        let store_before = store.clone();
+        let mut streams = rng(0x1234_5678);
+        let rng_before = streams.clone();
+        let error = step(&mut store, &mut streams, 0, &empty).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                ProjectileError::Bounds {
+                    field: "timer_units",
+                    ..
+                }
+            ),
+            "{label}: expected typed timer bounds error, got {error:?}"
+        );
+        assert_eq!(store, store_before, "{label}: store rolled back");
+        assert_eq!(
+            serde_json::to_string(&store).unwrap(),
+            bytes_before,
+            "{label}: snapshot bytes identical after rejected update"
+        );
+        assert_eq!(streams, rng_before, "{label}: RNG untouched/rolled back");
+    }
+
+    // -MAX + 1000 decrements to exactly -MAX, stays serializable and moves.
+    let mut store = store_with_timer(
+        &fire_store,
+        fire_id,
+        -MAX_PROJECTILE_TIME_UNITS + TIME_UNITS_PER_TICK,
+    );
+    let mut streams = rng(0x1234_5678);
+    let result = step(&mut store, &mut streams, 0, &empty).unwrap();
+    assert_eq!(result.alive.len(), 1);
+    assert_eq!(result.alive[0].timer_units(), -MAX_PROJECTILE_TIME_UNITS);
+    assert_eq!(result.alive[0].position(), point_units(14, 0));
+    assert_eq!(streams.gameplay().draw_count(), 0);
+    let roundtrip: ProjectileStore =
+        serde_json::from_str(&serde_json::to_string(&store).unwrap()).unwrap();
+    assert_eq!(roundtrip, store);
+
+    // Charged Bolt at exact -MAX fails before any jitter draw/rotation.
+    let charged_store = valid_store(rules.charged_bolt());
+    let mut charged_min = store_with_timer(&charged_store, fire_id, -MAX_PROJECTILE_TIME_UNITS);
+    let bytes_before = serde_json::to_string(&charged_min).unwrap();
+    let store_before = charged_min.clone();
+    let mut streams = rng(0x1234_5678);
+    let rng_before = streams.clone();
+    let error = step(&mut charged_min, &mut streams, 0, &empty).unwrap_err();
+    assert!(matches!(
+        error,
+        ProjectileError::Bounds {
+            field: "timer_units",
+            ..
+        }
+    ));
+    assert_eq!(charged_min, store_before);
+    assert_eq!(serde_json::to_string(&charged_min).unwrap(), bytes_before);
+    assert_eq!(streams, rng_before);
+    assert_eq!(
+        charged_min.get_required(fire_id).unwrap().direction(),
+        Turn::ZERO
+    );
+
+    // A Charged -MAX + 1000 snapshot decrements to -MAX (valid) and then its
+    // normal jitter reset still replaces the timer with 2400 and draws once.
+    let mut charged_ready = store_with_timer(
+        &charged_store,
+        fire_id,
+        -MAX_PROJECTILE_TIME_UNITS + TIME_UNITS_PER_TICK,
+    );
+    let mut streams = rng(0x1234_5678);
+    let result = step(&mut charged_ready, &mut streams, 0, &empty).unwrap();
+    assert_eq!(result.alive.len(), 1);
+    assert_eq!(
+        result.alive[0].timer_units(),
+        CHARGED_BOLT_JITTER_RESET_UNITS
+    );
+    assert_eq!(streams.gameplay().draw_count(), 1);
+    assert!(matches!(
+        result.events.first(),
+        Some(ProjectileEvent::Jitter(_))
+    ));
+    let roundtrip: ProjectileStore =
+        serde_json::from_str(&serde_json::to_string(&charged_ready).unwrap()).unwrap();
+    assert_eq!(roundtrip, charged_ready);
+}
+
+#[test]
+fn physical_fan_and_jitter_radian_quantization_matches_600_500_mrad() {
+    // Independent test-side float check (not authoritative simulation
+    // arithmetic) of the integer turn quantization against physical radians.
+    fn physical_radians(turns: i32) -> f64 {
+        f64::from(turns) * std::f64::consts::TAU / 65_536.0
+    }
+    fn assert_radians(actual: f64, expected: f64, label: &str) {
+        assert!(
+            (actual - expected).abs() <= 0.001,
+            "{label}: actual {actual} expected {expected}"
+        );
+    }
+    let expected_fan: u32 = (0.6_f64 / std::f64::consts::TAU * 65_536.0).round() as u32;
+    let expected_veer: u32 = (0.5_f64 / std::f64::consts::TAU * 65_536.0).round() as u32;
+    assert_eq!(expected_fan, 6_258);
+    assert_eq!(expected_veer, 5_215);
+    assert_eq!(radians_decimal_to_turns("0.6").unwrap(), 6_258);
+    assert_eq!(radians_decimal_to_turns("0.5").unwrap(), 5_215);
+    assert_eq!(CHARGED_BOLT_FAN_HALF_TURN, 6_258);
+    assert_eq!(CHARGED_BOLT_VEER_HALF_TURN, 5_215);
+
+    assert_radians(physical_radians(6_258), 0.6, "fan +0.6 rad");
+    assert_radians(physical_radians(-6_258), -0.6, "fan -0.6 rad");
+    assert_radians(physical_radians(5_215), 0.5, "jitter veer +0.5 rad");
+    assert_radians(physical_radians(-5_215), -0.5, "jitter veer -0.5 rad");
+    assert_radians(physical_radians(3_129), 0.3, "fan midpoint +0.3 rad");
+    assert_radians(physical_radians(-3_129), -0.3, "fan midpoint -0.3 rad");
+
+    // 1.2 rad is a distinct turn count and fails the 0.6-rad threshold:
+    // the helper must not over-accept a doubled fan.
+    let double_fan = radians_decimal_to_turns("1.2").unwrap();
+    assert_eq!(double_fan, 12_516);
+    assert_ne!(double_fan, CHARGED_BOLT_FAN_HALF_TURN);
+    assert_radians(physical_radians(12_516), 1.2, "unexpected 1.2 rad");
+    assert!(physical_radians(12_516).abs() > 0.6 + 0.001);
+    assert!(physical_radians(10_430).abs() > 0.6 + 0.001); // 1.0 rad
+
+    // Raw gameplay u32 payload mapping spans exactly [-6258, +6258] turns
+    // and matches the independent centered-radian formula within 1 mrad.
+    assert_eq!(
+        centered_u32_to_turn_offset(0, CHARGED_BOLT_FAN_HALF_TURN).unwrap(),
+        -6_258
+    );
+    assert_eq!(
+        centered_u32_to_turn_offset(1 << 31, CHARGED_BOLT_FAN_HALF_TURN).unwrap(),
+        0
+    );
+    assert_eq!(
+        centered_u32_to_turn_offset(u32::MAX, CHARGED_BOLT_FAN_HALF_TURN).unwrap(),
+        6_258
+    );
+    assert_eq!(
+        centered_u32_to_turn_offset(0xC000_0000, CHARGED_BOLT_FAN_HALF_TURN).unwrap(),
+        3_129
+    );
+    assert_eq!(
+        centered_u32_to_turn_offset(0x4000_0000, CHARGED_BOLT_FAN_HALF_TURN).unwrap(),
+        -3_129
+    );
+    for raw in [
+        0,
+        1,
+        1 << 20,
+        0x4000_0000,
+        1 << 31,
+        0xC000_0000,
+        u32::MAX - 1,
+        u32::MAX,
+    ] {
+        let offset = centered_u32_to_turn_offset(raw, CHARGED_BOLT_FAN_HALF_TURN).unwrap();
+        let actual = physical_radians(offset);
+        let centered = (f64::from(raw) - 2_147_483_648.0) / 2_147_483_648.0;
+        assert_radians(actual, centered * 0.6, &format!("raw {raw} fan map"));
+        assert!(
+            actual.abs() <= 0.6 + 0.001,
+            "raw {raw} produced {actual} rad outside the 0.6-rad fan"
+        );
+    }
+    for raw in [0, 1 << 31, u32::MAX] {
+        let offset = centered_u32_to_turn_offset(raw, CHARGED_BOLT_VEER_HALF_TURN).unwrap();
+        let centered = (f64::from(raw) - 2_147_483_648.0) / 2_147_483_648.0;
+        assert_radians(
+            physical_radians(offset),
+            centered * 0.5,
+            &format!("raw {raw} veer map"),
+        );
+    }
+}
+
 #[test]
 fn angle_scenario_json_golden_is_byte_equal_native_and_wasm() {
     let rules = rules();
@@ -1229,6 +1857,7 @@ fn angle_scenario_json_golden_is_byte_equal_native_and_wasm() {
     let actual = serde_json::to_string(&combined).unwrap();
     let value: Value = serde_json::from_str(&actual).unwrap();
     assert_json_integer_only(&value);
+    assert_eq!(actual.len(), 10_524, "reviewed golden byte length");
     assert_eq!(
         actual,
         r##"{"cast":{"phase":"Skills","casts":[{"skill":"ChargedBolt","target":{"id":1,"position":{"x":26214400,"y":0},"radius":720896,"aim":0},"projectile_ids":[1,2,3,4,5],"phase":"Skills","cooldown_remaining_units":39800,"cast_share":1,"mana_spent":0,"rng_draws":[{"raw_draw":455919406,"turn_offset":-4929},{"raw_draw":4042750857,"turn_offset":5523},{"raw_draw":4036713555,"turn_offset":5505},{"raw_draw":1004527575,"turn_offset":-3331},{"raw_draw":3885174651,"turn_offset":5064}]}],"created":[{"id":1,"skill":"ChargedBolt","element":"Lightning","position":{"x":0,"y":0},"direction":60607,"speed_units_per_second":252,"damage":11,"radius":262144,"lifetime_units":82320,"hits_remaining":1,"chill_units":0,"jitter":{"draws_per_tick":1,"timer_reset_units":2400,"veer_half_turn":5215}},{"id":2,"skill":"ChargedBolt","element":"Lightning","position":{"x":0,"y":0},"direction":5523,"speed_units_per_second":252,"damage":11,"radius":262144,"lifetime_units":82320,"hits_remaining":1,"chill_units":0,"jitter":{"draws_per_tick":1,"timer_reset_units":2400,"veer_half_turn":5215}},{"id":3,"skill":"ChargedBolt","element":"Lightning","position":{"x":0,"y":0},"direction":5505,"speed_units_per_second":252,"damage":11,"radius":262144,"lifetime_units":82320,"hits_remaining":1,"chill_units":0,"jitter":{"draws_per_tick":1,"timer_reset_units":2400,"veer_half_turn":5215}},{"id":4,"skill":"ChargedBolt","element":"Lightning","position":{"x":0,"y":0},"direction":62205,"speed_units_per_second":252,"damage":11,"radius":262144,"lifetime_units":82320,"hits_remaining":1,"chill_units":0,"jitter":{"draws_per_tick":1,"timer_reset_units":2400,"veer_half_turn":5215}},{"id":5,"skill":"ChargedBolt","element":"Lightning","position":{"x":0,"y":0},"direction":5064,"speed_units_per_second":252,"damage":11,"radius":262144,"lifetime_units":82320,"hits_remaining":1,"chill_units":0,"jitter":{"draws_per_tick":1,"timer_reset_units":2400,"veer_half_turn":5215}}]},"step0":{"phase":"Projectiles","tick":0,"events":[{"Jitter":{"projectile_id":1,"raw_draw":3342903291,"turn_offset":2903,"timer_reset_units":2400,"direction":63510}},{"Moved":{"projectile_id":1,"half_step":0,"position":{"x":270072,"y":-53130},"life_remaining_units":81320}},{"Moved":{"projectile_id":1,"half_step":1,"position":{"x":540145,"y":-106260},"life_remaining_units":81320}},{"Jitter":{"projectile_id":2,"raw_draw":1200158424,"turn_offset":-2301,"timer_reset_units":2400,"direction":3222}},{"Moved":{"projectile_id":2,"half_step":0,"position":{"x":262222,"y":83680},"life_remaining_units":81320}},{"Moved":{"projectile_id":2,"half_step":1,"position":{"x":524445,"y":167361},"life_remaining_units":81320}},{"Jitter":{"projectile_id":3,"raw_draw":1464636653,"turn_offset":-1658,"timer_reset_units":2400,"direction":3847}},{"Moved":{"projectile_id":3,"half_step":0,"position":{"x":256741,"y":99233},"life_remaining_units":81320}},{"Moved":{"projectile_id":3,"half_step":1,"position":{"x":513483,"y":198466},"life_remaining_units":81320}},{"Jitter":{"projectile_id":4,"raw_draw":858599751,"turn_offset":-3130,"timer_reset_units":2400,"direction":59075}},{"Moved":{"projectile_id":4,"half_step":0,"position":{"x":224112,"y":-159806},"life_remaining_units":81320}},{"Moved":{"projectile_id":4,"half_step":1,"position":{"x":448224,"y":-319612},"life_remaining_units":81320}},{"Jitter":{"projectile_id":5,"raw_draw":1533772857,"turn_offset":-1490,"timer_reset_units":2400,"direction":3574}},{"Moved":{"projectile_id":5,"half_step":0,"position":{"x":259249,"y":92479},"life_remaining_units":81320}},{"Moved":{"projectile_id":5,"half_step":1,"position":{"x":518498,"y":184959},"life_remaining_units":81320}}],"alive":[{"id":1,"skill":"ChargedBolt","element":"Lightning","position":{"x":540145,"y":-106260},"direction":63510,"speed_units_per_second":252,"damage":11,"radius":262144,"life_units":81320,"timer_units":2400,"hits_remaining":1,"chill_units":0,"hit_ids":[],"residual_x":12,"residual_y":0,"jitter":{"draws_per_tick":1,"timer_reset_units":2400,"veer_half_turn":5215}},{"id":2,"skill":"ChargedBolt","element":"Lightning","position":{"x":524445,"y":167361},"direction":3222,"speed_units_per_second":252,"damage":11,"radius":262144,"life_units":81320,"timer_units":2400,"hits_remaining":1,"chill_units":0,"hit_ids":[],"residual_x":36,"residual_y":36,"jitter":{"draws_per_tick":1,"timer_reset_units":2400,"veer_half_turn":5215}},{"id":3,"skill":"ChargedBolt","element":"Lightning","position":{"x":513483,"y":198466},"direction":3847,"speed_units_per_second":252,"damage":11,"radius":262144,"life_units":81320,"timer_units":2400,"hits_remaining":1,"chill_units":0,"hit_ids":[],"residual_x":36,"residual_y":48,"jitter":{"draws_per_tick":1,"timer_reset_units":2400,"veer_half_turn":5215}},{"id":4,"skill":"ChargedBolt","element":"Lightning","position":{"x":448224,"y":-319612},"direction":59075,"speed_units_per_second":252,"damage":11,"radius":262144,"life_units":81320,"timer_units":2400,"hits_remaining":1,"chill_units":0,"hit_ids":[],"residual_x":0,"residual_y":24,"jitter":{"draws_per_tick":1,"timer_reset_units":2400,"veer_half_turn":5215}},{"id":5,"skill":"ChargedBolt","element":"Lightning","position":{"x":518498,"y":184959},"direction":3574,"speed_units_per_second":252,"damage":11,"radius":262144,"life_units":81320,"timer_units":2400,"hits_remaining":1,"chill_units":0,"hit_ids":[],"residual_x":24,"residual_y":36,"jitter":{"draws_per_tick":1,"timer_reset_units":2400,"veer_half_turn":5215}}],"hits":[]},"step1":{"phase":"Projectiles","tick":1,"events":[{"Moved":{"projectile_id":1,"half_step":0,"position":{"x":810217,"y":-159390},"life_remaining_units":80320}},{"Moved":{"projectile_id":1,"half_step":1,"position":{"x":1080290,"y":-212520},"life_remaining_units":80320}},{"Moved":{"projectile_id":2,"half_step":0,"position":{"x":786668,"y":251042},"life_remaining_units":80320}},{"Moved":{"projectile_id":2,"half_step":1,"position":{"x":1048891,"y":334723},"life_remaining_units":80320}},{"Moved":{"projectile_id":3,"half_step":0,"position":{"x":770225,"y":297700},"life_remaining_units":80320}},{"Moved":{"projectile_id":3,"half_step":1,"position":{"x":1026967,"y":396933},"life_remaining_units":80320}},{"Moved":{"projectile_id":4,"half_step":0,"position":{"x":672336,"y":-479418},"life_remaining_units":80320}},{"Moved":{"projectile_id":4,"half_step":1,"position":{"x":896448,"y":-639224},"life_remaining_units":80320}},{"Moved":{"projectile_id":5,"half_step":0,"position":{"x":777747,"y":277439},"life_remaining_units":80320}},{"Moved":{"projectile_id":5,"half_step":1,"position":{"x":1036996,"y":369919},"life_remaining_units":80320}}],"alive":[{"id":1,"skill":"ChargedBolt","element":"Lightning","position":{"x":1080290,"y":-212520},"direction":63510,"speed_units_per_second":252,"damage":11,"radius":262144,"life_units":80320,"timer_units":1400,"hits_remaining":1,"chill_units":0,"hit_ids":[],"residual_x":24,"residual_y":0,"jitter":{"draws_per_tick":1,"timer_reset_units":2400,"veer_half_turn":5215}},{"id":2,"skill":"ChargedBolt","element":"Lightning","position":{"x":1048891,"y":334723},"direction":3222,"speed_units_per_second":252,"damage":11,"radius":262144,"life_units":80320,"timer_units":1400,"hits_remaining":1,"chill_units":0,"hit_ids":[],"residual_x":12,"residual_y":12,"jitter":{"draws_per_tick":1,"timer_reset_units":2400,"veer_half_turn":5215}},{"id":3,"skill":"ChargedBolt","element":"Lightning","position":{"x":1026967,"y":396933},"direction":3847,"speed_units_per_second":252,"damage":11,"radius":262144,"life_units":80320,"timer_units":1400,"hits_remaining":1,"chill_units":0,"hit_ids":[],"residual_x":12,"residual_y":36,"jitter":{"draws_per_tick":1,"timer_reset_units":2400,"veer_half_turn":5215}},{"id":4,"skill":"ChargedBolt","element":"Lightning","position":{"x":896448,"y":-639224},"direction":59075,"speed_units_per_second":252,"damage":11,"radius":262144,"life_units":80320,"timer_units":1400,"hits_remaining":1,"chill_units":0,"hit_ids":[],"residual_x":0,"residual_y":48,"jitter":{"draws_per_tick":1,"timer_reset_units":2400,"veer_half_turn":5215}},{"id":5,"skill":"ChargedBolt","element":"Lightning","position":{"x":1036996,"y":369919},"direction":3574,"speed_units_per_second":252,"damage":11,"radius":262144,"life_units":80320,"timer_units":1400,"hits_remaining":1,"chill_units":0,"hit_ids":[],"residual_x":48,"residual_y":12,"jitter":{"draws_per_tick":1,"timer_reset_units":2400,"veer_half_turn":5215}}],"hits":[]},"store":{"schema_version":1,"next_id":6,"projectiles":[{"id":1,"skill":"ChargedBolt","element":"Lightning","position":{"x":1080290,"y":-212520},"direction":63510,"speed_units_per_second":252,"damage":11,"radius":262144,"life_units":80320,"timer_units":1400,"hits_remaining":1,"chill_units":0,"hit_ids":[],"residual_x":24,"residual_y":0,"jitter":{"draws_per_tick":1,"timer_reset_units":2400,"veer_half_turn":5215}},{"id":2,"skill":"ChargedBolt","element":"Lightning","position":{"x":1048891,"y":334723},"direction":3222,"speed_units_per_second":252,"damage":11,"radius":262144,"life_units":80320,"timer_units":1400,"hits_remaining":1,"chill_units":0,"hit_ids":[],"residual_x":12,"residual_y":12,"jitter":{"draws_per_tick":1,"timer_reset_units":2400,"veer_half_turn":5215}},{"id":3,"skill":"ChargedBolt","element":"Lightning","position":{"x":1026967,"y":396933},"direction":3847,"speed_units_per_second":252,"damage":11,"radius":262144,"life_units":80320,"timer_units":1400,"hits_remaining":1,"chill_units":0,"hit_ids":[],"residual_x":12,"residual_y":36,"jitter":{"draws_per_tick":1,"timer_reset_units":2400,"veer_half_turn":5215}},{"id":4,"skill":"ChargedBolt","element":"Lightning","position":{"x":896448,"y":-639224},"direction":59075,"speed_units_per_second":252,"damage":11,"radius":262144,"life_units":80320,"timer_units":1400,"hits_remaining":1,"chill_units":0,"hit_ids":[],"residual_x":0,"residual_y":48,"jitter":{"draws_per_tick":1,"timer_reset_units":2400,"veer_half_turn":5215}},{"id":5,"skill":"ChargedBolt","element":"Lightning","position":{"x":1036996,"y":369919},"direction":3574,"speed_units_per_second":252,"damage":11,"radius":262144,"life_units":80320,"timer_units":1400,"hits_remaining":1,"chill_units":0,"hit_ids":[],"residual_x":48,"residual_y":12,"jitter":{"draws_per_tick":1,"timer_reset_units":2400,"veer_half_turn":5215}}]},"rng":{"run_seed":305419896,"gameplay":{"seed":305419896,"state":1441208842,"begun":{},"draws":10},"item_ids":{"seed":3838027315,"state":3838027315,"begun":{},"draws":0},"shattered_light":{"seed":3819830434,"state":1356428951,"begun":{},"draws":1},"shattered_light_plan_seed":3511862796}}"##

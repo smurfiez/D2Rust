@@ -84,6 +84,26 @@
 //!
 //! No caller can obtain a [`SkillRules`] without verified content, and no
 //! unknown skill damage default exists.
+//!
+//! # Scoped canonical iteration order
+//!
+//! The skills phase iterates the three known opening skills in the fixed
+//! canonical [`SkillKind::ALL`] order (Fire Bolt, Charged Bolt, Ice Bolt),
+//! matching the evidenced opening hand for this slice. It does not yet
+//! model later learned-card ordering or card-order metadata that the full
+//! game's `learned.skills` sequence carries; that ordering must be introduced
+//! with typed new-card fields before multi-skill order can be claimed. This
+//! is a scoped D2Rust rule, not a claim of legacy replay/state ordering.
+//!
+//! # Volley boundary
+//!
+//! Fire Bolt and Ice Bolt casts are single-projectile at verified level 1
+//! (`projectile_count_at_level_1 == 1`). If a future verified record declares
+//! a different Fire/Ice count, rule conversion rejects it with
+//! [`SkillCastError::UnsupportedContent`] rather than aiming several bolts at
+//! the one selected target; per-bolt volley target selection is separate
+//! future work. Charged Bolt's five-spark fan remains supported and uses its
+//! verified one-draw-per-spark count.
 
 use std::fmt;
 
@@ -98,7 +118,11 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use crate::cooldown::{Cooldown, CooldownError};
 use crate::ids::{FoeId, MAX_SAFE_INTEGER, TIME_UNITS_PER_SECOND, TIME_UNITS_PER_TICK};
 use crate::projectiles::{
-    JitterSpec, ProjectileCreated, ProjectileError, ProjectileId, ProjectileSpawn, ProjectileStore,
+    CHARGED_BOLT_FAN_HALF_TURN, CHARGED_BOLT_JITTER, CHARGED_BOLT_JITTER_RESET_UNITS,
+    CHARGED_BOLT_PIERCE_COUNT, CHARGED_BOLT_VEER_HALF_TURN, FIRE_BOLT_CHILL_UNITS,
+    FIRE_BOLT_PIERCE_COUNT, FIRE_BOLT_PROJECTILE_COUNT, ICE_BOLT_CHILL_UNITS,
+    ICE_BOLT_PIERCE_COUNT, ICE_BOLT_PROJECTILE_COUNT, JitterSpec, ProjectileCreated,
+    ProjectileError, ProjectileId, ProjectileSpawn, ProjectileStore,
 };
 use crate::rng::{RngError, RngStreams, StreamId};
 
@@ -179,6 +203,11 @@ impl ElementImmunities {
 }
 
 /// The three ordinary Sorceress opening skills in canonical hand order.
+///
+/// The shared `Bolt` suffix mirrors the verified canonical names in
+/// `d2s_content::OpeningSkillId` (`FireBolt`, `ChargedBolt`, `IceBolt`); it
+/// is deliberate source vocabulary, not accidental duplication.
+#[allow(clippy::enum_variant_names)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum SkillKind {
     FireBolt,
@@ -915,6 +944,25 @@ fn convert_skill_rule(
             detail: "projectile count must be positive".to_owned(),
         });
     }
+    // This opening slice implements only the single-target Fire/Ice bolt
+    // (verified count 1). A verified record with more Fire/Ice bolts is a
+    // volley requiring per-bolt target selection outside this slice, never
+    // silently aimed at the one target.
+    let single_projectile_expected = match kind {
+        SkillKind::FireBolt => Some(FIRE_BOLT_PROJECTILE_COUNT),
+        SkillKind::IceBolt => Some(ICE_BOLT_PROJECTILE_COUNT),
+        SkillKind::ChargedBolt => None,
+    };
+    if let Some(expected) = single_projectile_expected
+        && projectile_count != expected
+    {
+        return Err(SkillCastError::UnsupportedContent {
+            detail: format!(
+                "{} projectile_count_at_level_1={projectile_count} is not the supported single-projectile count {expected}; multi-bolt volley targeting is outside this opening slice",
+                id.display_name()
+            ),
+        });
+    }
     let speed = convert_u32(data.speed_units_per_second(), "speed_units_per_second")?;
     if speed == 0 {
         return Err(SkillCastError::Bounds {
@@ -1013,7 +1061,7 @@ fn convert_skill_rule(
         }
     };
 
-    Ok(SkillRule {
+    let rule = SkillRule {
         kind,
         element,
         damage,
@@ -1029,7 +1077,108 @@ fn convert_skill_rule(
         flight_draws_per_live_spark,
         jitter_timer_reset_units: jitter_reset,
         veer_half_turn,
-    })
+    };
+    validate_rule_invariants(&rule)?;
+    Ok(rule)
+}
+
+/// Reject verified records whose converted per-skill invariants differ from
+/// the projectile rules this opening slice enforces, rather than producing a
+/// [`SkillRule`] that cannot spawn a valid [`ProjectileSpawn`].
+fn validate_rule_invariants(rule: &SkillRule) -> Result<(), SkillCastError> {
+    let unsupported = |detail: String| SkillCastError::UnsupportedContent { detail };
+    match rule.kind {
+        SkillKind::FireBolt => {
+            if rule.projectile_count != FIRE_BOLT_PROJECTILE_COUNT {
+                return Err(unsupported(format!(
+                    "Fire Bolt projectile count {} differs from supported {}",
+                    rule.projectile_count, FIRE_BOLT_PROJECTILE_COUNT
+                )));
+            }
+            if rule.pierce_count != FIRE_BOLT_PIERCE_COUNT {
+                return Err(unsupported(format!(
+                    "Fire Bolt pierce count {} differs from verified {FIRE_BOLT_PIERCE_COUNT}",
+                    rule.pierce_count
+                )));
+            }
+            if rule.chill_units.unwrap_or(FIRE_BOLT_CHILL_UNITS) != FIRE_BOLT_CHILL_UNITS
+                || rule.chill_units.is_some()
+            {
+                return Err(unsupported(
+                    "Fire Bolt unexpectedly declares a chill duration".to_owned(),
+                ));
+            }
+            if rule.fan_half_turn != 0
+                || rule.fan_draws_per_spark != 0
+                || rule.flight_draws_per_live_spark != 0
+                || rule.veer_half_turn != 0
+                || rule.jitter_timer_reset_units != 0
+            {
+                return Err(unsupported(
+                    "Fire Bolt unexpectedly declares fan/jitter RNG".to_owned(),
+                ));
+            }
+        }
+        SkillKind::ChargedBolt => {
+            if rule.pierce_count != CHARGED_BOLT_PIERCE_COUNT {
+                return Err(unsupported(format!(
+                    "Charged Bolt pierce count {} differs from verified {CHARGED_BOLT_PIERCE_COUNT}",
+                    rule.pierce_count
+                )));
+            }
+            if rule.chill_units.is_some() {
+                return Err(unsupported(
+                    "Charged Bolt unexpectedly declares a chill duration".to_owned(),
+                ));
+            }
+            if rule.fan_half_turn != CHARGED_BOLT_FAN_HALF_TURN
+                || rule.veer_half_turn != CHARGED_BOLT_VEER_HALF_TURN
+                || rule.jitter_timer_reset_units != CHARGED_BOLT_JITTER_RESET_UNITS
+                || rule.jitter_spec() != Some(CHARGED_BOLT_JITTER)
+            {
+                return Err(unsupported(
+                    "Charged Bolt fan/jitter quantization differs from the verified 0.6/0.5-radian rule"
+                        .to_owned(),
+                ));
+            }
+            if rule.chill_units.is_some() {
+                return Err(unsupported(
+                    "Charged Bolt chill units differ from verified zero".to_owned(),
+                ));
+            }
+        }
+        SkillKind::IceBolt => {
+            if rule.projectile_count != ICE_BOLT_PROJECTILE_COUNT {
+                return Err(unsupported(format!(
+                    "Ice Bolt projectile count {} differs from supported {}",
+                    rule.projectile_count, ICE_BOLT_PROJECTILE_COUNT
+                )));
+            }
+            if rule.pierce_count != ICE_BOLT_PIERCE_COUNT {
+                return Err(unsupported(format!(
+                    "Ice Bolt pierce count {} differs from verified {ICE_BOLT_PIERCE_COUNT}",
+                    rule.pierce_count
+                )));
+            }
+            if rule.chill_units != Some(ICE_BOLT_CHILL_UNITS) {
+                return Err(unsupported(format!(
+                    "Ice Bolt chill {:?} differs from verified {ICE_BOLT_CHILL_UNITS} units",
+                    rule.chill_units
+                )));
+            }
+            if rule.fan_half_turn != 0
+                || rule.fan_draws_per_spark != 0
+                || rule.flight_draws_per_live_spark != 0
+                || rule.veer_half_turn != 0
+                || rule.jitter_timer_reset_units != 0
+            {
+                return Err(unsupported(
+                    "Ice Bolt unexpectedly declares fan/jitter RNG".to_owned(),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Per-skill cooldown/known state for the three opening skills.

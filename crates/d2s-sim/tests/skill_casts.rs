@@ -117,6 +117,10 @@ fn rules_come_from_verified_content_records_with_exact_conversions() {
     assert_eq!(fire.kind(), SkillKind::FireBolt);
     assert_eq!(fire.element(), Element::Fire);
     assert_eq!(fire.damage(), 21);
+    assert_eq!(
+        fire.projectile_count(),
+        crate::projectiles::FIRE_BOLT_PROJECTILE_COUNT
+    );
     assert_eq!(fire.projectile_count(), 1);
     assert_eq!(fire.speed_units_per_second(), 420);
     assert_eq!(fire.radius(), coord_units(5));
@@ -143,6 +147,10 @@ fn rules_come_from_verified_content_records_with_exact_conversions() {
     assert_eq!(charged.fan_draws_per_spark(), 1);
     assert_eq!(charged.flight_draws_per_live_spark(), 1);
     assert_eq!(charged.veer_half_turn(), 5215);
+    assert_eq!(
+        charged.jitter_timer_reset_units(),
+        crate::projectiles::CHARGED_BOLT_JITTER_RESET_UNITS
+    );
     assert_eq!(charged.jitter_timer_reset_units(), 2400);
 
     let ice = rules.ice_bolt();
@@ -154,6 +162,10 @@ fn rules_come_from_verified_content_records_with_exact_conversions() {
     assert_eq!(ice.radius(), coord_units(5));
     assert_eq!(ice.lifetime_units(), 42_000);
     assert_eq!(ice.pierce_count(), 1);
+    assert_eq!(
+        ice.chill_units(),
+        Some(crate::projectiles::ICE_BOLT_CHILL_UNITS)
+    );
     assert_eq!(ice.chill_units(), Some(36_000));
     assert_eq!(ice.recharge_units(), 36_000);
     assert_eq!(ice.fan_half_turn(), 0);
@@ -193,7 +205,7 @@ fn nearest_target_is_strictly_under_450_and_radius_does_not_synthesize_distance(
     let range = coord_units(450);
     let exact = TargetActor::new(foe(1), point_units(450, 0), coord_units(1000));
     assert_eq!(
-        cast_eligible_nearest(origin, &[exact.clone()], range, Element::Fire).unwrap(),
+        cast_eligible_nearest(origin, std::slice::from_ref(&exact), range, Element::Fire).unwrap(),
         None
     );
     assert_eq!(

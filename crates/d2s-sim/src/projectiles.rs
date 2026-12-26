@@ -62,7 +62,24 @@
 //!   Q16.16 world range fails with [`ProjectileError::Bounds`] or
 //!   [`ProjectileError::Math`] and rolls back the entire update (storage, RNG
 //!   and emitted events). Nothing is clamped, wrapped or truncated
-//!   silently.
+//!   silently. The timer decrement is bounds-checked before assignment or
+//!   any jitter draw, so a valid stored timer at the lower bound
+//!   `-MAX_PROJECTILE_TIME_UNITS` fails typedly with full rollback instead of
+//!   committing an unserializable timer; `-MAX + 1000` still decrements to
+//!   `-MAX` normally. Snapshot timer bounds compare both ends without
+//!   `i64::abs`, so `i64::MIN` is a typed rejection in debug and release
+//!   (never a panic or wrapped acceptance).
+//! - Per-skill invariants from the verified level-1 content are enforced on
+//!   [`ProjectileSpawn`], on snapshot deserialization/validation and before
+//!   each update step: Fire Bolt has no jitter, zero chill, pierce 0 and one
+//!   remaining hit with an empty hit history; Charged Bolt requires the one
+//!   verified jitter rule (one draw, `2400`-unit reset, 0.5-rad veer), zero
+//!   chill, pierce 0 and one remaining hit with empty history; Ice Bolt has
+//!   no jitter, the verified `36_000`-unit chill, pierce 1 and a history of
+//!   `2 - hits_remaining` distinct hit ids (`hits_remaining` in `1..=2`).
+//!   Invalid state fails with [`ProjectileError::Bounds`] before id
+//!   allocation/RNG/position mutation or [`ProjectileError::InvalidSnapshot`]
+//!   on stored JSON; no public spawn helper can override pierce or hit ids.
 //! - Gameplay RNG draws use the named `gameplay` stream's raw `u32` payload
 //!   directly (no float conversion). One update is transactional: all RNG
 //!   advances are staged on a clone and committed only after every projectile
@@ -115,6 +132,31 @@ pub const HALF_STEP_DENOMINATOR: i64 = 60;
 /// Largest bounded projectile time value in integer units (`MAX_SAFE_INTEGER`).
 pub const MAX_PROJECTILE_TIME_UNITS: i64 = MAX_SAFE_INTEGER as i64;
 
+/// Verified level-1 Fire Bolt projectile count (`projectile_count_at_level_1`).
+pub const FIRE_BOLT_PROJECTILE_COUNT: u32 = 1;
+/// Verified level-1 Ice Bolt projectile count (`projectile_count_at_level_1`).
+pub const ICE_BOLT_PROJECTILE_COUNT: u32 = 1;
+/// Verified level-1 Fire Bolt pierce count (`pierce_count = 0`).
+pub const FIRE_BOLT_PIERCE_COUNT: u32 = 0;
+/// Verified level-1 Charged Bolt pierce count (`pierce_count = 0`).
+pub const CHARGED_BOLT_PIERCE_COUNT: u32 = 0;
+/// Verified level-1 Ice Bolt pierce count (`pierce_count = 1`).
+pub const ICE_BOLT_PIERCE_COUNT: u32 = 1;
+/// Fire Bolt carries no chill (`chill_units = 0`).
+pub const FIRE_BOLT_CHILL_UNITS: i64 = 0;
+/// Charged Bolt carries no chill (`chill_units = 0`).
+pub const CHARGED_BOLT_CHILL_UNITS: i64 = 0;
+/// Verified Ice Bolt chill duration in integer time units (`1.2 s = 36_000`).
+pub const ICE_BOLT_CHILL_UNITS: i64 = 36_000;
+/// Verified Charged Bolt fan half-angle in turn positions (`0.6 rad`).
+pub const CHARGED_BOLT_FAN_HALF_TURN: u32 = 6_258;
+/// Verified Charged Bolt jitter veer half-angle in turn positions (`0.5 rad`).
+pub const CHARGED_BOLT_VEER_HALF_TURN: u32 = 5_215;
+/// Verified Charged Bolt jitter draws per live spark when the timer expires.
+pub const CHARGED_BOLT_JITTER_DRAWS_PER_TICK: u32 = 1;
+/// Verified Charged Bolt jitter timer reset in integer time units (`0.08 s`).
+pub const CHARGED_BOLT_JITTER_RESET_UNITS: i64 = 2_400;
+
 /// Stable monotonic projectile identity allocated by [`ProjectileStore`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[repr(transparent)]
@@ -142,6 +184,39 @@ pub struct JitterSpec {
     pub timer_reset_units: i64,
     /// Veer half-angle quantized to turn positions (`5215` for `0.5 rad`).
     pub veer_half_turn: u32,
+}
+
+/// The one verified Charged Bolt jitter rule for this opening slice.
+pub const CHARGED_BOLT_JITTER: JitterSpec = JitterSpec {
+    draws_per_tick: CHARGED_BOLT_JITTER_DRAWS_PER_TICK,
+    timer_reset_units: CHARGED_BOLT_JITTER_RESET_UNITS,
+    veer_half_turn: CHARGED_BOLT_VEER_HALF_TURN,
+};
+
+/// Verified per-skill pierce count for the three opening projectiles.
+const fn expected_pierce_count(skill: SkillKind) -> u32 {
+    match skill {
+        SkillKind::FireBolt => FIRE_BOLT_PIERCE_COUNT,
+        SkillKind::ChargedBolt => CHARGED_BOLT_PIERCE_COUNT,
+        SkillKind::IceBolt => ICE_BOLT_PIERCE_COUNT,
+    }
+}
+
+/// Verified per-skill chill time units for the three opening projectiles.
+const fn expected_chill_units(skill: SkillKind) -> i64 {
+    match skill {
+        SkillKind::FireBolt => FIRE_BOLT_CHILL_UNITS,
+        SkillKind::ChargedBolt => CHARGED_BOLT_CHILL_UNITS,
+        SkillKind::IceBolt => ICE_BOLT_CHILL_UNITS,
+    }
+}
+
+/// Verified per-skill jitter rule: only Charged Bolt jitters in this slice.
+const fn expected_jitter(skill: SkillKind) -> Option<JitterSpec> {
+    match skill {
+        SkillKind::ChargedBolt => Some(CHARGED_BOLT_JITTER),
+        SkillKind::FireBolt | SkillKind::IceBolt => None,
+    }
 }
 
 /// Typed projectile failure. Every variant is returned before caller-visible
@@ -359,7 +434,12 @@ impl Projectile {
                 self.life_units
             )));
         }
-        if self.timer_units.abs() > MAX_PROJECTILE_TIME_UNITS {
+        // Compare both ends directly: `i64::MIN.abs()` panics in debug and
+        // wraps in release, while this rejects both `i64::MIN` and
+        // `i64::MAX` as typed snapshot errors on every profile.
+        if self.timer_units < -MAX_PROJECTILE_TIME_UNITS
+            || self.timer_units > MAX_PROJECTILE_TIME_UNITS
+        {
             return Err(invalid(format!(
                 "projectile timer units {} outside [-{MAX_PROJECTILE_TIME_UNITS}, {MAX_PROJECTILE_TIME_UNITS}]",
                 self.timer_units
@@ -394,6 +474,38 @@ impl Projectile {
         if let Some(jitter) = self.jitter {
             validate_jitter(&jitter)
                 .map_err(|error| invalid(format!("projectile jitter rule is invalid: {error}")))?;
+        }
+        let expected_pierce = expected_pierce_count(self.skill);
+        let total_strikes = expected_pierce
+            .checked_add(1)
+            .ok_or_else(|| invalid("skill strike total overflow".to_owned()))?;
+        if self.chill_units != expected_chill_units(self.skill) {
+            return Err(invalid(format!(
+                "projectile {:?} chill units {} do not match the verified {} units",
+                self.skill,
+                self.chill_units,
+                expected_chill_units(self.skill)
+            )));
+        }
+        if self.hits_remaining > total_strikes {
+            return Err(invalid(format!(
+                "projectile {:?} hits_remaining {} exceeds the verified total of {total_strikes} strikes",
+                self.skill, self.hits_remaining
+            )));
+        }
+        let history_len = u32::try_from(self.hit_ids.len())
+            .map_err(|_| invalid("projectile hit id history length overflow".to_owned()))?;
+        if history_len.checked_add(self.hits_remaining) != Some(total_strikes) {
+            return Err(invalid(format!(
+                "projectile {:?} hit history length {history_len} plus remaining hits {} must equal the verified total of {total_strikes} strikes",
+                self.skill, self.hits_remaining
+            )));
+        }
+        if self.jitter != expected_jitter(self.skill) {
+            return Err(invalid(format!(
+                "projectile {:?} jitter rule does not match its verified skill rule",
+                self.skill
+            )));
         }
         Ok(())
     }
@@ -502,6 +614,85 @@ fn validate_spawn(spawn: &ProjectileSpawn) -> Result<u32, ProjectileError> {
     }
     if let Some(jitter) = spawn.jitter {
         validate_jitter(&jitter)?;
+    }
+    // Per-skill projectile invariants from the verified level-1 opening
+    // record. A custom fixture cannot smuggle a Fire jitter/chill/pierce,
+    // a Charged chill/non-jitter form or an Ice extra pierce/chill through
+    // `ProjectileSpawn`; invalid input fails before any id allocation or
+    // state change.
+    match spawn.skill {
+        SkillKind::FireBolt => {
+            if spawn.jitter.is_some() {
+                return Err(bounds("spawn.jitter", "Fire Bolt has no jitter rule"));
+            }
+            if spawn.chill_units != FIRE_BOLT_CHILL_UNITS {
+                return Err(bounds(
+                    "spawn.chill_units",
+                    format!(
+                        "Fire Bolt chill units must be {FIRE_BOLT_CHILL_UNITS}, found {}",
+                        spawn.chill_units
+                    ),
+                ));
+            }
+            if spawn.pierce_count != FIRE_BOLT_PIERCE_COUNT {
+                return Err(bounds(
+                    "spawn.pierce_count",
+                    format!(
+                        "Fire Bolt pierce count must be {FIRE_BOLT_PIERCE_COUNT}, found {}",
+                        spawn.pierce_count
+                    ),
+                ));
+            }
+        }
+        SkillKind::ChargedBolt => {
+            if spawn.jitter != Some(CHARGED_BOLT_JITTER) {
+                return Err(bounds(
+                    "spawn.jitter",
+                    "Charged Bolt requires the verified fan/jitter rule",
+                ));
+            }
+            if spawn.chill_units != CHARGED_BOLT_CHILL_UNITS {
+                return Err(bounds(
+                    "spawn.chill_units",
+                    format!(
+                        "Charged Bolt chill units must be {CHARGED_BOLT_CHILL_UNITS}, found {}",
+                        spawn.chill_units
+                    ),
+                ));
+            }
+            if spawn.pierce_count != CHARGED_BOLT_PIERCE_COUNT {
+                return Err(bounds(
+                    "spawn.pierce_count",
+                    format!(
+                        "Charged Bolt pierce count must be {CHARGED_BOLT_PIERCE_COUNT}, found {}",
+                        spawn.pierce_count
+                    ),
+                ));
+            }
+        }
+        SkillKind::IceBolt => {
+            if spawn.jitter.is_some() {
+                return Err(bounds("spawn.jitter", "Ice Bolt has no jitter rule"));
+            }
+            if spawn.chill_units != ICE_BOLT_CHILL_UNITS {
+                return Err(bounds(
+                    "spawn.chill_units",
+                    format!(
+                        "Ice Bolt chill units must be {ICE_BOLT_CHILL_UNITS}, found {}",
+                        spawn.chill_units
+                    ),
+                ));
+            }
+            if spawn.pierce_count != ICE_BOLT_PIERCE_COUNT {
+                return Err(bounds(
+                    "spawn.pierce_count",
+                    format!(
+                        "Ice Bolt pierce count must be {ICE_BOLT_PIERCE_COUNT}, found {}",
+                        spawn.pierce_count
+                    ),
+                ));
+            }
+        }
     }
     spawn.pierce_count.checked_add(1).ok_or_else(|| {
         bounds(
@@ -619,6 +810,9 @@ impl ProjectileStore {
             residual_y: 0,
             jitter: spawn.jitter,
         };
+        // Re-check every per-skill invariant on the constructed fresh
+        // projectile before consuming the stable id or mutating the store.
+        projectile.validate_fields()?;
         let created = ProjectileCreated {
             id,
             skill: projectile.skill,
@@ -652,12 +846,12 @@ impl ProjectileStore {
         }
         let mut previous: Option<u64> = None;
         for projectile in &self.projectiles {
-            if let Some(previous) = previous {
-                if projectile.id.get() <= previous {
-                    return Err(ProjectileError::InvalidSnapshot(
-                        "projectile ids must be strictly ascending and unique".to_owned(),
-                    ));
-                }
+            if let Some(previous) = previous
+                && projectile.id.get() <= previous
+            {
+                return Err(ProjectileError::InvalidSnapshot(
+                    "projectile ids must be strictly ascending and unique".to_owned(),
+                ));
             }
             previous = Some(projectile.id.get());
             if projectile.id.get() >= self.next_id {
@@ -982,39 +1176,53 @@ fn process_projectile(
     events: &mut Vec<ProjectileEvent>,
     hits: &mut Vec<DamageRecord>,
 ) -> Result<bool, ProjectileError> {
-    projectile.life_units = projectile
+    projectile.validate_fields()?;
+    let next_life = projectile
         .life_units
         .checked_sub(TIME_UNITS_PER_TICK)
         .ok_or_else(|| bounds("life_units", "life decrement overflow"))?;
-    projectile.timer_units = projectile
+    let next_timer = projectile
         .timer_units
         .checked_sub(TIME_UNITS_PER_TICK)
         .ok_or_else(|| bounds("timer_units", "timer decrement overflow"))?;
-    // Source updateProjectiles calls p.onFly before the life <= 0 check.
-    if let Some(jitter) = projectile.jitter {
-        if projectile.timer_units <= 0 {
-            validate_jitter(&jitter)?;
-            let raw = draw_gameplay_raw(rng)?;
-            let turn_offset =
-                centered_u32_to_turn_offset(raw, jitter.veer_half_turn).map_err(|_| {
-                    bounds(
-                        "jitter.veer_half_turn",
-                        "centered jitter turn offset is outside the bounded turn domain",
-                    )
-                })?;
-            projectile.direction = apply_turn_delta(projectile.direction, turn_offset);
-            // `.08` reset replaces the timer, discarding tick overshoot.
-            projectile.timer_units = jitter.timer_reset_units;
-            events.push(ProjectileEvent::Jitter(JitterEvent {
-                projectile_id: projectile.id,
-                raw_draw: raw,
-                turn_offset,
-                timer_reset_units: jitter.timer_reset_units,
-                direction: projectile.direction,
-            }));
-        }
+    // Check the decremented timer before assigning it or drawing any jitter
+    // RNG: a valid stored timer at `-MAX_PROJECTILE_TIME_UNITS` would
+    // otherwise step one tick below the bounded snapshot range and commit an
+    // unserializable live state. Failure rolls back the whole update.
+    if !(-MAX_PROJECTILE_TIME_UNITS..=MAX_PROJECTILE_TIME_UNITS).contains(&next_timer) {
+        return Err(bounds(
+            "timer_units",
+            format!(
+                "decremented projectile timer units {next_timer} outside [-{MAX_PROJECTILE_TIME_UNITS}, {MAX_PROJECTILE_TIME_UNITS}]"
+            ),
+        ));
     }
-    if projectile.life_units <= 0 {
+    projectile.timer_units = next_timer;
+    // Source updateProjectiles calls p.onFly before the life <= 0 check.
+    if let Some(jitter) = projectile.jitter
+        && projectile.timer_units <= 0
+    {
+        validate_jitter(&jitter)?;
+        let raw = draw_gameplay_raw(rng)?;
+        let turn_offset =
+            centered_u32_to_turn_offset(raw, jitter.veer_half_turn).map_err(|_| {
+                bounds(
+                    "jitter.veer_half_turn",
+                    "centered jitter turn offset is outside the bounded turn domain",
+                )
+            })?;
+        projectile.direction = apply_turn_delta(projectile.direction, turn_offset);
+        // `.08` reset replaces the timer, discarding tick overshoot.
+        projectile.timer_units = jitter.timer_reset_units;
+        events.push(ProjectileEvent::Jitter(JitterEvent {
+            projectile_id: projectile.id,
+            raw_draw: raw,
+            turn_offset,
+            timer_reset_units: jitter.timer_reset_units,
+            direction: projectile.direction,
+        }));
+    }
+    if next_life <= 0 {
         events.push(ProjectileEvent::Expired(ProjectileExpiry {
             projectile_id: projectile.id,
             reason: ExpiryReason::Lifetime,
@@ -1022,6 +1230,7 @@ fn process_projectile(
         }));
         return Ok(false);
     }
+    projectile.life_units = next_life;
     for half_step in 0..HALF_STEPS_PER_TICK {
         apply_half_step(projectile)?;
         events.push(ProjectileEvent::Moved(MovementTrace {
@@ -1044,6 +1253,10 @@ fn step_projectiles_inner(
     rng: &mut RngStreams,
     context: ProjectileUpdateContext<'_>,
 ) -> Result<ProjectileStepResult, ProjectileError> {
+    // Validate every live projectile's ids, time bounds and per-skill
+    // history/jitter/chill invariants before any tick decrement, RNG draw or
+    // motion side effect.
+    store.validate_snapshot()?;
     let existing = std::mem::take(&mut store.projectiles);
     let mut alive = Vec::with_capacity(existing.len());
     let mut events = Vec::new();
@@ -1060,6 +1273,8 @@ fn step_projectiles_inner(
         }
     }
     store.projectiles = alive;
+    // No update may produce a live state that a snapshot cannot serialize.
+    store.validate_snapshot()?;
     Ok(ProjectileStepResult {
         phase: PipelinePhase::Projectiles,
         tick: context.tick,
