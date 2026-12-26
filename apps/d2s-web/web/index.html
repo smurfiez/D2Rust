@@ -4,11 +4,17 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>D2Rust - Gate 1 Classic 2D presentation</title>
+    <link rel="icon" href="data:," />
     <!--
-      Self-contained bootstrap page for the Gate 1 Bevy WASM demonstration shell.
+      Self-contained bootstrap page for the Gate 1 Bevy WASM shell.
       No external JavaScript, CSS, fonts or game assets are referenced; the only
       script loaded is the locally generated wasm-bindgen glue `./d2s_web.js`.
       Copy this file to `artifacts/web/index.html` after running wasm-bindgen.
+
+      Routes:
+        /                 or ?mode=demo  -> original procedural demo shell
+        ?mode=classic                    -> bounded Classic asset bootstrap
+      Any other/duplicate mode or extra query parameter is a visible error.
     -->
     <style>
       html,
@@ -55,26 +61,548 @@
   </head>
   <body>
     <main id="bevy-stage">
-      <canvas id="bevy" aria-label="D2Rust Gate 1 Bevy demonstration shell"></canvas>
+      <canvas id="bevy" aria-label="D2Rust Gate 1 Bevy presentation canvas"></canvas>
     </main>
     <p id="shell-status" role="status">Starting D2Rust Gate 1 demonstration shell...</p>
     <script type="module">
-      import init from "./d2s_web.js";
-
       const status = document.getElementById("shell-status");
+      const CLASSIC_LABEL = "Classic presentation probe (not gameplay)";
+      const DEMO_LABEL = "D2Rust Gate 1 demonstration shell failed to start";
+      const MAX_ERROR_TEXT = 512;
+      const JS_BOOTSTRAP_FALLBACK_MS = 150000;
+      const REDACTED_PATH = "<redacted-path>";
 
-      try {
-        await init();
-        if (status) status.hidden = true;
-      } catch (error) {
-        console.error("D2Rust Gate 1 demonstration shell failed to start", error);
-        if (status) {
+      // Shared outward diagnostic helper for every JS-originated failure in
+      // both routes: normalize exception/JSError/non-Error, redact
+      // path/URI-shaped tokens first (absolute POSIX, Windows drive/UNC,
+      // slash-less drive/URI prefixes, file:/network URIs, relative paths,
+      // quoted paths with spaces) and then long hex digests, while
+      // preserving only allowlisted typed MIME values and
+      // typed prose (relative asset paths are redacted), replace
+      // control characters, then bound by Unicode scalar values (never
+      // splitting surrogate pairs) with an explicit "..." truncation marker.
+      // Exact media-type essences the bootstrap diagnostics may legitimately
+      // echo; any other token/token shape is treated as untrusted path-like
+      // text (for example a manifest key CONTROLLED/SECRET).
+      const KNOWN_MEDIA_TYPE_ESSENCES = [
+        "application/json",
+        "application/octet-stream",
+        "application/wasm",
+        "application/pdf",
+        "text/html",
+        "text/plain",
+        "text/javascript",
+        "text/css",
+        "image/png",
+        "image/jpeg",
+        "image/webp",
+        "image/gif",
+        "image/svg+xml",
+      ];
+      // Rust `char::is_whitespace` (Unicode White_Space) equivalent. Used for
+      // both quoted-content classification and unquoted token splitting so
+      // JS and Rust tokenize identically (notably U+0085 is whitespace and
+      // U+FEFF is not).
+      const RUST_WS_PATTERN = /[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]/;
+      function isRustWhitespace(ch) {
+        return RUST_WS_PATTERN.test(ch);
+      }
+      function containsRustWhitespace(text) {
+        if (!text.includes("/")) return false;
+        for (const ch of text) {
+          if (isRustWhitespace(ch)) return true;
+        }
+        return false;
+      }
+      // Rust `str::trim` (Unicode White_Space) equivalent; JS `.trim()`
+      // strips U+FEFF and keeps U+0085, the opposite of Rust, so MIME
+      // parameter parsing must use this helper for Rust/JS parity.
+      function trimRustWhitespace(text) {
+        const scalars = Array.from(text);
+        let start = 0;
+        let end = scalars.length;
+        while (start < end && isRustWhitespace(scalars[start])) start += 1;
+        while (end > start && isRustWhitespace(scalars[end - 1])) end -= 1;
+        return scalars.slice(start, end).join("");
+      }
+      function isMimeEssence(text) {
+        const lower = text.toLowerCase();
+        return KNOWN_MEDIA_TYPE_ESSENCES.includes(lower);
+      }
+      function isMimeLike(text) {
+        const parts = text.split(";");
+        if (!isMimeEssence(trimRustWhitespace(parts[0]))) return false;
+        for (const raw of parts.slice(1)) {
+          const parameter = trimRustWhitespace(raw);
+          if (parameter === "") continue;
+          const eq = parameter.indexOf("=");
+          if (eq <= 0) return false;
+          const key = trimRustWhitespace(parameter.slice(0, eq));
+          const value = trimRustWhitespace(parameter.slice(eq + 1));
+          if (key === "" || value === "") return false;
+          const token = /^[A-Za-z0-9._+-]+$/;
+          if (!token.test(key) || !token.test(value)) return false;
+        }
+        return true;
+      }
+      // Slash-less Windows-drive or URI-scheme prefix embedded in a token
+      // (C:relative, file:relative, or an attacker-prefixed run such as
+      // xxxC:Users.smurf.private): an ASCII alphabetic char followed by ":"
+      // whose next char is not whitespace, a second ":", or a slash/backslash
+      // (those are handled by the token boundary, scheme, or separator rules).
+      function hasSlashlessDriveOrUriPrefix(token) {
+        for (let i = 1; i < token.length; i += 1) {
+          if (token[i] === ":" && /[A-Za-z]/.test(token[i - 1])) {
+            const next = token[i + 1];
+            if (next !== undefined && !isRustWhitespace(next) && next !== ":" && next !== "/" && next !== "\\") {
+              return true;
+            }
+          }
+        }
+        return false;
+      }
+      function embeddedPathStart(token) {
+        for (let i = 1; i < token.length; i += 1) {
+          if (token[i] === "/" && !/[A-Za-z0-9]/.test(token[i - 1])) return i;
+        }
+        return -1;
+      }
+      function isPathLikeToken(value) {
+        if (value === "" || value === "/") return false;
+        if (isMimeLike(value)) return false;
+        return (
+          value.startsWith("/") ||
+          value.startsWith("~") ||
+          value.startsWith("\\") ||
+          /^[A-Za-z]:/.test(value) ||
+          value.slice(0, 5).toLowerCase() === "file:" ||
+          value.includes("://") ||
+          value.startsWith("./") ||
+          value.startsWith("../") ||
+          value.includes("/../") ||
+          value.includes("/./") ||
+          value.includes("\\") ||
+          hasSlashlessDriveOrUriPrefix(value)
+        );
+      }
+      // Bare filename-like token (e.g. secret.json) that may be the
+      // whitespace-separated filename half of an unquoted path whose path
+      // prefix was just redacted. Only consulted immediately after a redacted
+      // path token, so ordinary typed filenames elsewhere (e.g. a hash
+      // mismatch asset name) are preserved.
+      function isBareFilenameToken(value) {
+        if (value.length < 3 || value === "/" || value === "." || value === "..") return false;
+        if (isMimeLike(value)) return false;
+        return (
+          /[A-Za-z0-9]/.test(value) &&
+          value.includes(".") &&
+          /^[A-Za-z0-9._-]+$/.test(value)
+        );
+      }
+      function redactedQuotedContent(content) {
+        if (content === "" || content === "/" || isMimeLike(content)) return null;
+        if (isPathLikeToken(content) || (content.includes("/") && containsRustWhitespace(content))) {
+          return REDACTED_PATH;
+        }
+        const rescanned = redactPathLikeTokens(content);
+        if (rescanned !== content) return rescanned;
+        return null;
+      }
+      // Emit one unquoted token. Returns true when the token was emitted as
+      // REDACTED_PATH (so a following bare filename token is redacted too).
+      function pushUnquotedToken(token, prevRedacted, out) {
+        let trimmed = token.length;
+        const trailingChars = ",;:)]}.!?";
+        while (trimmed > 0 && trailingChars.includes(token[trimmed - 1])) trimmed -= 1;
+        const core = token.slice(0, trimmed);
+        const trailing = token.slice(trimmed);
+        if (core === "") {
+          out.push(token);
+          return false;
+        }
+        if (prevRedacted && isBareFilenameToken(core)) {
+          out.push(REDACTED_PATH + trailing);
+          return true;
+        }
+        const eq = core.indexOf("=");
+        if (eq > 0) {
+          const key = core.slice(0, eq);
+          const value = core.slice(eq + 1);
+          if (/^[A-Za-z0-9_.-]+$/.test(key) && value !== "") {
+            if (
+              isMimeLike(value) &&
+              embeddedPathStart(value) <= 0 &&
+              !isPathLikeToken(value) &&
+              !(prevRedacted && isBareFilenameToken(value))
+            ) {
+              out.push(token);
+              return false;
+            } else if (
+              isPathLikeToken(value) ||
+              embeddedPathStart(value) > 0 ||
+              value.includes("/") ||
+              (prevRedacted && isBareFilenameToken(value))
+            ) {
+              out.push(key + "=" + REDACTED_PATH + trailing);
+              return true;
+            } else {
+              out.push(token);
+              return false;
+            }
+          }
+        }
+        if (core === "/") {
+          out.push(token);
+          return false;
+        }
+        if (isPathLikeToken(core)) {
+          out.push(REDACTED_PATH + trailing);
+          return true;
+        }
+        if (isMimeLike(core)) {
+          out.push(token);
+          return false;
+        }
+        const embedded = embeddedPathStart(core);
+        if (embedded > 0) {
+          if (core.slice(0, embedded).includes("/")) {
+            // Text before the delimiter is itself path-like (e.g.
+            // gear.json.anims.CONTROLLED/SECRET?/x): redact the whole token.
+            out.push(REDACTED_PATH + trailing);
+          } else {
+            out.push(core.slice(0, embedded) + REDACTED_PATH + trailing);
+          }
+          return true;
+        }
+        if (core.includes("/")) {
+          out.push(REDACTED_PATH + trailing);
+          return true;
+        }
+        out.push(token);
+        return false;
+      }
+      function redactPathLikeTokens(raw) {
+        let out = "";
+        let i = 0;
+        // Set when the previous token was emitted as REDACTED_PATH so a bare
+        // filename token immediately following it (the whitespace-separated
+        // filename half of an unquoted path) is redacted too.
+        let prevRedacted = false;
+        while (i < raw.length) {
+          const ch = raw[i];
+          if (ch === '"' || ch === "'") {
+            const quote = ch;
+            let j = i + 1;
+            let close = -1;
+            let escaped = false;
+            while (j < raw.length) {
+              const c = raw[j];
+              if (escaped) {
+                escaped = false;
+                j += 1;
+                continue;
+              }
+              if (c === "\\") {
+                if (quote === '"') {
+                  escaped = true;
+                  j += 1;
+                  continue;
+                }
+                const next = raw[j + 1];
+                if (next === "'" || next === "\\") {
+                  escaped = true;
+                  j += 1;
+                  continue;
+                }
+              }
+              if (c === quote) {
+                close = j;
+                break;
+              }
+              j += 1;
+            }
+            const content = close === -1 ? raw.slice(i + 1) : raw.slice(i + 1, close);
+            let redacted = redactedQuotedContent(content);
+            if (redacted === null && prevRedacted && isBareFilenameToken(content)) {
+              redacted = REDACTED_PATH;
+            }
+            if (redacted !== null) {
+              out += quote + redacted;
+              prevRedacted = true;
+              if (close === -1) {
+                return out;
+              }
+              out += quote;
+              i = close + 1;
+              continue;
+            }
+            prevRedacted = false;
+            if (close === -1) {
+              out += quote + content;
+              return out;
+            }
+            out += quote + content + quote;
+            i = close + 1;
+            continue;
+          }
+          if (isRustWhitespace(ch)) {
+            out += ch;
+            i += 1;
+            continue;
+          }
+          let j = i;
+          while (j < raw.length && !isRustWhitespace(raw[j]) && !/["']/.test(raw[j])) j += 1;
+          prevRedacted = pushUnquotedToken(raw.slice(i, j), prevRedacted, {
+            push: (piece) => (out += piece),
+          });
+          i = j;
+        }
+        return out;
+      }
+      function redactHexDigests(raw) {
+        return raw.replace(/[0-9a-fA-F]{32,}/g, "<digest>");
+      }
+      const MAX_ERROR_INPUT = 8192;
+      const MAX_ERROR_TAIL = 256;
+      const MAX_ERROR_HEAD = MAX_ERROR_INPUT - MAX_ERROR_TAIL;
+      const MAX_ERROR_TAIL_BUDGET = 96;
+
+      function sanitizeDiagnosticPiece(piece) {
+        // Path detection runs BEFORE digest redaction: digest redaction
+        // replaces a long hex run with "<digest>", which would otherwise
+        // erase the drive-letter context of an embedded slash-less prefix.
+        const redacted = redactHexDigests(redactPathLikeTokens(piece));
+        let clean = "";
+        for (const ch of redacted) {
+          const cp = ch.codePointAt(0);
+          clean += cp >= 0x20 && cp <= 0x7e ? ch : "?";
+        }
+        return clean;
+      }
+
+      function describeError(error) {
+        let text;
+        try {
+          if (error instanceof Error && typeof error.message === "string") {
+            text = error.message;
+          } else if (typeof error === "string") {
+            text = error;
+          } else {
+            text = String(error);
+          }
+        } catch {
+          text = "<unprintable error>";
+        }
+        if (typeof text !== "string") text = "<unprintable error>";
+        // Scalar-safe bounded input scan: retain a bounded head and a ring
+        // tail without materialising the full error (never splits UTF-16
+        // surrogate pairs because iteration is by code point).
+        let count = 0;
+        let head = "";
+        const tail = [];
+        // Each retained tail scalar is paired with whether it carries
+        // path/quote context: a separator or quote (/ \ " ' ~) or a
+        // drive/URI-scheme prefix (C:, file: — any ASCII letter immediately
+        // followed by :), matching the token redactor's path triggers.
+        // Context that is evicted from the ring (the dropped middle), present
+        // in the head, or present in the raw tail makes independent tail
+        // redaction unsafe.
+        let droppedMiddleUnsafe = false;
+        let headHasUnsafeContext = false;
+        let prevWasAsciiAlpha = false;
+        for (const ch of text) {
+          const charHasContext =
+            /[\/\\"'~]/.test(ch) || (ch === ":" && prevWasAsciiAlpha);
+          prevWasAsciiAlpha = /^[A-Za-z]$/.test(ch);
+          if (count < MAX_ERROR_HEAD) {
+            if (charHasContext) headHasUnsafeContext = true;
+            head += ch;
+          } else {
+            tail.push([ch, charHasContext]);
+            if (tail.length > MAX_ERROR_TAIL) {
+              const evicted = tail.shift();
+              if (evicted[1]) droppedMiddleUnsafe = true;
+            }
+          }
+          count += 1;
+        }
+        if (count <= MAX_ERROR_INPUT) {
+          const clean = sanitizeDiagnosticPiece(text);
+          if (clean === "") return "<empty>";
+          const scalars = Array.from(clean);
+          if (scalars.length > MAX_ERROR_TEXT) {
+            return scalars.slice(0, MAX_ERROR_TEXT).join("") + "...";
+          }
+          return clean;
+        }
+        // Over-window input: redact head and whitespace-aligned tail
+        // independently (tokens split at the cut boundary are never joined),
+        // then fit head + " ... " + tail within MAX_ERROR_TEXT scalars with
+        // an explicit "..." truncation marker when no safe tail exists.
+        const rawTailUnsafe = tail.some((entry) => entry[1]);
+        const tailRaw = tail.map((entry) => entry[0]).join("");
+        let tailAligned = "";
+        const ws = tailRaw.search(/[ \t\n\r\u000b\u000c]/);
+        if (ws >= 0) tailAligned = tailRaw.slice(ws + 1);
+        // Context-free tail retention: the head/tail cut can fall inside a
+        // quoted token or path, so a tail containing path/quote context is not
+        // safe to redact independently (a filename after whitespace could be
+        // exposed once its slash-bearing prefix was cut away). Keep only
+        // context-free tails; otherwise head + "...".
+        // A quoted token or path may open in the head or the dropped middle
+        // and continue into the tail, so a head or RAW tail containing
+        // quote/path context makes any retained tail unsafe (check the raw
+        // tail before whitespace alignment, not only the aligned suffix).
+        // Path context in the head (separators, quotes, or drive/URI-scheme
+        // prefixes like C: / file:) counts, because a path starting in the
+        // head can continue through the evicted middle into a filename-only
+        // suffix. rawTailUnsafe already covers the aligned suffix (a subset of
+        // the raw tail), so no separate aligned-tail context check is needed.
+        const tailSafe =
+          !headHasUnsafeContext &&
+          !rawTailUnsafe &&
+          !droppedMiddleUnsafe &&
+          tailAligned !== "";
+        const headClean = sanitizeDiagnosticPiece(head);
+        const tailClean = tailSafe ? sanitizeDiagnosticPiece(tailAligned) : "";
+        const tailBudget = Math.min(MAX_ERROR_TAIL_BUDGET, Math.floor(MAX_ERROR_TEXT / 4));
+        const headBudget = Math.max(0, MAX_ERROR_TEXT - 5 - tailBudget);
+        let out = Array.from(headClean).slice(0, headBudget).join("");
+        const tailPart = Array.from(tailClean).slice(0, tailBudget).join("");
+        if (tailPart === "") {
+          out += "...";
+        } else {
+          out += " ... " + tailPart;
+        }
+        return out;
+      }
+
+      let activeRoute = null;
+      let hostFailureReject = null;
+
+      function failurePrefix(route) {
+        return route === "classic" ? `${CLASSIC_LABEL} failed: ` : `${DEMO_LABEL}: `;
+      }
+
+      function showError(message) {
+        if (!status) return;
+        status.hidden = false;
+        status.textContent = describeError(message);
+      }
+
+      // Immediate visible failure channel for wasm panics / host errors even
+      // when the wasm call stack cannot resume after a trap. Registered before
+      // any module import or init call.
+      const CLASSIC_DATASET_KEYS = [
+        "classicPrepared",
+        "classicVisualMapVersion",
+        "classicImages",
+        "classicAtlases",
+        "classicSprites",
+        "classicFloorCells",
+        "classicFloorGridRadius",
+        "classicPackFiles",
+        "classicPackBytes",
+        "classicProvenanceBytes",
+        "classicRendererReady",
+        "classicElapsedMs",
+        "classicStarted",
+      ];
+      function clearSceneDataset() {
+        const canvas = document.getElementById("bevy");
+        if (!canvas || !canvas.dataset) return;
+        for (const key of CLASSIC_DATASET_KEYS) delete canvas.dataset[key];
+      }
+
+      globalThis.__d2sReportFailure = (message) => {
+        const detail = describeError(message);
+        // Persistent post-ready failure channel: never keep stale success
+        // attributes claiming a ready presentation after a panic/loss.
+        clearSceneDataset();
+        showError(`${failurePrefix(activeRoute)}${detail}`);
+        if (hostFailureReject) {
+          const reject = hostFailureReject;
+          hostFailureReject = null;
+          reject(new Error(detail));
+        }
+      };
+
+      function withHostFailure(promise) {
+        const hostFailure = new Promise((_, reject) => {
+          hostFailureReject = reject;
+        });
+        const fallback = new Promise((_, reject) => {
+          setTimeout(
+            () => reject(new Error("browser bootstrap deadline expired before startup readiness")),
+            JS_BOOTSTRAP_FALLBACK_MS,
+          );
+        });
+        return Promise.race([promise, hostFailure, fallback]).finally(() => {
+          hostFailureReject = null;
+        });
+      }
+
+      function parseRoute() {
+        const params = new URLSearchParams(window.location.search);
+        const mode = params.get("mode");
+        const modes = params.getAll("mode");
+        const keys = Array.from(params.keys());
+        if (mode === null && keys.length === 0) return "demo";
+        if (mode === "classic" && modes.length === 1 && keys.length === 1) return "classic";
+        if (mode === "demo" && modes.length === 1 && keys.length === 1) return "demo";
+        throw new Error(
+          "Unknown or ambiguous page mode; use the default page, ?mode=demo or ?mode=classic",
+        );
+      }
+
+      async function main() {
+        let route;
+        try {
+          route = parseRoute();
+        } catch (error) {
+          showError(`D2Rust failed to select a page mode: ${describeError(error)}`);
+          return;
+        }
+        activeRoute = route;
+
+        if (route === "classic" && status) {
           status.hidden = false;
-          status.textContent = `D2Rust Gate 1 demonstration shell failed to start: ${
-            error instanceof Error ? error.message : String(error)
-          }`;
+          status.textContent = `${CLASSIC_LABEL}: loading Classic pack provenance...`;
+        }
+
+        let wasm;
+        try {
+          // Dynamic import so a missing, malformed or link-failing glue module
+          // is reported visibly instead of hanging on the initial status.
+          const glue = await import("./d2s_web.js");
+          wasm = await glue.default();
+        } catch (error) {
+          showError(`${failurePrefix(route)}${describeError(error)}`);
+          return;
+        }
+
+        if (route === "demo") {
+          try {
+            await withHostFailure(wasm.demo());
+            if (status) status.hidden = true;
+          } catch (error) {
+            const detail = describeError(error);
+            const prefix = "D2Rust Gate 1 demonstration shell failed";
+            showError(detail.startsWith(prefix) ? detail : `${DEMO_LABEL}: ${detail}`);
+          }
+          return;
+        }
+
+        try {
+          await withHostFailure(wasm.runClassic());
+          if (status) status.hidden = true;
+        } catch (error) {
+          const detail = describeError(error);
+          showError(detail.includes(CLASSIC_LABEL) ? detail : `${CLASSIC_LABEL} failed: ${detail}`);
         }
       }
+
+      main();
     </script>
   </body>
 </html>

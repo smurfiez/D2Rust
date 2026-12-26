@@ -2462,7 +2462,10 @@ version = "0.0.0"
 dependencies = [
  "console_error_panic_hook",
  "d2s-bevy",
+ "js-sys",
  "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
 ]
 
 [[package]]
