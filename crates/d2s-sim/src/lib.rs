@@ -55,6 +55,7 @@
 pub mod command;
 pub mod content;
 pub mod cooldown;
+pub mod director;
 pub mod game;
 pub mod host;
 pub mod ids;
