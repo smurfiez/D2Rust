@@ -73,7 +73,7 @@ Game::step_tick(&mut self) -> Result<TickOutcome, SimError>
 Game::export_save(&self) -> Result<SaveState, SaveError>
 ```
 
-A supported resumable save contains tick/phase, controller UI revision, authoritative state, content/save-schema versions, all named RNG stream states, scheduled simulation events **and admitted-but-not-yet-executed `CommandEnvelope`s**. Admitted pending commands stay queued through `NoAdvance` rather than being silently discarded. If resumption does not include every pending input and version, it is an explicit unsupported save result. Do not pretend initial Act I has a resumable checkpoint; the currently evidenced behavior there is no resumable run. Later act-start behavior gets a deliberate new D2Rust version and semantic fixture rather than silently extending Act I.
+A supported resumable save contains tick/phase, controller UI revision, authoritative `SessionId`/`GenerationId`, authoritative state, content/save-schema versions, all named RNG stream states, scheduled simulation events **and admitted-but-not-yet-executed `CommandEnvelope`s**. This preserves the session identity and generation of pending commands, so queued input does not become spuriously stale on resume. Admitted pending commands stay queued through `NoAdvance` rather than being silently discarded. If resumption does not include every pending input and version, it is an explicit unsupported save result. Do not pretend initial Act I has a resumable checkpoint; the currently evidenced behavior there is no resumable run. Later act-start behavior gets a deliberate new D2Rust version and semantic fixture rather than silently extending Act I.
 
 `d2s-client-api` may re-export inspection of these results, but it never turns save construction/command mutation into a renderer-level operation.
 
@@ -95,7 +95,7 @@ struct PresentationEntityId { slot: u32, generation: GenerationId };
 struct SnapshotId { session: SessionId, generation: GenerationId, seq: u64 };
 ```
 
-`SessionId` changes on a fresh game/load. `GenerationId` increments when an act/class/reset requires replacement of all presentation lifetimes. These IDs are lifecycle metadata, not gameplay outcomes and must match exactly. Slots are allocated monotonically within a generation and never reused within it; their tombstones survive to generation reset, preventing ABA ambiguity. Overflow is explicitly an allocation error. IDs never become Bevy handles or pointer addresses.
+Only a genuinely new game or an explicit abandonment of the prior command stream allocates a fresh `SessionId`. **A resumable load preserves the saved `SessionId` and `GenerationId`**; it resumes an existing session, so the pending envelopes saved with those identities remain valid to the controller. Loading unrelated/non-resumable data cannot silently turn it into a new resumable session. `GenerationId` changes only on authoritative lifecycle transitions within that stream, never on renderer-local resets. These IDs are lifecycle metadata, not gameplay outcomes and must match exactly. Slots are allocated monotonically within a generation and never reused within it; their tombstones survive to generation reset, preventing ABA ambiguity. Overflow is explicitly an allocation error. IDs never become Bevy handles or pointer addresses.
 
 Snapshot numbers start at 1 for each generation and increase by **one for every published frame**, including empty frames and keyframes. They do not derive from wall-clock time. Position/coordinate transport uses an explicitly converted and bounded fixed-point encoding with defined rounding; this is a wire/compat requirement reviewed separately from each sim's numeric rule.
 
@@ -175,7 +175,9 @@ Missing required content is a typed `MissingRequiredContent` failure at a define
 
 Use source packet/module evidence directly, rather than bare worker request IDs:
 
-- `d2-survivors-web/extracted/desktop/dist/replay-kit/modules.json.gz`: `/src/game/config.ts`, `/src/game/Game.ts`, `/src/game/skills.ts`, `/src/game/simRandom.ts`, `/src/game/effects.ts`, `/src/game/attack.ts`, `/src/game/experience.ts`, `/src/game/upgrades.ts`, `/src/game/resume.ts`, `/src/game/runSave.ts` and `tools/replay/worker.mjs`.
+- `d2-survivors-web/extracted/desktop/dist/replay-kit/modules.json.gz`: `/src/game/config.ts`, `/src/game/Game.ts`, `/src/game/skills.ts`, `/src/game/simRandom.ts`, `/src/game/effects.ts`, `/src/game/attack.ts`, `/src/game/experience.ts`, `/src/game/upgrades.ts`, `/src/game/resume.ts` and `/src/game/runSave.ts`.
+
+The separate script at `replay-kit/tools/replay/worker.mjs` confirms direct authoritative fixed-tick behavior; it is not a module key in `modules.json.gz`.
 - `d2rs/web/hero3d/hero3d.js`, `actor-runtime.js`, `actor-registry.js`, `gear3d.js`, `d2rs/web/enemies3d/enemies3d.js`: coordinate mapping, clip/weapon semantics, calibration, bone attachment and pooling. Reference only, not Bevy code to copy.
 - Current pinned game wiki pages and fresh local extraction provenance in `.local/imports/`: numerical/statistical facts plus media-only input distinctions. Do not confuse D2 data tables with Survivors-specific rules, or D2R-only groups with a classic source.
 
