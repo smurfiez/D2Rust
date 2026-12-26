@@ -76,7 +76,8 @@
       // both routes: normalize exception/JSError/non-Error, redact long hex
       // digests and path/URI-shaped tokens (absolute POSIX, Windows
       // drive/UNC, file:/network URIs, relative ../ paths, quoted paths with
-      // spaces) while preserving typed MIME/HTTP/relative text, replace
+      // spaces) while preserving only allowlisted typed MIME values and
+      // typed prose (relative asset paths are redacted), replace
       // control characters, then bound by Unicode scalar values (never
       // splitting surrogate pairs) with an explicit "..." truncation marker.
       // Exact media-type essences the bootstrap diagnostics may legitimately
@@ -342,17 +343,28 @@
         let count = 0;
         let head = "";
         const tail = [];
-        // Quote/path context evicted from the tail ring (the dropped middle)
-        // also makes tail retention unsafe.
+        // Each retained tail scalar is paired with whether it carries
+        // path/quote context: a separator or quote (/ \ " ' ~) or a
+        // drive/URI-scheme prefix (C:, file: — any ASCII letter immediately
+        // followed by :), matching the token redactor's path triggers.
+        // Context that is evicted from the ring (the dropped middle), present
+        // in the head, or present in the raw tail makes independent tail
+        // redaction unsafe.
         let droppedMiddleUnsafe = false;
+        let headHasUnsafeContext = false;
+        let prevWasAsciiAlpha = false;
         for (const ch of text) {
+          const charHasContext =
+            /[\/\\"'~]/.test(ch) || (ch === ":" && prevWasAsciiAlpha);
+          prevWasAsciiAlpha = /^[A-Za-z]$/.test(ch);
           if (count < MAX_ERROR_HEAD) {
+            if (charHasContext) headHasUnsafeContext = true;
             head += ch;
           } else {
-            tail.push(ch);
+            tail.push([ch, charHasContext]);
             if (tail.length > MAX_ERROR_TAIL) {
               const evicted = tail.shift();
-              if (/[\/\\"'~]/.test(evicted)) droppedMiddleUnsafe = true;
+              if (evicted[1]) droppedMiddleUnsafe = true;
             }
           }
           count += 1;
@@ -370,10 +382,17 @@
         // independently (tokens split at the cut boundary are never joined),
         // then fit head + " ... " + tail within MAX_ERROR_TEXT scalars with
         // an explicit "..." truncation marker when no safe tail exists.
-        const tailRaw = tail.join("");
+        const rawTailUnsafe = tail.some((entry) => entry[1]);
+        const tailRaw = tail.map((entry) => entry[0]).join("");
         let tailAligned = "";
+        let tailAlignedStart = -1;
         const ws = tailRaw.search(/[ \t\n\r\u000b\u000c]/);
-        if (ws >= 0) tailAligned = tailRaw.slice(ws + 1);
+        if (ws >= 0) {
+          tailAligned = tailRaw.slice(ws + 1);
+          // The whitespace is one UTF-16 code unit, so the scalar offset in
+          // `tail` equals the UTF-16 index ws + 1.
+          tailAlignedStart = ws + 1;
+        }
         // Context-free tail retention: the head/tail cut can fall inside a
         // quoted token or path, so a tail containing path/quote context is not
         // safe to redact independently (a filename after whitespace could be
@@ -383,17 +402,19 @@
         // and continue into the tail, so a head or RAW tail containing
         // quote/path context makes any retained tail unsafe (check the raw
         // tail before whitespace alignment, not only the aligned suffix).
-        // Path characters in the head (not only quotes) count, because a path
-        // starting in the head can continue through the evicted middle into a
-        // filename-only suffix.
-        const headHasUnsafeContext = /[\/\\"'~]/.test(head);
-        const rawTailUnsafe = /[\/\\"'~]/.test(tailRaw);
+        // Path context in the head (separators, quotes, or drive/URI-scheme
+        // prefixes like C: / file:) counts, because a path starting in the
+        // head can continue through the evicted middle into a filename-only
+        // suffix.
+        const tailAlignedUnsafe =
+          tailAlignedStart >= 0 &&
+          tail.slice(tailAlignedStart).some((entry) => entry[1]);
         const tailSafe =
           !headHasUnsafeContext &&
           !rawTailUnsafe &&
           !droppedMiddleUnsafe &&
           tailAligned !== "" &&
-          !/[\/\\"'~]/.test(tailAligned);
+          !tailAlignedUnsafe;
         const headClean = sanitizeDiagnosticPiece(head);
         const tailClean = tailSafe ? sanitizeDiagnosticPiece(tailAligned) : "";
         const tailBudget = Math.min(MAX_ERROR_TAIL_BUDGET, Math.floor(MAX_ERROR_TEXT / 4));

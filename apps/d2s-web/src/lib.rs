@@ -487,9 +487,9 @@ mod tests {
             "classic asset probe is unsupported: account \"<redacted-path>\""
         );
         // Path-shaped untrusted tokens are redacted whole (including quoted
-        // paths with spaces), for any absolute prefix — never only /Users —
-        // while typed MIME/HTTP/separator text and relative asset paths
-        // survive intact.
+        // paths with spaces and relative asset paths), for any absolute
+        // prefix — never only /Users — while typed MIME/HTTP/separator text
+        // survives intact.
         assert_eq!(
             browser_diagnostic(
                 "provenance manifest path \"/Users/smurf/games/d2-survivors-web/CONTROLLED-SOURCE-PATH.json\" is invalid: asset path must be relative, not absolute"
@@ -554,8 +554,8 @@ mod tests {
         assert_eq!(huge_bounded, "\"<redacted-path>...");
         assert!(huge_bounded.len() < 32);
 
-        // MIME types, HTTP phrases, the '/' separator note and relative asset
-        // paths are preserved.
+        // MIME types, HTTP phrases and the '/' separator note are preserved;
+        // relative asset paths are redacted like any other path.
         for preserved in [
             "content type application/json",
             "expected application/json",
@@ -931,7 +931,15 @@ mod tests {
         // through the evicted middle (so the head holds only path characters,
         // not a quote, and the tail ring holds only the filename) must also
         // drop the tail.
-        for prefix in ["/Users/smurf/private", "C:\\Users\\smurf\\private"] {
+        for prefix in [
+            "/Users/smurf/private",
+            "C:\\Users\\smurf\\private",
+            // Slash-less drive/URI-scheme prefixes are path-shaped in the
+            // token redactor, so they must also mark head context in the
+            // windowed tail check.
+            "C:Users.smurf.private",
+            "file:Users.smurf.private",
+        ] {
             for offset in [7920usize, 7926, 7936] {
                 let input = format!(
                     "{}{}{} CONTROLLED-TAIL.json",
@@ -964,6 +972,27 @@ mod tests {
             assert!(!out.contains("smurf"), "leaked: {out}");
             assert!(
                 out.starts_with("prepared classic scene is invalid: "),
+                "typed prefix: {out}"
+            );
+        }
+        // Slash-less drive/URI-scheme prefix through the public scene-error
+        // boundary (UnsupportedAsset has a 35-char typed prefix).
+        {
+            let message = format!(
+                "{}{}{} CONTROLLED-TAIL.json",
+                "x".repeat(7885),
+                "C:Users.smurf.private",
+                "B".repeat(234)
+            );
+            let error = d2s_bevy::ClassicSceneError::UnsupportedAsset {
+                subject: "probe".to_string(),
+                reason: message,
+            };
+            let out = scene_error(&error);
+            assert!(!out.contains("CONTROLLED-TAIL"), "leaked: {out}");
+            assert!(!out.contains("smurf"), "leaked: {out}");
+            assert!(
+                out.starts_with("classic asset probe is unsupported: "),
                 "typed prefix: {out}"
             );
         }

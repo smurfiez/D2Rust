@@ -407,23 +407,34 @@ pub(crate) fn browser_diagnostic_with_limit(raw: &str, max_chars: usize) -> Stri
     // iteration never splits UTF-8.
     let mut count = 0usize;
     let mut head = String::new();
-    let mut tail: std::collections::VecDeque<char> =
+    // Each retained tail scalar is paired with whether it carries path/quote
+    // context: a separator or quote (`/ \ " ' ~`) or a drive/URI-scheme
+    // prefix (`C:`, `file:` — any ASCII letter immediately followed by `:`),
+    // matching the token redactor's path triggers. Context that is evicted
+    // from the ring (the dropped middle), present in the head, or present in
+    // the raw tail makes independent tail redaction unsafe.
+    let mut tail: std::collections::VecDeque<(char, bool)> =
         std::collections::VecDeque::with_capacity(DIAGNOSTIC_TAIL_SCALARS + 1);
-    // Quote/path context evicted from the tail ring (the dropped middle) also
-    // makes tail retention unsafe: an opening quote or path prefix there could
-    // otherwise expose a filename-only suffix.
     let mut dropped_middle_unsafe = false;
+    let mut head_has_unsafe_context = false;
+    let mut prev_was_ascii_alpha = false;
     for ch in raw.chars() {
+        let char_has_context =
+            matches!(ch, '/' | '\\' | '"' | '\'' | '~') || (ch == ':' && prev_was_ascii_alpha);
+        prev_was_ascii_alpha = ch.is_ascii_alphabetic();
         if count < DIAGNOSTIC_HEAD_SCALARS {
+            if char_has_context {
+                head_has_unsafe_context = true;
+            }
             head.push(ch);
         } else {
             if tail.len() == DIAGNOSTIC_TAIL_SCALARS
-                && let Some(evicted) = tail.pop_front()
-                && matches!(evicted, '/' | '\\' | '"' | '\'' | '~')
+                && let Some((_, evicted_context)) = tail.pop_front()
+                && evicted_context
             {
                 dropped_middle_unsafe = true;
             }
-            tail.push_back(ch);
+            tail.push_back((ch, char_has_context));
         }
         count += 1;
     }
@@ -436,14 +447,16 @@ pub(crate) fn browser_diagnostic_with_limit(raw: &str, max_chars: usize) -> Stri
     // independently (tokens split at the cut boundary are never joined), then
     // fit head + " ... " + tail within `max_chars` scalars. The explicit
     // marker shows the diagnostic was truncated.
-    let tail_raw: String = tail.into_iter().collect();
-    let tail_aligned = match tail_raw
+    let raw_tail_unsafe = tail.iter().any(|(_, context)| *context);
+    let tail_raw: String = tail.iter().map(|(ch, _)| *ch).collect();
+    let aligned_start = tail_raw
         .char_indices()
         .find(|(_, c)| matches!(c, ' ' | '\t' | '\n' | '\r' | '\u{000B}' | '\u{000C}'))
-    {
-        Some((idx, c)) => &tail_raw[idx + c.len_utf8()..],
-        None => "",
-    };
+        .map(|(idx, c)| idx + c.len_utf8());
+    let aligned_scalar_start = aligned_start.map(|byte_idx| tail_raw[..byte_idx].chars().count());
+    let tail_aligned = aligned_start.map(|idx| &tail_raw[idx..]).unwrap_or("");
+    let tail_aligned_unsafe = aligned_scalar_start
+        .is_some_and(|start| tail.iter().skip(start).any(|(_, context)| *context));
     // Context-free tail retention: the head/tail cut can fall inside a quoted
     // token or a path, so any retained tail containing path/quote context is
     // unsafe to redact independently (a filename after whitespace could be
@@ -453,22 +466,14 @@ pub(crate) fn browser_diagnostic_with_limit(raw: &str, max_chars: usize) -> Stri
     // continue into the tail, so a head or raw-tail containing quote/path
     // context makes any retained tail unsafe. Check the RAW tail (before
     // whitespace alignment), not only the aligned suffix, and treat path
-    // characters in the head (not only quotes) as unsafe context: a path
-    // starting in the head can continue through the evicted middle into a
-    // filename-only suffix.
-    let head_has_unsafe_context = head
-        .chars()
-        .any(|c| matches!(c, '/' | '\\' | '"' | '\'' | '~'));
-    let raw_tail_unsafe = tail_raw
-        .chars()
-        .any(|c| matches!(c, '/' | '\\' | '"' | '\'' | '~'));
+    // context in the head (separators, quotes, or drive/URI-scheme prefixes
+    // like `C:` / `file:`) as unsafe: a path starting in the head can
+    // continue through the evicted middle into a filename-only suffix.
     let tail_safe = !head_has_unsafe_context
         && !raw_tail_unsafe
         && !dropped_middle_unsafe
         && !tail_aligned.is_empty()
-        && !tail_aligned
-            .chars()
-            .any(|c| matches!(c, '/' | '\\' | '"' | '\'' | '~'));
+        && !tail_aligned_unsafe;
     let map_ascii = |s: &str| -> String {
         s.chars()
             .map(|c| {

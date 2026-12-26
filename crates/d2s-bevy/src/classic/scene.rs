@@ -1313,6 +1313,14 @@ mod tests {
             let mut world = World::new();
             world.init_resource::<Messages<AppExit>>();
             world.init_resource::<ClassicHostSignalState>();
+            // Move the captured delegate in so the wrapper delegates to the
+            // RenderPlugin default handler that was installed before us.
+            let delegate = with_default
+                .world_mut()
+                .remove_resource::<ClassicRenderErrorDelegate>()
+                .expect("delegate captured");
+            assert!(delegate.0.is_some(), "default handler captured");
+            world.insert_resource(delegate);
             let mut render_world = World::new();
             let policy = handler(&error, &mut world, &mut render_world);
             assert!(matches!(policy, RenderErrorPolicy::StopRendering));
