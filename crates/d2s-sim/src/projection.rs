@@ -11,22 +11,28 @@
 //!
 //! Important honesty boundaries:
 //! - The synthetic encounter has only a synthetic `distance` for foes and no authoritative
-//!   hero position, facing or animation/frame state. Positions/facings/animations are therefore
-//!   reported as [`ProjectionField::Unavailable`] rather than assuming `distance` equals screen
-//!   coordinates or inferring animation from range, velocity or cooldown.
+//!   hero position, facing or animation/frame state. Its positions/facings/animations are
+//!   therefore reported as [`ProjectionField::Unavailable`] rather than assuming `distance`
+//!   equals screen coordinates or inferring animation from range, velocity or cooldown.
+//! - The verified Normal-mode slice reports the hero's genuine Q16.16 world position and
+//!   continuous facing through [`WorldPosition`] / [`WorldFacing`] (host adapters map raw
+//!   values to client-api presentation; simulation never imports that crate). Animation stays
+//!   explicitly unavailable: no semantic clip/frame profile is fabricated.
 //! - Presentation positions, if added later, are logical 800x600-style pixels (right/down).
-//! - Mana/max-mana is NOT derived from Energy: the current content documentation does not
-//!   establish an Energy -> max mana relation. [`ProjectionUnavailable::ManaRelationNotEvidenced`]
-//!   is explicit; a client adapter must leave mana outside declared supported presentation or
-//!   return its own typed missing-content/projection-unavailable result.
-//! - The synthetic cast currency and XP fields are explicitly synthetic prototype amounts, not
-//!   claimed D2 mana/experience rules.
+//! - Mana/max-mana is NOT derived from Energy in synthetic mode: the synthetic prototype does
+//!   not establish an Energy -> max mana relation. [`ProjectionUnavailable::ManaRelationNotEvidenced`]
+//!   stays explicit there. The Normal slice reports verified level-1 35/35 mana (and zero
+//!   ordinary cast cost) from the verified opening content manifest.
+//! - The synthetic cast currency and synthetic XP fields are explicitly synthetic prototype
+//!   amounts, not claimed D2 mana/experience rules; Normal mode stores those values at 0 and
+//!   projects real Normal HUD fields instead.
 
 use std::fmt;
 
+use d2s_model::geometry::{UnitVector, WorldPoint};
 use d2s_model::{GenerationId, MAX_SAFE_INTEGER, NumericError, SupportedAct, SupportedClass, Tick};
 
-use crate::game::{ActionState, LevelUpOffer, PlayState};
+use crate::game::{ActionState, LevelUpOffer, NormalModeState, PlayState};
 use crate::ids::FoeId;
 use crate::opening::{Card, OpeningSkill};
 use crate::synthetic::Health;
@@ -198,6 +204,22 @@ pub struct ScreenFacing {
     pub cardinal: u8,
 }
 
+/// Authoritative world position projection input (bounded Q16.16 raw integers).
+///
+/// Used for real Normal-mode hero state. The host adapter converts the raw
+/// integers to `d2s-client-api` `Position::from_raw` at the presentation
+/// boundary; simulation never imports the client API. The old synthetic
+/// prototype reports this field as typed unavailable (`PositionNotModelled`).
+pub type WorldPosition = WorldPoint;
+
+/// Authoritative continuous world facing projection input (normalized Q16.16
+/// unit vector, never an 8-way sprite cardinal or animation frame).
+///
+/// Used for real Normal-mode hero state; the host adapter maps raw components
+/// to `d2s-client-api` `Facing::from_fixed`. Synthetic mode stays typed
+/// unavailable.
+pub type WorldFacing = UnitVector;
+
 /// Authoritative animation projection input.
 ///
 /// The current model has no authoritative animation/frame timeline (no grounded semantic action,
@@ -228,8 +250,8 @@ pub struct HeroProjectionInput {
     pub synthetic_xp: u32,
     pub pending_level_ups: u32,
     pub action: Option<ActionState>,
-    pub position: ProjectionField<ScreenPointPx>,
-    pub facing: ProjectionField<ScreenFacing>,
+    pub position: ProjectionField<WorldPosition>,
+    pub facing: ProjectionField<WorldFacing>,
     /// Always explicitly unavailable until authoritative animation/frame semantics exist.
     pub animation: ProjectionField<AnimationProjection>,
 }
@@ -244,8 +266,8 @@ pub struct FoeProjectionInput {
     pub distance: u32,
     /// Synthetic eligibility predicate (alive and within synthetic cast range).
     pub target_eligible: bool,
-    pub position: ProjectionField<ScreenPointPx>,
-    pub facing: ProjectionField<ScreenFacing>,
+    pub position: ProjectionField<WorldPosition>,
+    pub facing: ProjectionField<WorldFacing>,
     /// Always explicitly unavailable until authoritative animation/frame semantics exist.
     pub animation: ProjectionField<AnimationProjection>,
 }
@@ -265,14 +287,14 @@ impl EntityProjectionInput {
         }
     }
 
-    pub fn position(&self) -> ProjectionField<ScreenPointPx> {
+    pub fn position(&self) -> ProjectionField<WorldPosition> {
         match self {
             Self::Hero(hero) => hero.position,
             Self::Foe(foe) => foe.position,
         }
     }
 
-    pub fn facing(&self) -> ProjectionField<ScreenFacing> {
+    pub fn facing(&self) -> ProjectionField<WorldFacing> {
         match self {
             Self::Hero(hero) => hero.facing,
             Self::Foe(foe) => foe.facing,
@@ -367,12 +389,49 @@ impl UiProjectionInput {
     ) -> Self {
         Self {
             revision,
-            screen: project_ui_screen(tick, state, hero, rules, synthetic_xp, pending_level_ups),
+            screen: project_ui_screen(
+                tick,
+                state,
+                hero,
+                rules,
+                synthetic_xp,
+                pending_level_ups,
+                None,
+            ),
         }
         // `synthetic_xp` and `pending_level_ups` are intentionally not used by the HUD
         // experience fields: the synthetic prototype amounts are not D2 experience rules.
         // Keep them out of presentation until evidenced; hero/synthetic controls are exposed on
         // HeroProjectionInput for prototype tests.
+    }
+
+    /// Build from authoritative controller state including the optional Normal-mode
+    /// substate. Normal HUD fields (35/35 mana, level 1, 0 XP, 0 gold, 0 kills) are
+    /// available only when a validated Normal substate is supplied; synthetic games
+    /// keep the existing typed-unavailable fields unchanged.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_parts_with_normal(
+        revision: UiRevision,
+        tick: Tick,
+        state: &PlayState,
+        hero: &crate::game::HeroState,
+        rules: &crate::synthetic::SyntheticRules,
+        synthetic_xp: u32,
+        pending_level_ups: u32,
+        normal: Option<&NormalModeState>,
+    ) -> Self {
+        Self {
+            revision,
+            screen: project_ui_screen(
+                tick,
+                state,
+                hero,
+                rules,
+                synthetic_xp,
+                pending_level_ups,
+                normal,
+            ),
+        }
     }
 }
 
@@ -389,9 +448,12 @@ pub(crate) fn project_ui_screen(
     rules: &crate::synthetic::SyntheticRules,
     synthetic_xp: u32,
     _pending_level_ups: u32,
+    normal: Option<&NormalModeState>,
 ) -> UiProjectionScreen {
     match state {
-        PlayState::Playing => UiProjectionScreen::Hud(hud_input(tick, hero, rules, synthetic_xp)),
+        PlayState::Playing => {
+            UiProjectionScreen::Hud(hud_input(tick, hero, rules, synthetic_xp, normal))
+        }
         PlayState::Paused => UiProjectionScreen::Pause,
         PlayState::LevelUp(level) => UiProjectionScreen::LevelUp(LevelUpProjectionInput {
             offer: level.offer,
@@ -407,24 +469,48 @@ pub(crate) fn project_ui_screen(
     }
 }
 
+/// Verified Sorceress level-1 experience threshold (`/src/game/experience.ts`
+/// `xpForLevel(1) = 5`). Only the level-1 opening threshold is modelled in the
+/// Normal slice; later positive curves are not invented here.
+pub const NORMAL_LEVEL_1_XP_TO_NEXT: u64 = 5;
+
 fn hud_input(
     tick: Tick,
     hero: &crate::game::HeroState,
     _rules: &crate::synthetic::SyntheticRules,
     _synthetic_xp: u32,
+    normal: Option<&NormalModeState>,
 ) -> HudProjectionInput {
+    let (mana, max_mana, level, experience, experience_to_next, gold, kills) = match normal {
+        Some(normal) => (
+            ProjectionField::Available(normal.mana_current),
+            ProjectionField::Available(normal.mana_max),
+            ProjectionField::Available(normal.level),
+            ProjectionField::Available(u64::from(hero.xp)),
+            ProjectionField::Available(NORMAL_LEVEL_1_XP_TO_NEXT),
+            ProjectionField::Available(normal.run_gold),
+            ProjectionField::Available(normal.kills),
+        ),
+        None => (
+            ProjectionField::Unavailable(ProjectionUnavailable::ManaRelationNotEvidenced),
+            ProjectionField::Unavailable(ProjectionUnavailable::ManaRelationNotEvidenced),
+            ProjectionField::Unavailable(ProjectionUnavailable::LevelNotModelled),
+            ProjectionField::Unavailable(ProjectionUnavailable::ExperienceRuleNotEvidenced),
+            ProjectionField::Unavailable(ProjectionUnavailable::ExperienceRuleNotEvidenced),
+            ProjectionField::Unavailable(ProjectionUnavailable::GoldNotModelled),
+            ProjectionField::Unavailable(ProjectionUnavailable::KillsNotModelled),
+        ),
+    };
     HudProjectionInput {
         life: hero.health.current(),
         max_life: hero.health.max(),
-        mana: ProjectionField::Unavailable(ProjectionUnavailable::ManaRelationNotEvidenced),
-        max_mana: ProjectionField::Unavailable(ProjectionUnavailable::ManaRelationNotEvidenced),
-        level: ProjectionField::Unavailable(ProjectionUnavailable::LevelNotModelled),
-        experience: ProjectionField::Unavailable(ProjectionUnavailable::ExperienceRuleNotEvidenced),
-        experience_to_next: ProjectionField::Unavailable(
-            ProjectionUnavailable::ExperienceRuleNotEvidenced,
-        ),
-        gold: ProjectionField::Unavailable(ProjectionUnavailable::GoldNotModelled),
-        kills: ProjectionField::Unavailable(ProjectionUnavailable::KillsNotModelled),
+        mana,
+        max_mana,
+        level,
+        experience,
+        experience_to_next,
+        gold,
+        kills,
         elapsed_ticks: tick.get(),
     }
 }

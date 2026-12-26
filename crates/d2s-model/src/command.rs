@@ -13,20 +13,40 @@ use serde::de::{self, Deserializer, Error as DeError, MapAccess, Visitor};
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Serialize, Serializer};
 
+use crate::geometry::{GeometryError, WorldPoint, WorldVector};
 use crate::ids::{CommandId, GenerationId, SessionId};
 use crate::numeric::{NumericError, SafeOptionU64, check_u64, deserialize_map_object};
 use crate::time::Tick;
 
+/// Schema version for the normal-mode movement command payloads.
+///
+/// Existing card payloads (`pick_card`, `reroll_cards`, `skip_cards`,
+/// `banish_card`) keep their original unversioned wire shape. Movement
+/// payloads carry this explicit version so a later format change can fail
+/// typed instead of being guessed.
+pub const NORMAL_MOVEMENT_COMMAND_SCHEMA_VERSION: u32 = 1;
+
 /// Typed canonical gameplay command payload accepted from a host/projection.
 ///
 /// Gate 1 defines the evidenced card-draft actions from the current reference
-/// (`levelUp` screen: pick / reroll / skip / banish). Other command families
-/// (movement intent, potion, gear, town/shop, etc.) are not invented here;
-/// unknown payload variants must fail explicitly during deserialization or
-/// controller validation. `index` is zero-based into the current offered
-/// hand; range and state legality belong to the controller.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+/// (`levelUp` screen: pick / reroll / skip / banish) plus the bounded Normal
+/// Act I hero movement intents. Other command families (potion, gear,
+/// town/shop, etc.) are not invented here; unknown payload variants must fail
+/// explicitly during deserialization or controller validation. `index` is
+/// zero-based into the current offered hand; range and state legality belong
+/// to the controller.
+///
+/// Normal movement payloads carry only bounded raw Q16.16 integers and a
+/// required `schema_version` (1). `MoveDirection` is a keyboard/touch
+/// full-deflection vector (normalized by the controller, partial vectors are
+/// rejected rather than normalized), `MoveAnalog` is an already-conditioned
+/// gamepad vector whose magnitude is preserved, `WalkTo` is a raw world
+/// coordinate and `StopMovement` clears active movement while retaining
+/// position/facing. Raw bounds are checked through the existing typed
+/// geometry primitives at construction/deserialization; semantic movement
+/// legality (zero/partial keyboard input, analog deflection above full,
+/// target state) is validated by the authoritative controller admission.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClientCommand {
     /// Choose the offered card at zero-based `index`.
     PickCard { index: u8 },
@@ -36,6 +56,109 @@ pub enum ClientCommand {
     SkipCards,
     /// Banish the offered card at zero-based `index`.
     BanishCard { index: u8 },
+    /// Normal-mode keyboard/touch movement vector in raw Q16.16 units.
+    MoveDirection { x: i32, y: i32 },
+    /// Normal-mode already-conditioned gamepad movement vector in raw Q16.16 units.
+    MoveAnalog { x: i32, y: i32 },
+    /// Normal-mode click-to-walk world coordinate in raw Q16.16 units.
+    WalkTo { x: i32, y: i32 },
+    /// Normal-mode stop movement while preserving position and facing.
+    StopMovement,
+}
+
+impl ClientCommand {
+    /// Movement payload schema version emitted/required by this build.
+    pub const MOVEMENT_SCHEMA_VERSION: u32 = NORMAL_MOVEMENT_COMMAND_SCHEMA_VERSION;
+
+    /// Build a keyboard/touch movement command, validating raw bounds through
+    /// the typed Q16.16 geometry primitives. Full-deflection/zero semantics are
+    /// checked by controller admission.
+    pub fn move_direction(x: i32, y: i32) -> Result<Self, GeometryError> {
+        WorldVector::from_raw(x, y)?;
+        Ok(Self::MoveDirection { x, y })
+    }
+
+    /// Build an already-conditioned analog movement command, validating raw
+    /// bounds through the typed Q16.16 geometry primitives. Deflection range is
+    /// checked by controller admission.
+    pub fn move_analog(x: i32, y: i32) -> Result<Self, GeometryError> {
+        WorldVector::from_raw(x, y)?;
+        Ok(Self::MoveAnalog { x, y })
+    }
+
+    /// Build a click-to-walk command, validating the raw world coordinate
+    /// through the typed Q16.16 geometry primitive.
+    pub fn walk_to(x: i32, y: i32) -> Result<Self, GeometryError> {
+        WorldPoint::from_raw(x, y)?;
+        Ok(Self::WalkTo { x, y })
+    }
+
+    /// Build the stop-movement command.
+    pub const fn stop_movement() -> Self {
+        Self::StopMovement
+    }
+}
+
+impl Serialize for ClientCommand {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match self {
+            Self::PickCard { index } => {
+                let mut map = serializer.serialize_map(Some(2))?;
+                map.serialize_entry("kind", "pick_card")?;
+                map.serialize_entry("index", index)?;
+                map.end()
+            }
+            Self::RerollCards => {
+                let mut map = serializer.serialize_map(Some(1))?;
+                map.serialize_entry("kind", "reroll_cards")?;
+                map.end()
+            }
+            Self::SkipCards => {
+                let mut map = serializer.serialize_map(Some(1))?;
+                map.serialize_entry("kind", "skip_cards")?;
+                map.end()
+            }
+            Self::BanishCard { index } => {
+                let mut map = serializer.serialize_map(Some(2))?;
+                map.serialize_entry("kind", "banish_card")?;
+                map.serialize_entry("index", index)?;
+                map.end()
+            }
+            Self::MoveDirection { x, y } => {
+                let mut map = serializer.serialize_map(Some(4))?;
+                map.serialize_entry("kind", "move_direction")?;
+                map.serialize_entry("schema_version", &NORMAL_MOVEMENT_COMMAND_SCHEMA_VERSION)?;
+                map.serialize_entry("x", x)?;
+                map.serialize_entry("y", y)?;
+                map.end()
+            }
+            Self::MoveAnalog { x, y } => {
+                let mut map = serializer.serialize_map(Some(4))?;
+                map.serialize_entry("kind", "move_analog")?;
+                map.serialize_entry("schema_version", &NORMAL_MOVEMENT_COMMAND_SCHEMA_VERSION)?;
+                map.serialize_entry("x", x)?;
+                map.serialize_entry("y", y)?;
+                map.end()
+            }
+            Self::WalkTo { x, y } => {
+                let mut map = serializer.serialize_map(Some(4))?;
+                map.serialize_entry("kind", "walk_to")?;
+                map.serialize_entry("schema_version", &NORMAL_MOVEMENT_COMMAND_SCHEMA_VERSION)?;
+                map.serialize_entry("x", x)?;
+                map.serialize_entry("y", y)?;
+                map.end()
+            }
+            Self::StopMovement => {
+                let mut map = serializer.serialize_map(Some(2))?;
+                map.serialize_entry("kind", "stop_movement")?;
+                map.serialize_entry("schema_version", &NORMAL_MOVEMENT_COMMAND_SCHEMA_VERSION)?;
+                map.end()
+            }
+        }
+    }
 }
 
 impl<'de> Deserialize<'de> for ClientCommand {
@@ -60,6 +183,9 @@ impl<'de> Deserialize<'de> for ClientCommand {
             {
                 let mut kind: Option<String> = None;
                 let mut index: Option<u8> = None;
+                let mut schema_version: Option<u32> = None;
+                let mut x: Option<i32> = None;
+                let mut y: Option<i32> = None;
                 while let Some(key) = map.next_key::<String>()? {
                     match key.as_str() {
                         "kind" => {
@@ -74,30 +200,98 @@ impl<'de> Deserialize<'de> for ClientCommand {
                             }
                             index = Some(map.next_value()?);
                         }
+                        "schema_version" => {
+                            if schema_version.is_some() {
+                                return Err(de::Error::duplicate_field("schema_version"));
+                            }
+                            schema_version = Some(map.next_value()?);
+                        }
+                        "x" => {
+                            if x.is_some() {
+                                return Err(de::Error::duplicate_field("x"));
+                            }
+                            x = Some(map.next_value()?);
+                        }
+                        "y" => {
+                            if y.is_some() {
+                                return Err(de::Error::duplicate_field("y"));
+                            }
+                            y = Some(map.next_value()?);
+                        }
                         other => {
-                            return Err(de::Error::unknown_field(other, &["kind", "index"]));
+                            return Err(de::Error::unknown_field(
+                                other,
+                                &["kind", "index", "schema_version", "x", "y"],
+                            ));
                         }
                     }
                 }
                 let kind = kind.ok_or_else(|| de::Error::missing_field("kind"))?;
                 match kind.as_str() {
-                    "pick_card" => Ok(ClientCommand::PickCard {
-                        index: index.ok_or_else(|| de::Error::missing_field("index"))?,
-                    }),
+                    "pick_card" => {
+                        reject_extra(&schema_version, "pick_card", "schema_version")?;
+                        reject_extra(&x, "pick_card", "x")?;
+                        reject_extra(&y, "pick_card", "y")?;
+                        Ok(ClientCommand::PickCard {
+                            index: index.ok_or_else(|| de::Error::missing_field("index"))?,
+                        })
+                    }
                     "reroll_cards" => {
-                        reject_index(&index, "reroll_cards")?;
+                        reject_extra(&index, "reroll_cards", "index")?;
+                        reject_extra(&schema_version, "reroll_cards", "schema_version")?;
+                        reject_extra(&x, "reroll_cards", "x")?;
+                        reject_extra(&y, "reroll_cards", "y")?;
                         Ok(ClientCommand::RerollCards)
                     }
                     "skip_cards" => {
-                        reject_index(&index, "skip_cards")?;
+                        reject_extra(&index, "skip_cards", "index")?;
+                        reject_extra(&schema_version, "skip_cards", "schema_version")?;
+                        reject_extra(&x, "skip_cards", "x")?;
+                        reject_extra(&y, "skip_cards", "y")?;
                         Ok(ClientCommand::SkipCards)
                     }
-                    "banish_card" => Ok(ClientCommand::BanishCard {
-                        index: index.ok_or_else(|| de::Error::missing_field("index"))?,
-                    }),
+                    "banish_card" => {
+                        reject_extra(&schema_version, "banish_card", "schema_version")?;
+                        reject_extra(&x, "banish_card", "x")?;
+                        reject_extra(&y, "banish_card", "y")?;
+                        Ok(ClientCommand::BanishCard {
+                            index: index.ok_or_else(|| de::Error::missing_field("index"))?,
+                        })
+                    }
+                    "move_direction" => {
+                        reject_extra(&index, "move_direction", "index")?;
+                        let (x, y) = movement_fields::<A::Error>(schema_version, x, y)?;
+                        ClientCommand::move_direction(x, y).map_err(de::Error::custom)
+                    }
+                    "move_analog" => {
+                        reject_extra(&index, "move_analog", "index")?;
+                        let (x, y) = movement_fields::<A::Error>(schema_version, x, y)?;
+                        ClientCommand::move_analog(x, y).map_err(de::Error::custom)
+                    }
+                    "walk_to" => {
+                        reject_extra(&index, "walk_to", "index")?;
+                        let (x, y) = movement_fields::<A::Error>(schema_version, x, y)?;
+                        ClientCommand::walk_to(x, y).map_err(de::Error::custom)
+                    }
+                    "stop_movement" => {
+                        reject_extra(&index, "stop_movement", "index")?;
+                        reject_extra(&x, "stop_movement", "x")?;
+                        reject_extra(&y, "stop_movement", "y")?;
+                        check_movement_schema::<A::Error>(schema_version)?;
+                        Ok(ClientCommand::StopMovement)
+                    }
                     other => Err(de::Error::unknown_variant(
                         other,
-                        &["pick_card", "reroll_cards", "skip_cards", "banish_card"],
+                        &[
+                            "pick_card",
+                            "reroll_cards",
+                            "skip_cards",
+                            "banish_card",
+                            "move_direction",
+                            "move_analog",
+                            "walk_to",
+                            "stop_movement",
+                        ],
                     )),
                 }
             }
@@ -107,14 +301,35 @@ impl<'de> Deserialize<'de> for ClientCommand {
     }
 }
 
-fn reject_index<E: de::Error>(index: &Option<u8>, kind: &str) -> Result<(), E> {
-    if index.is_some() {
+fn reject_extra<T, E: de::Error>(value: &Option<T>, kind: &str, field: &str) -> Result<(), E> {
+    if value.is_some() {
         Err(E::custom(format!(
-            "command `{kind}` does not take an index field"
+            "command `{kind}` does not take a {field} field"
         )))
     } else {
         Ok(())
     }
+}
+
+fn check_movement_schema<E: de::Error>(schema_version: Option<u32>) -> Result<(), E> {
+    let version = schema_version.ok_or_else(|| E::missing_field("schema_version"))?;
+    if version != NORMAL_MOVEMENT_COMMAND_SCHEMA_VERSION {
+        return Err(E::custom(format!(
+            "unsupported movement command schema version {version} (expected {NORMAL_MOVEMENT_COMMAND_SCHEMA_VERSION})"
+        )));
+    }
+    Ok(())
+}
+
+fn movement_fields<E: de::Error>(
+    schema_version: Option<u32>,
+    x: Option<i32>,
+    y: Option<i32>,
+) -> Result<(i32, i32), E> {
+    check_movement_schema::<E>(schema_version)?;
+    let x = x.ok_or_else(|| E::missing_field("x"))?;
+    let y = y.ok_or_else(|| E::missing_field("y"))?;
+    Ok((x, y))
 }
 
 /// A canonical command envelope addressed to one session/generation/tick.
