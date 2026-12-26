@@ -34,7 +34,7 @@ pub const MAX_FRAMES_PER_UPDATE: usize = 256;
 ///    session, generation, sequence, entity uniqueness/slot order, UI revision
 ///    and slot monotonicity). Never fabricate or repair frames here.
 /// 2. Supply [`crate::presentation::VerifiedPayloadDigest`] via
-///    [`VerifiedPayloadDigest::from_client_api_sha256`] from the
+///    [`crate::presentation::VerifiedPayloadDigest::from_client_api_sha256`] from the
 ///    whole-structured SHA-256 computed by `d2s-client-api` over schema version
 ///    plus snapshot fields. Pass-through arbitrary bytes or a bare snapshot ID
 ///    is not a valid adapter implementation.
@@ -693,6 +693,7 @@ mod tests {
                 ],
                 retired: vec![id(2, 0)],
                 cosmetic_events: vec![CosmeticEventView(1), CosmeticEventView(2)],
+                cosmetic_event_payloads: Vec::new(),
                 ui: Some(UiSnapshotView::screen(2, 11)),
             },
         ));
