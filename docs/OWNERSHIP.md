@@ -41,7 +41,7 @@ Rules:
 
 ## Registration before implementation
 
-Gate 0 registers only the two foundation apps. Before each later implementation wave, integration creates and registers each crate skeleton using workspace package/lint inheritance, then generates the shared `Cargo.lock`. Workers receive exclusive paths and exact `cargo test -p <crate> --locked` commands. `cargo test --workspace --locked` must execute the registered crate's tests rather than silently skip it.
+The Gate 0 workspace registers the two foundation apps and skeletal crates for `d2s-model`, `d2s-content`, `d2s-sim`, `d2s-client-api`, `d2s-classic-assets` and `d2s-bevy`, using workspace package/lint inheritance and the shared `Cargo.lock`. These skeletons only verify registration; they do not implement production behavior. Each subsequent implementation wave receives exclusive paths and exact `cargo test -p <crate> --locked` commands. Any further shared crates follow the same integration-created registration step before fan-out. `cargo test --workspace --locked` must execute the registered crate's tests rather than silently skip it.
 
 Workers may edit a root lockfile only when their task explicitly delegates dependency changes. Otherwise integration resolves shared manifests and lockfile conflicts during merge. Workers never create a hidden nested workspace to bypass registration or the workspace's `unsafe_code = "forbid"` rule.
 

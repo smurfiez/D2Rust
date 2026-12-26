@@ -3,8 +3,38 @@
 version = 4
 
 [[package]]
+name = "d2s-bevy"
+version = "0.0.0"
+dependencies = [
+ "d2s-client-api",
+]
+
+[[package]]
+name = "d2s-classic-assets"
+version = "0.0.0"
+
+[[package]]
+name = "d2s-client-api"
+version = "0.0.0"
+
+[[package]]
+name = "d2s-content"
+version = "0.0.0"
+
+[[package]]
 name = "d2s-desktop"
 version = "0.0.0"
+
+[[package]]
+name = "d2s-model"
+version = "0.0.0"
+
+[[package]]
+name = "d2s-sim"
+version = "0.0.0"
+dependencies = [
+ "d2s-model",
+]
 
 [[package]]
 name = "d2s-web"

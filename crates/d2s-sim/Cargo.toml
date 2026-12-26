@@ -1,0 +1,13 @@
+[package]
+name = "d2s-sim"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+d2s-model = { path = "../d2s-model" }
