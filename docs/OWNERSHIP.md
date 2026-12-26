@@ -4,7 +4,7 @@ The integration parent assigns exclusive write scopes per thread. A worker must 
 
 ## Integration-owned unless explicitly delegated
 
-- `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `AGENTS.md`, `README.md` and this DAG
+- `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.gitignore`, `AGENTS.md`, `README.md` and this DAG
 - Cross-crate interfaces and shared save/content formats before they are frozen
 - Common `lib.rs`/`mod.rs` files that re-export assigned modules
 - `docs/OWNERSHIP.md`, `docs/COVERAGE.md`, `docs/SWARM.md`, `docs/BUILD-PIN.md`, `docs/DETERMINISM.md`, `docs/MECHANICS.md` and `docs/VALIDATION.md`

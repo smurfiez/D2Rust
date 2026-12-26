@@ -14,7 +14,7 @@ for (const [label, extensions] of Object.entries({
   effects: ['.pkfx', '.particles'],
   archives: ['.zip', '.7z', '.rar', '.tar', '.tgz', '.gz', '.xz', '.bz2', '.pak', '.opfs', '.casc', '.mpq'],
   audio: ['.m4a', '.wav', '.mp3', '.ogg', '.flac', '.aac', '.opus'],
-  video: ['.mp4', '.webm', '.mov', '.mkv'],
+  video: ['.mp4', '.webm', '.mov', '.mkv', '.bik', '.smk'],
   fonts: ['.otf', '.ttf', '.woff', '.woff2', '.fnt'],
   diabloArt: ['.dc6', '.dcc', '.dc7', '.dt1', '.ds1', '.cof', '.ani'],
   binaries: ['.wasm', '.exe', '.dll', '.so', '.dylib'],
@@ -34,7 +34,11 @@ function binaryLabel(bytes, length) {
   if (length >= 6 && ['GIF87a', 'GIF89a'].includes(text(0, 6))) return 'GIF binary';
   if (length >= 4 && text(0, 4) === 'glTF') return 'GLB binary';
   if (length >= 4 && ['PK\u0003\u0004', 'PK\u0005\u0006', 'PK\u0007\u0008'].includes(text(0, 4))) return 'ZIP archive';
-  if (length >= 4 && ['7z\xbc\xaf\x27\x1c', 'Rar!'].includes(text(0, 4))) return 'compressed archive';
+  if (length >= 4 && text(0, 4) === 'fLaC') return 'FLAC audio';
+  if (length >= 4 && text(0, 4) === 'DDS ') return 'DDS texture';
+  if (length >= 4 && hex(0, 4) === '7f454c46') return 'ELF executable';
+  if (length >= 12 && text(4, 8) === 'ftyp') return 'MP4/video container';
+  if (length >= 6 && hex(0, 6) === '377abcaf271c') return '7-Zip archive';
   if (length >= 4 && text(0, 4).startsWith('MPQ')) return 'MPQ archive';
   if (length >= 12 && text(0, 4) === 'RIFF' && ['WAVE', 'WEBP'].includes(text(8, 12))) return 'media binary';
   if (length >= 4 && text(0, 4) === 'OggS') return 'audio binary';

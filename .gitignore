@@ -1,7 +1,7 @@
 /target/
-/assets/
-/artifacts/
-/.local/
+**/assets/
+**/artifacts/
+**/.local/
 **/*.rs.bk
 *.profraw
 .DS_Store

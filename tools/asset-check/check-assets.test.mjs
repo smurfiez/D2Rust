@@ -51,12 +51,26 @@ test('known binary signatures cannot be hidden with text filenames', (t) => {
   writeFileSync(join(root, 'not-image.txt'), Buffer.from('89504e470d0a1a0a0d0a', 'hex'));
   writeFileSync(join(root, 'not-model.json'), Buffer.from('glTF\u0002\u0000\u0000\u0000', 'latin1'));
   writeFileSync(join(root, 'not-archive.txt'), Buffer.from('PK\u0003\u0004', 'latin1'));
+  writeFileSync(join(root, 'not-7zip.txt'), Buffer.from('377abcaf271c', 'hex'));
+  writeFileSync(join(root, 'not-audio.txt'), 'fLaC');
+  writeFileSync(join(root, 'not-binary.txt'), Buffer.from('7f454c46', 'hex'));
+  writeFileSync(join(root, 'not-texture.txt'), 'DDS ');
+  writeFileSync(join(root, 'not-video.txt'), Buffer.from('00000018667479706d703432', 'hex'));
+  writeFileSync(join(root, 'cinematic.bik'), 'not real media');
+  writeFileSync(join(root, 'game.smk'), 'not real media');
   git('add', '.');
   const result = run(root);
   assert.equal(result.status, 1);
   assert.match(result.stderr, /not-image\.txt: PNG binary/);
   assert.match(result.stderr, /not-model\.json: GLB binary/);
   assert.match(result.stderr, /not-archive\.txt: ZIP archive/);
+  assert.match(result.stderr, /not-7zip\.txt: 7-Zip archive/);
+  assert.match(result.stderr, /not-audio\.txt: FLAC audio/);
+  assert.match(result.stderr, /not-binary\.txt: ELF executable/);
+  assert.match(result.stderr, /not-texture\.txt: DDS texture/);
+  assert.match(result.stderr, /not-video\.txt: MP4\/video container/);
+  assert.match(result.stderr, /cinematic\.bik/);
+  assert.match(result.stderr, /game\.smk/);
 });
 
 test('root or nested ignored directories and symlinks are rejected', (t) => {
