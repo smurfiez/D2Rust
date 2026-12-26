@@ -14,12 +14,36 @@ workspace = true
 
 # Gate 1 web app entrypoint. The shared `d2s-bevy` crate owns the restricted
 # Bevy feature selection (native and WebGL2 web), window configuration and
-# scene composition; this app only supplies the browser entrypoint lifecycle.
+# scene composition; this app only supplies the browser entrypoint lifecycle
+# and the bounded same-origin Classic pack transport.
 [dependencies]
 d2s-bevy = { path = "../../crates/d2s-bevy" }
 
-# Browser target: wasm-bindgen toolchain pinned to the locally installed CLI
-# (0.2.130) and console panic reporting.
+# Browser target: pinned wasm-bindgen toolchain (0.2.130, matching the local
+# wasm-bindgen CLI), console panic reporting, and the minimal fetch/stream/DOM
+# bindings needed by the Classic bootstrap. Versions come from the workspace
+# pins; no default web-sys feature set is enabled.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 console_error_panic_hook = "=0.1.7"
-wasm-bindgen = "=0.2.130"
+wasm-bindgen = { workspace = true }
+wasm-bindgen-futures = { workspace = true }
+js-sys = { workspace = true }
+web-sys = { workspace = true, features = [
+    "AbortController",
+    "AbortSignal",
+    "Document",
+    "Element",
+    "Headers",
+    "HtmlElement",
+    "Node",
+    "Performance",
+    "ReadableStream",
+    "ReadableStreamDefaultReader",
+    "Request",
+    "RequestCredentials",
+    "RequestInit",
+    "RequestMode",
+    "RequestRedirect",
+    "Response",
+    "Window",
+] }

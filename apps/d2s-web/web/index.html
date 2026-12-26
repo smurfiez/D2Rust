@@ -4,11 +4,17 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>D2Rust - Gate 1 Classic 2D presentation</title>
+    <link rel="icon" href="data:," />
     <!--
-      Self-contained bootstrap page for the Gate 1 Bevy WASM demonstration shell.
+      Self-contained bootstrap page for the Gate 1 Bevy WASM shell.
       No external JavaScript, CSS, fonts or game assets are referenced; the only
       script loaded is the locally generated wasm-bindgen glue `./d2s_web.js`.
       Copy this file to `artifacts/web/index.html` after running wasm-bindgen.
+
+      Routes:
+        /                 or ?mode=demo  -> original procedural demo shell
+        ?mode=classic                    -> bounded Classic asset bootstrap
+      Any other/duplicate mode or extra query parameter is a visible error.
     -->
     <style>
       html,
@@ -55,26 +61,86 @@
   </head>
   <body>
     <main id="bevy-stage">
-      <canvas id="bevy" aria-label="D2Rust Gate 1 Bevy demonstration shell"></canvas>
+      <canvas id="bevy" aria-label="D2Rust Gate 1 Bevy presentation canvas"></canvas>
     </main>
     <p id="shell-status" role="status">Starting D2Rust Gate 1 demonstration shell...</p>
     <script type="module">
-      import init from "./d2s_web.js";
+      import init, { demo, runClassic } from "./d2s_web.js";
 
       const status = document.getElementById("shell-status");
+      const CLASSIC_LABEL = "Classic presentation probe (not gameplay)";
 
-      try {
-        await init();
-        if (status) status.hidden = true;
-      } catch (error) {
-        console.error("D2Rust Gate 1 demonstration shell failed to start", error);
-        if (status) {
+      function showError(message) {
+        if (!status) return;
+        status.hidden = false;
+        status.textContent = message;
+      }
+
+      function parseRoute() {
+        const params = new URLSearchParams(window.location.search);
+        const mode = params.get("mode");
+        const modes = params.getAll("mode");
+        const keys = Array.from(params.keys());
+        if (mode === null && keys.length === 0) return "demo";
+        if (mode === "classic" && modes.length === 1 && keys.length === 1) return "classic";
+        if (mode === "demo" && modes.length === 1 && keys.length === 1) return "demo";
+        throw new Error(
+          "Unknown or ambiguous page mode; use the default page, ?mode=demo or ?mode=classic",
+        );
+      }
+
+      async function main() {
+        let route;
+        try {
+          route = parseRoute();
+        } catch (error) {
+          showError(
+            `D2Rust failed to select a page mode: ${
+              error instanceof Error ? error.message : String(error)
+            }`,
+          );
+          return;
+        }
+
+        if (route === "classic" && status) {
           status.hidden = false;
-          status.textContent = `D2Rust Gate 1 demonstration shell failed to start: ${
-            error instanceof Error ? error.message : String(error)
-          }`;
+          status.textContent = `${CLASSIC_LABEL}: loading Classic pack provenance...`;
+        }
+
+        let wasm;
+        try {
+          wasm = await init();
+        } catch (error) {
+          const detail = error instanceof Error ? error.message : String(error);
+          showError(
+            route === "classic"
+              ? `${CLASSIC_LABEL} failed to initialize: ${detail}`
+              : `D2Rust Gate 1 demonstration shell failed to start: ${detail}`,
+          );
+          return;
+        }
+
+        if (route === "demo") {
+          try {
+            wasm.demo();
+            if (status) status.hidden = true;
+          } catch (error) {
+            const detail = error instanceof Error ? error.message : String(error);
+            showError(`D2Rust Gate 1 demonstration shell failed to start: ${detail}`);
+          }
+          return;
+        }
+
+        try {
+          await wasm.runClassic();
+          if (status) status.hidden = true;
+        } catch (error) {
+          const detail = error instanceof Error ? error.message : String(error);
+          showError(detail.includes(CLASSIC_LABEL) ? detail : `${CLASSIC_LABEL} failed: ${detail}`);
         }
       }
+
+      main();
     </script>
   </body>
 </html>

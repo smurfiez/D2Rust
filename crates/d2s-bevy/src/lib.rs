@@ -93,16 +93,17 @@ pub use classic::{
     CLASSIC_PROBE_FRAME, CLASSIC_PROBE_SORCERESS_FOOT, CLASSIC_PROBE_VARIANT,
     CLASSIC_PROBE_VISUAL_FALLEN1, CLASSIC_PROBE_VISUAL_MAP_VERSION, CLASSIC_PROBE_VISUAL_SORCERESS,
     CLASSIC_SCENE_WINDOW_TITLE, CaptureArtifact, CaptureArtifactRoot, CapturePathError,
-    CaptureTemp, ClassicActorReport, ClassicActorRole, ClassicCameraConfig, ClassicCaptureConfig,
-    ClassicDepthKey, ClassicFacing, ClassicFloorReport, ClassicFrameDiagnostics, ClassicFrameKey,
-    ClassicImageKey, ClassicPageImage, ClassicResolvedFrame, ClassicResolvedSurface,
-    ClassicSceneError, ClassicScenePlugin, ClassicSceneReport, ClassicSceneState,
-    ClassicSpriteInfo, ClassicSpriteRole, ClassicVisualProfile, DEFAULT_CAPTURE_ARTIFACT_ROOT,
-    FALLEN1_MANIFEST_PATH, FLOOR_Z, GEAR_METADATA_PATH, LOGICAL_VIEWPORT_HEIGHT,
-    LOGICAL_VIEWPORT_HEIGHT_F32, LOGICAL_VIEWPORT_WIDTH, LOGICAL_VIEWPORT_WIDTH_F32, LogicalPoint,
-    MAX_CACHED_FRAMES, MAX_CACHED_PAGES, MAX_PREPARED_ATLASES, MAX_PREPARED_IMAGE_BYTES,
-    MAX_PREPARED_IMAGES, MAX_PREPARED_SPRITES, PROBE_FLOOR_GRID_RADIUS, PROBE_TERRAIN_AREA,
-    PlacementError, PreparedAtlas, PreparedClassicScene, PreparedImage, PreparedSprite,
+    CaptureTemp, ClassicActorReport, ClassicActorRole, ClassicBrowserPackPhase,
+    ClassicBrowserPackPlan, ClassicCameraConfig, ClassicCaptureConfig, ClassicDepthKey,
+    ClassicFacing, ClassicFloorReport, ClassicFrameDiagnostics, ClassicFrameKey, ClassicImageKey,
+    ClassicPageImage, ClassicResolvedFrame, ClassicResolvedSurface, ClassicSceneError,
+    ClassicScenePlugin, ClassicSceneReport, ClassicSceneState, ClassicSpriteInfo,
+    ClassicSpriteRole, ClassicVisualProfile, DEFAULT_CAPTURE_ARTIFACT_ROOT, FALLEN1_MANIFEST_PATH,
+    FLOOR_Z, GEAR_METADATA_PATH, LOGICAL_VIEWPORT_HEIGHT, LOGICAL_VIEWPORT_HEIGHT_F32,
+    LOGICAL_VIEWPORT_WIDTH, LOGICAL_VIEWPORT_WIDTH_F32, LogicalPoint, MAX_CACHED_FRAMES,
+    MAX_CACHED_PAGES, MAX_PREPARED_ATLASES, MAX_PREPARED_IMAGE_BYTES, MAX_PREPARED_IMAGES,
+    MAX_PREPARED_SPRITES, PROBE_FLOOR_GRID_RADIUS, PROBE_TERRAIN_AREA, PlacementError,
+    PreparedAtlas, PreparedClassicScene, PreparedImage, PreparedSprite,
     SORCERESS_GEAR_MANIFEST_PATH, TERRAIN_MANIFEST_PATH, actor_depth_z, actor_role,
     atlas_layout_from_prepared, classic_camera_translation, classic_facing, classic_scene_report,
     classic_sprite_translation, gear_frame_center, grid_frame_center, image_from_rgba8,
@@ -114,6 +115,8 @@ pub use classic::{
     ClassicFrameResolver, ClassicResolverStats, prepare_classic_probe_scene,
     prepare_classic_probe_scene_from_pack,
 };
+
+pub use d2s_classic_assets::{ClassicPackReader, MemoryPackLimits, PackRequest, PackRequestKind};
 
 pub use presentation::{
     AdapterShared, AdapterStats, AdapterStatus, AnimSemanticView, AnimStateView, AppearanceView,
