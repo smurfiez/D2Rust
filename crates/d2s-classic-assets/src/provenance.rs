@@ -37,8 +37,11 @@
 //! OS-enforced immutable root/namespace or a stronger handle-based opener.
 
 use std::collections::BTreeMap;
+#[cfg(not(target_arch = "wasm32"))]
 use std::fs;
+#[cfg(not(target_arch = "wasm32"))]
 use std::io::Read;
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
@@ -302,12 +305,17 @@ impl PackProvenance {
 }
 
 /// A local snapshot root plus verified provenance, with bounded reads.
+///
+/// Native-only: this type performs filesystem reads and is not compiled for
+/// `wasm32`; use [`crate::MemoryClassicPack`] for a pure in-memory reader.
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Clone)]
 pub struct LocalClassicPack {
     root: PathBuf,
     provenance: PackProvenance,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl LocalClassicPack {
     /// Open an explicit local snapshot root and provenance file.
     ///
@@ -520,6 +528,7 @@ impl LocalClassicPack {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn describe_file_type(file_type: &fs::FileType) -> &'static str {
     if file_type.is_dir() {
         "directory"
