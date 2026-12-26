@@ -5,7 +5,8 @@ Status values are `unimplemented`, `in-progress`, `implemented`, `validated`, or
 | Surface | Status | Evidence/remaining work |
 |---|---|---|
 | Workspace/toolchain | in-progress | Gate 0 native/WASM shell and baseline tests |
-| Typed model/content | unimplemented | Gate 1 interfaces |
+| Typed content | implemented | `bdee9bde`: four validated record types with class/generic scope, build namespaces, canonical numeric/Node-compatible serialization and strict source/policy validation; 25 tests and real pinned manifest/hash parity. Filesystem/HTML importer and broader skill/item/content tables remain pending |
+| Typed model/state | in-progress | IDs, canonical commands, saves, dedup ledger and allocator restoration; reviews/corrections in progress |
 | Deterministic simulation | unimplemented | Gate 1 clock/RNG/order, later all mechanics |
 | Client snapshot/delta API | unimplemented | Gate 1 contracts and throughput |
 | Classic asset loading | implemented | `20cc4a36`: real guarded local reads/provenance, grid/packed geometry and indexed 1/2/4/8-bit PNG to RGBA8; 47 debug/release tests plus a bounded real snapshot with 306 flat missile records and 4 decoded pages. RGB8 frontend inputs, web async loading and gear loadout/tint/composition remain future work |
