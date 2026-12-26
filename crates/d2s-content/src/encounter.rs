@@ -336,7 +336,10 @@ impl ExactRational {
         let mut integer_digits = 0usize;
         let mut fraction_digits = 0usize;
         let mut seen_dot = false;
-        let mut numerator: i128 = 0;
+        // Bounded 32-byte input: the unsigned magnitude has at most 32
+        // digits (< 10^32 < u128::MAX), with sign tracked separately so
+        // unsigned negation never touches i128::MIN or relies on i64::abs.
+        let mut magnitude: u128 = 0;
         for &byte in &bytes[index..] {
             if byte == b'.' && !seen_dot {
                 seen_dot = true;
@@ -350,9 +353,9 @@ impl ExactRational {
                     ),
                 });
             }
-            numerator = numerator
+            magnitude = magnitude
                 .checked_mul(10)
-                .and_then(|value| value.checked_add(i128::from(byte - b'0')))
+                .and_then(|value| value.checked_add(u128::from(byte - b'0')))
                 .ok_or_else(|| ContentError::FieldInvalid {
                     path: path.to_owned(),
                     detail: "exact rational string overflows".to_owned(),
@@ -381,17 +384,41 @@ impl ExactRational {
                         detail: "exact rational denominator overflows".to_owned(),
                     })?;
         }
-        if negative {
-            numerator = -numerator;
-        }
-        let numerator = i64::try_from(numerator).map_err(|_| ContentError::FieldInvalid {
-            path: path.to_owned(),
-            detail: "exact rational numerator out of range".to_owned(),
-        })?;
-        let denominator = u64::try_from(denominator).map_err(|_| ContentError::FieldInvalid {
-            path: path.to_owned(),
-            detail: "exact rational denominator out of range".to_owned(),
-        })?;
+        // Reduce the unreduced decimal fraction before narrowing to i64/u64:
+        // a valid canonical string can have an unreduced numerator beyond
+        // i64 even though its reduced numerator fits (e.g.
+        // i64::MAX / 2 = "4611686018427387903.5" -> 2*that / 10).
+        let common = gcd_u128(magnitude, denominator);
+        let reduced_magnitude = magnitude / common;
+        let reduced_denominator = denominator / common;
+        // Bound the reduced magnitude as signed i64 without using
+        // `i64::MIN.abs()`; magnitude already fits u128/i128 from the
+        // 32-byte bound and checked accumulation above.
+        let signed_magnitude =
+            i128::try_from(reduced_magnitude).map_err(|_| ContentError::FieldInvalid {
+                path: path.to_owned(),
+                detail: "exact rational numerator out of range".to_owned(),
+            })?;
+        let signed_numerator = if negative {
+            signed_magnitude
+                .checked_neg()
+                .ok_or_else(|| ContentError::FieldInvalid {
+                    path: path.to_owned(),
+                    detail: "exact rational numerator out of range".to_owned(),
+                })?
+        } else {
+            signed_magnitude
+        };
+        let numerator =
+            i64::try_from(signed_numerator).map_err(|_| ContentError::FieldInvalid {
+                path: path.to_owned(),
+                detail: "exact rational numerator out of range".to_owned(),
+            })?;
+        let denominator =
+            u64::try_from(reduced_denominator).map_err(|_| ContentError::FieldInvalid {
+                path: path.to_owned(),
+                detail: "exact rational denominator out of range".to_owned(),
+            })?;
         let rational =
             Self::from_ratio(numerator, denominator).map_err(|_| ContentError::FieldInvalid {
                 path: path.to_owned(),
@@ -513,6 +540,15 @@ impl fmt::Display for ExactRational {
 }
 
 fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        let remainder = a % b;
+        a = b;
+        b = remainder;
+    }
+    if a == 0 { 1 } else { a }
+}
+
+fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
     while b != 0 {
         let remainder = a % b;
         a = b;

@@ -969,6 +969,125 @@ fn exact_rational_reduces_i64_min_and_adjacent_extremes_without_sign_wrap() {
 }
 
 #[test]
+fn exact_rational_roundtrips_reduced_large_halves_and_min_cases() {
+    // The producer's canonical decimal can have an unreduced numerator
+    // beyond i64 (e.g. 2 * i64::MIN+1 over 2 -> 10x numerator); parsing
+    // must reduce in widened arithmetic first, then downcast exactly.
+    let min_plus_one_over_two = ExactRational::from_ratio(i64::MIN + 1, 2).unwrap();
+    assert_eq!(min_plus_one_over_two.as_str(), "-4611686018427387903.5");
+    assert_eq!(
+        min_plus_one_over_two.fraction_string(),
+        "-9223372036854775807/2"
+    );
+    let parsed_min_plus_one =
+        ExactRational::parse_decimal_str("-4611686018427387903.5", "rational")
+            .expect("canonical reduced minimum half must parse");
+    assert_eq!(parsed_min_plus_one, min_plus_one_over_two);
+
+    let max_over_two = ExactRational::from_ratio(i64::MAX, 2).unwrap();
+    assert_eq!(max_over_two.as_str(), "4611686018427387903.5");
+    assert_eq!(max_over_two.fraction_string(), "9223372036854775807/2");
+    let parsed_max = ExactRational::parse_decimal_str("4611686018427387903.5", "rational")
+        .expect("canonical reduced maximum half must parse");
+    assert_eq!(parsed_max, max_over_two);
+
+    // Large odd numerators with denominators that require pre-reduction.
+    for numerator in [
+        127i64,
+        255,
+        (1i64 << 32) + 1,
+        (1i64 << 62) + 1,
+        i64::MAX,
+        -127,
+        -((1i64 << 32) + 1),
+        -((1i64 << 62) + 1),
+        i64::MIN + 1,
+    ] {
+        for denominator in [1u64, 2, 10, 128, 2u64.pow(62), 1u64 << 63] {
+            let Ok(value) = ExactRational::from_ratio(numerator, denominator) else {
+                // Extreme denominator scales that exceed the formatter's
+                // bounded integer are rejected by the constructor itself.
+                continue;
+            };
+            let parsed = ExactRational::parse_decimal_str(value.as_str(), "rational")
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "canonical value {value:?} (from {numerator}/{denominator}) must parse: {error}"
+                    )
+                });
+            assert_eq!(
+                parsed, value,
+                "roundtrip mismatch for {numerator}/{denominator}"
+            );
+            assert_eq!(parsed.as_str(), value.as_str());
+            assert_eq!(parsed.fraction_string(), value.fraction_string());
+        }
+    }
+
+    // Minimum and maximum integer/half boundaries, including all powers of
+    // two and ten denominators that stay canonical.
+    for numerator in [
+        i64::MIN,
+        i64::MIN + 1,
+        i64::MIN + 2,
+        -(1i64 << 62) - 1,
+        -(1i64 << 62),
+        -1,
+        1,
+        2,
+        1i64 << 62,
+        (1i64 << 62) + 1,
+        i64::MAX - 1,
+        i64::MAX,
+    ] {
+        for denominator in [1u64, 2, 4, 5, 10, 16, 2u64.pow(62), 1u64 << 63] {
+            let Ok(value) = ExactRational::from_ratio(numerator, denominator) else {
+                continue;
+            };
+            let parsed = ExactRational::parse_decimal_str(value.as_str(), "rational")
+                .unwrap_or_else(|error| panic!("canonical {value:?} must parse: {error}"));
+            assert_eq!(
+                parsed, value,
+                "boundary roundtrip {numerator}/{denominator}"
+            );
+        }
+    }
+
+    // Reduced values that genuinely do not fit i64 stay typed failures (no
+    // panic, no downcast wraparound), and non-canonical grammar stays strict.
+    for text in [
+        "9223372036854775808",
+        "-9223372036854775808.5",
+        "9223372036854775807.5",
+        "99999999999999999999999999999999",
+        "-99999999999999999999999999999999",
+    ] {
+        assert!(
+            ExactRational::parse_decimal_str(text, "rational").is_err(),
+            "out-of-range value {text} must fail typed"
+        );
+    }
+    for text in [
+        "+1", ".5", "5.", "1..2", "00", "-0", "-0.0", "1e2", "1E2", " 1", "1 ", "--1",
+    ] {
+        assert!(
+            ExactRational::parse_decimal_str(text, "rational").is_err(),
+            "non-canonical grammar {text:?} must be rejected"
+        );
+    }
+    assert_eq!(
+        ExactRational::parse_decimal_str("-9223372036854775808", "rational")
+            .unwrap()
+            .as_str(),
+        "-9223372036854775808"
+    );
+    assert_eq!(
+        ExactRational::from_ratio(i64::MIN, 1).unwrap().as_str(),
+        "-9223372036854775808"
+    );
+}
+
+#[test]
 fn exact_rational_parsing_and_rejections() {
     assert_eq!(ExactRational::from_ratio(9, 2).unwrap().as_str(), "4.5");
     assert_eq!(
