@@ -2109,7 +2109,7 @@ fn real_wiki_corrigendum_attacks(root_path: &Path) {
         "duplicate-class-attribute-on-dl",
         &fire_uri,
         duplicate_class_attr.into_bytes(),
-        "duplicate attribute \"class\" on <dl>",
+        "duplicate attribute on <dl> (attributes: [\"class\"])",
         "wiki.fire-bolt",
     );
     let duplicate_id_attr = replace_exactly_one(
@@ -2122,7 +2122,7 @@ fn real_wiki_corrigendum_attacks(root_path: &Path) {
         "duplicate-id-attribute-on-section",
         &fire_uri,
         duplicate_id_attr.into_bytes(),
-        "duplicate attribute \"id\" on <section>",
+        "duplicate attribute on <section> (attributes: [\"id\"])",
         "wiki.fire-bolt",
     );
 
@@ -2359,6 +2359,155 @@ fn real_wiki_corrigendum_attacks(root_path: &Path) {
         Some("expected evidence sentence not found"),
         "wiki.attributes",
     );
+
+    // ——— Kimi quoted raw end-tag + duplicate-class bypass ———
+    const FIRE_BODY_TAG: &str = "<body class=\"site doc-page wiki\" data-title-en=\"Fire Bolt · Wiki · D2 Survivors\" data-title-ko=\"화염탄 · 위키 · D2 Survivors\">";
+    const FIRE_WHAT_HEAD: &str = "<section id=\"what\"><h2><span data-in=\"en\">What it does</span><span data-in=\"ko\" lang=\"ko\">효과</span></h2><dl class=\"wiki-facts\">";
+    let quoted_raw_close_attack = replace_exactly_one(
+        &fire_html,
+        WHAT_TAIL,
+        &format!(
+            "</dl><script>x</script foo=\"><style>\"><dl class='not-facts' class='wiki-facts'>{WHAT_22_INNER}</dl></section><section id=\"notes\">"
+        ),
+        "quoted raw close duplicate class",
+    );
+    run_attack(
+        "quoted-raw-close-foo-with-second-duplicate-class",
+        &fire_uri,
+        quoted_raw_close_attack.into_bytes(),
+        "duplicate attribute on <dl> (attributes: [\"class\"]) is unsupported",
+        "wiki.fire-bolt",
+    );
+
+    // ——— DeepSeek SVG / foreign-content / noscript duplicate-attribute bypasses ———
+    let svg_title_selfclose = replace_exactly_one(
+        &fire_html,
+        FIRE_BODY_TAG,
+        &format!("{FIRE_BODY_TAG}<svg><title/></svg>"),
+        "svg self-closed title insert",
+    );
+    let svg_title_selfclose_dup = replace_exactly_one(
+        &svg_title_selfclose,
+        FIRE_WHAT_HEAD,
+        "<section id=\"what\" id=\"evil\"><h2><span data-in=\"en\">What it does</span><span data-in=\"ko\" lang=\"ko\">효과</span></h2><dl class=\"wiki-facts\" class=\"evil\">",
+        "svg title duplicate attributes",
+    );
+    run_attack(
+        "svg-title-selfclose-duplicate-id-class",
+        &fire_uri,
+        svg_title_selfclose_dup.into_bytes(),
+        "duplicate attribute on <section> (attributes: [\"id\"]) is unsupported",
+        "wiki.fire-bolt",
+    );
+    let svg_title_wrap = replace_exactly_one(
+        &replace_exactly_one(
+            &fire_html,
+            FIRE_WHAT_HEAD,
+            "<section id=\"what\"><h2><span data-in=\"en\">What it does</span><span data-in=\"ko\" lang=\"ko\">효과</span></h2><svg><title><dl class=\"wiki-facts\" class=\"evil\">",
+            "svg title facts wrap open",
+        ),
+        WHAT_TAIL,
+        "</dl></title></svg></section><section id=\"notes\">",
+        "svg title facts wrap close",
+    );
+    run_attack(
+        "svg-title-wrap-duplicate-class-facts-list",
+        &fire_uri,
+        svg_title_wrap.into_bytes(),
+        "duplicate attribute on <dl> (attributes: [\"class\"]) is unsupported",
+        "wiki.fire-bolt",
+    );
+    let svg_textarea_wrap = replace_exactly_one(
+        &replace_exactly_one(
+            &fire_html,
+            FIRE_WHAT_HEAD,
+            "<section id=\"what\"><h2><span data-in=\"en\">What it does</span><span data-in=\"ko\" lang=\"ko\">효과</span></h2><svg><textarea><dl class=\"wiki-facts\" class=\"evil\">",
+            "svg textarea facts wrap open",
+        ),
+        WHAT_TAIL,
+        "</dl></textarea></svg></section><section id=\"notes\">",
+        "svg textarea facts wrap close",
+    );
+    run_attack(
+        "svg-textarea-wrap-duplicate-class-facts-list",
+        &fire_uri,
+        svg_textarea_wrap.into_bytes(),
+        "duplicate attribute on <dl> (attributes: [\"class\"]) is unsupported",
+        "wiki.fire-bolt",
+    );
+    let svg_script_selfclose = replace_exactly_one(
+        &fire_html,
+        FIRE_BODY_TAG,
+        &format!("{FIRE_BODY_TAG}<svg><script/></svg>"),
+        "svg self-closed script insert",
+    );
+    let svg_script_selfclose_dup = replace_exactly_one(
+        &svg_script_selfclose,
+        FIRE_WHAT_HEAD,
+        "<section id=\"what\" id=\"evil\"><h2><span data-in=\"en\">What it does</span><span data-in=\"ko\" lang=\"ko\">효과</span></h2><dl class=\"wiki-facts\" class=\"evil\">",
+        "svg script duplicate attributes",
+    );
+    run_attack(
+        "svg-script-selfclose-duplicate-id-class",
+        &fire_uri,
+        svg_script_selfclose_dup.into_bytes(),
+        "duplicate attribute on <section> (attributes: [\"id\"]) is unsupported",
+        "wiki.fire-bolt",
+    );
+    let noscript_script_insert = replace_exactly_one(
+        &fire_html,
+        FIRE_BODY_TAG,
+        &format!("{FIRE_BODY_TAG}<noscript><script></noscript>"),
+        "noscript script insert",
+    );
+    let noscript_script_attack = replace_exactly_one(
+        &noscript_script_insert,
+        FIRE_WHAT_HEAD,
+        "<section id=\"what\"><h2><span data-in=\"en\">What it does</span><span data-in=\"ko\" lang=\"ko\">효과</span></h2><dl class=\"wiki-facts\" class=\"evil\">",
+        "noscript duplicate class facts",
+    );
+    run_attack(
+        "noscript-script-then-duplicate-class-facts",
+        &fire_uri,
+        noscript_script_attack.into_bytes(),
+        "duplicate attribute on <dl> (attributes: [\"class\"]) is unsupported",
+        "wiki.fire-bolt",
+    );
+
+    // ——— Visibility: hidden raw-text/RCDATA elements cannot forge build or
+    // mana provenance ———
+    let fire_stamp = format!("{REFERENCE_BUILD} ·{REFERENCE_COMMIT}");
+    const MANA_SENTENCE: &str = "no skill uses mana here.";
+    for tag in ["title", "textarea", "iframe"] {
+        let hidden_stamp = replace_exactly_one(
+            &fire_html,
+            &fire_stamp,
+            &format!("<{tag}>{fire_stamp}</{tag}>"),
+            "hidden build stamp tag",
+        );
+        run_attack_code(
+            &format!("hidden-build-stamp-in-{tag}"),
+            &fire_uri,
+            hidden_stamp.into_bytes(),
+            &["BUILD_MISMATCH"],
+            Some("unknown version"),
+            "wiki.fire-bolt",
+        );
+        let hidden_mana = replace_exactly_one(
+            &attributes_html,
+            MANA_SENTENCE,
+            &format!("<{tag}>{MANA_SENTENCE}</{tag}>"),
+            "hidden mana sentence tag",
+        );
+        run_attack_code(
+            &format!("mana-claim-inside-{tag}-not-evidence"),
+            &attributes_uri,
+            hidden_mana.into_bytes(),
+            &["EXTRACTOR_CLAIM_NOT_FOUND"],
+            Some("expected evidence sentence not found"),
+            "wiki.attributes",
+        );
+    }
 
     // ——— Positive mutations: comments ignored, formatting highlights/spaces
     // still match the same complete English grammar ———
@@ -2963,7 +3112,7 @@ fn html5_attribute_quoting_and_duplicate_attributes() {
     assert!(
         error
             .to_string()
-            .contains("duplicate attribute \"class\" on <dl> is unsupported"),
+            .contains("duplicate attribute on <dl> (attributes: [\"class\"]) is unsupported"),
         "unexpected message: {error}"
     );
 
@@ -2978,7 +3127,7 @@ fn html5_attribute_quoting_and_duplicate_attributes() {
     assert!(
         error
             .to_string()
-            .contains("duplicate attribute \"id\" on <section> is unsupported"),
+            .contains("duplicate attribute on <section> (attributes: [\"id\"]) is unsupported"),
         "unexpected message: {error}"
     );
 
@@ -2995,7 +3144,9 @@ fn html5_attribute_quoting_and_duplicate_attributes() {
     let message = error.to_string();
     assert!(
         message.contains("test/wiki/stats/index.html")
-            && message.contains("duplicate attribute \"class\" on <section> is unsupported"),
+            && message.contains(
+                "duplicate attribute on <section> (attributes: [\"id\", \"class\"]) is unsupported"
+            ),
         "unexpected message: {message}"
     );
 }
@@ -3209,7 +3360,7 @@ fn explicit_dom_depth_node_count_and_large_raw_text_bounds() {
     let baseline = import_fixture(&SyntheticFixture::new()).unwrap();
     let baseline_manifest = baseline.content_manifest().unwrap();
     let mut fixture = SyntheticFixture::new();
-    let raw_block = format!("<style>{}</style>", "</style x ".repeat(16_000));
+    let raw_block = format!("<style>{}</style>", "</stylex ".repeat(16_000));
     fixture.fire = replace_exactly_one(
         &fixture.fire,
         "<section id=\"what\">",
@@ -3224,4 +3375,158 @@ fn explicit_dom_depth_node_count_and_large_raw_text_bounds() {
             baseline_manifest.record(id).unwrap().data()
         );
     }
+}
+
+// ——— Maintained html5ever tokenizer duplicate detection and visibility hardening ———
+
+#[test]
+fn maintained_tokenizer_rejects_duplicates_across_svg_noscript_and_quoted_raw_close() {
+    // Kimi quoted raw end-tag bypass: `</script foo="><style>">` closes the
+    // raw script and exposes an active duplicate `class` on the following dl.
+    let mut fixture = SyntheticFixture::new();
+    fixture.fire = replace_exactly_one(
+        &fixture.fire,
+        SYNTH_WHAT_END,
+        &format!(
+            "</dl><script>x</script foo=\"><style>\"><dl class='not-facts' class='wiki-facts'>{WHAT_22_INNER}</dl></section>\n<section id=\"notes\">"
+        ),
+        "quoted raw close",
+    );
+    let error = expect_code(import_fixture(&fixture), "EXTRACTOR_LAYOUT_UNSUPPORTED");
+    assert!(
+        error
+            .to_string()
+            .contains("duplicate attribute on <dl> (attributes: [\"class\"]) is unsupported"),
+        "unexpected message: {error}"
+    );
+
+    // DeepSeek foreign-content/SVG and noscript cases.
+    let dup_section_open = "<section id=\"what\" id=\"evil\"><h2><span data-in=\"en\">What it does</span></h2><dl class=\"wiki-facts\" class=\"evil\">";
+    let dup_dl_what_head = "<section id=\"what\"><h2><span data-in=\"en\">What it does</span></h2><dl class=\"wiki-facts\" class=\"evil\">";
+    for (name, body_prefix) in [
+        ("svg-title-selfclose", "<svg><title/></svg>"),
+        ("svg-script-selfclose", "<svg><script/></svg>"),
+    ] {
+        let mut fixture = SyntheticFixture::new();
+        fixture.fire = replace_exactly_one(
+            &fixture.fire,
+            "<body><article>",
+            &format!("<body>{body_prefix}<article>"),
+            name,
+        );
+        fixture.fire = replace_exactly_one(&fixture.fire, SYNTH_WHAT_HEAD, dup_section_open, name);
+        let error = expect_code(import_fixture(&fixture), "EXTRACTOR_LAYOUT_UNSUPPORTED");
+        assert!(
+            error
+                .to_string()
+                .contains("duplicate attribute on <section> (attributes: [\"id\"]) is unsupported"),
+            "{name}: unexpected message: {error}"
+        );
+    }
+    for (name, svg_open, close_tags) in [
+        (
+            "svg-title-wrap",
+            "<svg><title><dl class=\"wiki-facts\" class=\"evil\">",
+            "</dl></title></svg></section>",
+        ),
+        (
+            "svg-textarea-wrap",
+            "<svg><textarea><dl class=\"wiki-facts\" class=\"evil\">",
+            "</dl></textarea></svg></section>",
+        ),
+    ] {
+        let mut fixture = SyntheticFixture::new();
+        fixture.fire = replace_exactly_one(
+            &fixture.fire,
+            SYNTH_WHAT_HEAD,
+            &format!(
+                "<section id=\"what\"><h2><span data-in=\"en\">What it does</span></h2>{svg_open}"
+            ),
+            name,
+        );
+        fixture.fire = replace_exactly_one(
+            &fixture.fire,
+            SYNTH_WHAT_END,
+            &format!("{close_tags}\n<section id=\"notes\">"),
+            name,
+        );
+        let error = expect_code(import_fixture(&fixture), "EXTRACTOR_LAYOUT_UNSUPPORTED");
+        assert!(
+            error
+                .to_string()
+                .contains("duplicate attribute on <dl> (attributes: [\"class\"]) is unsupported"),
+            "{name}: unexpected message: {error}"
+        );
+    }
+    let mut fixture = SyntheticFixture::new();
+    fixture.fire = replace_exactly_one(
+        &fixture.fire,
+        "<body><article>",
+        "<body><noscript><script></noscript><article>",
+        "noscript script",
+    );
+    fixture.fire = replace_exactly_one(
+        &fixture.fire,
+        SYNTH_WHAT_HEAD,
+        dup_dl_what_head,
+        "noscript dup class",
+    );
+    let error = expect_code(import_fixture(&fixture), "EXTRACTOR_LAYOUT_UNSUPPORTED");
+    assert!(
+        error
+            .to_string()
+            .contains("duplicate attribute on <dl> (attributes: [\"class\"]) is unsupported"),
+        "unexpected message: {error}"
+    );
+}
+
+#[test]
+fn non_visible_raw_text_elements_cannot_forge_build_or_mana_evidence() {
+    let stamp = format!("{REFERENCE_BUILD} ·{REFERENCE_COMMIT}");
+    for tag in ["title", "textarea", "iframe", "xmp", "noembed", "noframes"] {
+        // Build stamp moved only into a non-visible raw-text/RCDATA element.
+        let mut fixture = SyntheticFixture::new();
+        fixture.fire = replace_exactly_one(
+            &fixture.fire,
+            &stamp,
+            &format!("<{tag}>{stamp}</{tag}>"),
+            "hidden build stamp",
+        );
+        let error = expect_code(import_fixture(&fixture), "BUILD_MISMATCH");
+        assert!(
+            error.to_string().contains("unknown version"),
+            "{tag}: unexpected message: {error}"
+        );
+
+        // Mana claim sentence moved only into a non-visible element.
+        let mut fixture = SyntheticFixture::new();
+        fixture.attributes = replace_exactly_one(
+            &fixture.attributes,
+            "no skill uses mana here.",
+            &format!("<{tag}>no skill uses mana here.</{tag}>"),
+            "hidden mana claim",
+        );
+        let error = expect_code(import_fixture(&fixture), "EXTRACTOR_CLAIM_NOT_FOUND");
+        assert!(
+            error
+                .to_string()
+                .contains("expected evidence sentence not found"),
+            "{tag}: unexpected message: {error}"
+        );
+    }
+
+    // Hidden element text inside an English cell cannot satisfy the damage
+    // statement grammar either.
+    let mut fixture = SyntheticFixture::new();
+    fixture.fire = replace_exactly_one(
+        &fixture.fire,
+        "<td><span data-in=\"en\">Fires 1 bolt at the nearest monsters for 21 damage.</span>",
+        "<td><span data-in=\"en\"><title>Fires 1 bolt at the nearest monsters for 21 damage.</title></span>",
+        "hidden damage statement in title",
+    );
+    let error = expect_code(import_fixture(&fixture), "EXTRACTOR_VALUE_MISMATCH");
+    assert!(
+        error.to_string().contains("level 1 table sentence"),
+        "unexpected message: {error}"
+    );
 }

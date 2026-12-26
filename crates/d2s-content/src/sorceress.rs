@@ -106,30 +106,38 @@
 //! ## Accepted HTML evidence grammar and unsupported forms
 //!
 //! The extractors parse hash-verified pinned wiki pages with the maintained
-//! HTML5 DOM parser behind `scraper` / `html5ever` (`Html::parse_document`,
-//! `scraper = 0.29.0`, `default-features = false`, `features =
-//! ["deterministic"]`), not with a hand-written lexer or regex first-match.
-//! Browser HTML5 behavior is inherited from the parser: nested tags and
-//! browser auto-closing (`li`, `p`, table cells, headings), attribute quoting
-//! (double, single, unquoted, whitespace around `=`), raw-text `script` /
-//! `style` closing rules including end-tag attributes (`</script foo>`) and
-//! `/>`, comment forms (`<!-- ... -->`, `--!>`, abrupt `<!-->`/`<!--->`, bogus
-//! declarations `<!...>`) and inert `<template>` content all follow the DOM
-//! model, never a literal first-close scan. DOM text that is not visible
-//! evidence (comments, script/style raw text, template and noscript content)
-//! never contributes to cells, claims or the legacy normalized text used for
-//! build-stamp and mana-claim checks.
+//! HTML5 tokenizer and tree builder: `html5ever = 0.40.1` (direct workspace
+//! dependency, pinned) supplies the token stream and `scraper = 0.29.0`
+//! (`default-features = false`, `features = ["deterministic"]`) supplies the
+//! DOM tree. No hand-written lexer, regex first-match or separate raw-text
+//! scanner is used. Browser HTML5 behavior is inherited from the real
+//! tokenizer/tree-builder pair: nested tags and browser auto-closing (`li`,
+//! `p`, table cells, headings), attribute quoting (double, single, unquoted,
+//! whitespace around `=`), raw-text/RCDATA closing rules including end-tag
+//! attributes (`</script foo="...">`) and `/>`, comment forms (`<!-- ... -->`,
+//! `--!>`, abrupt `<!-->`/`<!--->`, bogus declarations `<!...>`), inert
+//! `<template>` content (tree builder scripting enabled by default, as in the
+//! pinned parser), and foreign content / SVG integration points all follow
+//! the tokenizer/tree-builder state machine, never a literal first-close scan.
+//! DOM text that is not visible evidence (comments, `script`/`style`/
+//! `template`/`noscript` and raw-text/RCDATA `title`/`textarea`/`iframe`/
+//! `xmp`/`noembed`/`noframes` bodies) never contributes to cells, claims or
+//! the legacy normalized text used for build-stamp and mana-claim checks.
 //!
 //! On top of the parser this module enforces a narrow evidence grammar:
 //! - explicit resource bounds: document node count (`<= 50_000`) and element
 //!   depth (`<= 256`) fail with `EXTRACTOR_LAYOUT_UNSUPPORTED`; input bytes
 //!   stay capped by the existing text/source policy;
-//! - duplicate attribute names on one start tag are rejected explicitly
-//!   (HTML5 would silently keep the first attribute); single-quoted,
-//!   unquoted and spaced attributes are otherwise accepted and matched
-//!   exactly like double-quoted ones;
+//! - duplicate attribute names are rejected from the real html5ever token
+//!   stream (`Tag.had_duplicate_attributes`), including foreign content/SVG
+//!   integration points, `<noscript>` content and self-closing flags
+//!   (HTML5 would silently keep the first attribute); the typed failure
+//!   reports the source label, element name, start/end kind and retained
+//!   attribute labels. Single-quoted, unquoted and spaced attributes are
+//!   otherwise accepted and matched exactly like double-quoted ones;
 //! - `<template>` elements are unsupported in evidence documents (inert
-//!   content is never evidence); `noscript` is excluded from visible text;
+//!   content is never evidence); `noscript` and other non-visible raw/RCDATA
+//!   bodies are excluded from visible text;
 //! - section/hero/tree scopes must be DOM-unique (`#what`, `#notes`,
 //!   `#levels`, `div.wiki-hero`, `div.wiki-tree`, `div.wiki-trees`), facts
 //!   lists must be exactly one applicable `dl.wiki-facts` per scope, tables/
@@ -144,11 +152,11 @@
 //!
 //! This is not a general HTML sanitizer, a browser-security boundary or a
 //! claim that arbitrary hostile HTML is safe: unchecked legacy JavaScript is
-//! never executed, the parser only reads bounded evidence text, and
-//! future/unrecognized page layouts need their own evidenced extractor
-//! change rather than guessed fallback. `class.initial_mana` and
-//! `class.opening_skills` typed values, decimal/precision policy, canonical
-//! output and hash names are unchanged by the parser integration.
+//! never executed, the parser only reads bounded evidence text (node count,
+//! depth and byte caps), and future/unrecognized page layouts need their own
+//! evidenced extractor change rather than guessed fallback.
+//! `class.initial_mana` and `class.opening_skills` typed values,
+//! decimal/precision policy, canonical output and hash names are unchanged.
 
 use scraper::{ElementRef, Html, Node};
 use serde_json::{Map, Value};

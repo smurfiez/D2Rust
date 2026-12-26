@@ -1,19 +1,25 @@
 //! HTML evidence helpers for the pinned D2 Survivors wiki pages.
 //!
-//! Structural parsing is delegated to the maintained HTML5 parser behind
-//! `scraper`/`html5ever` (`Html::parse_document`), so malformed markup,
-//! attribute quoting/spacing, raw-text (`script`/`style`) closing rules,
-//! comment aliases (`--!>`, `<!-->`, `<!--->`, bogus declarations) and list /
-//! table auto-closing follow browser HTML5 semantics rather than a hand
-//! lexer. On top of that DOM this module keeps only narrow, bounded helpers:
+//! Structural parsing is delegated to the maintained HTML5 tokenizer and tree
+//! builder (`html5ever = 0.40.1` directly for the duplicate-attribute token
+//! stream, `scraper = 0.29.0` for the DOM tree), so malformed markup,
+//! attribute quoting/spacing, raw-text/RCDATA closing rules, comment aliases
+//! (`--!>`, `<!-->`, `<!--->`, bogus declarations), list/table auto-closing,
+//! foreign content/SVG integration points and `<noscript>` scripting-mode
+//! behavior all follow browser HTML5 semantics rather than a hand lexer.
+//! On top of that DOM this module keeps only narrow, bounded helpers:
 //!
 //! - explicit resource bounds (node count and element depth) with typed
 //!   `EXTRACTOR_LAYOUT_UNSUPPORTED` failures;
-//! - duplicate attribute rejection inside one start tag (HTML5 drops such
-//!   duplicates silently; the evidence grammar declares them unsupported);
+//! - duplicate attribute rejection from the real html5ever token stream
+//!   (`Tag.had_duplicate_attributes`), browser-faithful across foreign
+//!   content/SVG integration points, `<noscript>`, RCDATA/raw-text and
+//!   self-closing rules (HTML5 would drop duplicates silently; the evidence
+//!   grammar declares them unsupported);
 //! - inert `<template>` rejection for evidence documents and exclusion of
-//!   `script`/`style`/`template`/`noscript` content from visible text (the
-//!   DOM text model never treats comments or raw code as visible evidence);
+//!   `script`/`style`/`template`/`noscript`/`title`/`textarea`/`iframe`/
+//!   `xmp`/`noembed`/`noframes` content from visible text (the DOM text
+//!   model never treats comments or non-visible raw text as evidence);
 //! - complete normalized English views of cells (English `data-in="en"`
 //!   spans kept with nested formatting, other-language spans excluded and
 //!   recorded, every contributing English span returned);
@@ -26,7 +32,16 @@
 //! bytes are still bounded by the existing text/size policy, and the accepted
 //! evidence grammar is documented on the Sorceress extractor module.
 
-use scraper::{ElementRef, Html, Node};
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use html5ever::TokenizerResult;
+use html5ever::tendril::StrTendril;
+use html5ever::tokenizer::{
+    BufferQueue, TagKind, Token, TokenSink, TokenSinkResult, Tokenizer, TokenizerOpts,
+};
+use html5ever::tree_builder::{TreeBuilder, TreeBuilderOpts};
+use scraper::{ElementRef, Html, HtmlTreeSink, Node};
 
 use crate::error::ContentError;
 use crate::policy::is_js_whitespace;
@@ -74,229 +89,109 @@ fn collapse_js_whitespace(text: &str) -> String {
 }
 
 fn skipped_visible_element(name: &str) -> bool {
-    matches!(name, "script" | "style" | "template" | "noscript")
-}
-
-/// HTML5 raw-text / RCDATA element names whose content is not parsed as
-/// markup by browsers. Only used by the linear duplicate-attribute scanner
-/// so it skips the same inert bodies as the DOM parser; structural decisions
-/// always come from the parsed DOM.
-fn raw_text_element(name: &str) -> bool {
+    // Elements whose DOM text is never visible document content: executable
+    // raw text, inert/template content, and raw-text/RCDATA body elements
+    // (`title`, `textarea`, `iframe`, `xmp`, `noembed`, `noframes`). Comments
+    // are excluded separately by the DOM node model.
     matches!(
         name,
-        "script" | "style" | "xmp" | "iframe" | "noembed" | "noframes" | "title" | "textarea"
+        "script"
+            | "style"
+            | "template"
+            | "noscript"
+            | "title"
+            | "textarea"
+            | "iframe"
+            | "xmp"
+            | "noembed"
+            | "noframes"
     )
 }
 
-fn find_ascii_ci(bytes: &[u8], needle: &[u8], from: usize) -> Option<usize> {
-    if needle.is_empty() || from >= bytes.len() || needle.len() > bytes.len() - from {
-        return None;
-    }
-    let mut i = from;
-    let last = bytes.len() - needle.len();
-    while i <= last {
-        if bytes[i..i + needle.len()]
-            .iter()
-            .zip(needle)
-            .all(|(a, b)| a.eq_ignore_ascii_case(b))
+/// One duplicate-attribute occurrence observed on a real tokenizer tag
+/// token. The HTML5 tokenizer keeps the first attribute and drops later
+/// duplicates silently, exposing only the boolean flag plus the retained
+/// attributes, so the report preserves element name, start/end kind and the
+/// retained attribute labels.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DuplicateAttributeOccurrence {
+    tag: String,
+    closing: bool,
+    attributes: Vec<String>,
+}
+
+/// Token sink wrapper around the real html5ever tree builder: forwards every
+/// token unchanged (including raw-text/plaintext state requests) and records
+/// `Tag.had_duplicate_attributes` from the actual browser token stream.
+struct DuplicateRecordingSink<S> {
+    inner: S,
+    duplicates: Rc<RefCell<Vec<DuplicateAttributeOccurrence>>>,
+}
+
+impl<S: TokenSink> TokenSink for DuplicateRecordingSink<S> {
+    type Handle = S::Handle;
+
+    fn process_token(&self, token: Token, line_number: u64) -> TokenSinkResult<Self::Handle> {
+        if let Token::TagToken(tag) = &token
+            && tag.had_duplicate_attributes
         {
-            return Some(i);
+            let attributes = tag
+                .attrs
+                .iter()
+                .map(|attr| attr.name.local.to_string())
+                .collect();
+            self.duplicates
+                .borrow_mut()
+                .push(DuplicateAttributeOccurrence {
+                    tag: tag.name.to_string(),
+                    closing: tag.kind == TagKind::EndTag,
+                    attributes,
+                });
         }
-        i += 1;
+        self.inner.process_token(token, line_number)
     }
-    None
+
+    fn end(&self) {
+        self.inner.end();
+    }
+
+    fn adjusted_current_node_present_but_not_in_html_namespace(&self) -> bool {
+        self.inner
+            .adjusted_current_node_present_but_not_in_html_namespace()
+    }
 }
 
-fn find_byte(bytes: &[u8], wanted: u8, from: usize) -> Option<usize> {
-    if from >= bytes.len() {
-        return None;
-    }
-    bytes[from..]
-        .iter()
-        .position(|byte| *byte == wanted)
-        .map(|offset| from + offset)
-}
-
-/// HTML5 comment start/end handling for the duplicate-attribute scanner:
-/// returns the offset after the comment end, or `None` when unterminated.
-fn skip_html_comment(bytes: &[u8], after_open: usize) -> Option<usize> {
-    let len = bytes.len();
-    let mut p = after_open;
-    // Abrupt `<!-->` and `<!--->` are empty comments in HTML5.
-    if p < len && bytes[p] == b'>' {
-        return Some(p + 1);
-    }
-    if p + 1 < len && bytes[p] == b'-' && bytes[p + 1] == b'>' {
-        return Some(p + 2);
-    }
-    while p < len {
-        if bytes[p] == b'-' && p + 1 < len && bytes[p + 1] == b'-' {
-            if p + 2 < len && bytes[p + 2] == b'>' {
-                return Some(p + 3);
-            }
-            if p + 3 < len && bytes[p + 2] == b'!' && bytes[p + 3] == b'>' {
-                return Some(p + 4);
-            }
-        }
-        p += 1;
-    }
-    None
-}
-
-/// Skip a raw-text/RCDATA element body after its start tag, following the
-/// browser end-tag rule (`</name` followed by whitespace, `/` or `>`), then
-/// consume through the closing `>`. Returns the offset to continue scanning.
-fn skip_raw_text_body(bytes: &[u8], start: usize, tag_name: &str) -> usize {
-    let len = bytes.len();
-    if tag_name == "plaintext" {
-        return len;
-    }
-    let mut needle = Vec::with_capacity(tag_name.len() + 2);
-    needle.extend_from_slice(b"</");
-    needle.extend_from_slice(tag_name.as_bytes());
-    let mut search_from = start;
-    while let Some(offset) = find_ascii_ci(bytes, &needle, search_from) {
-        let after_name = offset + needle.len();
-        if after_name >= len {
-            return len;
-        }
-        let next = bytes[after_name];
-        if next.is_ascii_whitespace() || next == b'/' || next == b'>' {
-            return match find_byte(bytes, b'>', after_name) {
-                Some(gt) => gt + 1,
-                None => len,
-            };
-        }
-        search_from = after_name;
-    }
-    len
-}
-
-/// Linear scan of start tags for duplicate attribute names. HTML5 tokenizers
-/// ignore later duplicate attributes; the evidence grammar declares that form
-/// unsupported and rejects it explicitly. The scanner mirrors browser skipping
-/// of comments, declarations, raw-text/RCDATA bodies and quoted attribute
-/// values so it only inspects real start tags, in a single linear pass.
-fn check_duplicate_attributes(html: &str, label: &str) -> Result<(), ContentError> {
-    let bytes = html.as_bytes();
-    let len = bytes.len();
-    let mut i = 0usize;
-    while i < len {
-        if bytes[i] != b'<' {
-            i += 1;
-            continue;
-        }
-        if bytes[i..].starts_with(b"<!--") {
-            match skip_html_comment(bytes, i + 4) {
-                Some(end) => {
-                    i = end;
-                    continue;
-                }
-                None => break,
-            }
-        }
-        if bytes[i..].starts_with(b"<!") || bytes[i..].starts_with(b"<?") {
-            match find_byte(bytes, b'>', i + 2) {
-                Some(gt) => {
-                    i = gt + 1;
-                    continue;
-                }
-                None => break,
-            }
-        }
-        if bytes[i..].starts_with(b"</") {
-            match find_byte(bytes, b'>', i + 2) {
-                Some(gt) => {
-                    i = gt + 1;
-                    continue;
-                }
-                None => break,
-            }
-        }
-        if i + 1 >= len || !bytes[i + 1].is_ascii_alphabetic() {
-            i += 1;
-            continue;
-        }
-        let name_start = i + 1;
-        let mut k = name_start;
-        while k < len
-            && (bytes[k].is_ascii_alphanumeric() || matches!(bytes[k], b'-' | b':' | b'_' | b'.'))
-        {
-            k += 1;
-        }
-        let tag_name = html[name_start..k].to_ascii_lowercase();
-        let mut seen_attrs: Vec<String> = Vec::new();
-        let mut tag_end = None;
-        while k < len {
-            while k < len && bytes[k].is_ascii_whitespace() {
-                k += 1;
-            }
-            if k >= len {
-                break;
-            }
-            if bytes[k] == b'>' {
-                tag_end = Some(k + 1);
-                break;
-            }
-            if bytes[k] == b'/' {
-                k += 1;
-                continue;
-            }
-            let attr_start = k;
-            while k < len
-                && !bytes[k].is_ascii_whitespace()
-                && !matches!(bytes[k], b'=' | b'>' | b'/')
-            {
-                k += 1;
-            }
-            if k == attr_start {
-                // Stray character in tag syntax; skip it linearly.
-                k += 1;
-                continue;
-            }
-            let attr_name = html[attr_start..k].to_ascii_lowercase();
-            if seen_attrs.contains(&attr_name) {
-                return Err(wiki_error(
-                    "EXTRACTOR_LAYOUT_UNSUPPORTED",
-                    format!(
-                        "{label}: malformed HTML: duplicate attribute {attr_name:?} on <{tag_name}> is unsupported"
-                    ),
-                ));
-            }
-            seen_attrs.push(attr_name);
-            while k < len && bytes[k].is_ascii_whitespace() {
-                k += 1;
-            }
-            if k < len && bytes[k] == b'=' {
-                k += 1;
-                while k < len && bytes[k].is_ascii_whitespace() {
-                    k += 1;
-                }
-                if k < len && (bytes[k] == b'"' || bytes[k] == b'\'') {
-                    let quote = bytes[k];
-                    k += 1;
-                    while k < len && bytes[k] != quote {
-                        k += 1;
-                    }
-                    if k < len {
-                        k += 1;
-                    }
-                } else {
-                    while k < len && !bytes[k].is_ascii_whitespace() && bytes[k] != b'>' {
-                        k += 1;
-                    }
-                }
-            }
-        }
-        match tag_end {
-            Some(end) => i = end,
-            None => break,
-        }
-        if raw_text_element(&tag_name) {
-            i = skip_raw_text_body(bytes, i, &tag_name);
+/// Parse one HTML document with the maintained HTML5 tokenizer and tree
+/// builder in a single pass, recording every tag token whose attributes had a
+/// duplicate. The tokenizer drives the real tree builder with its own
+/// browser-faithful state machine (raw text, RCDATA, foreign content/SVG
+/// integration points, `<noscript>` scripting mode, self-closing flags and
+/// comment/declaration recovery), so no separate lexical scanner is needed.
+fn parse_html_recording_duplicates(html: &str) -> (Html, Vec<DuplicateAttributeOccurrence>) {
+    let duplicates: Rc<RefCell<Vec<DuplicateAttributeOccurrence>>> =
+        Rc::new(RefCell::new(Vec::new()));
+    let tree_builder = TreeBuilder::new(
+        HtmlTreeSink::new(Html::new_document()),
+        TreeBuilderOpts::default(),
+    );
+    let sink = DuplicateRecordingSink {
+        inner: tree_builder,
+        duplicates: Rc::clone(&duplicates),
+    };
+    let tokenizer = Tokenizer::new(sink, TokenizerOpts::default());
+    let input_buffer = BufferQueue::default();
+    input_buffer.push_back(StrTendril::from(html));
+    loop {
+        if matches!(tokenizer.feed(&input_buffer), TokenizerResult::Done) {
+            break;
         }
     }
-    Ok(())
+    tokenizer.end();
+    let recording_sink = tokenizer.sink;
+    let tree_builder = recording_sink.inner;
+    let document = tree_builder.sink.0.into_inner();
+    let occurrences = duplicates.borrow().clone();
+    (document, occurrences)
 }
 
 fn check_dom_bounds(document: &Html, label: &str) -> Result<(), ContentError> {
@@ -320,12 +215,35 @@ fn check_dom_bounds(document: &Html, label: &str) -> Result<(), ContentError> {
     Ok(())
 }
 
-/// Parse a document with the maintained HTML5 parser and enforce the
-/// explicit evidence bounds: duplicate attributes, node count, nesting depth
-/// and inert `<template>` presence are rejected with typed errors.
+/// Parse a document with the maintained HTML5 tokenizer/tree builder and
+/// enforce the explicit evidence bounds: duplicate attributes from the real
+/// token stream, node count, nesting depth and inert `<template>` presence
+/// are rejected with typed errors carrying the caller label.
 pub(crate) fn parse_evidence_document(html: &str, label: &str) -> Result<Html, ContentError> {
-    check_duplicate_attributes(html, label)?;
-    let document = Html::parse_document(html);
+    let (document, duplicates) = parse_html_recording_duplicates(html);
+    if let Some(first) = duplicates.first() {
+        let tag_display = if first.closing {
+            format!("</{}>", first.tag)
+        } else {
+            format!("<{}>", first.tag)
+        };
+        let attributes = if first.attributes.is_empty() {
+            "none retained".to_owned()
+        } else {
+            first
+                .attributes
+                .iter()
+                .map(|name| format!("{name:?}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        return Err(layout_error(
+            label,
+            format!(
+                "malformed HTML: duplicate attribute on {tag_display} (attributes: [{attributes}]) is unsupported"
+            ),
+        ));
+    }
     check_dom_bounds(&document, label)?;
     let has_template = document
         .root_element()
@@ -413,7 +331,10 @@ fn collect_element_text_all(element: ElementRef<'_>, out: &mut String, depth: us
     for child in element.children() {
         match child.value() {
             Node::Text(text) => out.push_str(text),
-            Node::Element(_) => {
+            Node::Element(element) => {
+                if skipped_visible_element(element.name()) {
+                    continue;
+                }
                 if let Some(child_element) = ElementRef::wrap(child) {
                     collect_element_text_all(child_element, out, depth + 1);
                 }
@@ -711,4 +632,59 @@ pub(crate) fn extract_build_pin(html: &str, label: &str) -> Result<BuildPin, Con
         build: first.0.clone(),
         commit: first.1.clone(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_text_propagates_duplicate_attribute_errors_and_excludes_hidden_content() {
+        let error = normalize_text("<p class=\"a\" class=\"b\">x</p>", "unit.html").unwrap_err();
+        assert_eq!(error.code(), "EXTRACTOR_LAYOUT_UNSUPPORTED");
+        let message = error.to_string();
+        assert!(message.contains("unit.html"), "{message}");
+        assert!(
+            message.contains("duplicate attribute on <p> (attributes: [\"class\"])"),
+            "{message}"
+        );
+
+        let visible = normalize_text(
+            "<p>A<!-- hidden -->B<script>script</script><style>style</style><title>title</title><textarea>ta</textarea><iframe>fr</iframe><xmp>x</xmp><noembed>ne</noembed><noframes>nf</noframes><noscript>ns</noscript>C</p>",
+            "unit.html",
+        )
+        .unwrap();
+        assert_eq!(visible, "A B C");
+        for hidden in [
+            "hidden", "script", "style", "title", "ta", "fr", "x", "ne", "nf", "ns",
+        ] {
+            assert!(!visible.split_whitespace().any(|word| word == hidden));
+        }
+    }
+
+    #[test]
+    fn extract_build_pin_ignores_stamps_only_in_non_visible_or_comment_content() {
+        for tag in [
+            "title", "textarea", "iframe", "xmp", "noembed", "noframes", "script", "style",
+        ] {
+            let html = format!("<p>Visible text</p><{tag}>20261224.1 ·b9cdbd537</{tag}>");
+            assert!(
+                matches!(
+                    extract_build_pin(&html, "unit.html").unwrap(),
+                    BuildPin::Missing
+                ),
+                "{tag} must not establish a build stamp"
+            );
+        }
+        let comment = "<p>Visible text</p><!-- 20261224.1 ·b9cdbd537 -->";
+        assert!(matches!(
+            extract_build_pin(comment, "unit.html").unwrap(),
+            BuildPin::Missing
+        ));
+        let visible = "<p>From build 20261224.1 ·b9cdbd537.</p>";
+        assert!(matches!(
+            extract_build_pin(visible, "unit.html").unwrap(),
+            BuildPin::Found { build, commit } if build == "20261224.1" && commit == "b9cdbd537"
+        ));
+    }
 }
