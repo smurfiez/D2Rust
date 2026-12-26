@@ -387,13 +387,23 @@ mod tests {
         assert!(INDEX_HTML.contains(&format!("<canvas id=\"{canvas_id}\"")));
         assert!(INDEX_HTML.contains(&format!("<title>{}</title>", d2s_bevy::WINDOW_TITLE)));
         assert!(INDEX_HTML.contains("<script type=\"module\">"));
-        // The generated bindgen glue is emitted with `--out-name d2s_web`; init
-        // returns the wasm exports and the module does not auto-run the demo.
-        assert!(INDEX_HTML.contains("import init, { demo, runClassic } from \"./d2s_web.js\";"));
+        // The generated bindgen glue is emitted with `--out-name d2s_web`; it is
+        // imported dynamically inside the guarded bootstrap so load/parse/link
+        // failures surface in #shell-status, init returns the wasm exports and
+        // the module does not auto-run the demo.
+        assert!(!INDEX_HTML.contains("import init from"));
+        assert!(INDEX_HTML.contains("const glue = await import(\"./d2s_web.js\");"));
         assert!(INDEX_HTML.contains("let wasm;"));
-        assert!(INDEX_HTML.contains("wasm = await init();"));
+        assert!(INDEX_HTML.contains("wasm = await glue.default();"));
         assert!(INDEX_HTML.contains("wasm.demo();"));
         assert!(INDEX_HTML.contains("await wasm.runClassic();"));
+        let import_at = INDEX_HTML
+            .find("await import(\"./d2s_web.js\")")
+            .expect("guarded glue import");
+        let try_at = INDEX_HTML[..import_at]
+            .rfind("try {")
+            .expect("glue import inside try");
+        assert!(try_at < import_at);
         assert!(INDEX_HTML.contains("id=\"shell-status\""));
         assert!(INDEX_HTML.contains("role=\"status\""));
         assert!(INDEX_HTML.contains("<link rel=\"icon\" href=\"data:,\" />"));

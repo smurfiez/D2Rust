@@ -65,8 +65,6 @@
     </main>
     <p id="shell-status" role="status">Starting D2Rust Gate 1 demonstration shell...</p>
     <script type="module">
-      import init, { demo, runClassic } from "./d2s_web.js";
-
       const status = document.getElementById("shell-status");
       const CLASSIC_LABEL = "Classic presentation probe (not gameplay)";
 
@@ -109,7 +107,10 @@
 
         let wasm;
         try {
-          wasm = await init();
+          // Dynamic import so a missing, malformed or link-failing glue module
+          // is reported visibly instead of hanging on the initial status.
+          const glue = await import("./d2s_web.js");
+          wasm = await glue.default();
         } catch (error) {
           const detail = error instanceof Error ? error.message : String(error);
           showError(
