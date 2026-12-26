@@ -48,6 +48,7 @@ node tools/asset-check/check-assets.mjs
 
 - [Build pin](docs/BUILD-PIN.md)
 - [Mechanics inventory](docs/MECHANICS.md)
+- [Client/simulation interfaces](docs/INTERFACES.md)
 - [Content import](docs/CONTENT-SNAPSHOT.md)
 - [Determinism contract](docs/DETERMINISM.md)
 - [Ownership and dependency DAG](docs/OWNERSHIP.md)
