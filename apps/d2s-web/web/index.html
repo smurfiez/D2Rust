@@ -101,20 +101,6 @@
         }
         return true;
       }
-      function isSafePackUrlPath(value) {
-        if (value === "/pack-provenance.json") return true;
-        if (!value.startsWith("/pack/")) return false;
-        const rest = value.slice("/pack/".length);
-        if (rest === "") return false;
-        return rest.split("/").every(
-          (segment) =>
-            segment !== "" &&
-            segment !== "." &&
-            segment !== ".." &&
-            !segment.includes("%") &&
-            !segment.includes("\\"),
-        );
-      }
       function embeddedPathStart(token) {
         for (let i = 1; i < token.length; i += 1) {
           if (token[i] === "/" && "=,:;([{<".includes(token[i - 1])) return i;
@@ -123,7 +109,7 @@
       }
       function isPathLikeToken(value) {
         if (value === "" || value === "/") return false;
-        if (isMimeLike(value) || isSafePackUrlPath(value)) return false;
+        if (isMimeLike(value)) return false;
         return (
           value.startsWith("/") ||
           value.startsWith("~") ||
@@ -138,12 +124,14 @@
           value.includes("\\")
         );
       }
-      function isPathLikeQuoted(content) {
-        if (content === "" || content === "/" || isMimeLike(content) || isSafePackUrlPath(content)) {
-          return false;
+      function redactedQuotedContent(content) {
+        if (content === "" || content === "/" || isMimeLike(content)) return null;
+        if (isPathLikeToken(content) || (content.includes("/") && /\s/.test(content))) {
+          return REDACTED_PATH;
         }
-        if (isPathLikeToken(content)) return true;
-        return content.includes("/") && /\s/.test(content);
+        const rescanned = redactPathLikeTokens(content);
+        if (rescanned !== content) return rescanned;
+        return null;
       }
       function pushUnquotedToken(token, out) {
         let trimmed = token.length;
@@ -212,8 +200,9 @@
               j += 1;
             }
             const content = close === -1 ? raw.slice(i + 1) : raw.slice(i + 1, close);
-            if (isPathLikeQuoted(content)) {
-              out += quote + REDACTED_PATH;
+            const redacted = redactedQuotedContent(content);
+            if (redacted !== null) {
+              out += quote + redacted;
               if (close === -1) {
                 return out;
               }
@@ -223,8 +212,7 @@
             }
             if (close === -1) {
               out += quote + content;
-              i = raw.length;
-              continue;
+              return out;
             }
             out += quote + content + quote;
             i = close + 1;

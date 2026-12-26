@@ -431,7 +431,7 @@ mod tests {
             status: 404,
         };
         let text = err.to_string();
-        assert!(text.contains("/pack/gear.json"));
+        assert!(text.contains("GET pack/gear.json returned HTTP 404, expected HTTP 200"));
         assert!(text.contains("404"));
         assert!(!text.contains("/Users/"));
         assert!(!text.contains("/tmp/"));
@@ -554,7 +554,7 @@ mod tests {
                 status: 404,
             }
             .to_string(),
-            "GET /pack/gear.json returned HTTP 404, expected HTTP 200"
+            "GET pack/gear.json returned HTTP 404, expected HTTP 200"
         );
         // Absolute URL-looking tokens are redacted by the generic scanner.
         assert_eq!(
@@ -577,19 +577,47 @@ mod tests {
             browser_diagnostic("x=(/var/private/secret.json)"),
             "x=(<redacted-path>)"
         );
-        // Same-origin Rust transport URL paths are preserved as typed text,
-        // while traversal/encoded pack-like paths are still redacted.
+        // The sanitizer is context-free: any slash-leading token is untrusted
+        // path-shaped text (including /pack/... lookalikes), so no exemption
+        // trusts attacker-controlled paths. Rust transport errors format their
+        // trusted path fields relative to the transport without a leading '/'.
         assert_eq!(
             browser_diagnostic("GET /pack/gear.json"),
-            "GET /pack/gear.json"
+            "GET <redacted-path>"
         );
         assert_eq!(
-            browser_diagnostic("GET /pack-provenance.json returned HTTP 404"),
-            "GET /pack-provenance.json returned HTTP 404"
+            browser_diagnostic(
+                "classic asset probe is unsupported: manifest path \"/pack/Users/smurf/games/d2-survivors-web/CONTROLLED-SOURCE-PATH.json\" rejected"
+            ),
+            "classic asset probe is unsupported: manifest path \"<redacted-path>\" rejected"
         );
         assert_eq!(
-            browser_diagnostic("bad /pack/../secret and /pack/a%2fb"),
-            "bad <redacted-path> and <redacted-path>"
+            browser_diagnostic("GET pack/gear.json returned HTTP 404, expected HTTP 200"),
+            "GET pack/gear.json returned HTTP 404, expected HTTP 200"
+        );
+        assert_eq!(
+            browser_diagnostic("GET pack-provenance.json returned HTTP 404"),
+            "GET pack-provenance.json returned HTTP 404"
+        );
+        // Quoted content containing an embedded path after an arbitrary prefix
+        // or a key=path pair is redacted inside the quotes.
+        assert_eq!(
+            browser_diagnostic(
+                "CONTROLLED-STUB-FAILURE::\"/Users/smurf/games/d2-survivors-web/CONTROLLED-SOURCE-PATH.json\""
+            ),
+            "CONTROLLED-STUB-FAILURE::\"<redacted-path>\""
+        );
+        assert_eq!(
+            browser_diagnostic("\"key=/home/other/secret.json\""),
+            "\"key=<redacted-path>\""
+        );
+        assert_eq!(
+            browser_diagnostic("\"prefix:/var/private/secret\""),
+            "\"prefix:<redacted-path>\""
+        );
+        assert_eq!(
+            browser_diagnostic("\"/(private)/file.json\""),
+            "\"<redacted-path>\""
         );
 
         // Nested Classic scene errors route through the lib.rs scene_error()
@@ -675,7 +703,11 @@ mod tests {
         assert!(INDEX_HTML.contains("const MAX_ERROR_TEXT = 1024;"));
         assert!(INDEX_HTML.contains("function describeError(error)"));
         assert!(INDEX_HTML.contains("function redactPathLikeTokens(raw)"));
+        assert!(INDEX_HTML.contains("function redactedQuotedContent(content)"));
+        assert!(INDEX_HTML.contains("function embeddedPathStart(token)"));
         assert!(INDEX_HTML.contains("function redactHexDigests(raw)"));
+        // No context-free /pack/ exemption trusts attacker-controlled paths.
+        assert!(!INDEX_HTML.contains("isSafePackUrlPath"));
         assert!(INDEX_HTML.contains("const scalars = Array.from(redacted);"));
         assert!(INDEX_HTML.contains("MAX_ERROR_TEXT - 3).join(\"\") + \"...\""));
         assert!(INDEX_HTML.contains("showError(message)"));

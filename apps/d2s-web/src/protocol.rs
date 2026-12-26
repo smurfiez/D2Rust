@@ -28,6 +28,14 @@ const REDACTED_PATH: &str = "<redacted-path>";
 /// this window are never echoed (the remainder is redacted or dropped).
 const MAX_QUOTED_SCAN_CHARS: usize = 4096;
 
+/// Format a trusted Rust-derived transport URL path as relative display text
+/// (no leading slash) so the outward diagnostic sanitizer, which must treat
+/// every slash-leading token as untrusted path-shaped text, keeps it readable
+/// without any context-free `/pack/` exemption.
+fn display_transport_path(path: &str) -> &str {
+    path.strip_prefix('/').unwrap_or(path)
+}
+
 /// Expected media type for one bounded pack transport payload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ExpectedMime {
@@ -157,16 +165,32 @@ impl std::fmt::Display for ClassicBootstrapError {
                 write!(f, "asset {path} has no supported typed media type")
             }
             Self::HttpStatus { path, status } => {
-                write!(f, "GET {path} returned HTTP {status}, expected HTTP 200")
+                write!(
+                    f,
+                    "GET {} returned HTTP {status}, expected HTTP 200",
+                    display_transport_path(path)
+                )
             }
             Self::PartialContent { path } => {
-                write!(f, "GET {path} returned partial HTTP 206 content")
+                write!(
+                    f,
+                    "GET {} returned partial HTTP 206 content",
+                    display_transport_path(path)
+                )
             }
             Self::Redirected { path } => {
-                write!(f, "GET {path} was redirected; redirects are rejected")
+                write!(
+                    f,
+                    "GET {} was redirected; redirects are rejected",
+                    display_transport_path(path)
+                )
             }
             Self::FinalUrlMismatch { path } => {
-                write!(f, "GET {path} resolved to a different final URL")
+                write!(
+                    f,
+                    "GET {} resolved to a different final URL",
+                    display_transport_path(path)
+                )
             }
             Self::ContentType {
                 path,
@@ -174,17 +198,30 @@ impl std::fmt::Display for ClassicBootstrapError {
                 actual,
             } => write!(
                 f,
-                "GET {path} returned content type {}, expected {expected}",
+                "GET {} returned content type {}, expected {expected}",
+                display_transport_path(path),
                 browser_diagnostic_with_limit(actual, MAX_HEADER_MESSAGE_CHARS)
             ),
             Self::ContentRange { path } => {
-                write!(f, "GET {path} returned a forbidden Content-Range header")
+                write!(
+                    f,
+                    "GET {} returned a forbidden Content-Range header",
+                    display_transport_path(path)
+                )
             }
             Self::InvalidContentLength { path } => {
-                write!(f, "GET {path} returned an invalid Content-Length header")
+                write!(
+                    f,
+                    "GET {} returned an invalid Content-Length header",
+                    display_transport_path(path)
+                )
             }
             Self::MissingResponseBody { path } => {
-                write!(f, "GET {path} returned no bounded response body")
+                write!(
+                    f,
+                    "GET {} returned no bounded response body",
+                    display_transport_path(path)
+                )
             }
             Self::LimitExceeded {
                 path,
@@ -192,11 +229,13 @@ impl std::fmt::Display for ClassicBootstrapError {
                 actual,
             } => write!(
                 f,
-                "GET {path} payload of at least {actual} bytes exceeds the bounded transfer budget of {limit} bytes"
+                "GET {} payload of at least {actual} bytes exceeds the bounded transfer budget of {limit} bytes",
+                display_transport_path(path)
             ),
             Self::BudgetExhausted { path, limit } => write!(
                 f,
-                "no remaining staging budget for GET {path} (plan total limit {limit} bytes)"
+                "no remaining staging budget for GET {} (plan total limit {limit} bytes)",
+                display_transport_path(path)
             ),
             Self::BodyExceedsDeclared {
                 path,
@@ -204,7 +243,8 @@ impl std::fmt::Display for ClassicBootstrapError {
                 actual,
             } => write!(
                 f,
-                "GET {path} body of at least {actual} bytes exceeds its declared {declared} bytes"
+                "GET {} body of at least {actual} bytes exceeds its declared {declared} bytes",
+                display_transport_path(path)
             ),
             Self::TruncatedBody {
                 path,
@@ -212,32 +252,41 @@ impl std::fmt::Display for ClassicBootstrapError {
                 actual,
             } => write!(
                 f,
-                "GET {path} body was truncated: received {actual} of {expected} declared bytes"
+                "GET {} body was truncated: received {actual} of {expected} declared bytes",
+                display_transport_path(path)
             ),
             Self::InvalidStreamChunk { path } => {
                 write!(
                     f,
-                    "GET {path} returned a non-byte or malformed stream chunk"
+                    "GET {} returned a non-byte or malformed stream chunk",
+                    display_transport_path(path)
                 )
             }
             Self::StreamReadLimit { path, limit } => {
                 write!(
                     f,
-                    "GET {path} exceeded the bounded {limit} stream read count"
+                    "GET {} exceeded the bounded {limit} stream read count",
+                    display_transport_path(path)
                 )
             }
             Self::RequestTimedOut { path } => {
                 write!(
                     f,
-                    "GET {path} timed out before the bounded transfer completed"
+                    "GET {} timed out before the bounded transfer completed",
+                    display_transport_path(path)
                 )
             }
             Self::BootstrapTimedOut { path } => {
-                write!(f, "browser bootstrap deadline expired before GET {path}")
+                write!(
+                    f,
+                    "browser bootstrap deadline expired before GET {}",
+                    display_transport_path(path)
+                )
             }
             Self::FetchRejected { path } => write!(
                 f,
-                "GET {path} failed or was rejected by the browser (network error or redirected response)"
+                "GET {} failed or was rejected by the browser (network error or redirected response)",
+                display_transport_path(path)
             ),
             Self::Scene(error) => {
                 // Outward display boundary: route every scene error through
@@ -291,7 +340,7 @@ pub(crate) fn pack_asset_url_path(asset_rel: &str) -> Result<String, ClassicBoot
             .any(|segment| segment.is_empty() || segment == "." || segment == "..");
     if invalid {
         return Err(ClassicBootstrapError::InvalidAssetUrlPath {
-            path: sanitize_for_message(asset_rel, MAX_PATH_MESSAGE_CHARS),
+            path: browser_diagnostic_with_limit(asset_rel, MAX_PATH_MESSAGE_CHARS),
         });
     }
     Ok(format!("{PACK_URL_PREFIX}{asset_rel}"))
@@ -314,10 +363,7 @@ pub(crate) fn expected_mime_for_asset_path(
         Ok(ExpectedMime::OctetStream)
     } else {
         Err(ClassicBootstrapError::UnknownAssetContentType {
-            path: sanitize_for_message(
-                &format!("{PACK_URL_PREFIX}{asset_rel}"),
-                MAX_PATH_MESSAGE_CHARS,
-            ),
+            path: sanitize_for_message(asset_rel, MAX_PATH_MESSAGE_CHARS),
         })
     }
 }
@@ -411,26 +457,6 @@ fn has_windows_drive_prefix(value: &str) -> bool {
 
 /// Whether an already-delimited token (quoted content or unquoted word core)
 /// is path/URI-shaped untrusted text that must not be echoed.
-/// Same-origin transport URL paths produced by this app's Rust transport
-/// (`/pack/...` raw relative asset paths and the exact provenance URL) are
-/// safe relative URL text, never private filesystem paths.
-fn is_safe_pack_url_path(value: &str) -> bool {
-    if value == "/pack-provenance.json" {
-        return true;
-    }
-    let Some(rest) = value.strip_prefix("/pack/") else {
-        return false;
-    };
-    !rest.is_empty()
-        && rest.split('/').all(|segment| {
-            !segment.is_empty()
-                && segment != "."
-                && segment != ".."
-                && !segment.contains('%')
-                && !segment.contains('\\')
-        })
-}
-
 /// Index of a slash inside an otherwise plain unquoted token that starts a
 /// path-shaped substring after a field delimiter (for example
 /// `prefix::/Users/x`, `label:/a/b`, `x=(/a/b)`). Returns the byte index of
@@ -452,7 +478,7 @@ fn is_path_like_token(value: &str) -> bool {
     if value.is_empty() || value == "/" {
         return false;
     }
-    if is_mime_like(value) || is_safe_pack_url_path(value) {
+    if is_mime_like(value) {
         return false;
     }
     value.starts_with('/')
@@ -468,20 +494,24 @@ fn is_path_like_token(value: &str) -> bool {
         || value.contains('\\')
 }
 
-/// Stricter quoted-token classification: also redacts quoted relative paths
-/// that contain whitespace (for example `"gear/foo bar.json"`).
-fn is_path_like_quoted(content: &str) -> bool {
-    if content.is_empty()
-        || content == "/"
-        || is_mime_like(content)
-        || is_safe_pack_url_path(content)
+/// Redact the inner content of a quoted token when it is path-shaped,
+/// contains an embedded path after an arbitrary delimiter (`prefix::/abs`,
+/// `key=/abs`) or a whitespace-bearing relative path. Returns `None` when the
+/// content is safe to keep verbatim.
+fn redacted_quoted_content(content: &str) -> Option<String> {
+    if content.is_empty() || content == "/" || is_mime_like(content) {
+        return None;
+    }
+    if is_path_like_token(content)
+        || (content.contains('/') && content.chars().any(char::is_whitespace))
     {
-        return false;
+        return Some(REDACTED_PATH.to_string());
     }
-    if is_path_like_token(content) {
-        return true;
+    let rescanned = redact_path_like_tokens(content);
+    if rescanned != content {
+        return Some(rescanned);
     }
-    content.contains('/') && content.chars().any(char::is_whitespace)
+    None
 }
 
 /// Redact path/URI-shaped tokens from a diagnostic string.
@@ -533,41 +563,45 @@ fn redact_path_like_tokens(raw: &str) -> String {
             // If the closing quote is beyond the bounded scan window, inspect
             // only the scanned prefix; a path-shaped prefix redacts to the
             // end of the string so no suffix of a huge path can leak.
-            let prefix = if truncated {
+            let (prefix, rest_is_unbounded) = if truncated {
                 let end = content
                     .char_indices()
                     .nth(MAX_QUOTED_SCAN_CHARS)
                     .map(|(idx, _)| idx)
                     .unwrap_or(content.len());
-                &content[..end]
+                (&content[..end], true)
             } else {
-                content
+                (content, false)
             };
-            if is_path_like_quoted(prefix) {
-                out.push(quote);
-                out.push_str(REDACTED_PATH);
-                if truncated || close_idx.is_none() {
-                    // Unterminated/path longer than the scan window: redact
-                    // the remainder rather than risk echoing a suffix.
-                    break;
+            match redacted_quoted_content(prefix) {
+                Some(redacted) => {
+                    out.push(quote);
+                    out.push_str(&redacted);
+                    if truncated || close_idx.is_none() {
+                        // Unterminated or longer than the scan window: stop
+                        // here so no suffix of a huge value can leak.
+                        break;
+                    }
+                    out.push(quote);
+                    rest = &after_open[close_idx.expect("checked above") + quote.len_utf8()..];
                 }
-                out.push(quote);
-                rest = &after_open[close_idx.expect("checked above") + quote.len_utf8()..];
-                continue;
-            }
-            match close_idx {
-                Some(idx) if !truncated => {
+                None => {
+                    if rest_is_unbounded {
+                        // Beyond the bounded scan window with no path shape
+                        // in the scanned prefix: stop; the final length bound
+                        // would drop the remainder anyway.
+                        out.push(quote);
+                        out.push_str(prefix);
+                        break;
+                    }
                     out.push(quote);
-                    out.push_str(&after_open[..idx]);
+                    out.push_str(content);
                     out.push(quote);
-                    rest = &after_open[idx + quote.len_utf8()..];
-                }
-                _ => {
-                    // Not path-shaped within the scan window: keep the opening
-                    // quote and continue scanning the remaining text; the
-                    // final length bound limits any huge benign string.
-                    out.push(quote);
-                    rest = after_open;
+                    if let Some(idx) = close_idx {
+                        rest = &after_open[idx + quote.len_utf8()..];
+                    } else {
+                        break;
+                    }
                 }
             }
             continue;

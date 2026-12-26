@@ -55,10 +55,12 @@ thread_local! {
     static HOST_SIGNAL: RefCell<Option<HostSignal>> = const { RefCell::new(None) };
 }
 
-/// Installs the panic bridge: console reporting (via `console_error_panic_hook`)
-/// plus the visible host failure channel so a wasm panic (for example a failed
-/// wgpu surface creation) produces a bounded textual error and cannot leave the
-/// page showing a ready state or a silent black canvas.
+/// Installs the panic bridge: a bounded, redacted visible failure in
+/// `#shell-status`, rejection of the pending readiness signal and one bounded
+/// sanitized console diagnostic (never the raw panic text or a full stack).
+/// This ensures a wasm panic (for example a failed wgpu surface creation)
+/// surfaces a typed visible error and cannot leave the page showing a ready
+/// state or a silent black canvas.
 #[wasm_bindgen(start)]
 pub fn start() {
     install_panic_bridge();
@@ -73,12 +75,17 @@ fn report_host_panic(raw: &str) {
 /// `PanicHandlerPlugin` (part of `DefaultPlugins`) sets its own
 /// console-only panic hook during plugin build, replacing the one installed
 /// by the wasm start hook. Installing ours after app construction and before
-/// `run()` keeps both the bounded visible failure channel and the console
-/// stack diagnostic active.
+/// `run()` keeps the bounded visible failure channel active. The console
+/// receives only the same bounded, path/digest-redacted diagnostic — never
+/// the raw panic payload or JavaScript stack.
 fn install_panic_bridge() {
     std::panic::set_hook(Box::new(|info| {
-        report_host_panic(&info.to_string());
-        console_error_panic_hook::hook(info);
+        let raw = info.to_string();
+        let safe = browser_diagnostic_with_limit(&raw, MAX_HOST_FAILURE_CHARS);
+        report_host_panic(&raw);
+        web_sys::console::error_1(&JsValue::from_str(&format!(
+            "D2Rust Classic presentation host panic: {safe}"
+        )));
     }));
 }
 
@@ -355,8 +362,20 @@ async fn await_host_ready(promise: Promise, limit_ms: u32) -> Result<(), Classic
     match JsFuture::from(promise).await {
         Ok(_) => Ok(()),
         Err(value) => {
+            // The readiness promise may reject with a JsError object (string
+            // coercion loses `.message`) or with a plain string.
             let raw = value
                 .as_string()
+                .or_else(|| {
+                    value
+                        .dyn_ref::<JsError>()
+                        .and_then(|error| error.message().as_string())
+                })
+                .or_else(|| {
+                    Reflect::get(&value, &JsValue::from_str("message"))
+                        .ok()
+                        .and_then(|message| message.as_string())
+                })
                 .unwrap_or_else(|| "host application failed before startup readiness".to_string());
             Err(ClassicBootstrapError::HostFailure {
                 detail: browser_diagnostic_with_limit(&raw, MAX_HOST_FAILURE_CHARS),

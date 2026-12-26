@@ -47,4 +47,5 @@ web-sys = { workspace = true, features = [
     "RequestRedirect",
     "Response",
     "Window",
+    "console",
 ] }
