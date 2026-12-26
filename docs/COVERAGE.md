@@ -6,12 +6,12 @@ Status values are `unimplemented`, `in-progress`, `implemented`, `validated`, or
 |---|---|---|
 | Workspace/toolchain | in-progress | Gate 0 native/WASM shell and baseline tests |
 | Typed content | implemented | `bdee9bde`: four validated record types with class/generic scope, build namespaces, canonical numeric/Node-compatible serialization and strict source/policy validation; 25 tests and real pinned manifest/hash parity. Filesystem/HTML importer and broader skill/item/content tables remain pending |
-| Typed model/state | in-progress | IDs, canonical commands, saves, dedup ledger and allocator restoration; reviews/corrections in progress |
-| Deterministic simulation | unimplemented | Gate 1 clock/RNG/order, later all mechanics |
+| Typed model/state | implemented | Canonical IDs, commands, save header/pending queues, admission dedup and allocator restoration; 34 tests. Controllers and full authoritative resume semantics remain under integration; exhausted sequence snapshots are explicitly unsupported |
+| Deterministic simulation | in-progress | Source-verified 30 Hz tick/RNG/atomic opening lifecycle under review; canonical model integration and actual content wiring remain |
 | Client snapshot/delta API | unimplemented | Gate 1 contracts and throughput |
 | Classic asset loading | implemented | `20cc4a36`: real guarded local reads/provenance, grid/packed geometry and indexed 1/2/4/8-bit PNG to RGBA8; 47 debug/release tests plus a bounded real snapshot with 306 flat missile records and 4 decoded pages. RGB8 frontend inputs, web async loading and gear loadout/tint/composition remain future work |
-| Native Bevy app | implemented | Gate 0 renderer probe builds/runs on Apple Metal; duplicate-shell consolidation moves to Gate 1 |
-| Web Bevy app | validated | Gate 0 probe loaded and rendered the expected square in Chromium/WebGL2 on Apple ANGLE/Metal; this is not browser/platform coverage generally |
+| Native Bevy app | validated | Shared Bevy app initialized Metal/window on tested Mac with no panic (`artifacts/gate1/native-smoke.log`); a bounded control-process stop is not an OS close-button or Linux/Windows acceptance test. Real scene wiring remains |
+| Web Bevy app | validated | Shared Bevy app ran in Chromium/WebGL2 on Apple ANGLE/Metal (`artifacts/gate1/browser.png`); secure `/pack/` mount served a real Classic manifest with correct MIME. Not a game-complete or multi-browser validation |
 | Offline vertical slice | unimplemented | Gate 2 selected class/act |
 | Full classes/items/modes | unimplemented | Gate 3 |
 | Full Classic UI/platforms | unimplemented | Gate 4 |
