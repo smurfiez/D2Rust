@@ -1,8 +1,27 @@
-//! Typed game entities, state and commands. Behavior is introduced in Gate 1.
+//! Canonical D2Rust model foundation: ordered identities, tick duration,
+//! command envelopes/sequence primitives and versioned save envelopes.
+//!
+//! This crate is renderer-free and does not implement simulation semantics.
+//! The authoritative controller in `d2s-sim` owns command legality, state
+//! mutation and gameplay validation; this crate only provides typed,
+//! evidenced primitives and structural invariants.
 
-pub const SCHEMA_VERSION: u32 = 0;
+mod command;
+mod ids;
+mod numeric;
+mod save;
+mod supported;
+mod time;
 
-#[test]
-fn crate_is_registered_without_claiming_behavior() {
-    assert_eq!(SCHEMA_VERSION, 0);
-}
+pub use command::{ClientCommand, CommandEnvelope, CommandLedger, CommandSequenceError};
+pub use ids::{
+    CommandId, GenerationId, PresentationEntityId, PresentationSlotAllocator, SessionId,
+    SlotAllocationError,
+};
+pub use numeric::{MAX_SAFE_INTEGER, NumericError};
+pub use save::{
+    ContentVersion, ContentVersionError, ResumeSupport, SaveIdentity, SaveSchemaVersion, SaveState,
+    SaveStateError, SaveStateHeader, SaveVersionError,
+};
+pub use supported::{SupportedAct, SupportedClass};
+pub use time::{Tick, TickDuration};
