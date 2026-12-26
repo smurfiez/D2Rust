@@ -17,6 +17,7 @@ node --test web-host/serve.test.mjs
 if [[ -f web-host/serve.pack.test.mjs ]]; then
   node --test web-host/serve.pack.test.mjs
 fi
+node --test web-host/serve.provenance.test.mjs
 node --test tools/asset-check/check-assets.test.mjs
 node tools/asset-check/check-assets.mjs
 
