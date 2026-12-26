@@ -1,0 +1,568 @@
+{
+  "schema": "d2rust.semantic-fixture/1",
+  "fixture_id": "sorceress-timing-boundaries",
+  "status": "draft",
+  "description": "Draft Gate 1 Sorceress opening and fixed-tick timing fixture for build 20261224.1 (b9cdbd537). Initial state asserts only wiki-evidenced Sorceress attributes/life, no learned skill at level 1, and the evidenced opening hand of three level-1 damaging skills, one per tree: Fire Bolt, Charged Bolt and Ice Bolt. Timing outcomes assert the pinned 30 Hz tick rule (30 direct ticks = 1 second), the source-pack step order (first hand offered at the end of step 1; a select.card command targeted at tick 2 is applied before step 2 and observed at post-step boundary 2), and that pause/levelUp states do not advance time or RNG. Tick constants come from the pinned source pack /src/game/config.ts (TICK = 1/30) recorded in docs/DETERMINISM.md and docs/INTERFACES.md; that .ts module lives inside the replay-kit archive whose extension is excluded by the evidence path policy, so no fake evidence entry is added and the validator's strictness is unchanged. All tick/seq/count values are exact safe integers.",
+  "reference": {
+    "product": "D2 Survivors",
+    "build": "20261224.1",
+    "commit": "b9cdbd537",
+    "kit_id": "20261224.1-b9cdbd537-2cb7169d4143",
+    "kit_sha256": "2cb7169d4143b226bd4b7f2990aecbb0a39fbad4cf5343d2d342413217ac7b98"
+  },
+  "content": {
+    "schema": "d2rust.content/1",
+    "content_hash": "30d3416968f34e0befb565146c8762aa918f0bbe81f4bc64c71cfd774fe73893",
+    "record_ids": [
+      "run.first_hand",
+      "run.initial_skills",
+      "sorceress.base_attributes",
+      "sorceress.starting_life"
+    ]
+  },
+  "initial_state": {
+    "class_id": "sorceress",
+    "level": 1,
+    "attributes": {
+      "strength": 10,
+      "dexterity": 25,
+      "vitality": 10,
+      "energy": 35
+    },
+    "max_life": 80,
+    "learned_skills": [],
+    "state": "playing",
+    "tick": 0,
+    "elapsed_ticks": 0,
+    "tick_rate_hz": 30,
+    "tick_duration": {
+      "numerator": 1,
+      "denominator": 30
+    },
+    "opening_hand": {
+      "pending_before_first_step": true,
+      "offered_after_step": 1,
+      "card_count": 3,
+      "one_per_tree": true,
+      "tree_count": 3,
+      "tree_order": [
+        "fire",
+        "lightning",
+        "cold"
+      ],
+      "cards": [
+        "Fire Bolt",
+        "Charged Bolt",
+        "Ice Bolt"
+      ]
+    },
+    "scenarios": {
+      "boundary_command_at_tick_2": {
+        "target_tick": 2,
+        "applied_before_step": 2,
+        "post_step_observed_tick": 2
+      },
+      "direct_30_ticks": {
+        "start_tick": 0,
+        "steps": 30,
+        "includes_boundary_command": true
+      },
+      "level_up_direct_tick": {
+        "state": "levelUp",
+        "start_tick": 1,
+        "direct_step_calls": 1
+      },
+      "paused_direct_tick": {
+        "state": "paused",
+        "start_tick": 4,
+        "direct_step_calls": 1
+      }
+    }
+  },
+  "seed_streams": [
+    {
+      "name": "sim.world",
+      "seed": null,
+      "draws_asserted": false
+    },
+    {
+      "name": "item.ids",
+      "seed": null,
+      "draws_asserted": false
+    },
+    {
+      "name": "cosmetic.presentation",
+      "seed": null,
+      "draws_asserted": false
+    }
+  ],
+  "commands": [
+    {
+      "seq": 0,
+      "tick": 2,
+      "type": "select.card",
+      "payload": {
+        "choice": 0
+      }
+    }
+  ],
+  "expected_outcomes": [
+    {
+      "id": "sorceress.attributes.visible",
+      "surface": "visible",
+      "target": "player.attributes",
+      "op": "equals",
+      "value": {
+        "strength": 10,
+        "dexterity": 25,
+        "vitality": 10,
+        "energy": 35
+      },
+      "evidence": [
+        "wiki.attributes.starting_attributes"
+      ]
+    },
+    {
+      "id": "sorceress.max_life.mechanic",
+      "surface": "mechanic",
+      "target": "player.max_life",
+      "op": "equals",
+      "value": 80,
+      "evidence": [
+        "wiki.attributes.starting_life"
+      ]
+    },
+    {
+      "id": "sorceress.learned_skills.count.mechanic",
+      "surface": "mechanic",
+      "target": "player.learned_skills",
+      "op": "count_equals",
+      "value": 0,
+      "evidence": [
+        "wiki.skill-systems.first-card",
+        "wiki.a-run.level-ups"
+      ]
+    },
+    {
+      "id": "sorceress.opening.cards.count.visible",
+      "surface": "visible",
+      "target": "run.first_hand.cards",
+      "op": "count_equals",
+      "value": 3,
+      "evidence": [
+        "wiki.skill-systems.first-card",
+        "wiki.a-run.level-ups",
+        "doc.game-inventory.first-card"
+      ]
+    },
+    {
+      "id": "sorceress.opening.cards.fire_bolt.visible",
+      "surface": "visible",
+      "target": "run.first_hand.cards",
+      "op": "contains",
+      "value": "Fire Bolt",
+      "evidence": [
+        "wiki.sorceress.fire-bolt.row",
+        "wiki.sorceress.fire-bolt.skill",
+        "doc.game-inventory.first-card"
+      ]
+    },
+    {
+      "id": "sorceress.opening.cards.charged_bolt.visible",
+      "surface": "visible",
+      "target": "run.first_hand.cards",
+      "op": "contains",
+      "value": "Charged Bolt",
+      "evidence": [
+        "wiki.sorceress.charged-bolt.row",
+        "wiki.sorceress.charged-bolt.skill",
+        "doc.game-inventory.first-card"
+      ]
+    },
+    {
+      "id": "sorceress.opening.cards.ice_bolt.visible",
+      "surface": "visible",
+      "target": "run.first_hand.cards",
+      "op": "contains",
+      "value": "Ice Bolt",
+      "evidence": [
+        "wiki.sorceress.ice-bolt.row",
+        "wiki.sorceress.ice-bolt.skill",
+        "doc.game-inventory.first-card"
+      ]
+    },
+    {
+      "id": "sorceress.opening.one_per_tree.visible",
+      "surface": "visible",
+      "target": "run.first_hand",
+      "op": "contains",
+      "value": {
+        "one_per_tree": true,
+        "tree_count": 3
+      },
+      "evidence": [
+        "wiki.skill-systems.first-card",
+        "wiki.a-run.level-ups"
+      ]
+    },
+    {
+      "id": "timing.clock.tick_rate.mechanic",
+      "surface": "mechanic",
+      "target": "sim.tick_rate_hz",
+      "op": "equals",
+      "value": 30
+    },
+    {
+      "id": "timing.clock.tick_duration.mechanic",
+      "surface": "mechanic",
+      "target": "sim.tick_duration",
+      "op": "equals",
+      "value": {
+        "numerator": 1,
+        "denominator": 30
+      }
+    },
+    {
+      "id": "timing.after_first_step.state.mechanic",
+      "surface": "mechanic",
+      "target": "boundary.tick_1.state",
+      "op": "equals",
+      "value": "levelUp",
+      "evidence": [
+        "wiki.a-run.level-ups",
+        "wiki.a-run.clock-still"
+      ]
+    },
+    {
+      "id": "timing.after_first_step.opening_cards.count.visible",
+      "surface": "visible",
+      "target": "boundary.tick_1.opening_cards",
+      "op": "count_equals",
+      "value": 3,
+      "evidence": [
+        "wiki.a-run.level-ups",
+        "wiki.skill-systems.first-card"
+      ]
+    },
+    {
+      "id": "timing.after_first_step.opening_cards.contains.fire_bolt.visible",
+      "surface": "visible",
+      "target": "boundary.tick_1.opening_cards",
+      "op": "contains",
+      "value": "Fire Bolt",
+      "evidence": [
+        "wiki.sorceress.fire-bolt.row",
+        "wiki.sorceress.fire-bolt.skill"
+      ]
+    },
+    {
+      "id": "timing.after_first_step.opening_cards.contains.charged_bolt.visible",
+      "surface": "visible",
+      "target": "boundary.tick_1.opening_cards",
+      "op": "contains",
+      "value": "Charged Bolt",
+      "evidence": [
+        "wiki.sorceress.charged-bolt.row",
+        "wiki.sorceress.charged-bolt.skill"
+      ]
+    },
+    {
+      "id": "timing.after_first_step.opening_cards.contains.ice_bolt.visible",
+      "surface": "visible",
+      "target": "boundary.tick_1.opening_cards",
+      "op": "contains",
+      "value": "Ice Bolt",
+      "evidence": [
+        "wiki.sorceress.ice-bolt.row",
+        "wiki.sorceress.ice-bolt.skill"
+      ]
+    },
+    {
+      "id": "timing.boundary_command.processed.mechanic",
+      "surface": "mechanic",
+      "target": "boundary.tick_2.command",
+      "op": "equals",
+      "value": {
+        "seq": 0,
+        "type": "select.card",
+        "target_tick": 2,
+        "processed_before_step": 2,
+        "observed_after_step": 2
+      }
+    },
+    {
+      "id": "timing.boundary_command.state.mechanic",
+      "surface": "mechanic",
+      "target": "boundary.tick_2.state",
+      "op": "equals",
+      "value": "playing"
+    },
+    {
+      "id": "timing.boundary_command.elapsed_ticks.mechanic",
+      "surface": "mechanic",
+      "target": "boundary.tick_2.elapsed_ticks",
+      "op": "equals",
+      "value": 2
+    },
+    {
+      "id": "timing.boundary_command.learned_skills.count.mechanic",
+      "surface": "mechanic",
+      "target": "boundary.tick_2.learned_skills",
+      "op": "count_equals",
+      "value": 1
+    },
+    {
+      "id": "timing.direct_30_ticks.elapsed_ticks.mechanic",
+      "surface": "mechanic",
+      "target": "timeline.tick_30.elapsed_ticks",
+      "op": "equals",
+      "value": 30
+    },
+    {
+      "id": "timing.direct_30_ticks.elapsed_seconds.mechanic",
+      "surface": "mechanic",
+      "target": "timeline.tick_30.elapsed_seconds",
+      "op": "equals",
+      "value": 1
+    },
+    {
+      "id": "timing.direct_30_ticks.state.mechanic",
+      "surface": "mechanic",
+      "target": "timeline.tick_30.state",
+      "op": "equals",
+      "value": "playing"
+    },
+    {
+      "id": "timing.level_up.no_advance.mechanic",
+      "surface": "mechanic",
+      "target": "boundary.level_up.direct_tick_result",
+      "op": "equals",
+      "value": {
+        "outcome": "NoAdvance",
+        "state": "levelUp",
+        "advanced": false
+      },
+      "evidence": [
+        "wiki.a-run.clock-still",
+        "wiki.a-run.level-up-pause"
+      ]
+    },
+    {
+      "id": "timing.level_up.elapsed_unchanged.mechanic",
+      "surface": "mechanic",
+      "target": "boundary.level_up.elapsed_ticks",
+      "op": "equals",
+      "value": 1,
+      "evidence": [
+        "wiki.a-run.clock-still"
+      ]
+    },
+    {
+      "id": "timing.level_up.rng_unchanged.mechanic",
+      "surface": "mechanic",
+      "target": "boundary.level_up.rng_draws_delta",
+      "op": "equals",
+      "value": 0
+    },
+    {
+      "id": "timing.paused.no_advance.mechanic",
+      "surface": "mechanic",
+      "target": "boundary.paused.direct_tick_result",
+      "op": "equals",
+      "value": {
+        "outcome": "NoAdvance",
+        "state": "paused",
+        "advanced": false
+      },
+      "evidence": [
+        "wiki.getting-started.pause",
+        "wiki.a-run.clock-still"
+      ]
+    },
+    {
+      "id": "timing.paused.elapsed_unchanged.mechanic",
+      "surface": "mechanic",
+      "target": "boundary.paused.elapsed_ticks",
+      "op": "equals",
+      "value": 4,
+      "evidence": [
+        "wiki.a-run.clock-still"
+      ]
+    },
+    {
+      "id": "timing.paused.rng_unchanged.mechanic",
+      "surface": "mechanic",
+      "target": "boundary.paused.rng_draws_delta",
+      "op": "equals",
+      "value": 0
+    }
+  ],
+  "evidence": [
+    {
+      "id": "wiki.attributes.starting_attributes",
+      "path": "d2-survivors-web/extracted/desktop/dist/web/wiki/attributes/index.html",
+      "sha256": "363331ae49aa848e967d9ed50fd3657a1e1237ab51386beb88527e66dfffc9db",
+      "bytes": 84299,
+      "claim": "The class table gives Sorceress starting attributes Strength 10, Dexterity 25, Vitality 10 and Energy 35.",
+      "quote": "Sorceress 원소술사 10 25 10 35 Energy 에너지"
+    },
+    {
+      "id": "wiki.attributes.starting_life",
+      "path": "d2-survivors-web/extracted/desktop/dist/web/wiki/attributes/index.html",
+      "sha256": "363331ae49aa848e967d9ed50fd3657a1e1237ab51386beb88527e66dfffc9db",
+      "bytes": 84299,
+      "claim": "The class life table gives Sorceress life at level 1 (maximum life) as 80.",
+      "quote": "Sorceress 원소술사 80 4 6 35 2 2"
+    },
+    {
+      "id": "wiki.skill-systems.first-card",
+      "path": "d2-survivors-web/extracted/desktop/dist/web/wiki/skill-systems/index.html",
+      "sha256": "8df149d59cd756bded1d17cce9cddb66d28b968318934f32ce692350163d725f",
+      "bytes": 135161,
+      "claim": "A new run starts with no learned skill, and its first card arrives at once with one card for each of the class's three trees.",
+      "quote": "A new run starts with no skill, as a Diablo II character starts with no skill point spent. Its first card comes at once: one card for each of your class’s three trees."
+    },
+    {
+      "id": "wiki.a-run.level-ups",
+      "path": "d2-survivors-web/extracted/desktop/dist/web/wiki/a-run/index.html",
+      "sha256": "29c84faf7e165821693a2d44105e51e2e1140bb1737ade0c5837c7749cd657d6",
+      "bytes": 171457,
+      "claim": "A new hero starts at level 1 with no skill and receives the first card at once, one first skill of each tree.",
+      "quote": "A new hero’s first run starts at level 1 with no skill, only Diablo II’s Attack with your class’s starting weapon, which takes no slot. Your first card comes at once: one first skill of each tree."
+    },
+    {
+      "id": "wiki.a-run.level-up-pause",
+      "path": "d2-survivors-web/extracted/desktop/dist/web/wiki/a-run/index.html",
+      "sha256": "29c84faf7e165821693a2d44105e51e2e1140bb1737ade0c5837c7749cd657d6",
+      "bytes": 171457,
+      "claim": "Each level gained pauses the run on three cards until one is picked.",
+      "quote": "Each level gained pauses the run on 3 cards. Pick one with 1-3 or a click."
+    },
+    {
+      "id": "wiki.a-run.clock-still",
+      "path": "d2-survivors-web/extracted/desktop/dist/web/wiki/a-run/index.html",
+      "sha256": "29c84faf7e165821693a2d44105e51e2e1140bb1737ade0c5837c7749cd657d6",
+      "bytes": 171457,
+      "claim": "The act clock stands still while level-up cards, a smith window or a menu is open.",
+      "quote": "The act’s clock stands still while the level-up cards, a smith’s window or a menu is open."
+    },
+    {
+      "id": "wiki.getting-started.pause",
+      "path": "d2-survivors-web/extracted/desktop/dist/web/wiki/getting-started/index.html",
+      "sha256": "d8a9c2f3038644233e1dd7c14985460b3398cce71963bb165b283f2d8439167b",
+      "bytes": 173546,
+      "claim": "The Esc menu pauses the run.",
+      "quote": "The Esc menu, the run paused. Esc shuts the skill tree first."
+    },
+    {
+      "id": "wiki.sorceress.fire-bolt.row",
+      "path": "d2-survivors-web/extracted/desktop/dist/web/wiki/skills/sorceress/index.html",
+      "sha256": "038cf72c722a912d8fcf8e281af5e1502d65fad8ab91bc8b4b1e6a65beec18a3",
+      "bytes": 93743,
+      "claim": "The Sorceress skill table lists Fire Bolt at required level 1 with max level 8 in the Fire tree.",
+      "quote": "Fire Bolt 화염탄 1 · 8"
+    },
+    {
+      "id": "wiki.sorceress.charged-bolt.row",
+      "path": "d2-survivors-web/extracted/desktop/dist/web/wiki/skills/sorceress/index.html",
+      "sha256": "038cf72c722a912d8fcf8e281af5e1502d65fad8ab91bc8b4b1e6a65beec18a3",
+      "bytes": 93743,
+      "claim": "The Sorceress skill table lists Charged Bolt at required level 1 with max level 8 in the Lightning tree.",
+      "quote": "Charged Bolt 번개 줄기 1 · 8"
+    },
+    {
+      "id": "wiki.sorceress.ice-bolt.row",
+      "path": "d2-survivors-web/extracted/desktop/dist/web/wiki/skills/sorceress/index.html",
+      "sha256": "038cf72c722a912d8fcf8e281af5e1502d65fad8ab91bc8b4b1e6a65beec18a3",
+      "bytes": 93743,
+      "claim": "The Sorceress skill table lists Ice Bolt at required level 1 with max level 8 in the Cold tree.",
+      "quote": "Ice Bolt 얼음살 1 · 8"
+    },
+    {
+      "id": "wiki.sorceress.fire-bolt.skill",
+      "path": "d2-survivors-web/extracted/desktop/dist/web/wiki/skills/sorceress/fire-bolt/index.html",
+      "sha256": "f56142a511c86c0f4938cc73513efbc31eb19adbdb09462528a11a6ba055b4b2",
+      "bytes": 73861,
+      "claim": "Fire Bolt is a damaging Sorceress Fire skill: at level 1 it fires one bolt at the nearest monsters for 21 damage.",
+      "quote": "Fires 1 bolt at the nearest monsters for 21 damage."
+    },
+    {
+      "id": "wiki.sorceress.charged-bolt.skill",
+      "path": "d2-survivors-web/extracted/desktop/dist/web/wiki/skills/sorceress/charged-bolt/index.html",
+      "sha256": "b5d066c7d6014c2a14d4a793a9d84f1fb284ed7ee92c1dc55b1c2ba2c7887c56",
+      "bytes": 74256,
+      "claim": "Charged Bolt is a damaging Sorceress Lightning skill: at level 1 it fires five lightning sparks for 11 damage each.",
+      "quote": "Fires 5 sparks of lightning for 11 damage each."
+    },
+    {
+      "id": "wiki.sorceress.ice-bolt.skill",
+      "path": "d2-survivors-web/extracted/desktop/dist/web/wiki/skills/sorceress/ice-bolt/index.html",
+      "sha256": "4597d7d281abf1712ec1f96b69a57e6048604bb89621736ed328a135f0584c4e",
+      "bytes": 74704,
+      "claim": "Ice Bolt is a damaging Sorceress Cold skill: at level 1 it fires one piercing, chilling bolt for 18 damage.",
+      "quote": "Fires 1 bolt of ice that pierces 1 and chills, for 18 damage."
+    },
+    {
+      "id": "doc.game-inventory.first-card",
+      "path": "d2-survivors-web/docs/game-inventory/02-classes-skills-combat.md",
+      "sha256": "461aa5876402ce61975207baffa310b413a8088217eba9769c659c5c5bb33abb",
+      "bytes": 13401,
+      "claim": "The game-inventory notes summarize the first card as one level-1 skill per tree, preferring a damaging skill where the tree has one.",
+      "quote": "**First card:** one lvl-1 per tree (damaging skill, random among two, else non-damaging, else first-tier passive; mastery = starting weapon)."
+    }
+  ],
+  "not_asserted": [
+    {
+      "topic": "rng.seeds_and_draws",
+      "reason": "No concrete seed, stream draw count or random outcome is asserted; named streams are declared with seed null and draws_asserted false so no RNG is fabricated."
+    },
+    {
+      "topic": "first_hand.per_tree_random_draws",
+      "reason": "The fixture asserts the evidenced level-1 damaging skill triple only; it does not assert the RNG values drawn while choosing each tree's card."
+    },
+    {
+      "topic": "selected_card_identity",
+      "reason": "After the tick-2 select.card command the fixture asserts only that exactly one skill is learned; which card choice 0 grants is not asserted beyond the evidenced opening cards."
+    },
+    {
+      "topic": "player.mana",
+      "reason": "Mana at level 1 appears in the wiki table but is outside this fixture's scope; no mana value is asserted."
+    },
+    {
+      "topic": "starter_weapon.item_id",
+      "reason": "The wiki confirms a class starting weapon exists, but no portable starter weapon item id is pinned; no specific starter weapon id is asserted."
+    },
+    {
+      "topic": "skill_rules.damage_and_recharge",
+      "reason": "Fire Bolt, Charged Bolt and Ice Bolt damage numbers, recharge timers, projectile behavior and evolutions are outside this opening/timing fixture; only their level-1 tree membership and opening-hand presence are asserted."
+    },
+    {
+      "topic": "combat_and_world_state",
+      "reason": "Combat results, monsters, drops, experience, level-up triggers and world hashes are outside this timing contract; no combat outcome is asserted."
+    },
+    {
+      "topic": "host_frame_accumulation",
+      "reason": "Host frame accumulation, MAX_FRAME catch-up bursts, render cadence and 60 Hz assumptions are outside this direct-tick fixture; only direct ticks and tick-boundary ordering are asserted."
+    },
+    {
+      "topic": "timing.floating_accumulation",
+      "reason": "Only exact integer tick counts and the exact 30-ticks-equals-one-second relation are asserted; accumulating 1/30 in binary floating point is not asserted."
+    },
+    {
+      "topic": "save_resume_act_start",
+      "reason": "Save/resume state, act start seeds and later levels or acts are not asserted by this fresh-start timing fixture."
+    },
+    {
+      "topic": "timing.source_pack_evidence_extensions",
+      "reason": "The pinned source pack config module whose TICK value backs the timing outcomes is a .ts module inside the replay-kit archive, whose paths the evidence extension policy excludes; the rule is bound to the pinned reference/kit above and documented in fixtures/README.md rather than weakening evidence policy."
+    },
+    {
+      "topic": "skill_rules.itemstats",
+      "reason": "itemstats.json and its skills section are Diablo II metadata, not Survivors skill rules; they are never used to derive skill level caps or effects."
+    },
+    {
+      "topic": "legacy_js_world_hash",
+      "reason": "Legacy JavaScript world hashes and replay verdict bytes are out of scope for D2Rust and are never asserted."
+    }
+  ]
+}

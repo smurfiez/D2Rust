@@ -8,7 +8,18 @@ import { normalizeContent } from '../../content-import/lib/normalize.mjs';
 import { computeContentHash } from '../../content-import/lib/content-hash.mjs';
 import { canonicalize } from '../../content-import/lib/canonical-json.mjs';
 import {
+  CONTENT_BINDING_KEYS,
+  COMMAND_KEYS,
+  EVIDENCE_KEYS,
+  FIXTURE_STATUSES,
+  FIXTURE_TOP_LEVEL_KEYS,
   FixtureValidationError,
+  NOT_ASSERTED_KEYS,
+  OUTCOME_KEYS,
+  OUTCOME_OPS,
+  OUTCOME_SURFACES,
+  SEED_STREAM_KEYS,
+  VERIFICATION_MODES,
   readContentManifestFile,
   readFixtureFile,
   validateFixture,
@@ -562,6 +573,72 @@ test('documentation JSON Schema matches fixture schema id and parses', () => {
   assert.ok(schema.properties.commands);
 });
 
+test('schema enums, required keys and operator constraints stay in parity with the validator and docs', () => {
+  const schemaPath = fileURLToPath(
+    new URL('../schema/semantic-fixture.schema.json', import.meta.url),
+  );
+  const schema = JSON.parse(readFileSync(schemaPath, 'utf8'));
+  const sorted = (values) => [...values].sort();
+  const outcomeSchema = schema.properties.expected_outcomes.items;
+
+  // Enum parity: typed documentation schema vs authoritative validator constants.
+  assert.deepEqual(schema.properties.status.enum, [...FIXTURE_STATUSES]);
+  assert.deepEqual(outcomeSchema.properties.surface.enum, [...OUTCOME_SURFACES]);
+  assert.deepEqual(outcomeSchema.properties.op.enum, [...OUTCOME_OPS]);
+
+  // Structural key parity: top-level and nested record allow-lists.
+  assert.deepEqual(sorted(Object.keys(schema.properties)), sorted(FIXTURE_TOP_LEVEL_KEYS));
+  assert.deepEqual(sorted(schema.required), sorted(FIXTURE_TOP_LEVEL_KEYS.filter((key) => key !== 'description')));
+  assert.deepEqual(sorted(Object.keys(schema.$defs.contentBinding.properties)), sorted(CONTENT_BINDING_KEYS));
+  assert.deepEqual(sorted(schema.$defs.contentBinding.required), sorted(CONTENT_BINDING_KEYS));
+  assert.deepEqual(sorted(Object.keys(schema.properties.seed_streams.items.properties)), sorted(SEED_STREAM_KEYS));
+  assert.deepEqual(sorted(schema.properties.seed_streams.items.required), sorted(SEED_STREAM_KEYS));
+  assert.deepEqual(sorted(Object.keys(schema.properties.commands.items.properties)), sorted(COMMAND_KEYS));
+  assert.deepEqual(sorted(schema.properties.commands.items.required), sorted(COMMAND_KEYS));
+  assert.deepEqual(sorted(Object.keys(outcomeSchema.properties)), sorted(OUTCOME_KEYS));
+  assert.deepEqual(sorted(outcomeSchema.required), sorted(OUTCOME_KEYS.filter((key) => key !== 'evidence')));
+  assert.deepEqual(sorted(Object.keys(schema.properties.evidence.items.properties)), sorted(EVIDENCE_KEYS));
+  assert.deepEqual(
+    sorted(schema.properties.evidence.items.required),
+    sorted(EVIDENCE_KEYS.filter((key) => !['bytes', 'quote'].includes(key))),
+  );
+  assert.deepEqual(sorted(Object.keys(schema.properties.not_asserted.items.properties)), sorted(NOT_ASSERTED_KEYS));
+  assert.deepEqual(sorted(schema.properties.not_asserted.items.required), sorted(NOT_ASSERTED_KEYS));
+
+  // Operator value constraints exist in the documentation schema, not only enum labels.
+  assert.ok(Array.isArray(outcomeSchema.allOf));
+  const countRule = outcomeSchema.allOf.find(
+    (rule) => rule.if?.properties?.op?.const === 'count_equals',
+  );
+  assert.ok(countRule, 'schema must constrain count_equals values');
+  assert.equal(countRule.then.properties.value.type, 'integer');
+  assert.equal(countRule.then.properties.value.minimum, 0);
+  assert.equal(countRule.then.properties.value.maximum, Number.MAX_SAFE_INTEGER);
+  const containsRule = outcomeSchema.allOf.find(
+    (rule) => rule.if?.properties?.op?.const === 'contains',
+  );
+  assert.ok(containsRule, 'schema must constrain contains values');
+  assert.deepEqual(containsRule.then.properties.value.not, { type: 'null' });
+  assert.equal(containsRule.then.properties.value.allOf.length, 3);
+
+  // Docs drift guard: the integration contract doc and owned READMEs list the
+  // same typed enum tokens as the validator and schema.
+  const docs = [
+    readFileSync(new URL('../../../docs/CONTENT-IMPORT.md', import.meta.url), 'utf8'),
+    readFileSync(new URL('../README.md', import.meta.url), 'utf8'),
+    readFileSync(new URL('../../../fixtures/README.md', import.meta.url), 'utf8'),
+  ].join('\n');
+  for (const token of [
+    ...OUTCOME_OPS,
+    ...OUTCOME_SURFACES,
+    ...FIXTURE_STATUSES,
+    ...VERIFICATION_MODES,
+    'd2rust.semantic-fixture/1',
+  ]) {
+    assert.ok(docs.includes(token), `documentation must mention typed enum token ${token}`);
+  }
+});
+
 test('fixture validation without --schema-only requires a reference root', async (t) => {
   const { sources, manifest } = await buildSyntheticContent(t);
   const fixture = makeFixture(sources, manifest);
@@ -746,4 +823,165 @@ test('validator CLI messages and statuses clearly report full, missing-content, 
   ], { encoding: 'utf8', env: envNoRoot });
   assert.equal(conflicting.status, 1);
   assert.match(conflicting.stderr, /mutually exclusive/);
+});
+
+test('contains and count_equals enforce positive typed value semantics', async (t) => {
+  const { sources, manifest } = await buildSyntheticContent(t);
+  const base = makeFixture(sources, manifest);
+  const opts = { schemaOnly: true };
+  const withOutcome = (overrides) => {
+    const fixture = clone(base);
+    fixture.expected_outcomes = [
+      {
+        id: 'synthetic.operator.mechanic',
+        surface: 'mechanic',
+        target: 'synthetic.collection',
+        op: 'equals',
+        value: 0,
+        ...overrides,
+      },
+    ];
+    return fixture;
+  };
+
+  // Positive contains members: scalar text/number/boolean, non-empty array and
+  // non-empty object subset (the latter used by the committed Barbarian fixture).
+  for (const member of ['Fire Bolt', 3, 0, true, false, [1, 2], { one_per_tree: true }]) {
+    assert.equal(validateFixture(withOutcome({ op: 'contains', value: member }), opts).ok, true);
+  }
+  // Positive count_equals: exact safe non-negative integers including 0 and MAX_SAFE_INTEGER.
+  for (const count of [0, 1, 3, 30, Number.MAX_SAFE_INTEGER]) {
+    assert.equal(validateFixture(withOutcome({ op: 'count_equals', value: count }), opts).ok, true);
+  }
+
+  // Negative contains values: null and trivially-matching empties are not positive membership expectations.
+  for (const badMember of [null, '', [], {}, Number.NaN, Number.POSITIVE_INFINITY]) {
+    expectFixtureError(
+      withOutcome({ op: 'contains', value: badMember }),
+      'OUTCOME_CONTAINS_VALUE_INVALID',
+      opts,
+    );
+  }
+
+  // Negative count_equals values: non-integers, fractional/negative/wrong-type and unsafe aliases fail separately.
+  for (const badCount of [-1, 1.5, '3', true, null]) {
+    expectFixtureError(
+      withOutcome({ op: 'count_equals', value: badCount }),
+      'OUTCOME_COUNT_INVALID',
+      opts,
+    );
+  }
+  for (const unsafeCount of [Number.MAX_SAFE_INTEGER + 1, 9007199254740992, 2 ** 60]) {
+    expectFixtureError(
+      withOutcome({ op: 'count_equals', value: unsafeCount }),
+      'INTEGER_UNSAFE',
+      opts,
+    );
+  }
+
+  // equals stays general: non-integer stats and null/empty values remain valid for equals only.
+  for (const equalValue of [1.5, null, '', [], {}]) {
+    assert.equal(validateFixture(withOutcome({ op: 'equals', value: equalValue }), opts).ok, true);
+  }
+});
+
+test('committed fixtures exercise positive contains/count_equals operators and timing boundaries', () => {
+  const barbarianPath = fileURLToPath(
+    new URL('../../../fixtures/semantic/barbarian-fresh-start.fixture.json', import.meta.url),
+  );
+  const sorceressPath = fileURLToPath(
+    new URL('../../../fixtures/semantic/sorceress-timing-boundaries.fixture.json', import.meta.url),
+  );
+  const barbarian = readFixtureFile(barbarianPath);
+  const sorceress = readFixtureFile(sorceressPath);
+  assert.equal(validateFixture(barbarian, { schemaOnly: true }).ok, true);
+  assert.equal(validateFixture(sorceress, { schemaOnly: true }).ok, true);
+
+  const barbarianOps = new Set(barbarian.expected_outcomes.map((outcome) => outcome.op));
+  assert.equal(barbarianOps.has('contains'), true, 'Barbarian fixture must positively test contains');
+  assert.equal(barbarianOps.has('count_equals'), true, 'Barbarian fixture must positively test count_equals');
+  const barbarianContains = barbarian.expected_outcomes.find((outcome) => outcome.op === 'contains');
+  assert.deepEqual(barbarianContains.value, { one_per_tree: true, tree_count: 3 });
+  assert.equal(barbarianContains.target, 'run.first_hand');
+  // Generic run-record evidence still carries no class_id anywhere in outcomes.
+  for (const outcome of barbarian.expected_outcomes) {
+    if (outcome.id.startsWith('barbarian.first_hand') || outcome.id.startsWith('barbarian.learned_skills')) {
+      assert.equal(JSON.stringify(outcome.value).includes('class_id'), false);
+    }
+  }
+
+  // Sorceress fixture binds the normalized Sorceress content hash and keeps
+  // exact safe-integer tick/command boundaries plus explicit outcome ordering.
+  assert.equal(sorceress.fixture_id, 'sorceress-timing-boundaries');
+  assert.equal(sorceress.content.content_hash, '30d3416968f34e0befb565146c8762aa918f0bbe81f4bc64c71cfd774fe73893');
+  assert.deepEqual(sorceress.content.record_ids, [
+    'run.first_hand',
+    'run.initial_skills',
+    'sorceress.base_attributes',
+    'sorceress.starting_life',
+  ]);
+  assert.equal(sorceress.initial_state.class_id, 'sorceress');
+  assert.equal(sorceress.initial_state.tick_rate_hz, 30);
+  assert.equal(sorceress.commands.length, 1);
+  assert.equal(sorceress.commands[0].seq, 0);
+  assert.equal(sorceress.commands[0].tick, 2);
+  assert.equal(sorceress.commands[0].type, 'select.card');
+  assert.deepEqual(
+    sorceress.seed_streams.map((stream) => stream.name),
+    ['sim.world', 'item.ids', 'cosmetic.presentation'],
+  );
+  assert.equal(sorceress.seed_streams.every((stream) => stream.seed === null && stream.draws_asserted === false), true);
+  const sorceressOps = sorceress.expected_outcomes.map((outcome) => outcome.op);
+  assert.ok(sorceressOps.includes('contains'));
+  assert.ok(sorceressOps.includes('count_equals'));
+  assert.equal(sorceress.expected_outcomes[0].surface, 'visible');
+  assert.equal(sorceress.expected_outcomes[0].id, 'sorceress.attributes.visible');
+  assert.equal(sorceress.expected_outcomes[1].surface, 'mechanic');
+  assert.equal(sorceress.expected_outcomes[1].id, 'sorceress.max_life.mechanic');
+  const requiredValues = new Map(sorceress.expected_outcomes.map((outcome) => [outcome.id, outcome.value]));
+  assert.equal(requiredValues.get('sorceress.opening.cards.count.visible'), 3);
+  assert.equal(requiredValues.get('sorceress.learned_skills.count.mechanic'), 0);
+  assert.equal(requiredValues.get('timing.direct_30_ticks.elapsed_ticks.mechanic'), 30);
+  assert.equal(requiredValues.get('timing.direct_30_ticks.elapsed_seconds.mechanic'), 1);
+  assert.deepEqual(requiredValues.get('timing.level_up.no_advance.mechanic'), {
+    outcome: 'NoAdvance',
+    state: 'levelUp',
+    advanced: false,
+  });
+  assert.deepEqual(requiredValues.get('timing.paused.no_advance.mechanic'), {
+    outcome: 'NoAdvance',
+    state: 'paused',
+    advanced: false,
+  });
+  assert.equal(sorceress.not_asserted.some((entry) => entry.topic === 'rng.seeds_and_draws'), true);
+  assert.equal(sorceress.evidence.length, 14);
+});
+
+test('committed Sorceress timing fixture matches real-reference normalization when D2S_REFERENCE_ROOT is set', async (t) => {
+  const envRoot = process.env.D2S_REFERENCE_ROOT;
+  if (!envRoot) {
+    t.skip('D2S_REFERENCE_ROOT is not set; skipping machine-reference integration test');
+    return;
+  }
+  const fixturePath = fileURLToPath(
+    new URL('../../../fixtures/semantic/sorceress-timing-boundaries.fixture.json', import.meta.url),
+  );
+  const inputPath = fileURLToPath(
+    new URL('../../../fixtures/content/sorceress-fresh-start.input.json', import.meta.url),
+  );
+  const out = makeArtifactsOut('sorceress-integration-content.json');
+  t.after(() => out.cleanup());
+  const { manifest } = await normalizeContent({
+    inputPath,
+    outPath: out.outPath,
+    referenceRoot: envRoot,
+  });
+  assert.equal(manifest.content_hash, '30d3416968f34e0befb565146c8762aa918f0bbe81f4bc64c71cfd774fe73893');
+  const fixture = readFixtureFile(fixturePath);
+  assert.equal(fixture.content.content_hash, manifest.content_hash);
+  const result = validateFixture(fixture, { referenceRoot: envRoot, contentManifest: manifest });
+  assert.equal(result.ok, true);
+  assert.equal(result.evidence_verified, 14);
+  assert.equal(result.content_verified, true);
+  assert.equal(result.verification, 'full');
 });
