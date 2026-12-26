@@ -18,7 +18,7 @@ content → model → sim/controller
 client-api/projections + classic-assets → Bevy presentation
 ```
 
-`A → B` means `A` is consumed by `B`. There is no `sim → client-api` dependency. Host applications own the controller and route raw input into typed commands; projection adapters read the controller only through designated read-only views.
+`A → B` means `A` is consumed by `B`. `A → B` means `A` is consumed by `B`. The required consumption edge is `sim → client-api`; the forbidden reverse edge is `client-api → sim`. Host applications own the controller and route raw input into typed commands; projection adapters read the controller only through designated read-only views.
 
 New-game/load validation failures are typed controller-construction errors and are surfaced by the host, not swallowed by a rendering fallback.
 
@@ -146,7 +146,8 @@ Recovery:
 
 - Non-adjacent or expired base means discard pending deltas and request/mandatory await a self-contained keyframe. Do not fill gaps with guessed history.
 - A self-contained valid keyframe clears `needs_keyframe`, resets the accepted base and permits normal deltas afterward. Replaying an identical accepted frame (schema/session/generation/hash-match) is idempotent. A stale frame or an update to an unknown existing entity, duplicate spawn or retire is rejected.
-- Each entity appears at most once across all `spawns`, `motion`, `appearances` and `retired` in one delta. A new spawn cannot coexist with a motion/appearance entry for it later in the same delta. An existing entity may have at most one movement/state update and at most one appearance change; choose the canonical merged projection before serialization. Retirement plus spawn of the same slot means replacement in a later delta or at generation reset, not an ambiguous re-use in the current one.
+- Each entity appears at most once across all `spawns`, `motion`, `appearances` and `retired` in one delta. `spawns` cannot coexist with any later motion/appearance entry for that entity in the same delta; replacement instead allocates a fresh slot so there is no alias. An existing entity carries changed movement/state/appearance through **one canonical `EntityUpdate`**: `{ position: Option<...>, facing: Option<...>, animation: Option<...>, appearance: Option<...> }`. Optional facets are nested in this one frame entry; multiple updates for one entity in the same emission are invalid.
+- Replacing an old slot always allocates a **fresh slot**. Retired-slot reuse is allowed only after generation reset, when stale session/generation checks make the new identity unambiguous.
 - Apply retire → spawn/updates → appearance → cosmetic events → UI only after full validation. Cosmetic events retain their explicit source order and are droppable presentation/audio hints, never game state transitions.
 - FPS-independent reader interpolation resets on session/generation changes and on animation sequence changes. UI revisions never interpolate.
 
