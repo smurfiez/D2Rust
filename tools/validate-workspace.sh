@@ -12,6 +12,25 @@ printf '== Workspace tests (debug/release) ==\n'
 cargo test --workspace --locked
 cargo test --workspace --release --locked
 
+printf '== Encounter evidence ==
+'
+if [[ -f fixtures/content/normal-act1-opening.input.json ]]; then
+  if [[ -n "${D2RUST_ENCOUNTER_SNAPSHOT_DIR:-}" || -n "${D2RUST_ENCOUNTER_KIT_JSON:-}" ]]; then
+    [[ -d "${D2RUST_ENCOUNTER_SNAPSHOT_DIR:-}" ]] || {
+      printf 'Configured encounter snapshot root is missing or not a directory\n' >&2
+      exit 1
+    }
+    [[ -f "${D2RUST_ENCOUNTER_KIT_JSON:-}" ]] || {
+      printf 'Configured encounter kit descriptor is missing or not a file\n' >&2
+      exit 1
+    }
+    cargo test -p d2s-content --test encounter_content --locked
+    cargo test -p d2s-content --test encounter_content --release --locked
+  else
+    printf 'SKIP real encounter evidence: D2RUST_ENCOUNTER_SNAPSHOT_DIR and D2RUST_ENCOUNTER_KIT_JSON unset\n'
+  fi
+fi
+
 printf '== Host tests and asset policy ==\n'
 node --test web-host/serve.test.mjs
 if [[ -f web-host/serve.pack.test.mjs ]]; then

@@ -89,7 +89,7 @@ function runCli(args, cwd) {
       clearTimeout(timer);
       rejectPromise(error);
     });
-    child.on('exit', (code, signal) => {
+    child.on('close', (code, signal) => {
       clearTimeout(timer);
       resolvePromise({ code, signal, stdout, stderr });
     });
@@ -123,7 +123,7 @@ async function startCli(args, cwd) {
       clearTimeout(timer);
       rejectPromise(error);
     });
-    child.on('exit', (code) => {
+    child.on('close', (code) => {
       clearTimeout(timer);
       rejectPromise(new Error(`CLI exited before listening (code ${code}): ${stderr}`));
     });
@@ -135,7 +135,7 @@ async function startCli(args, cwd) {
         return;
       }
       const timer = setTimeout(() => child.kill('SIGKILL'), 2000);
-      child.once('exit', () => {
+      child.once('close', () => {
         clearTimeout(timer);
         resolvePromise();
       });

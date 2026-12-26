@@ -58,6 +58,7 @@ pub mod cooldown;
 pub mod game;
 pub mod host;
 pub mod ids;
+pub mod movement;
 pub mod opening;
 pub mod projection;
 pub mod rng;
@@ -88,6 +89,9 @@ pub use ids::{
     RunSeed, SafeIntegerError, SessionId, TICK_DURATION, TICKS_PER_SECOND, TIME_UNITS_PER_SECOND,
     TIME_UNITS_PER_TICK, Tick, TickDuration, TimerId, parse_safe_integer, parse_tick_decimal,
     tick_checked_add,
+};
+pub use movement::{
+    HeroMovement, MotionEligibility, MotionStage, MoveIntent, MovementError, MovementStep,
 };
 pub use opening::{
     Card, OpeningSkill, SORCERESS_OPENING_CANDIDATES, SORCERESS_OPENING_HAND, SORCERESS_TREE_COUNT,

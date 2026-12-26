@@ -86,6 +86,8 @@ function requestOn(port, path, method = 'GET', headers = {}) {
   });
 }
 
+// `exit` precedes stdio `close`, and can leave late buffered output unread.
+// Capture output only once all CLI standard streams have closed.
 function runCli(args, cwd) {
   return new Promise((resolvePromise, rejectPromise) => {
     const child = spawn(process.execPath, [SERVED_BY, ...args], {
@@ -108,7 +110,7 @@ function runCli(args, cwd) {
       clearTimeout(timer);
       rejectPromise(error);
     });
-    child.on('exit', (code, signal) => {
+    child.on('close', (code, signal) => {
       clearTimeout(timer);
       resolvePromise({ code, signal, stdout, stderr });
     });
@@ -146,7 +148,7 @@ async function startCli(args, cwd) {
       clearTimeout(timer);
       rejectPromise(error);
     });
-    child.on('exit', (code) => {
+    child.on('close', (code) => {
       clearTimeout(timer);
       rejectPromise(new Error(`CLI exited before listening (code ${code}): ${stderr}`));
     });
@@ -158,7 +160,7 @@ async function startCli(args, cwd) {
         return;
       }
       const timer = setTimeout(() => child.kill('SIGKILL'), 2000);
-      child.once('exit', () => {
+      child.once('close', () => {
         clearTimeout(timer);
         resolvePromise();
       });
@@ -354,6 +356,17 @@ describe('pack provenance option validation, direct API and CLI errors', () => {
     assert.equal(PACK_PROVENANCE_PATH, '/pack-provenance.json');
     assert.match(result.stdout, /default: disabled/);
     assert.equal(result.stderr, '');
+  });
+
+  test('short CLI exits preserve stdout through repeatedly drained streams', async () => {
+    for (let iteration = 0; iteration < 32; iteration += 1) {
+      const result = await runCli(['--help'], workspace);
+      assert.equal(result.code, 0, `iteration ${iteration}: ${result.stderr}`);
+      assert.ok(result.stdout.length > 0, `iteration ${iteration}: stdout was lost before close`);
+      assert.match(result.stdout, /--pack-provenance <file>/, `iteration ${iteration}`);
+      assert.match(result.stdout, /\/pack-provenance.json/, `iteration ${iteration}`);
+      assert.equal(result.stderr, '', `iteration ${iteration}`);
+    }
   });
 
   test('missing, empty and whitespace provenance flags exit 2 with usage', async () => {

@@ -21,6 +21,7 @@ The bounded starting hero has no equipment, passives, ranks, Cain gifts or other
 - Hero starts at `(0,0)`, facing `(1,0)`, at level 1, 0 XP, 0 run gold. Normal Sorceress life is `80/80` from the verified class attributes (`Str 10`, `Dex 25`, `Vit 10`, `Energy 35`).
 - Movement is `150` world units/sec at 30 Hz, exactly `5` per full-speed cardinal tick. Diagonals normalize rather than moving faster. Actor body radius is `12`, pickup radius `70`, and there is no acceleration or forced turn smoothing.
 - Keyboard direction and click/hold commands use a deterministic normalized vector. Click-to-walk stops with residual distance strictly less than `6` world units; it never snaps to the clicked point. Zero movement preserves position and previous facing.
+- Gamepad analog magnitude is distinct from keyboard normalization: reduced-stick input must retain its proportional step length (half-stick east: `2.5` world units per tick), not silently normalize to the full `5`. These are separate typed intents; a reduced analog vector may not be routed through a keyboard-only normalizer. Status-derived movement-speed modifiers are outside the initial normal-base profile.
 - Source ordinary Act-I open-field motion is `x += dx*speed*dt`, `y += dy*speed*dt`. No default hero-vs-monster separation exists; monster-vs-monster/scenery separation is a separate evidence-backed rule. Camp/wall/prop collision is unsupported in this increment.
 - First hand is offered at the end of tick 1: Fire Bolt, Charged Bolt, Ice Bolt in that order, one gameplay draw per one-candidate tree. A pick is between-tick/play-state legal, adds that skill at level 1 with ready cooldown, returns to Playing without advancing the tick, and is not a mana purchase. Life/UI revisions rise if and only if visible UI screen content changes.
 
@@ -33,7 +34,7 @@ The two initial encounter definitions are build-matched `monster-catalog.json` r
 | `fallen1` | 10 | 11 | 90 / 90 | 4.5 / 4.5 | 1 | HP 1–4; damage 1–2; cold effect −50; group 2–3, party 2–3; melee swing 50% |
 | `zombie1` | 38 | 11 | 34 / 62 | 6 / 7.5 | 2 | HP 7–12; A1 1–3, A2 2–3; cold effect −50; poison resistance 50; group 1–2; always swings |
 
-Normal `LIFE_PER_HP=4`, `DAMAGE_PER_D2=3`, `EXP_PER_XP=18`, `RADIUS_PER_SIZE=5.5`, walk speed `20+14*velocity_min`, chase speed `20+14*velocity_max`. For the first staged ordinary encounter, `fallen1` uses its evidenced single-leader group override; subsequent packs and full director selection are not implied by it.
+Normal `LIFE_PER_HP=4`, `DAMAGE_PER_D2=3`, `EXP_PER_XP=18`, `RADIUS_PER_SIZE=5.5`, radius `max(8,size*5.5)` **without rounding** (so size 3 is 16.5), walk speed `20+14*velocity_min`, chase speed `20+14*velocity_max`. Ordinary actors marked `stationary` have walk and chase speed 0. The source uses a one-based melee-odds mapping: `Fallen` maps to `aip[2]=50%`; the Zombie mapping falls back to 100%. Current size-2 Fallen and Zombie therefore have radius 11, with no integer rounding implied for other actor sizes. For the first staged ordinary encounter, `fallen1` uses its evidenced single-leader group override; subsequent packs and full director selection are not implied by it.
 
 Timing facts include fractions and integer event frames, not just integer seconds:
 
@@ -54,7 +55,7 @@ A cast originates at the hero point and aims at the target at cast time. Target 
 | --- | ---: | ---: | --- |
 | Fire Bolt | 21 fire | 0.85 s | speed 420, life 1.4 s, radius 5, first hit removes |
 | Charged Bolt | 11 lightning per spark | 1.36 s | 5 sparks, speed 252, radius 4, life 2.744 s, fan ±0.6 rad; per-spark jitter uses named gameplay draws |
-| Ice Bolt | 9 cold | 1.2 s | speed 320, life 1.4 s, radius 5, pierces once, then expires on second distinct hit; chill 1.2 s |
+| Ice Bolt | 18 cold | 1.2 s | speed 320, life 1.4 s, radius 5, pierces once, then expires on second distinct hit; chill 1.2 s |
 
 The existing generic cooldown algorithm applies one deterministic tick decrement, preserves the overshoot capped at a tick, then installs a successful base recharge. Ordinary Sorceress casts do not deduct from the class's level-1 display maximum mana of 35. Showing that mana displays a resource maximum, not an invented spell-cost pool; Energy Shield and later expenditures remain unimplemented.
 
