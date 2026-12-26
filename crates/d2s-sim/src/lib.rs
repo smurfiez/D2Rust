@@ -58,6 +58,7 @@ pub mod cooldown;
 pub mod game;
 pub mod host;
 pub mod ids;
+pub mod monster;
 pub mod movement;
 pub mod opening;
 pub mod projection;
