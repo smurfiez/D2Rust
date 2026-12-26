@@ -1,8 +1,55 @@
-//! Versioned numeric/statistical content. Behavior is introduced in Gate 1.
+//! Renderer-independent typed content foundation for Gate 1.
+//!
+//! This crate owns the build-pinned, portable typed content manifest and the
+//! narrow Gate 0 input/record validator. It contains only numeric/statistical
+//! typed facts and provenance metadata: no media paths/bytes, no renderer or
+//! Bevy dependency and no HTML parsing or JavaScript-runtime emulation.
+//!
+//! Provenance is explicit:
+//! - `ReferencePin` binds the pinned product/build/commit/kit values.
+//! - `GameBuild` (`YYYYMMDD.N`) and `AppRelease` (`YYYY.MMDD.N`) stay in
+//!   separate namespaces and map explicitly.
+//! - `Source` binds each declared relative URI separately from portable
+//!   content hashes, while its SHA-256, byte count and build metadata enter
+//!   the portable content hash.
+//! - `ContentManifest` stores and verifies canonical record/content SHA-256
+//!   digests using UTF-16-key-sorted canonical JSON.
+//! - Missing, unverified and provenance-mismatched content fail explicitly
+//!   (`ContentError::MissingContent`, `ContentError::UnverifiedContent`,
+//!   `ContentError::ProvenanceMismatch`) with no fabricated fallback.
 
-pub const SCHEMA_VERSION: u32 = 0;
+pub mod canonical;
+pub mod error;
+pub mod input;
+pub mod manifest;
+pub mod pin;
+pub mod policy;
+pub mod records;
+pub mod types;
 
-#[test]
-fn crate_is_registered_without_claiming_behavior() {
-    assert_eq!(SCHEMA_VERSION, 0);
-}
+#[cfg(test)]
+mod tests;
+
+pub use canonical::{canonical_json, compare_utf16, hash_canonical, parse_strict_json, sha256_hex};
+pub use error::ContentError;
+pub use input::{ContentInput, INPUT_SCHEMA, InputMode, SourceSpec, parse_content_input};
+pub use manifest::{
+    CONTENT_SCHEMA, ContentManifest, SOURCE_REPORT_SCHEMA, Source, SourceKind, SourceReport,
+    compute_content_hash,
+};
+pub use pin::{
+    AppRelease, BuildNamespace, GameBuild, REFERENCE_APP_RELEASE, REFERENCE_BUILD,
+    REFERENCE_COMMIT, REFERENCE_KIT_ID, REFERENCE_KIT_SHA256, REFERENCE_PRODUCT, ReferencePin,
+    SourceBuild, app_release_to_game_build, game_build_to_app_release,
+};
+pub use policy::{FORBIDDEN_MEDIA_EXTENSIONS, PortableRelativeUri};
+pub use records::{
+    ContentRecord, Extractor, RecordData, RecordFact, RecordSpec, RecordType, compute_record_hash,
+};
+pub use types::{
+    ClassId, MAX_SAFE_INTEGER, RecordId, Sha256Hex, SourceId, is_valid_class_id,
+    is_valid_record_id, is_valid_source_id,
+};
+
+/// Crate schema generation: Gate 1 typed content foundation.
+pub const SCHEMA_VERSION: u32 = 1;
