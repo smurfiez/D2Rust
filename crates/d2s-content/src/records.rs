@@ -470,6 +470,24 @@ pub struct RecordFact {
     pub data: RecordData,
 }
 
+impl RecordFact {
+    /// Construct a typed record fact while enforcing record-data constraints
+    /// and the class-scoped/class-generic id binding.
+    pub fn new(
+        id: RecordId,
+        source_refs: Vec<SourceId>,
+        data: RecordData,
+    ) -> Result<Self, ContentError> {
+        data.validate(id.as_str())?;
+        validate_record_class_binding(id.as_str(), data.record_type(), data.class_id())?;
+        Ok(Self {
+            id,
+            source_refs,
+            data,
+        })
+    }
+}
+
 /// Approved input record specification with validated class context.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordSpec {
