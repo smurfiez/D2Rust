@@ -1028,10 +1028,27 @@ mod tests {
             },
         ));
         app.add_plugins(ClassicHostReadinessPlugin);
+        assert!(
+            !app.world().resource::<ClassicGpuStartupState>().ran(),
+            "fresh plugin state must not be ready"
+        );
         app.update();
         app.update();
         assert_eq!(ready_calls.load(Ordering::SeqCst), 0);
         assert_eq!(failure_calls.load(Ordering::SeqCst), 0);
+        // Even with a fully loaded Classic scene state, headless startup must
+        // not report readiness without the renderer resources/latch.
+        app.insert_resource(ClassicSceneState {
+            loaded: true,
+            image_count: 3,
+            atlas_count: 2,
+            sprite_count: 291,
+            camera_spawned: true,
+            floor_sprite_count: 289,
+            actor_sprite_count: 2,
+        });
+        app.update();
+        assert_eq!(ready_calls.load(Ordering::SeqCst), 0);
 
         // Leaving the scene unloaded with no renderer resources also stays
         // pending; adding a plain state resource without loaded=true does not

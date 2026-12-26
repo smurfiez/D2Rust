@@ -68,8 +68,7 @@
       const status = document.getElementById("shell-status");
       const CLASSIC_LABEL = "Classic presentation probe (not gameplay)";
       const DEMO_LABEL = "D2Rust Gate 1 demonstration shell failed to start";
-      const MAX_ERROR_TEXT = 1024;
-      const MAX_ERROR_INPUT = 8192;
+      const MAX_ERROR_TEXT = 512;
       const JS_BOOTSTRAP_FALLBACK_MS = 150000;
       const REDACTED_PATH = "<redacted-path>";
 
@@ -80,11 +79,27 @@
       // spaces) while preserving typed MIME/HTTP/relative text, replace
       // control characters, then bound by Unicode scalar values (never
       // splitting surrogate pairs) with an explicit "..." truncation marker.
+      // Exact media-type essences the bootstrap diagnostics may legitimately
+      // echo; any other token/token shape is treated as untrusted path-like
+      // text (for example a manifest key CONTROLLED/SECRET).
+      const KNOWN_MEDIA_TYPE_ESSENCES = [
+        "application/json",
+        "application/octet-stream",
+        "application/wasm",
+        "application/pdf",
+        "text/html",
+        "text/plain",
+        "text/javascript",
+        "text/css",
+        "image/png",
+        "image/jpeg",
+        "image/webp",
+        "image/gif",
+        "image/svg+xml",
+      ];
       function isMimeEssence(text) {
-        const parts = text.split("/");
-        if (parts.length !== 2 || parts[0].length === 0 || parts[1].length === 0) return false;
-        const token = /^[A-Za-z0-9._+-]+$/;
-        return /^[A-Za-z0-9]/.test(parts[0]) && token.test(parts[0]) && token.test(parts[1]);
+        const lower = text.toLowerCase();
+        return KNOWN_MEDIA_TYPE_ESSENCES.includes(lower);
       }
       function isMimeLike(text) {
         const parts = text.split(";");
@@ -108,30 +123,6 @@
         }
         return -1;
       }
-      function leafHasKnownAssetExtension(leaf) {
-        const lower = leaf.toLowerCase();
-        return lower.endsWith(".json") || lower.endsWith(".png") || lower.endsWith(".bin");
-      }
-      function isSafeRelativeToken(value) {
-        if (!value.includes("/")) return false;
-        const segments = value.split("/");
-        const validSegment = (segment) =>
-          segment !== "" &&
-          segment !== "." &&
-          segment !== ".." &&
-          /^[A-Za-z0-9._+-]+$/.test(segment) &&
-          !segment.endsWith(".");
-        if (!segments.every(validSegment)) return false;
-        const leaf = segments[segments.length - 1];
-        const directories = segments.slice(0, -1);
-        if (directories.some((dir) => /[A-Z]/.test(dir))) {
-          return false;
-        }
-        return (
-          leafHasKnownAssetExtension(leaf) ||
-          segments.every((segment) => !/[A-Z]/.test(segment))
-        );
-      }
       function isPathLikeToken(value) {
         if (value === "" || value === "/") return false;
         if (isMimeLike(value)) return false;
@@ -151,7 +142,11 @@
       }
       function redactedQuotedContent(content) {
         if (content === "" || content === "/" || isMimeLike(content)) return null;
-        if (isPathLikeToken(content) || (content.includes("/") && /\s/.test(content))) {
+        if (
+          isPathLikeToken(content) ||
+          (content.includes("/") &&
+            /[ \t\n\r\u000b\u000c]/.test(content))
+        ) {
           return REDACTED_PATH;
         }
         const rescanned = redactPathLikeTokens(content);
@@ -172,8 +167,22 @@
         if (eq > 0) {
           const key = core.slice(0, eq);
           const value = core.slice(eq + 1);
-          if (/^[A-Za-z0-9_.-]+$/.test(key) && isPathLikeToken(value)) {
-            out.push(key + "=" + REDACTED_PATH + trailing);
+          if (/^[A-Za-z0-9_.-]+$/.test(key) && value !== "") {
+            if (
+              isMimeLike(value) &&
+              embeddedPathStart(value) <= 0 &&
+              !isPathLikeToken(value)
+            ) {
+              out.push(token);
+            } else if (
+              isPathLikeToken(value) ||
+              embeddedPathStart(value) > 0 ||
+              value.includes("/")
+            ) {
+              out.push(key + "=" + REDACTED_PATH + trailing);
+            } else {
+              out.push(token);
+            }
             return;
           }
         }
@@ -185,7 +194,7 @@
           out.push(REDACTED_PATH + trailing);
           return;
         }
-        if (isMimeLike(core) || isSafeRelativeToken(core)) {
+        if (isMimeLike(core)) {
           out.push(token);
           return;
         }
@@ -270,6 +279,21 @@
       function redactHexDigests(raw) {
         return raw.replace(/[0-9a-fA-F]{32,}/g, "<digest>");
       }
+      const MAX_ERROR_INPUT = 8192;
+      const MAX_ERROR_TAIL = 256;
+      const MAX_ERROR_HEAD = MAX_ERROR_INPUT - MAX_ERROR_TAIL;
+      const MAX_ERROR_TAIL_BUDGET = 96;
+
+      function sanitizeDiagnosticPiece(piece) {
+        const redacted = redactPathLikeTokens(redactHexDigests(piece));
+        let clean = "";
+        for (const ch of redacted) {
+          const cp = ch.codePointAt(0);
+          clean += cp >= 0x20 && cp <= 0x7e ? ch : "?";
+        }
+        return clean;
+      }
+
       function describeError(error) {
         let text;
         try {
@@ -284,20 +308,50 @@
           text = "<unprintable error>";
         }
         if (typeof text !== "string") text = "<unprintable error>";
-        // Bound the input before redaction so a huge error cannot allocate
-        // large intermediate strings; any content beyond this window is
-        // dropped (the redactor never moves later text before earlier text).
-        const inputTruncated = text.length > MAX_ERROR_INPUT;
-        if (inputTruncated) text = text.slice(0, MAX_ERROR_INPUT);
-        // Match the Rust sanitizer: keep only printable ASCII and spaces
-        // (no control/C1/bidi/non-ASCII characters reach the status text).
-        const clean = text.replace(/[^\x20-\x7E]/g, "?");
-        const redacted = redactPathLikeTokens(redactHexDigests(clean));
-        const limit = MAX_ERROR_TEXT - 3;
-        if (redacted.length > limit) {
-          return redacted.slice(0, limit) + "...";
+        // Scalar-safe bounded input scan: retain a bounded head and a ring
+        // tail without materialising the full error (never splits UTF-16
+        // surrogate pairs because iteration is by code point).
+        let count = 0;
+        let head = "";
+        const tail = [];
+        for (const ch of text) {
+          if (count < MAX_ERROR_HEAD) {
+            head += ch;
+          } else {
+            tail.push(ch);
+            if (tail.length > MAX_ERROR_TAIL) tail.shift();
+          }
+          count += 1;
         }
-        return inputTruncated ? redacted + "..." : redacted;
+        if (count <= MAX_ERROR_INPUT) {
+          const clean = sanitizeDiagnosticPiece(text);
+          if (clean === "") return "<empty>";
+          const scalars = Array.from(clean);
+          if (scalars.length > MAX_ERROR_TEXT) {
+            return scalars.slice(0, MAX_ERROR_TEXT).join("") + "...";
+          }
+          return clean;
+        }
+        // Over-window input: redact head and whitespace-aligned tail
+        // independently (tokens split at the cut boundary are never joined),
+        // then fit head + " ... " + tail within MAX_ERROR_TEXT scalars with
+        // an explicit "..." truncation marker when no safe tail exists.
+        const tailRaw = tail.join("");
+        let tailAligned = "";
+        const ws = tailRaw.search(/[ \t\n\r\u000b\u000c]/);
+        if (ws >= 0) tailAligned = tailRaw.slice(ws + 1);
+        const headClean = sanitizeDiagnosticPiece(head);
+        const tailClean = sanitizeDiagnosticPiece(tailAligned);
+        const tailBudget = Math.min(MAX_ERROR_TAIL_BUDGET, Math.floor(MAX_ERROR_TEXT / 4));
+        const headBudget = Math.max(0, MAX_ERROR_TEXT - 5 - tailBudget);
+        let out = Array.from(headClean).slice(0, headBudget).join("");
+        const tailPart = Array.from(tailClean).slice(0, tailBudget).join("");
+        if (tailPart === "") {
+          out += "...";
+        } else {
+          out += " ... " + tailPart;
+        }
+        return out;
       }
 
       let activeRoute = null;

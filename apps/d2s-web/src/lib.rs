@@ -458,6 +458,34 @@ mod tests {
         assert!(oversized_scene.contains("classic scene failure:"));
         assert!(!oversized_scene.contains('\u{1}'));
 
+        // Exact escalated payloads: relative two-segment paths and quoted
+        // forms are redacted, not just absolute paths.
+        assert_eq!(
+            browser_diagnostic(
+                "provenance source install \"d2-survivors-web/CONTROLLED-SOURCE-PATH.json\" and account \"Users/smurf\""
+            ),
+            "provenance source install \"<redacted-path>\" and account \"<redacted-path>\""
+        );
+        assert_eq!(browser_diagnostic("\"Users/smurf\""), "\"<redacted-path>\"");
+        assert_eq!(browser_diagnostic("Users/smurf"), "<redacted-path>");
+        assert_eq!(
+            browser_diagnostic("d2-survivors-web/CONTROLLED-SOURCE-PATH.json"),
+            "<redacted-path>"
+        );
+        assert_eq!(
+            scene_error(&d2s_bevy::ClassicSceneError::UnsupportedAsset {
+                subject: "probe".to_string(),
+                reason: "d2-survivors-web/CONTROLLED-SOURCE-PATH.json".to_string(),
+            }),
+            "classic asset probe is unsupported: <redacted-path>"
+        );
+        assert_eq!(
+            scene_error(&d2s_bevy::ClassicSceneError::UnsupportedAsset {
+                subject: "probe".to_string(),
+                reason: "account \"Users/smurf\"".to_string(),
+            }),
+            "classic asset probe is unsupported: account \"<redacted-path>\""
+        );
         // Path-shaped untrusted tokens are redacted whole (including quoted
         // paths with spaces), for any absolute prefix — never only /Users —
         // while typed MIME/HTTP/separator text and relative asset paths
@@ -508,7 +536,7 @@ mod tests {
         );
         assert_eq!(
             browser_diagnostic("relative ../secret and ./hidden and sprites/monsters/fallen1.json"),
-            "relative <redacted-path> and <redacted-path> and sprites/monsters/fallen1.json"
+            "relative <redacted-path> and <redacted-path> and <redacted-path>"
         );
         // Unterminated quoted path: nothing of the path is echoed.
         let unterminated = browser_diagnostic("open \"/Users/smurf/secret");
@@ -518,10 +546,12 @@ mod tests {
         let unicode = browser_diagnostic("path \"/Users/日本語/ファイル.json\" café ok");
         assert_eq!(unicode, "path \"<redacted-path>\" caf? ok");
         assert!(!unicode.contains("日本語"));
-        // Huge quoted path is redacted to the bounded marker, no payload echo.
+        // Huge quoted path is truncated at the shared 8192-scalar input
+        // window (before the closing quote), then redacted to the bounded
+        // marker with an explicit truncation marker and no payload echo.
         let huge = format!("\"/Users/{}\"", "a".repeat(10_000));
         let huge_bounded = browser_diagnostic(&huge);
-        assert_eq!(huge_bounded, "\"<redacted-path>\"");
+        assert_eq!(huge_bounded, "\"<redacted-path>...");
         assert!(huge_bounded.len() < 32);
 
         // MIME types, HTTP phrases, the '/' separator note and relative asset
@@ -534,7 +564,6 @@ mod tests {
             "text/html; charset=utf-8",
             "application/octet-stream",
             "source hash mismatch for gear.json",
-            "sprites/monsters/fallen1.json mode NU",
         ] {
             assert_eq!(
                 browser_diagnostic(preserved),
@@ -542,6 +571,15 @@ mod tests {
                 "safe typed text must be preserved: {preserved:?}"
             );
         }
+        // Relative asset paths are not exempted in arbitrary diagnostics.
+        assert_eq!(
+            browser_diagnostic("sprites/monsters/fallen1.json mode NU"),
+            "<redacted-path> mode NU"
+        );
+        assert_eq!(
+            browser_diagnostic("tiles/blood-moor.png"),
+            "<redacted-path>"
+        );
         assert_eq!(
             browser_diagnostic_with_limit("text/html; charset=utf-8", 64),
             "text/html; charset=utf-8"
@@ -571,11 +609,11 @@ mod tests {
         // redacted (quoted paths with spaces are redacted whole above).
         assert_eq!(
             browser_diagnostic("prefix:/home/other/secret key/file.json tail"),
-            "prefix:<redacted-path> key/file.json tail"
+            "prefix:<redacted-path> <redacted-path> tail"
         );
         assert_eq!(
             browser_diagnostic("x=(/var/private/secret.json)"),
-            "x=(<redacted-path>)"
+            "x=<redacted-path>)"
         );
         // The sanitizer is context-free: any slash-leading token is untrusted
         // path-shaped text (including /pack/... lookalikes), so no exemption
@@ -593,7 +631,7 @@ mod tests {
         );
         assert_eq!(
             browser_diagnostic("GET pack/gear.json returned HTTP 404, expected HTTP 200"),
-            "GET pack/gear.json returned HTTP 404, expected HTTP 200"
+            "GET <redacted-path> returned HTTP 404, expected HTTP 200"
         );
         assert_eq!(
             browser_diagnostic("GET pack-provenance.json returned HTTP 404"),
@@ -698,15 +736,97 @@ mod tests {
                 "unexpected redaction for {input:?}"
             );
         }
-        // Safe relative asset references and lone '/' survive.
-        for preserved_slash in [
-            "/",
-            "sprites/monsters/fallen1.json",
-            "sprites/gear/sorceress/HD-LIT-NU-HTH.bin",
-            "tiles/blood-moor.png",
-            "pack/gear.json",
-            "pack-provenance.json",
+        // MIME-shaped tokens are only preserved for the real media types the
+        // bootstrap uses; arbitrary token/token shapes are redacted.
+        for (input, expected) in [
+            (
+                "gear metadata field gear.json.anims.CONTROLLED/SECRET is invalid: bad key",
+                "gear metadata field <redacted-path> is invalid: bad key",
+            ),
+            (
+                "gear metadata field gear.json.anims.x1/Users is invalid: bad key",
+                "gear metadata field <redacted-path> is invalid: bad key",
+            ),
+            (
+                "\"gear.json.anims.CONTROLLED/SECRET\"",
+                "\"<redacted-path>\"",
+            ),
+            (
+                "content type application/json",
+                "content type application/json",
+            ),
+            ("text/html; charset=utf-8", "text/html; charset=utf-8"),
+            ("image/png", "image/png"),
+            ("application/octet-stream", "application/octet-stream"),
+            // Safe keyed MIME/relative values are preserved.
+            ("CONTENT=application/json", "CONTENT=application/json"),
+            ("path=sprites/monsters/fallen1.json", "path=<redacted-path>"),
+            ("key=/home/other/secret.json", "key=<redacted-path>"),
         ] {
+            assert_eq!(
+                browser_diagnostic(input),
+                expected,
+                "unexpected MIME-shaped handling for {input:?}"
+            );
+        }
+        // Huge quoted path: both implementations apply the same 8192-scalar
+        // head/tail input window, redact the path prefix and add an explicit
+        // truncation marker (no safe whitespace-aligned tail exists).
+        let huge_quoted = format!("\"/Users/{}\"", "a".repeat(10000));
+        assert_eq!(browser_diagnostic(&huge_quoted), "\"<redacted-path>...");
+        let long_plain = "z".repeat(10000);
+        let bounded_long = browser_diagnostic(&long_plain);
+        assert_eq!(bounded_long.chars().count(), 414);
+        assert!(bounded_long.ends_with("..."));
+        // Over-window diagnostics with whitespace-aligned tail keep bounded
+        // terminal failure info; a path split at the cut boundary never leaks.
+        let with_tail = browser_diagnostic(&format!("{} final failure detail", "z".repeat(9000)));
+        assert!(with_tail.contains(" ... "));
+        assert!(with_tail.ends_with("final failure detail"));
+        assert!(with_tail.chars().count() <= 512);
+        let split = browser_diagnostic(&format!(
+            "{} /Users/smurf/secret.json is invalid",
+            "x".repeat(8190)
+        ));
+        assert!(!split.contains("smurf"));
+        assert!(!split.contains("/Users"));
+        assert!(split.ends_with("<redacted-path> is invalid"));
+
+        // An embedded delimiter before a slash is honored before the
+        // safe-relative check, even for all-lowercase leftovers.
+        for (input, expected) in [
+            (
+                "cache-/private/var/folders/ab/secret.json",
+                "cache-<redacted-path>",
+            ),
+            ("prefix_/etc/passwd", "prefix_<redacted-path>"),
+            ("prefix./etc/passwd", "prefix.<redacted-path>"),
+            ("prefix+/etc/passwd", "prefix+<redacted-path>"),
+            ("CONTENT=application/json", "CONTENT=application/json"),
+            ("key=cache-/private/secret.json", "key=<redacted-path>"),
+        ] {
+            assert_eq!(
+                browser_diagnostic(input),
+                expected,
+                "unexpected embedded/all-lowercase redaction for {input:?}"
+            );
+        }
+        // ASCII mapping/empty/bound parity with the JS describeError helper.
+        assert_eq!(browser_diagnostic(""), "<empty>");
+        assert_eq!(browser_diagnostic("a\tb"), "a?b");
+        assert_eq!(browser_diagnostic("😀"), "?");
+        assert_eq!(
+            browser_diagnostic("prefix\tkey/Users/smurf/secret"),
+            "prefix?<redacted-path>"
+        );
+        let z = "z".repeat(600);
+        let bounded = browser_diagnostic(&z);
+        assert_eq!(bounded.chars().count(), 515);
+        assert!(bounded.ends_with("..."));
+
+        // Only lone '/' and single non-path tokens survive; every relative
+        // asset path is redacted from arbitrary diagnostics.
+        for preserved_slash in ["/", "pack-provenance.json", "gear.json"] {
             assert_eq!(
                 browser_diagnostic(preserved_slash),
                 preserved_slash,
@@ -794,20 +914,24 @@ mod tests {
         // describeError helper: normalized, digest/path redacted, control-
         // sanitized, bounded by Unicode scalar values with explicit "..."
         // truncation, and never logs raw failure objects or stacks.
-        assert!(INDEX_HTML.contains("const MAX_ERROR_TEXT = 1024;"));
+        assert!(INDEX_HTML.contains("const MAX_ERROR_TEXT = 512;"));
         assert!(INDEX_HTML.contains("const MAX_ERROR_INPUT = 8192;"));
         assert!(INDEX_HTML.contains("function describeError(error)"));
         assert!(INDEX_HTML.contains("function redactPathLikeTokens(raw)"));
         assert!(INDEX_HTML.contains("function redactedQuotedContent(content)"));
         assert!(INDEX_HTML.contains("function embeddedPathStart(token)"));
-        assert!(INDEX_HTML.contains("function isSafeRelativeToken(value)"));
         assert!(INDEX_HTML.contains("function redactHexDigests(raw)"));
-        // No context-free /pack/ exemption trusts attacker-controlled paths.
+        // No context-free /pack/ or relative-path exemption trusts
+        // attacker-controlled paths.
         assert!(!INDEX_HTML.contains("isSafePackUrlPath"));
+        assert!(!INDEX_HTML.contains("isSafeRelativeToken"));
+        assert!(!INDEX_HTML.contains("leafHasKnownAssetExtension"));
         // Printable-ASCII-only sanitization matching the Rust sanitizer.
-        assert!(INDEX_HTML.contains("text.replace(/[^\\x20-\\x7E]/g, \"?\")"));
-        assert!(INDEX_HTML.contains("const limit = MAX_ERROR_TEXT - 3;"));
-        assert!(INDEX_HTML.contains("return redacted.slice(0, limit) + \"...\";"));
+        assert!(INDEX_HTML.contains("const scalars = Array.from(clean);"));
+        assert!(
+            INDEX_HTML.contains("return scalars.slice(0, MAX_ERROR_TEXT).join(\"\") + \"...\";")
+        );
+        assert!(INDEX_HTML.contains("if (clean === \"\") return \"<empty>\";"));
         assert!(INDEX_HTML.contains("showError(message)"));
         assert!(INDEX_HTML.contains("status.textContent = describeError(message);"));
         assert!(

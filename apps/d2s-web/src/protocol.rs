@@ -22,6 +22,16 @@ const MAX_SCENE_MESSAGE_CHARS: usize = 512;
 /// Longest sanitized host failure (panic/readiness/timeout) detail shown in
 /// the status label.
 pub(crate) const MAX_HOST_FAILURE_CHARS: usize = 512;
+/// Input window (Unicode scalar values) processed before redaction/bounding;
+/// mirrors the JS `MAX_ERROR_INPUT` window. Inputs longer than this keep a
+/// bounded head and a tail aligned to a whitespace token boundary.
+pub(crate) const MAX_DIAGNOSTIC_INPUT_CHARS: usize = 8192;
+/// Tail scalars kept from an over-window input (aligned to token boundary).
+const DIAGNOSTIC_TAIL_SCALARS: usize = 256;
+/// Head scalars kept from an over-window input.
+const DIAGNOSTIC_HEAD_SCALARS: usize = MAX_DIAGNOSTIC_INPUT_CHARS - DIAGNOSTIC_TAIL_SCALARS;
+/// Maximum tail scalars included in the final over-window diagnostic.
+const DIAGNOSTIC_TAIL_BUDGET: usize = 96;
 /// Replacement text for redacted path/URI-shaped untrusted tokens.
 const REDACTED_PATH: &str = "<redacted-path>";
 /// Bound on the quoted-token scan window; unterminated quoted tokens beyond
@@ -388,9 +398,65 @@ pub(crate) fn expected_mime_for_asset_path(
 /// URI and parent-relative path is redacted regardless of its first path
 /// component (no `/Users`-specific shortcut).
 pub(crate) fn browser_diagnostic_with_limit(raw: &str, max_chars: usize) -> String {
-    let digest_redacted = redact_hex_digests(raw);
-    let path_redacted = redact_path_like_tokens(&digest_redacted);
-    sanitize_for_message(&path_redacted, max_chars)
+    // Count scalars while retaining only a bounded head and tail so huge
+    // diagnostics never allocate large intermediate strings. Scalar
+    // iteration never splits UTF-8.
+    let mut count = 0usize;
+    let mut head = String::new();
+    let mut tail: std::collections::VecDeque<char> =
+        std::collections::VecDeque::with_capacity(DIAGNOSTIC_TAIL_SCALARS + 1);
+    for ch in raw.chars() {
+        if count < DIAGNOSTIC_HEAD_SCALARS {
+            head.push(ch);
+        } else {
+            if tail.len() == DIAGNOSTIC_TAIL_SCALARS {
+                tail.pop_front();
+            }
+            tail.push_back(ch);
+        }
+        count += 1;
+    }
+    if count <= MAX_DIAGNOSTIC_INPUT_CHARS {
+        let digest_redacted = redact_hex_digests(raw);
+        let path_redacted = redact_path_like_tokens(&digest_redacted);
+        return sanitize_for_message(&path_redacted, max_chars);
+    }
+    // Over-window input: redact the head and a whitespace-aligned tail
+    // independently (tokens split at the cut boundary are never joined), then
+    // fit head + " ... " + tail within `max_chars` scalars. The explicit
+    // marker shows the diagnostic was truncated.
+    let tail_raw: String = tail.into_iter().collect();
+    let tail_aligned = match tail_raw
+        .char_indices()
+        .find(|(_, c)| matches!(c, ' ' | '\t' | '\n' | '\r' | '\u{000B}' | '\u{000C}'))
+    {
+        Some((idx, c)) => &tail_raw[idx + c.len_utf8()..],
+        None => "",
+    };
+    let map_ascii = |s: &str| -> String {
+        s.chars()
+            .map(|c| {
+                if c.is_ascii_graphic() || c == ' ' {
+                    c
+                } else {
+                    '?'
+                }
+            })
+            .collect()
+    };
+    let head_clean = map_ascii(&redact_path_like_tokens(&redact_hex_digests(&head)));
+    let tail_clean = map_ascii(&redact_path_like_tokens(&redact_hex_digests(tail_aligned)));
+    let tail_budget = DIAGNOSTIC_TAIL_BUDGET.min(max_chars / 4);
+    let head_budget = max_chars.saturating_sub(5 + tail_budget);
+    let mut out: String = head_clean.chars().take(head_budget).collect();
+    let tail_part: String = tail_clean.chars().take(tail_budget).collect();
+    if tail_part.is_empty() {
+        out.push_str("...");
+    } else {
+        out.push_str(" ... ");
+        out.push_str(&tail_part);
+    }
+    out
 }
 
 /// Browser status/rejection diagnostic with the standard bounded length.
@@ -433,20 +499,29 @@ fn is_mime_like(s: &str) -> bool {
     true
 }
 
+/// Exact media-type essences the bootstrap diagnostics may legitimately
+/// echo. Any other `token/token` shape is treated as untrusted path-like text
+/// (for example a provenance/manifest key `CONTROLLED/SECRET`).
+const KNOWN_MEDIA_TYPE_ESSENCES: &[&str] = &[
+    "application/json",
+    "application/octet-stream",
+    "application/wasm",
+    "application/pdf",
+    "text/html",
+    "text/plain",
+    "text/javascript",
+    "text/css",
+    "image/png",
+    "image/jpeg",
+    "image/webp",
+    "image/gif",
+    "image/svg+xml",
+];
+
 fn is_mime_essence(s: &str) -> bool {
-    let Some((type_part, subtype)) = s.split_once('/') else {
-        return false;
-    };
-    if type_part.is_empty() || subtype.is_empty() || subtype.contains('/') {
-        return false;
-    }
-    let token_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+');
-    type_part
-        .chars()
-        .next()
-        .is_some_and(|c| c.is_ascii_alphanumeric())
-        && type_part.chars().all(token_char)
-        && subtype.chars().all(token_char)
+    KNOWN_MEDIA_TYPE_ESSENCES
+        .iter()
+        .any(|known| s.eq_ignore_ascii_case(known))
 }
 
 /// Explicit Windows drive prefix such as `C:\...`, `D:/...` or `C:relative`.
@@ -494,51 +569,6 @@ fn is_path_like_token(value: &str) -> bool {
         || value.contains("/../")
         || value.contains("/./")
         || value.contains('\\')
-}
-
-/// Whether an unquoted slash-bearing token is a safe relative asset-style
-/// reference (for example `sprites/monsters/fallen1.json`,
-/// `tiles/blood-moor.png`, `pack/gear.json`): every segment is ASCII
-/// word-ish, non-directory segments are lowercase and the leaf has a known
-/// asset extension when a segment carries uppercase characters. Anything
-/// else containing a slash is treated as path-shaped and redacted whole.
-fn is_safe_relative_token(value: &str) -> bool {
-    if !value.contains('/') {
-        return false;
-    }
-    let segments: Vec<&str> = value.split('/').collect();
-    let valid_segment = |segment: &str| {
-        !segment.is_empty()
-            && segment != "."
-            && segment != ".."
-            && segment
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+'))
-            && !segment.ends_with('.')
-    };
-    if !segments.iter().all(|segment| valid_segment(segment)) {
-        return false;
-    }
-    if segments
-        .iter()
-        .take(segments.len().saturating_sub(1))
-        .any(|dir| dir.chars().any(|c| c.is_ascii_uppercase()))
-    {
-        // Asset directory segments are lowercase; an uppercase directory
-        // (for example a `x1/Users/...` prefix even with a `.json` leaf) is
-        // treated as path-shaped and redacted.
-        return false;
-    }
-    let leaf = *segments.last().expect("non-empty token");
-    leaf_has_known_asset_extension(leaf)
-        || segments
-            .iter()
-            .all(|segment| !segment.chars().any(|c| c.is_ascii_uppercase()))
-}
-
-fn leaf_has_known_asset_extension(leaf: &str) -> bool {
-    let lower = leaf.to_ascii_lowercase();
-    lower.ends_with(".json") || lower.ends_with(".png") || lower.ends_with(".bin")
 }
 
 /// Redact the inner content of a quoted token when it is path-shaped,
@@ -691,12 +721,22 @@ fn push_unquoted_token(token: &str, out: &mut String) {
         && prefix
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
-        && is_path_like_token(value)
+        && !value.is_empty()
     {
-        out.push_str(prefix);
-        out.push('=');
-        out.push_str(REDACTED_PATH);
-        out.push_str(trailing);
+        if is_mime_like(value) && embedded_path_start(value).is_none() && !is_path_like_token(value)
+        {
+            out.push_str(token);
+        } else if is_path_like_token(value)
+            || embedded_path_start(value).is_some()
+            || value.contains('/')
+        {
+            out.push_str(prefix);
+            out.push('=');
+            out.push_str(REDACTED_PATH);
+            out.push_str(trailing);
+        } else {
+            out.push_str(token);
+        }
         return;
     }
     if core == "/" {
@@ -708,7 +748,7 @@ fn push_unquoted_token(token: &str, out: &mut String) {
         out.push_str(trailing);
         return;
     }
-    if is_mime_like(core) || is_safe_relative_token(core) {
+    if is_mime_like(core) {
         out.push_str(token);
         return;
     }
