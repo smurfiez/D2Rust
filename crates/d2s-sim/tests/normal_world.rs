@@ -3506,6 +3506,419 @@ fn every_production_snapshot_restores_across_active_scenarios() {
 }
 
 // ---------------------------------------------------------------------------
+// Restore validation: projectiles bound to selected skill mask
+// ---------------------------------------------------------------------------
+
+#[test]
+fn restore_rejects_inflight_projectile_when_skill_not_selected() {
+    let fx = fixtures();
+    let (mut world, rng) = fire_midflight_world(&fx);
+    let baseline = snapshot_value(&world);
+    assert_eq!(baseline["skills"]["known"], json!([true, false, false]));
+    assert_eq!(
+        baseline["projectiles"]["projectiles"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let control_rng_before = rng_value(&rng);
+
+    // Baseline legit Fire selected + live Fire projectile restores.
+    let parsed: NormalWorldSnapshot =
+        serde_json::from_value(baseline.clone()).expect("valid Fire snapshot parses");
+    assert!(NormalCombatWorld::restore(parsed, &fx.base, &fx.opening, &fx.encounter).is_ok());
+
+    // Kimi public reproduction: clear the selected skill and all cooldowns while the live Fire
+    // projectile remains. The state is structurally parseable but unreachable (no unlearn in
+    // this bounded world), so restore must reject typed.
+    let mut forged_empty = baseline.clone();
+    forged_empty["skills"]["known"] = json!([false, false, false]);
+    forged_empty["skills"]["cooldowns"] = json!([0, 0, 0]);
+    let parsed: NormalWorldSnapshot =
+        serde_json::from_value(forged_empty).expect("forged empty-selection shape parses");
+    let error = NormalCombatWorld::restore(parsed, &fx.base, &fx.opening, &fx.encounter)
+        .expect_err("live Fire projectile with no selected skill must reject");
+    assert!(
+        matches!(error, NormalWorldError::InvalidSnapshot { .. }),
+        "unexpected error {error:?}"
+    );
+
+    // Cross-selected valid opening masks (Charged or Ice selected) must also reject the live
+    // Fire projectile rather than treating all globally supported skills as available.
+    for (known, cooldowns) in [
+        ([false, true, false], [0, 39_800_i64, 0]),
+        ([false, false, true], [0, 0, 35_000_i64]),
+    ] {
+        let mut forged = baseline.clone();
+        forged["skills"]["known"] = json!(known);
+        forged["skills"]["cooldowns"] = json!(cooldowns);
+        let parsed: NormalWorldSnapshot =
+            serde_json::from_value(forged).expect("cross-selected shape parses");
+        let error = NormalCombatWorld::restore(parsed, &fx.base, &fx.opening, &fx.encounter)
+            .expect_err("cross-selected skill mask must reject live Fire projectile");
+        assert!(
+            matches!(error, NormalWorldError::InvalidSnapshot { .. }),
+            "unexpected error {error:?}"
+        );
+    }
+
+    // Multiple selected skills still reject as unsupported.
+    let mut multiple = baseline.clone();
+    multiple["skills"]["known"] = json!([true, true, false]);
+    assert!(
+        serde_json::from_value::<NormalWorldSnapshot>(multiple)
+            .unwrap_err()
+            .to_string()
+            .contains("unsupported mechanism full_level_up_upgrades")
+    );
+
+    // Valid controls: empty hand with no projectiles (with or without actors) restores.
+    let empty_world = build(
+        &fx,
+        OpeningSkillSelection::Empty,
+        &[spawn(1, MonsterKind::Zombie1, 200, 0)],
+    );
+    let empty_baseline = snapshot_value(&empty_world);
+    assert_eq!(
+        empty_baseline["skills"]["known"],
+        json!([false, false, false])
+    );
+    assert_eq!(
+        empty_baseline["projectiles"]["projectiles"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(
+        restore_value(&fx, empty_baseline.clone()).expect("empty hand no projectiles restores"),
+        empty_world
+    );
+    let no_actors = build(&fx, OpeningSkillSelection::Empty, &[]);
+    assert!(restore_value(&fx, snapshot_value(&no_actors)).is_ok());
+
+    // Failed restores leave the snapshot bytes, the still-living original world and caller RNG
+    // completely unchanged; the original continues identically to a fresh control clone.
+    assert_eq!(snapshot_value(&world), baseline);
+    assert_eq!(rng_value(&rng), control_rng_before);
+    let mut control_world = world.clone();
+    let mut control_rng = rng.clone();
+    let control_outcome = control_world
+        .step(tick(2), point_units(0, 0), &mut control_rng)
+        .expect("control continuation");
+    let mut actual_rng = rng.clone();
+    let actual_outcome = world
+        .step(tick(2), point_units(0, 0), &mut actual_rng)
+        .expect("original continuation after rejected restores");
+    assert_eq!(control_outcome, actual_outcome);
+    assert_eq!(snapshot_value(&control_world), snapshot_value(&world));
+    assert_eq!(rng_value(&control_rng), rng_value(&actual_rng));
+    assert_eq!(rng_value(&actual_rng), control_rng_before);
+}
+
+// ---------------------------------------------------------------------------
+// Restore validation: Charged elapsed age and jitter timer cross-validation
+// ---------------------------------------------------------------------------
+
+/// Valid timer after `elapsed_ticks` updates for the verified Charged Bolt jitter rule
+/// (reset 2_400, tick decrement 1_000): reset happens on update 1, then every 3 ticks.
+fn expected_charged_timer(elapsed_ticks: i64) -> i64 {
+    match (elapsed_ticks - 1) % 3 {
+        0 => 2_400,
+        1 => 1_400,
+        _ => 400,
+    }
+}
+
+#[test]
+fn restore_cross_validates_charged_elapsed_age_and_jitter_timer() {
+    let fx = fixtures();
+    let mut world = build(
+        &fx,
+        OpeningSkillSelection::Opening(OpeningSkill::ChargedBolt),
+        &[spawn(1, MonsterKind::Zombie1, 440, 0)],
+    );
+    let mut rng = rng_streams(1_234);
+    let cadence = [2_400_i64, 1_400, 400];
+    let mut snapshots: Vec<(u64, Value, Value, NormalCombatWorld)> = Vec::new();
+
+    // Capture legit states pointwise across tick ages 1..=12 (spans reset boundaries at
+    // elapsed 1000/2000/3000/4000 and later cycles); no sparks hit the far target here.
+    for raw_tick in 1..=12u64 {
+        let outcome = step(&mut world, raw_tick, 0, 0, &mut rng);
+        assert!(
+            outcome.hits.is_empty(),
+            "age probe target must stay out of the spark path at tick {raw_tick}"
+        );
+        assert_eq!(world.projectiles().len(), 5);
+        let baseline = snapshot_value(&world);
+        let expected_timer = expected_charged_timer(raw_tick as i64);
+        let expected_life = 82_320 - (raw_tick as i64) * 1_000;
+        for projectile in baseline["projectiles"]["projectiles"].as_array().unwrap() {
+            assert_eq!(projectile["skill"], "ChargedBolt");
+            assert_eq!(projectile["life_units"], json!(expected_life));
+            assert_eq!(projectile["timer_units"], json!(expected_timer));
+        }
+        // Valid snapshots parse, restore equal and serialize to identical bytes.
+        let parsed: NormalWorldSnapshot = serde_json::from_value(baseline.clone())
+            .unwrap_or_else(|error| panic!("tick {raw_tick} valid snapshot parses: {error}"));
+        let text = serde_json::to_string(&parsed).unwrap();
+        let restored = NormalCombatWorld::restore(parsed, &fx.base, &fx.opening, &fx.encounter)
+            .unwrap_or_else(|error| panic!("tick {raw_tick} valid snapshot restores: {error}"));
+        assert_eq!(restored, world);
+        assert_eq!(serde_json::to_string(&restored.snapshot()).unwrap(), text);
+        snapshots.push((raw_tick, baseline, rng_value(&rng), world.clone()));
+    }
+
+    // Forged cross-fields:
+    // - wrong timer only (a cadence value valid at another age),
+    // - wrong lifetime/remaining life with old timer,
+    // - wrong lifetime/remaining life with a third cadence value.
+    // All parse generically and must reject typed before any world is constructed or RNG/ID
+    // consumed.
+    for (age, baseline, _rng_before, _world_before) in &snapshots {
+        let expected_timer = expected_charged_timer(*age as i64);
+        for alt in cadence.into_iter().filter(|timer| *timer != expected_timer) {
+            let mut forged = baseline.clone();
+            forged["projectiles"]["projectiles"][0]["timer_units"] = json!(alt);
+            let parsed: NormalWorldSnapshot =
+                serde_json::from_value(forged).expect("generic jitter timer shape parses");
+            let error = NormalCombatWorld::restore(parsed, &fx.base, &fx.opening, &fx.encounter)
+                .expect_err("wrong timer for this age must reject");
+            assert!(
+                matches!(error, NormalWorldError::InvalidSnapshot { .. }),
+                "age {age} alt timer {alt}: unexpected error {error:?}"
+            );
+        }
+        let next_life = 82_320 - (*age as i64 + 1) * 1_000;
+        // Age advanced by one tick but timer kept at the old age phase.
+        let mut forged = baseline.clone();
+        forged["projectiles"]["projectiles"][0]["life_units"] = json!(next_life);
+        forged["projectiles"]["projectiles"][0]["timer_units"] = json!(expected_timer);
+        let parsed: NormalWorldSnapshot =
+            serde_json::from_value(forged).expect("generic life/timer shape parses");
+        assert!(
+            NormalCombatWorld::restore(parsed, &fx.base, &fx.opening, &fx.encounter).is_err(),
+            "age {age}: wrong lifetime+old timer must reject"
+        );
+        // Age advanced by one tick with any timer that is not the next age's phase rejects.
+        let next_expected_timer = expected_charged_timer(*age as i64 + 1);
+        for alt in cadence
+            .into_iter()
+            .filter(|timer| *timer != next_expected_timer)
+        {
+            let mut forged = baseline.clone();
+            forged["projectiles"]["projectiles"][0]["life_units"] = json!(next_life);
+            forged["projectiles"]["projectiles"][0]["timer_units"] = json!(alt);
+            let parsed: NormalWorldSnapshot =
+                serde_json::from_value(forged).expect("generic life/alt timer shape parses");
+            let accepted =
+                NormalCombatWorld::restore(parsed, &fx.base, &fx.opening, &fx.encounter).is_ok();
+            assert!(
+                !accepted,
+                "age {age}: next lifetime with wrong timer {alt} must reject"
+            );
+        }
+    }
+
+    // Explicit Kimi reproduction: one-tick-old Charged has timer 2_400; setting only timer 400
+    // must reject. Legitimate one-tick-old state restores and its next two ticks consume no
+    // jitter draw; the reset tick at tick 4 consumes exactly one draw per live spark.
+    let (age1, baseline1, rng1, _world1) = &snapshots[0];
+    assert_eq!(*age1, 1);
+    let mut forged = baseline1.clone();
+    forged["projectiles"]["projectiles"][0]["timer_units"] = json!(400_i64);
+    let parsed: NormalWorldSnapshot = serde_json::from_value(forged).unwrap();
+    let error = NormalCombatWorld::restore(parsed, &fx.base, &fx.opening, &fx.encounter)
+        .expect_err("Kimi timer forgery must reject");
+    assert!(matches!(error, NormalWorldError::InvalidSnapshot { .. }));
+
+    let parsed: NormalWorldSnapshot = serde_json::from_value(baseline1.clone()).unwrap();
+    let mut restored = NormalCombatWorld::restore(parsed, &fx.base, &fx.opening, &fx.encounter)
+        .expect("legit one-tick-old Charged restores");
+    let rng_at_tick1: RngStreams = serde_json::from_value(rng1.clone()).unwrap();
+    // At x=440 the zombie neither chases nor attacks at tick 1, so the tick-1 draws are the
+    // complete five fan draws plus five initial same-tick jitter draws.
+    assert_eq!(rng_at_tick1.gameplay().draw_count(), 10);
+    let mut restored_rng = rng_at_tick1.clone();
+    for (raw_tick, expected_timer_after, expected_jitter_draws) in
+        [(2_u64, 1_400_i64, 0_u64), (3, 400, 0), (4, 2_400, 5)]
+    {
+        let draws_before = restored_rng.gameplay().draw_count();
+        let outcome = restored
+            .step(tick(raw_tick), point_units(0, 0), &mut restored_rng)
+            .expect("legit Charged continuation");
+        assert!(outcome.hits.is_empty());
+        let jitter_events = outcome
+            .projectile_events
+            .iter()
+            .filter(|event| matches!(event, ProjectileEvent::Jitter(_)))
+            .count() as u64;
+        assert_eq!(
+            jitter_events, expected_jitter_draws,
+            "tick {raw_tick} jitter draws"
+        );
+        assert_eq!(
+            restored_rng.gameplay().draw_count(),
+            draws_before + expected_jitter_draws
+        );
+        assert_eq!(
+            restored_rng.gameplay().draw_count(),
+            10 + expected_jitter_draws
+        );
+        for projectile in restored.projectiles().projectiles() {
+            assert_eq!(projectile.skill(), SkillKind::ChargedBolt);
+            assert_eq!(projectile.timer_units(), expected_timer_after);
+            assert_eq!(projectile.life_units(), 82_320 - raw_tick as i64 * 1_000);
+        }
+    }
+
+    // Valid restored snapshots continue byte-identically to the uninterrupted original at every
+    // captured age (including ticks just before and after a jitter reset).
+    for (age, baseline, rng_before, world_before) in &snapshots {
+        let parsed: NormalWorldSnapshot = serde_json::from_value(baseline.clone()).unwrap();
+        let mut restored = NormalCombatWorld::restore(parsed, &fx.base, &fx.opening, &fx.encounter)
+            .expect("captured valid snapshot restores");
+        let mut original = world_before.clone();
+        let mut original_rng: RngStreams = serde_json::from_value(rng_before.clone()).unwrap();
+        let mut restored_rng: RngStreams = serde_json::from_value(rng_before.clone()).unwrap();
+        let next_tick = age + 1;
+        let original_outcome = original
+            .step(tick(next_tick), point_units(0, 0), &mut original_rng)
+            .expect("original continuation");
+        let restored_outcome = restored
+            .step(tick(next_tick), point_units(0, 0), &mut restored_rng)
+            .expect("restored continuation");
+        assert_eq!(original_outcome, restored_outcome, "age {age}");
+        assert_eq!(
+            snapshot_value(&original),
+            snapshot_value(&restored),
+            "age {age}"
+        );
+        assert_eq!(
+            rng_value(&original_rng),
+            rng_value(&restored_rng),
+            "age {age}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Restore validation: chill / cold-slowed clocks require selected Ice Bolt
+// ---------------------------------------------------------------------------
+
+#[test]
+fn restore_requires_selected_ice_for_actor_chill_and_cold_attack_clock() {
+    let fx = fixtures();
+    // Zombie at x=20: tick 1 starts its attack at clock 0 and the Ice Bolt hits/chills it;
+    // tick 2 advances the chilled attack clock by the 500-unit cold-slow increment.
+    let mut world = build(
+        &fx,
+        OpeningSkillSelection::Opening(OpeningSkill::IceBolt),
+        &[spawn(1, MonsterKind::Zombie1, 20, 0)],
+    );
+    let mut rng = rng_streams(29);
+    let first = step(&mut world, 1, 0, 0, &mut rng);
+    assert_eq!(first.hits.len(), 1);
+    assert_eq!(first.hits[0].actor, MonsterId::new(1));
+    assert_eq!(first.hits[0].applied_half, 36);
+    assert!(!first.hits[0].killed);
+    let _second = step(&mut world, 2, 0, 0, &mut rng);
+    let actor = world.actor(MonsterId::new(1)).expect("zombie");
+    assert!(actor.health().is_alive());
+    assert_eq!(actor.health().current(), 40);
+    assert_eq!(actor.chilled_for_units(), 35_000);
+    assert_eq!(actor.cooldown_units(), 0);
+    assert_eq!(actor.action_clock_units(), 500);
+    assert!(matches!(
+        actor.mode(),
+        MonsterMode::Attack {
+            event_fired: false,
+            ..
+        }
+    ));
+
+    let baseline = snapshot_value(&world);
+    let parsed: NormalWorldSnapshot =
+        serde_json::from_value(baseline.clone()).expect("valid chilled snapshot parses");
+    let text = serde_json::to_string(&parsed).unwrap();
+    let restored = NormalCombatWorld::restore(parsed, &fx.base, &fx.opening, &fx.encounter)
+        .expect("Ice-selected chilled attack snapshot restores");
+    assert_eq!(restored, world);
+    assert_eq!(serde_json::to_string(&restored.snapshot()).unwrap(), text);
+
+    // Forge an empty/Fire/Charged selection (and clear projectiles so only actor chill/clock
+    // remains invalid): a world without Ice Bolt selected can never chill an actor or have a
+    // cold-slowed 500-unit attack clock increment.
+    for (known, cooldowns) in [
+        ([false, false, false], [0_i64, 0, 0]),
+        ([true, false, false], [0, 0, 0]),
+        ([false, true, false], [0, 0, 0]),
+    ] {
+        let mut forged = baseline.clone();
+        forged["skills"]["known"] = json!(known);
+        forged["skills"]["cooldowns"] = json!(cooldowns);
+        forged["projectiles"] = json!({
+            "schema_version": 1,
+            "next_id": 1,
+            "projectiles": [],
+        });
+        let parsed: NormalWorldSnapshot =
+            serde_json::from_value(forged.clone()).expect("non-Ice shape parses");
+        let error = NormalCombatWorld::restore(parsed, &fx.base, &fx.opening, &fx.encounter)
+            .expect_err("chilled actor without selected Ice must reject");
+        assert!(
+            matches!(error, NormalWorldError::InvalidSnapshot { .. }),
+            "unexpected error {error:?}"
+        );
+        // Clock-only forgery: clear chill to zero but keep the 500 clock; still unreachable
+        // without selected Ice.
+        let mut clock_only = forged;
+        clock_only["actors"][0]["chilled_for_units"] = json!(0_i64);
+        let parsed: NormalWorldSnapshot =
+            serde_json::from_value(clock_only).expect("clock-only shape parses");
+        let error = NormalCombatWorld::restore(parsed, &fx.base, &fx.opening, &fx.encounter)
+            .expect_err("cold-slowed clock without selected Ice must reject");
+        assert!(
+            matches!(error, NormalWorldError::InvalidSnapshot { .. }),
+            "unexpected error {error:?}"
+        );
+    }
+
+    // A non-Ice world can still have the normal unchilled 1000-multiple attack clock (existing
+    // Empty-attack snapshot from the pending-attack helper), and Ice selection accepts the
+    // genuine chilled clock-500 snapshot above.
+    let (attack_world, attack_rng, _seed) = find_pending_fallen_attack(&fx);
+    let mut pending = attack_world.clone();
+    let mut pending_rng = attack_rng.clone();
+    let _ = step(&mut pending, 2, 20, 0, &mut pending_rng);
+    let unchilled_clock = pending
+        .actor(MonsterId::new(1))
+        .expect("fallen")
+        .action_clock_units();
+    assert_eq!(unchilled_clock, 1_000);
+    let unchilled_baseline = snapshot_value(&pending);
+    let parsed: NormalWorldSnapshot =
+        serde_json::from_value(unchilled_baseline.clone()).expect("unchilled snapshot parses");
+    let restored = NormalCombatWorld::restore(parsed, &fx.base, &fx.opening, &fx.encounter)
+        .expect("Empty-selection unchilled attack clock 1000 restores");
+    assert_eq!(restored, pending);
+    // Forge clock 500 on the non-Ice pending attack: generic actor validation accepts it.
+    let mut forged_clock = unchilled_baseline.clone();
+    forged_clock["actors"][0]["action_clock_units"] = json!(500_i64);
+    let parsed: NormalWorldSnapshot =
+        serde_json::from_value(forged_clock).expect("clock 500 generic shape parses");
+    let error = NormalCombatWorld::restore(parsed, &fx.base, &fx.opening, &fx.encounter)
+        .expect_err("cold-slowed clock 500 without Ice selection must reject");
+    assert!(matches!(error, NormalWorldError::InvalidSnapshot { .. }));
+    // Original and RNG unaffected by rejected restores.
+    assert_eq!(snapshot_value(&pending), unchilled_baseline);
+    assert_eq!(rng_value(&pending_rng), rng_value(&attack_rng.clone()));
+    let _ = attack_rng;
+}
+
+// ---------------------------------------------------------------------------
 // Deterministic native transcript golden (same in debug and release)
 // ---------------------------------------------------------------------------
 

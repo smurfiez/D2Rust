@@ -142,13 +142,14 @@
 //! or profile changes all fail explicitly rather than silently defaulting. In addition,
 //! [`NormalCombatWorld::restore`] binds every restored field to the verified content rather
 //! than accepting generic "any positive value": in-flight projectiles must match their verified
-//! skill rule (element, damage, speed, radius, lifetime consumption, chill, jitter,
-//! pierce/hit-strike total and per-skill timer cadence) and name only present authoritative
-//! actors in their hit history; skill state must be zero-or-one selected opening skill with
-//! reachable cooldown values derived from the verified recharge and tick decrement and zero
-//! cooldowns on unselected skills; actor attack-rest cooldown, Ice chill and attack clocks must
-//! be reachable values under the verified timing/slow rules. A rejection returns a typed error
-//! and never clamps, wraps or rewrites the snapshot.
+//! selected opening skill and that rule (element, damage, speed, radius, lifetime consumption,
+//! chill, jitter, pierce/hit-strike total and age-cross-validated timer cadence) and name only
+//! present authoritative actors in their hit history; skill state must be zero-or-one selected
+//! opening skill with reachable cooldown values derived from the verified recharge and tick
+//! decrement and zero cooldowns on unselected skills; actor attack-rest cooldown, Ice chill only
+//! with Ice Bolt selected, and attack clocks must be reachable values under the verified
+//! timing/slow rules. A rejection returns a typed error and never clamps, wraps or rewrites the
+//! snapshot.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -838,18 +839,20 @@ impl NormalCombatWorld {
     /// manifest row. `SkillRules` are rederived from the verified opening manifest and every
     /// manifest-bound reachable-state invariant is checked before returning a world:
     ///
-    /// - in-flight projectiles must match their verified skill rule's element, damage, speed,
-    ///   radius, lifetime, chill, jitter and pierce/hit-strike total, must have reachable
-    ///   life/time consumption (post-spawn tick phase and per-skill timer cadence) and every
-    ///   already-hit target identity must name a present authoritative actor;
+    /// - in-flight projectiles must belong to the snapshot's single selected opening skill,
+    ///   match their verified skill rule's element, damage, speed, radius, lifetime, chill,
+    ///   jitter and pierce/hit-strike total, have reachable life/time consumption with the
+    ///   timer cross-derived from the same consumed age and per-skill reset cadence (not an
+    ///   independent residue), and name only present authoritative actors in their hit history;
     /// - skill state must be exactly no selected opening skill (all cooldowns zero) or one
     ///   selected opening skill whose cooldown is a reachable `gcd(verified_recharge,
     ///   TIME_UNITS_PER_TICK)` multiple within `[MIN_COOLDOWN_UNITS, verified_recharge]`, with
     ///   every unselected cooldown exactly zero;
     /// - actor cooldowns are reachable `ATTACK_REST_UNITS`/per-tick decrement values, actor chill
-    ///   is the verified `ICE_BOLT_CHILL_UNITS` value drained per tick, and attack clocks are
-    ///   multiples of the verified cold-slow/unchilled tick increment below their completion
-    ///   timing with zero cooldown while attacking.
+    ///   is the verified `ICE_BOLT_CHILL_UNITS` value drained per tick and is zero unless Ice
+    ///   Bolt is the selected skill, and attack clocks are multiples of the selected-skill
+    ///   reachable tick increment below their completion timing with zero cooldown while
+    ///   attacking.
     ///
     /// No supplied state or stream is mutated on failure; every rejection is typed and the
     /// snapshot bytes are never clamped or rewritten.
@@ -892,8 +895,13 @@ impl NormalCombatWorld {
             }
         }
         validate_skill_state_reachable(&snapshot.skills, &rules)?;
-        validate_projectiles_bound_to_rules(&snapshot.projectiles, &rules, &snapshot.actors)?;
-        validate_actor_clocks_reachable(&snapshot.actors, &rules)?;
+        validate_projectiles_bound_to_rules(
+            &snapshot.projectiles,
+            &rules,
+            &snapshot.skills,
+            &snapshot.actors,
+        )?;
+        validate_actor_clocks_reachable(&snapshot.actors, &rules, &snapshot.skills)?;
         Ok(Self {
             profile: snapshot.profile,
             encounter_content_hash: snapshot.encounter_content_hash,
@@ -1727,15 +1735,28 @@ fn validate_skill_state_reachable(
     Ok(())
 }
 
-/// Validate every in-flight projectile against the verified skill rule it was spawned from, its
-/// reachable post-spawn life/timer phase and the snapshot's authoritative actor identities.
+/// Validate every in-flight projectile against the snapshot's selected opening skill, the
+/// verified skill rule it was spawned from, its reachable post-spawn life/timer phase and the
+/// snapshot's authoritative actor identities.
 fn validate_projectiles_bound_to_rules(
     store: &ProjectileStore,
     rules: &SkillRules,
+    skills: &SkillCastState,
     actors: &[MonsterActor],
 ) -> Result<(), NormalWorldError> {
     for projectile in store.projectiles() {
         let skill = projectile.skill();
+        // The bounded world has no unlearn/selection change: only the snapshot's selected
+        // opening skill may have live projectiles. Never accept a globally valid skill whose
+        // mask is not selected here.
+        if !skills.is_known(skill) {
+            return Err(NormalWorldError::InvalidSnapshot {
+                detail: format!(
+                    "in-flight projectile {} has skill {skill:?}, which is not the selected opening skill of this snapshot",
+                    projectile.id().get()
+                ),
+            });
+        }
         let rule = rules.skill(skill);
         let binding_mismatch = |field: &str, found: String, expected: String| {
             NormalWorldError::ContentBindingMismatch {
@@ -1839,7 +1860,15 @@ fn validate_projectiles_bound_to_rules(
                 ),
             });
         }
-        let elapsed = lifetime - life;
+        let elapsed =
+            lifetime
+                .checked_sub(life)
+                .ok_or_else(|| NormalWorldError::InvalidSnapshot {
+                    detail: format!(
+                        "in-flight projectile {} ({skill:?}) consumed lifetime overflowed",
+                        projectile.id().get()
+                    ),
+                })?;
         if elapsed < TIME_UNITS_PER_TICK || elapsed % TIME_UNITS_PER_TICK != 0 {
             return Err(NormalWorldError::InvalidSnapshot {
                 detail: format!(
@@ -1848,24 +1877,83 @@ fn validate_projectiles_bound_to_rules(
                 ),
             });
         }
+        let ticks_elapsed = elapsed / TIME_UNITS_PER_TICK;
         let timer = projectile.timer_units();
         if let Some(jitter) = expected_jitter {
+            // `process_projectile` decrements the timer every tick and, only after that
+            // decrement reaches `<= 0`, draws jitter and resets the timer to exactly `reset`
+            // (discarding tick overshoot). From the spawn value `0`, a live projectile that has
+            // consumed `k >= 1` ticks therefore has timer
+            // `reset - (((k - 1) mod ceil(reset / tick)) * tick)`, derived pointwise from the
+            // same lifetime/age consumption rather than validated as an independent residue.
             let reset = jitter.timer_reset_units;
-            if timer <= 0 || timer > reset || (reset - timer) % TIME_UNITS_PER_TICK != 0 {
+            if reset <= 0 {
+                return Err(NormalWorldError::ContentBindingMismatch {
+                    detail: format!("verified {skill:?} jitter reset {reset} must be positive"),
+                });
+            }
+            let increment = TIME_UNITS_PER_TICK - 1;
+            let cycle_ticks = reset
+                .checked_add(increment)
+                .and_then(|value| value.checked_div(TIME_UNITS_PER_TICK))
+                .ok_or_else(|| NormalWorldError::InvalidSnapshot {
+                    detail: format!(
+                        "in-flight projectile {} ({skill:?}) jitter cadence overflowed",
+                        projectile.id().get()
+                    ),
+                })?;
+            if cycle_ticks <= 0 {
                 return Err(NormalWorldError::InvalidSnapshot {
                     detail: format!(
-                        "in-flight projectile {} ({skill:?}) timer {timer} is not a reachable jitter timer ({reset} - m*{TIME_UNITS_PER_TICK} > 0)",
+                        "in-flight projectile {} ({skill:?}) jitter cadence is not positive",
                         projectile.id().get()
                     ),
                 });
             }
-        } else if timer != -elapsed {
-            return Err(NormalWorldError::InvalidSnapshot {
-                detail: format!(
-                    "in-flight projectile {} ({skill:?}) timer {timer} does not match its consumed lifetime {elapsed} (expected -elapsed)",
-                    projectile.id().get()
-                ),
-            });
+            let age_phase = ticks_elapsed
+                .checked_sub(1)
+                .and_then(|value| value.checked_rem(cycle_ticks))
+                .ok_or_else(|| NormalWorldError::InvalidSnapshot {
+                    detail: format!(
+                        "in-flight projectile {} ({skill:?}) jitter age phase overflowed",
+                        projectile.id().get()
+                    ),
+                })?;
+            let expected_timer = age_phase
+                .checked_mul(TIME_UNITS_PER_TICK)
+                .and_then(|offset| reset.checked_sub(offset))
+                .ok_or_else(|| NormalWorldError::InvalidSnapshot {
+                    detail: format!(
+                        "in-flight projectile {} ({skill:?}) expected jitter timer overflowed",
+                        projectile.id().get()
+                    ),
+                })?;
+            if timer != expected_timer {
+                return Err(NormalWorldError::InvalidSnapshot {
+                    detail: format!(
+                        "in-flight projectile {} ({skill:?}) timer {timer} does not match consumed lifetime {elapsed} ({ticks_elapsed} elapsed ticks) and verified jitter reset {reset} (expected timer {expected_timer})",
+                        projectile.id().get()
+                    ),
+                });
+            }
+        } else {
+            let expected_timer =
+                elapsed
+                    .checked_neg()
+                    .ok_or_else(|| NormalWorldError::InvalidSnapshot {
+                        detail: format!(
+                            "in-flight projectile {} ({skill:?}) expected timer overflowed",
+                            projectile.id().get()
+                        ),
+                    })?;
+            if timer != expected_timer {
+                return Err(NormalWorldError::InvalidSnapshot {
+                    detail: format!(
+                        "in-flight projectile {} ({skill:?}) timer {timer} does not match its consumed lifetime {elapsed} (expected -elapsed {expected_timer})",
+                        projectile.id().get()
+                    ),
+                });
+            }
         }
 
         // Every already-hit identity must be an existing authoritative actor in this snapshot.
@@ -1887,10 +1975,14 @@ fn validate_projectiles_bound_to_rules(
     Ok(())
 }
 
-/// Validate actor cooldown/chill/attack-clock reachability for the verified opening rows.
+/// Validate actor cooldown/chill/attack-clock reachability for the verified opening rows and the
+/// snapshot's selected opening skill. Only a selected Ice Bolt can ever chill an actor, so a
+/// snapshot without Ice Bolt selected can never contain a chilled actor or a cold-slowed attack
+/// clock increment.
 fn validate_actor_clocks_reachable(
     actors: &[MonsterActor],
     rules: &SkillRules,
+    skills: &SkillCastState,
 ) -> Result<(), NormalWorldError> {
     let max_chill = rules
         .skill(SkillKind::IceBolt)
@@ -1901,6 +1993,7 @@ fn validate_actor_clocks_reachable(
                 "verified Ice Bolt chill must be the contracted {ICE_BOLT_CHILL_UNITS} units"
             ),
         })?;
+    let ice_selected = skills.is_known(SkillKind::IceBolt);
     for actor in actors {
         let cooldown = actor.cooldown_units();
         if !(0..=ATTACK_REST_UNITS).contains(&cooldown) || cooldown % TIME_UNITS_PER_TICK != 0 {
@@ -1912,6 +2005,14 @@ fn validate_actor_clocks_reachable(
             });
         }
         let chilled = actor.chilled_for_units();
+        if chilled != 0 && !ice_selected {
+            return Err(NormalWorldError::InvalidSnapshot {
+                detail: format!(
+                    "actor {} has chill {chilled} but Ice Bolt is not the selected opening skill of this snapshot",
+                    actor.identity().get()
+                ),
+            });
+        }
         if !(0..=max_chill).contains(&chilled) || chilled % TIME_UNITS_PER_TICK != 0 {
             return Err(NormalWorldError::InvalidSnapshot {
                 detail: format!(
@@ -1929,14 +2030,18 @@ fn validate_actor_clocks_reachable(
                     ),
                 });
             }
-            let unchilled_step = TIME_UNITS_PER_TICK;
-            let cold_effect = actor.definition().cold_effect_percent();
-            let chilled_step = if cold_effect < 0 {
-                i64::from(100 + cold_effect) * (TIME_UNITS_PER_TICK / 100)
+            let clock_step = if ice_selected {
+                let unchilled_step = TIME_UNITS_PER_TICK;
+                let cold_effect = actor.definition().cold_effect_percent();
+                let chilled_step = if cold_effect < 0 {
+                    i64::from(100 + cold_effect) * (TIME_UNITS_PER_TICK / 100)
+                } else {
+                    TIME_UNITS_PER_TICK
+                };
+                gcd_nonnegative(unchilled_step, chilled_step)
             } else {
                 TIME_UNITS_PER_TICK
             };
-            let clock_step = gcd_nonnegative(unchilled_step, chilled_step);
             let clock = actor.action_clock_units();
             if clock % clock_step != 0 {
                 return Err(NormalWorldError::InvalidSnapshot {
