@@ -58,6 +58,35 @@
 //! * Distance tests compare exact integer squared distances. Collision uses
 //!   inclusive `squared_distance <= radius^2`; target selection uses strict
 //!   `< range^2`; no repeated square roots are performed.
+//! * Movement steps ([`advance_towards`], [`advance_towards_point`] and
+//!   [`UnitVector::bounded_scaled`]) never exceed the requested maximum
+//!   distance: `used.length_squared() <= max_delta^2` always holds. They use a
+//!   conservative per-axis floor of `|direction_component| * max_delta` and,
+//!   when the floored whole-vector length still exceeds `max_delta` because
+//!   an approximate unit vector can be slightly over-long, proportionally
+//!   floor-reduce both magnitudes by `ceil_sqrt(length_squared)` so the
+//!   proof is exact integer arithmetic. Without the length cap, flooring
+//!   differs from the rounded [`UnitVector::scaled`] velocity helper by at
+//!   most 1 raw unit per axis; when the cap triggers, proportional floor
+//!   reduction can reduce components further (deliberately, to enforce the
+//!   exact length bound; at large magnitudes that can be many raw units
+//!   relative to the over-long rounded step, and any unit-direction error is
+//!   amplified by `magnitude / 65_536`). For example a 5-unit diagonal step
+//!   is `(231_704, 231_704)` (exact ideal component 231_704.750 raw) rather
+//!   than `(231_705, 231_705)`, because the latter's squared length exceeds
+//!   `327_680^2`.
+//!   Point advances then clamp each component to the remaining target
+//!   displacement so no component can pass the target. If conservative
+//!   flooring would produce no raw progress for a positive integer
+//!   `max_delta` below one raw unit per axis, a deterministic single raw
+//!   unit step is taken along the dominant direction component (tie: x),
+//!   or along the dominant remaining target axis for point advances. That
+//!   documented resolution policy keeps one-raw ticks from stalling forever
+//!   while preserving `used.length_squared() = 1 <= max_delta^2` and the
+//!   target quadrant/component bounds.
+//! * Exact arrival (`distance_squared <= max_delta^2`) uses the unrounded
+//!   exact displacement: `position == target` and `used == target - from`;
+//!   its squared length is therefore also `<= max_delta^2`.
 //!
 //! # Sine table provenance and reproducibility
 //!
@@ -110,8 +139,9 @@ pub const TURN_QUARTER: u32 = TURN_FULL / 4;
 /// non-unit vectors are rejected instead of silently accepted or reset.
 pub const UNIT_NORM_TOLERANCE_PERMILLE: i64 = 20;
 
-/// One squared raw Q16.16 unit (`65_536^2`).
-const UNIT_ONE_SQUARED_I64: i64 = (Q16_16_SCALE as i64) * (Q16_16_SCALE as i64);
+/// One squared raw Q16.16 unit (`65_536^2`), widened for overflow-free
+/// validation of arbitrary `i32` component pairs.
+const UNIT_ONE_SQUARED_I128: i128 = (Q16_16_SCALE as i128) * (Q16_16_SCALE as i128);
 
 /// Typed geometry failure. Every failure is explicit and leaves caller state
 /// untouched; no operation panics or relies on wrapping arithmetic.
@@ -130,6 +160,9 @@ pub enum GeometryError {
     NegativeValue,
     /// Components are not within the explicit approximate unit tolerance.
     NotUnitLength,
+    /// A defensive invariant check failed before any value was returned.
+    /// Well-formed bounded inputs never trigger this variant.
+    InvariantViolation,
 }
 
 impl fmt::Display for GeometryError {
@@ -143,6 +176,9 @@ impl fmt::Display for GeometryError {
                 write!(f, "geometry speed, delta or radius must be non-negative")
             }
             Self::NotUnitLength => write!(f, "vector is not approximately unit length"),
+            Self::InvariantViolation => {
+                write!(f, "bounded geometry step violated a documented invariant")
+            }
         }
     }
 }
@@ -401,7 +437,9 @@ impl WorldPoint {
     ///
     /// A zero delta returns the original point and a zero used vector.
     /// Negative deltas fail explicitly. The returned used vector is the
-    /// rounded `direction * max_delta` actually applied to the position.
+    /// conservative bounded step actually applied, with
+    /// `used.length_squared() <= max_delta^2` guaranteed; see
+    /// [`advance_towards`].
     pub fn advance_towards(
         self,
         direction: UnitVector,
@@ -411,6 +449,10 @@ impl WorldPoint {
     }
 
     /// Advance toward `target` by at most `max_delta` without overshooting.
+    ///
+    /// Guarantees `used.length_squared() <= max_delta^2`, exact arrival when
+    /// `distance_squared <= max_delta^2`, no target-component crossing and
+    /// no reversal; see [`advance_towards_point`] for the full policy.
     pub fn advance_towards_point(
         self,
         target: Self,
@@ -688,11 +730,16 @@ impl UnitVector {
         if x == 0 && y == 0 {
             return Err(GeometryError::ZeroVector);
         }
-        let nx = i64::from(x);
-        let ny = i64::from(y);
+        // Widen before squaring: `i32::MIN` squared is 2^62, so the sum of
+        // two extremes is 2^63 and would overflow `i64`. Every `i32` pair
+        // must produce a deterministic typed result in debug and release.
+        let nx = i128::from(x);
+        let ny = i128::from(y);
         let norm_sq = nx * nx + ny * ny;
-        let min_sq = UNIT_ONE_SQUARED_I64 * (1000 - UNIT_NORM_TOLERANCE_PERMILLE) / 1000;
-        let max_sq = UNIT_ONE_SQUARED_I64 * (1000 + UNIT_NORM_TOLERANCE_PERMILLE) / 1000;
+        let min_sq =
+            UNIT_ONE_SQUARED_I128 * (1000 - i128::from(UNIT_NORM_TOLERANCE_PERMILLE)) / 1000;
+        let max_sq =
+            UNIT_ONE_SQUARED_I128 * (1000 + i128::from(UNIT_NORM_TOLERANCE_PERMILLE)) / 1000;
         if norm_sq < min_sq || norm_sq > max_sq {
             return Err(GeometryError::NotUnitLength);
         }
@@ -755,6 +802,15 @@ impl UnitVector {
     /// `(46_341, 46_341)` scaled by 5 units the result is exactly
     /// `(231_705, 231_705)`, within 1 raw unit of the exact diagonal speed
     /// magnitude per axis.
+    ///
+    /// This is the rounded velocity/vector scaling helper: each output
+    /// component is within 0.5 raw of the stored unit component scaled by
+    /// `magnitude / 65_536`, but the stored unit vector's own angular error
+    /// is amplified by `magnitude / 65_536`, and rounded components of an
+    /// arbitrary approximately-unit input can have squared length slightly
+    /// above `magnitude^2`. Movement that must never exceed its maximum
+    /// distance uses [`Self::bounded_scaled`] instead (and both advance
+    /// functions do).
     pub fn scaled(self, magnitude: WorldCoord) -> Result<WorldVector, GeometryError> {
         if magnitude.raw() < 0 {
             return Err(GeometryError::NegativeValue);
@@ -765,6 +821,73 @@ impl UnitVector {
         Ok(WorldVector {
             dx: checked_coord_from_i64(dx)?,
             dy: checked_coord_from_i64(dy)?,
+        })
+    }
+
+    /// Conservative bounded step scaling by a non-negative magnitude.
+    ///
+    /// Guarantees `result.length_squared() <= magnitude^2` and that each
+    /// component has the direction's sign (or zero). The magnitude on each
+    /// axis is first floored from `|component| * magnitude / 65_536`. If the
+    /// resulting whole-vector squared length still exceeds `magnitude^2`
+    /// (possible because [`Self::from_raw`] accepts an explicit 2% squared
+    /// norm tolerance and rounding), both magnitudes are proportionally
+    /// floor-reduced by `ceil_sqrt(length_squared)`, which makes the bound
+    /// exact:
+    /// `floor(a * m / L)^2 + floor(b * m / L)^2 <= (m/L)^2 * (a^2+b^2) <= m^2`.
+    ///
+    /// If flooring leaves both components zero for a positive integer
+    /// `magnitude` (below one raw unit per axis, e.g. a diagonal direction
+    /// with `magnitude = 1`), the documented resolution policy takes one
+    /// raw unit along the dominant direction component (tie: x). That
+    /// preserves the direction quadrant and still satisfies
+    /// `length_squared() = 1 <= magnitude^2`.
+    ///
+    /// Compared with rounded [`Self::scaled`], conservative flooring
+    /// rounds each component toward zero (at most 1 raw below the rounded
+    /// value when no whole-length cap is needed). When the whole-length cap
+    /// triggers, the proportional reduce can lower components further; this
+    /// is required to keep the exact length bound, and at large magnitude the
+    /// reduction relative to the over-long rounded value is proportional to
+    /// the excess. Scaling also amplifies any unit-direction component error
+    /// by `magnitude / 65_536` (for normalized vectors the unit component
+    /// error itself is bounded by 2 raw), so callers needing a hard movement
+    /// bound must use this method's squared-length guarantee rather than a
+    /// fixed raw component-error allowance. Negative magnitudes fail
+    /// explicitly; zero magnitude returns the zero vector.
+    pub fn bounded_scaled(self, magnitude: WorldCoord) -> Result<WorldVector, GeometryError> {
+        if magnitude.raw() < 0 {
+            return Err(GeometryError::NegativeValue);
+        }
+        let max_raw = i128::from(magnitude.raw());
+        if max_raw == 0 {
+            return Ok(WorldVector::ZERO);
+        }
+        let ux = i128::from(self.x);
+        let uy = i128::from(self.y);
+        if ux == 0 && uy == 0 {
+            return Err(GeometryError::InvariantViolation);
+        }
+        let scale = i128::from(Q16_16_SCALE);
+        let ax = (ux.abs() * max_raw) / scale;
+        let ay = (uy.abs() * max_raw) / scale;
+        let (mut sx, mut sy) = cap_signed_magnitudes_to_length(ax, ay, max_raw);
+        if sx == 0 && sy == 0 {
+            // Documented tiny-magnitude resolution policy: one raw unit
+            // along the dominant direction component, tie x, same signs.
+            if ux.abs() >= uy.abs() && ux != 0 {
+                sx = 1;
+            } else if uy != 0 {
+                sy = 1;
+            } else {
+                return Err(GeometryError::InvariantViolation);
+            }
+        }
+        let dx = if ux < 0 { -sx } else { sx };
+        let dy = if uy < 0 { -sy } else { sy };
+        Ok(WorldVector {
+            dx: checked_coord_from_i64(i64::try_from(dx).map_err(|_| GeometryError::Overflow)?)?,
+            dy: checked_coord_from_i64(i64::try_from(dy).map_err(|_| GeometryError::Overflow)?)?,
         })
     }
 
@@ -975,11 +1098,19 @@ pub fn turn_from_vector(vector: WorldVector) -> Result<Turn, GeometryError> {
 /// Advance along an explicit direction by at most `max_delta`.
 ///
 /// Zero delta returns the original position and a zero used vector. Negative
-/// delta fails before any computation. The returned used vector is the
-/// rounded `direction * max_delta`. This primitive does not implement the
-/// simulation's click-target stop threshold; target selection belongs to the
-/// caller. See also [`advance_towards_point`] for exact arrival without
-/// overshoot.
+/// delta fails before any computation. The applied vector is produced by
+/// [`UnitVector::bounded_scaled`], so `used.length_squared() <=
+/// max_delta^2` and each component has the direction's sign (or zero).
+/// For an exact east direction at 150 units/s over one 1/30 s tick the step
+/// is exactly 5 units (`327_680` raw). For the diagonal unit vector at the
+/// same magnitude conservative flooring produces `(231_704, 231_704)` raw
+/// (within 1 raw per axis of the exact 231_704.750 component) and satisfies
+/// the maximum-distance bound; rounded [`UnitVector::scaled`] remains the
+/// distinct velocity-scaling helper. Tiny positive magnitudes use the
+/// documented one-raw dominant-axis resolution policy and never stall.
+/// This primitive does not implement the simulation's click-target stop
+/// threshold; target selection belongs to the caller. See also
+/// [`advance_towards_point`] for exact arrival without overshoot.
 pub fn advance_towards(
     from: WorldPoint,
     direction: UnitVector,
@@ -994,7 +1125,11 @@ pub fn advance_towards(
             used: WorldVector::ZERO,
         });
     }
-    let used = direction.scaled(max_delta)?;
+    let used = direction.bounded_scaled(max_delta)?;
+    let max_squared = u128_squared_i32(max_delta.raw());
+    if used.length_squared() > max_squared {
+        return Err(GeometryError::InvariantViolation);
+    }
     let position = from.checked_add_vector(used)?;
     Ok(Advance { position, used })
 }
@@ -1003,16 +1138,31 @@ pub fn advance_towards(
 /// overshooting the target.
 ///
 /// * If `max_delta == 0` or `from == target`, returns `from` unchanged with a
-///   zero used vector (no direction reset occurs).
-/// * If the target is within `max_delta`, arrives exactly at `target` and
-///   reports the exact displacement as `used`.
-/// * Otherwise moves `max_delta` along the integer-normalized direction,
-///   with neither coordinate passing the target.
+///   zero used vector and no error (no direction reset occurs).
+/// * If `distance_squared(from, target) <= max_delta^2`, arrives exactly at
+///   `target` and reports the exact unrounded displacement `target - from`
+///   as `used` (`position == target`, `used.length_squared() <= max_delta^2`).
+/// * Otherwise produces a conservative bounded integer step toward the
+///   target with all of these guarantees:
+///   - `used.length_squared() <= max_delta^2` (whole-vector maximum distance,
+///     not just per-axis);
+///   - each component of `position` lies strictly or exactly between `from`
+///     and `target`, so no component passes the target and the position
+///     never reverses;
+///   - every nonzero component of `used` has the sign of the corresponding
+///     remaining target displacement (no artificial reversed velocity);
+///   - if the conservative floored step would be zero (only possible for
+///     tiny positive `max_delta` below one raw unit per axis), a
+///     deterministic single raw unit step is taken along the dominant
+///     remaining target axis (tie: x), preserving `length_squared() == 1 <=
+///     max_delta^2` and component bounds. This prevents a one-raw click
+///     from stalling forever; the first call makes progress and the next
+///     call either makes further progress or reaches exact arrival.
 ///
-/// Negative delta fails explicitly. A simulation click-stop threshold
-/// (for example `< 6` world units) is deliberately not built in here; it is
-/// a controller rule tested in the simulation. Geometry only provides exact
-/// strict/inclusive range predicates above.
+/// Negative delta fails explicitly before any computation. A simulation
+/// click-stop threshold (for example `< 6` world units) is deliberately not
+/// built in here; it is a controller rule tested in the simulation.
+/// Geometry only provides exact strict/inclusive range predicates above.
 pub fn advance_towards_point(
     from: WorldPoint,
     target: WorldPoint,
@@ -1031,17 +1181,64 @@ pub fn advance_towards_point(
     let dy = i128::from(target.y.raw()) - i128::from(from.y.raw());
     let distance_squared = dx * dx + dy * dy;
     let max_raw = i128::from(max_delta.raw());
-    if distance_squared <= max_raw * max_raw {
+    let max_squared = max_raw * max_raw;
+    if distance_squared <= max_squared {
         let used = from.checked_displacement_to(target)?;
+        // Exact arrival must satisfy the maximum-distance bound without
+        // rounding; this check is exact and defensive.
+        if used.length_squared() > u128_squared_i32(max_delta.raw()) {
+            return Err(GeometryError::InvariantViolation);
+        }
         return Ok(Advance {
             position: target,
             used,
         });
     }
     // `dx`/`dy` are differences of two bounded coordinates and fit in i64.
-    let direction = normalize_components(dx as i64, dy as i64)?;
-    let used = direction.scaled(max_delta)?;
+    let dx_i64 = i64::try_from(dx).map_err(|_| GeometryError::Overflow)?;
+    let dy_i64 = i64::try_from(dy).map_err(|_| GeometryError::Overflow)?;
+    let direction = normalize_components(dx_i64, dy_i64)?;
+    let proposed = direction.bounded_scaled(max_delta)?;
+    let sx = i128::from(proposed.dx.raw());
+    let sy = i128::from(proposed.dy.raw());
+    let mut step_x = clamp_step_to_target(sx, dx);
+    let mut step_y = clamp_step_to_target(sy, dy);
+    // Clamping only reduces magnitudes, so the bound already holds; apply
+    // the exact cap defensively in case an invariant changes later.
+    let (capped_x, capped_y) = cap_signed_magnitudes_to_length(step_x, step_y, max_raw);
+    step_x = capped_x;
+    step_y = capped_y;
+    if step_x == 0 && step_y == 0 {
+        // Documented tiny-magnitude resolution policy: one raw unit along
+        // the dominant remaining target component, tie x. `max_delta` is a
+        // positive integer here, so `max_squared >= 1`.
+        if dx != 0 && (dy == 0 || dx.abs() >= dy.abs()) {
+            step_x = if dx > 0 { 1 } else { -1 };
+        } else if dy != 0 {
+            step_y = if dy > 0 { 1 } else { -1 };
+        } else {
+            return Err(GeometryError::InvariantViolation);
+        }
+    }
+    let step_squared = step_x * step_x + step_y * step_y;
+    if step_squared > max_squared {
+        return Err(GeometryError::InvariantViolation);
+    }
+    if !step_within_target(step_x, dx) || !step_within_target(step_y, dy) {
+        return Err(GeometryError::InvariantViolation);
+    }
+    let used = WorldVector {
+        dx: checked_coord_from_i128(step_x)?,
+        dy: checked_coord_from_i128(step_y)?,
+    };
     let position = from.checked_add_vector(used)?;
+    // Final exact postcondition checks before returning.
+    if position.squared_distance(target) > from.squared_distance(target) {
+        return Err(GeometryError::InvariantViolation);
+    }
+    if used.length_squared() > u128_squared_i32(max_delta.raw()) {
+        return Err(GeometryError::InvariantViolation);
+    }
     Ok(Advance { position, used })
 }
 
@@ -1051,6 +1248,76 @@ fn checked_coord_from_i64(raw: i64) -> Result<WorldCoord, GeometryError> {
         return Err(GeometryError::Overflow);
     }
     Ok(WorldCoord(raw as i32))
+}
+
+/// Checked conversion of an `i128` arithmetic result to a bounded coordinate.
+fn checked_coord_from_i128(raw: i128) -> Result<WorldCoord, GeometryError> {
+    if raw < i128::from(MIN_WORLD_COORD_RAW) || raw > i128::from(MAX_WORLD_COORD_RAW) {
+        return Err(GeometryError::Overflow);
+    }
+    Ok(WorldCoord(raw as i32))
+}
+
+/// Squared `i32` raw coordinate as an exact `u128`.
+fn u128_squared_i32(raw: i32) -> u128 {
+    let magnitude = u128::from(raw.unsigned_abs());
+    magnitude * magnitude
+}
+
+/// Exact ceiling square root of a `u128` (`ceil(sqrt(value))`).
+fn ceil_sqrt_u128(value: u128) -> u128 {
+    let root = isqrt_u128(value);
+    if root * root == value { root } else { root + 1 }
+}
+
+/// Cap signed component magnitudes so their squared length is at most
+/// `max_raw^2`, using one exact integer floor rescale when needed and
+/// preserving each component's sign.
+///
+/// Proof: if `L = ceil(sqrt(a^2 + b^2)) > m`, then
+/// `floor(a*m/L)^2 + floor(b*m/L)^2 <= (m/L)^2 * (a^2+b^2) <= m^2`.
+/// For the bounded callers `a^2 + b^2 <= 9.4e18`, so it fits both `i128`
+/// and `u128` exactly and `L <= 3.1e9` fits `i128` trivially.
+fn cap_signed_magnitudes_to_length(x: i128, y: i128, max_raw: i128) -> (i128, i128) {
+    let length_squared = x * x + y * y;
+    let max_squared = max_raw * max_raw;
+    if length_squared <= max_squared {
+        return (x, y);
+    }
+    let length_squared_u128 = length_squared.unsigned_abs();
+    let denominator = ceil_sqrt_u128(length_squared_u128) as i128;
+    let ax = (x.abs() * max_raw) / denominator;
+    let ay = (y.abs() * max_raw) / denominator;
+    let capped_x = if x < 0 { -ax } else { ax };
+    let capped_y = if y < 0 { -ay } else { ay };
+    (capped_x, capped_y)
+}
+
+/// Clamp a proposed signed step component toward the remaining target delta.
+///
+/// Opposite-sign proposals clamp to zero (never reverse); same-sign steps
+/// clamp to `|delta|` (never pass the target component).
+fn clamp_step_to_target(step: i128, delta: i128) -> i128 {
+    if delta == 0 {
+        0
+    } else if delta > 0 {
+        if step <= 0 { 0 } else { step.min(delta) }
+    } else if step >= 0 {
+        0
+    } else {
+        step.max(delta)
+    }
+}
+
+/// Whether a step component stays between zero and the remaining delta.
+fn step_within_target(step: i128, delta: i128) -> bool {
+    if delta == 0 {
+        step == 0
+    } else if delta > 0 {
+        step >= 0 && step <= delta
+    } else {
+        step <= 0 && step >= delta
+    }
 }
 
 /// Exact floor integer square root of a `u128`.

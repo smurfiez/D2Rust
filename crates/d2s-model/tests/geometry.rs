@@ -498,19 +498,23 @@ fn east_displacement_is_exactly_five_units_per_tick() {
     ] {
         let direction = UnitVector::normalize(vector_units(dx, dy)).unwrap();
         let diagonal = advance_towards(WorldPoint::ZERO, direction, speed).unwrap();
-        assert_eq!(diagonal.used.dx.raw(), sx * 231_705);
-        assert_eq!(diagonal.used.dy.raw(), sy * 231_705);
-        assert_eq!(diagonal.position, point_raw(sx * 231_705, sy * 231_705));
+        assert_eq!(diagonal.used.dx.raw(), sx * 231_704);
+        assert_eq!(diagonal.used.dy.raw(), sy * 231_704);
+        assert_eq!(diagonal.position, point_raw(sx * 231_704, sy * 231_704));
 
-        // Exact squared-speed difference in 128-bit integers; each axis is
-        // within 1 raw unit of the ideal 5/sqrt(2) units (231_704.75).
-        let used_sq = 2u128 * 231_705u128 * 231_705u128;
+        // Whole-vector maximum-distance guarantee: used.length_squared() <=
+        // max_delta^2. The rounded diagonal velocity (231_705, 231_705)
+        // would exceed this bound, so the conservative bounded step floors
+        // to (231_704, 231_704); each axis remains within 1 raw unit of the
+        // ideal 5/sqrt(2) units (231_704.75).
+        let used_sq = 2u128 * 231_704u128 * 231_704u128;
         let ideal_sq = 327_680u128 * 327_680u128;
-        let difference = used_sq.abs_diff(ideal_sq);
-        assert!(
-            difference < 2 * 327_680,
-            "diagonal speed drift too large: {difference}"
-        );
+        assert!(used_sq <= ideal_sq);
+        assert!(ideal_sq - used_sq < 3 * 327_680);
+        let rounded = direction.scaled(speed).unwrap();
+        assert_eq!(rounded, vector_raw(sx * 231_705, sy * 231_705));
+        assert!(rounded.length_squared() > ideal_sq);
+        assert!(diagonal.used.length_squared() <= ideal_sq);
     }
 }
 
@@ -530,8 +534,9 @@ fn advance_towards_point_never_overshoots() {
 
     let clamped =
         advance_towards_point(WorldPoint::ZERO, point_units(3, 4), coord_units(4)).unwrap();
-    assert_eq!(clamped.used, vector_raw(157_288, 209_716));
-    assert_eq!(clamped.position, point_raw(157_288, 209_716));
+    assert_eq!(clamped.used, vector_raw(157_286, 209_714));
+    assert_eq!(clamped.position, point_raw(157_286, 209_714));
+    assert!(clamped.used.length_squared() <= sq_raw(4 * Q16_16_SCALE));
     assert!(clamped.position.x.raw() < 3 * Q16_16_SCALE);
     assert!(clamped.position.y.raw() < 4 * Q16_16_SCALE);
 
@@ -548,11 +553,18 @@ fn advance_towards_point_never_overshoots() {
         Err(GeometryError::NegativeValue)
     );
 
-    // Small raw diagonal near arrival: rounding lands on the target and
-    // never past it.
+    // Small raw diagonal with max_delta = 1 raw is not an exact arrival
+    // (distance^2 = 2 > 1^2). The documented tiny-step resolution takes
+    // one raw unit along the dominant axis (tie x), never (1,1) whose
+    // squared length would be 2 > 1, and the next call arrives exactly.
     let tiny = advance_towards_point(WorldPoint::ZERO, point_raw(1, 1), coord_raw(1)).unwrap();
-    assert_eq!(tiny.position, point_raw(1, 1));
-    assert_eq!(tiny.used, vector_raw(1, 1));
+    assert_eq!(tiny.position, point_raw(1, 0));
+    assert_eq!(tiny.used, vector_raw(1, 0));
+    assert!(tiny.used.length_squared() <= 1);
+    let tiny_next = advance_towards_point(tiny.position, point_raw(1, 1), coord_raw(1)).unwrap();
+    assert_eq!(tiny_next.position, point_raw(1, 1));
+    assert_eq!(tiny_next.used, vector_raw(0, 1));
+    assert!(tiny_next.used.length_squared() <= 1);
 
     // Exhaustive small-grid property: each coordinate stays between start
     // and target, and exact arrival matches the target.
@@ -1135,6 +1147,753 @@ fn serialization_is_strict_integer_only() {
 }
 
 #[test]
+fn unit_vector_from_raw_extreme_i32_errors_are_typed_and_panic_free() {
+    // Regression: (i32::MIN, i32::MIN) squared in i64 overflows to 2^63;
+    // widened i128 validation must produce the same typed error in debug
+    // and release, never panic and never store an unverified vector.
+    for (x, y) in [
+        (i32::MIN, i32::MIN),
+        (i32::MAX, i32::MAX),
+        (i32::MIN, i32::MAX),
+        (i32::MAX, i32::MIN),
+        (i32::MIN, 0),
+        (i32::MAX, 0),
+        (0, i32::MIN),
+        (0, i32::MAX),
+        (i32::MIN, 1),
+        (1, i32::MAX),
+    ] {
+        assert_eq!(
+            UnitVector::from_raw(x, y),
+            Err(GeometryError::NotUnitLength),
+            "extreme pair ({x}, {y}) must be a typed rejection"
+        );
+        let json = format!(r#"{{"x":{x},"y":{y}}}"#);
+        let parsed = serde_json::from_str::<UnitVector>(&json);
+        assert!(
+            parsed.is_err(),
+            "JSON extreme pair ({x}, {y}) must fail without panicking"
+        );
+    }
+    // CRT boundary just below i32::MIN magnitude still rejects cleanly.
+    assert_eq!(
+        UnitVector::from_raw(i32::MIN + 1, i32::MIN + 1),
+        Err(GeometryError::NotUnitLength)
+    );
+    // The largest accepted pair remains the explicit tolerance band only.
+    assert!(UnitVector::from_raw(65_536, 5_000).is_ok());
+    assert_eq!(
+        UnitVector::from_raw(65_536, 10_000),
+        Err(GeometryError::NotUnitLength)
+    );
+}
+
+#[test]
+fn advance_towards_point_repairs_reported_overshoot_and_extreme_cases() {
+    let max_sq = |m: i32| -> u128 { (m as u128) * (m as u128) };
+
+    // Kimi independent case 1: ZERO -> (464683, 464683), max_delta 657161.
+    // Previous rounded scaled step returned (464684, 464684), passing both
+    // target components and exceeding max_delta^2. Conservative bounded
+    // step uses (464682, 464682), stays inside both components and bounds;
+    // the next call arrives exactly at the target.
+    let c1 = advance_towards_point(
+        WorldPoint::ZERO,
+        point_raw(464_683, 464_683),
+        coord_raw(657_161),
+    )
+    .unwrap();
+    assert_eq!(c1.used, vector_raw(464_682, 464_682));
+    assert_eq!(c1.position, point_raw(464_682, 464_682));
+    assert!(c1.used.length_squared() <= max_sq(657_161));
+    assert!(c1.position.x.raw() <= 464_683 && c1.position.y.raw() <= 464_683);
+    assert_ne!(c1.position, point_raw(464_684, 464_684));
+    let c1_next =
+        advance_towards_point(c1.position, point_raw(464_683, 464_683), coord_raw(657_161))
+            .unwrap();
+    assert_eq!(c1_next.position, point_raw(464_683, 464_683));
+    assert_eq!(c1_next.used, vector_raw(1, 1));
+    assert!(c1_next.used.length_squared() <= max_sq(657_161));
+
+    // Kimi independent case 2: extreme target (1e9, 1e9), max 1414213562.
+    // The reachable maximum step along the diagonal is (999999999, 999999999);
+    // the old (1000001078, 1000001078) exceeded max_delta^2.
+    let c2 = advance_towards_point(
+        WorldPoint::ZERO,
+        point_raw(1_000_000_000, 1_000_000_000),
+        coord_raw(1_414_213_562),
+    )
+    .unwrap();
+    assert_eq!(c2.used, vector_raw(999_999_999, 999_999_999));
+    assert_eq!(c2.position, point_raw(999_999_999, 999_999_999));
+    assert!(c2.used.length_squared() <= max_sq(1_414_213_562));
+    assert!(c2.position.x.raw() <= 1_000_000_000);
+    assert!(c2.position.y.raw() <= 1_000_000_000);
+    let c2_next = advance_towards_point(
+        c2.position,
+        point_raw(1_000_000_000, 1_000_000_000),
+        coord_raw(1_414_213_562),
+    )
+    .unwrap();
+    assert_eq!(c2_next.position, point_raw(1_000_000_000, 1_000_000_000));
+    assert_eq!(c2_next.used, vector_raw(1, 1));
+
+    // DeepSeek case: ZERO -> (3, 327681), max 327680 previously crossed x
+    // to (5, 327680). Now x is clamped exactly to the target component and
+    // y stays below target; squared length is within max_delta^2.
+    let c3 =
+        advance_towards_point(WorldPoint::ZERO, point_raw(3, 327_681), coord_raw(327_680)).unwrap();
+    assert_eq!(c3.used, vector_raw(3, 327_679));
+    assert_eq!(c3.position, point_raw(3, 327_679));
+    assert!(c3.used.length_squared() <= max_sq(327_680));
+    assert!(c3.position.x.raw() <= 3 && c3.position.y.raw() <= 327_681);
+    let c3_next =
+        advance_towards_point(c3.position, point_raw(3, 327_681), coord_raw(327_680)).unwrap();
+    assert_eq!(c3_next.position, point_raw(3, 327_681));
+    assert_eq!(c3_next.used, vector_raw(0, 2));
+
+    // DeepSeek case: ZERO -> (1, 98304), max 98304 previously returned
+    // (2, 98304), crossing x and exceeding max_delta^2. Bounded step
+    // updates (0, 98303), then exact arrival at (1, 98304).
+    let c4 =
+        advance_towards_point(WorldPoint::ZERO, point_raw(1, 98_304), coord_raw(98_304)).unwrap();
+    assert_eq!(c4.used, vector_raw(0, 98_303));
+    assert_eq!(c4.position, point_raw(0, 98_303));
+    assert!(c4.used.length_squared() <= max_sq(98_304));
+    let c4_next =
+        advance_towards_point(c4.position, point_raw(1, 98_304), coord_raw(98_304)).unwrap();
+    assert_eq!(c4_next.position, point_raw(1, 98_304));
+    assert_eq!(c4_next.used, vector_raw(1, 1));
+    assert!(c4_next.used.length_squared() <= max_sq(98_304));
+
+    // Near world edge: old code overflowed when the rounded x component
+    // stepped one raw past MAX_WORLD_COORD_RAW. Bounded step must stay in
+    // bounds and still make progress; next call arrives exactly at target.
+    let edge_from = point_raw(MAX_WORLD_COORD_RAW - 1, 0);
+    let edge_target = point_raw(MAX_WORLD_COORD_RAW, 98_304);
+    let edge = advance_towards_point(edge_from, edge_target, coord_raw(98_304)).unwrap();
+    assert_eq!(edge.used, vector_raw(0, 98_303));
+    assert_eq!(edge.position, point_raw(MAX_WORLD_COORD_RAW - 1, 98_303));
+    assert!(edge.used.length_squared() <= max_sq(98_304));
+    let edge_next = advance_towards_point(edge.position, edge_target, coord_raw(98_304)).unwrap();
+    assert_eq!(edge_next.position, edge_target);
+    assert_eq!(edge_next.used, vector_raw(1, 1));
+    assert!(edge_next.used.length_squared() <= max_sq(98_304));
+
+    // Symmetric negative cases mirror the bounded results, never reversing
+    // direction or overshooting more negative target components.
+    let neg1 = advance_towards_point(
+        WorldPoint::ZERO,
+        point_raw(-464_683, -464_683),
+        coord_raw(657_161),
+    )
+    .unwrap();
+    assert_eq!(neg1.position, point_raw(-464_682, -464_682));
+    assert_eq!(neg1.used, vector_raw(-464_682, -464_682));
+    assert!(neg1.used.length_squared() <= max_sq(657_161));
+    assert!(neg1.position.x.raw() >= -464_683 && neg1.position.y.raw() >= -464_683);
+
+    let neg3 = advance_towards_point(
+        WorldPoint::ZERO,
+        point_raw(-3, -327_681),
+        coord_raw(327_680),
+    )
+    .unwrap();
+    assert_eq!(neg3.position, point_raw(-3, -327_679));
+    assert_eq!(neg3.used, vector_raw(-3, -327_679));
+    assert!(neg3.used.length_squared() <= max_sq(327_680));
+
+    let mixed = advance_towards_point(WorldPoint::ZERO, point_raw(3, -327_681), coord_raw(327_680))
+        .unwrap();
+    assert_eq!(mixed.position, point_raw(3, -327_679));
+    assert_eq!(mixed.used, vector_raw(3, -327_679));
+    assert!(mixed.used.length_squared() <= max_sq(327_680));
+
+    // High-ratio near-target sectors (small x component relative to huge y)
+    // previously overshot x by thousands of raw units. Bounded steps must
+    // never cross either component, must respect max^2 and must progress.
+    let tricky = [
+        (16_380i32, 327_681i32, 327_680i32),
+        (16_380, 327_680, 327_680),
+        (-16_380, 327_681, 327_680),
+        (16_380, -327_681, 327_680),
+        (-16_380, -327_681, 327_680),
+        (16_380, 1_000_000, 1_000_000),
+        (1, MAX_WORLD_COORD_RAW, MAX_WORLD_COORD_RAW),
+        (-1, MAX_WORLD_COORD_RAW, MAX_WORLD_COORD_RAW),
+        (1, MIN_WORLD_COORD_RAW, MAX_WORLD_COORD_RAW),
+        (MAX_WORLD_COORD_RAW, 1, MAX_WORLD_COORD_RAW),
+        (
+            MAX_WORLD_COORD_RAW,
+            MAX_WORLD_COORD_RAW,
+            MAX_WORLD_COORD_RAW,
+        ),
+        (
+            MIN_WORLD_COORD_RAW,
+            MIN_WORLD_COORD_RAW,
+            MAX_WORLD_COORD_RAW,
+        ),
+    ];
+    for (tx, ty, max_raw) in tricky {
+        let target = point_raw(tx, ty);
+        let moved = advance_towards_point(WorldPoint::ZERO, target, coord_raw(max_raw)).unwrap();
+        assert!(
+            moved.used.length_squared() <= max_sq(max_raw),
+            "tricky target ({tx},{ty}) max {max_raw} exceeded max^2"
+        );
+        assert!(
+            moved.position.x.raw() >= tx.min(0) && moved.position.x.raw() <= tx.max(0),
+            "tricky target ({tx},{ty}) max {max_raw} crossed x"
+        );
+        assert!(
+            moved.position.y.raw() >= ty.min(0) && moved.position.y.raw() <= ty.max(0),
+            "tricky target ({tx},{ty}) max {max_raw} crossed y"
+        );
+        assert!(moved.position != WorldPoint::ZERO, "tricky target stalled");
+        assert!(
+            moved.position.squared_distance(target) < WorldPoint::ZERO.squared_distance(target)
+        );
+        // The next call either progresses further or arrives exactly.
+        let next = advance_towards_point(moved.position, target, coord_raw(max_raw)).unwrap();
+        assert!(next.used.length_squared() <= max_sq(max_raw));
+        assert!(next.position.squared_distance(target) < moved.position.squared_distance(target));
+        assert!(next.position.x.raw() >= tx.min(0) && next.position.x.raw() <= tx.max(0));
+        assert!(next.position.y.raw() >= ty.min(0) && next.position.y.raw() <= ty.max(0));
+    }
+}
+
+#[test]
+fn exact_arrival_and_tiny_resolution_boundaries() {
+    // Exact arrival if distance^2 <= max_delta^2, including one raw unit
+    // before the target: complete exact displacement, no rounding.
+    let arrival =
+        advance_towards_point(point_raw(10, 10), point_raw(11, 10), coord_raw(1)).unwrap();
+    assert_eq!(arrival.position, point_raw(11, 10));
+    assert_eq!(arrival.used, vector_raw(1, 0));
+    assert!(arrival.used.length_squared() <= 1);
+
+    // One raw before the target boundary when target is 2 raw away and max
+    // is 1 raw: moves to one raw before target without overshooting; the
+    // next call is exact arrival.
+    let near = advance_towards_point(WorldPoint::ZERO, point_raw(2, 0), coord_raw(1)).unwrap();
+    assert_eq!(near.position, point_raw(1, 0));
+    assert_eq!(near.used, vector_raw(1, 0));
+    let near_next = advance_towards_point(near.position, point_raw(2, 0), coord_raw(1)).unwrap();
+    assert_eq!(near_next.position, point_raw(2, 0));
+    assert_eq!(near_next.used, vector_raw(1, 0));
+
+    // Same point returns zero advance with no error at any max delta.
+    let origin = point_raw(123, -456);
+    for max in [WorldCoord::ZERO, coord_raw(1), coord_units(555)] {
+        let same = advance_towards_point(origin, origin, max).unwrap();
+        assert_eq!(same.position, origin);
+        assert_eq!(same.used, WorldVector::ZERO);
+    }
+    // Zero max delta returns origin with zero used and no error for a
+    // distant target; it never moves, reverses or errors.
+    for target in [
+        point_units(10, 10),
+        point_raw(MAX_WORLD_COORD_RAW, MIN_WORLD_COORD_RAW),
+        point_raw(origin.x.raw() - 1, origin.y.raw() - 1),
+    ] {
+        let still = advance_towards_point(origin, target, WorldCoord::ZERO).unwrap();
+        assert_eq!(still.position, origin);
+        assert_eq!(still.used, WorldVector::ZERO);
+        assert_eq!(
+            still,
+            origin
+                .advance_towards_point(target, WorldCoord::ZERO)
+                .unwrap()
+        );
+    }
+    // Same behavior for explicit direction with zero max delta.
+    let dir_still = advance_towards(origin, UnitVector::WEST, WorldCoord::ZERO).unwrap();
+    assert_eq!(dir_still.position, origin);
+    assert_eq!(dir_still.used, WorldVector::ZERO);
+
+    // Negative max delta is rejected identically for point/direction forms.
+    assert_eq!(
+        advance_towards_point(origin, point_units(5, 5), coord_raw(-1)),
+        Err(GeometryError::NegativeValue)
+    );
+    assert_eq!(
+        advance_towards(origin, UnitVector::EAST, coord_raw(-1)),
+        Err(GeometryError::NegativeValue)
+    );
+    assert_eq!(
+        UnitVector::EAST.bounded_scaled(coord_raw(-1)),
+        Err(GeometryError::NegativeValue)
+    );
+
+    // Tiny one-raw steps in every target quadrant make bounded progress and
+    // never reverse or exceed max^2; a diagonal one-raw target resolves in
+    // two calls.
+    for (sx, sy) in [(1, 1), (-1, 1), (-1, -1), (1, -1)] {
+        let target = point_raw(sx, sy);
+        let first = advance_towards_point(WorldPoint::ZERO, target, coord_raw(1)).unwrap();
+        assert_eq!(first.used, vector_raw(sx, 0));
+        assert_eq!(first.position, point_raw(sx, 0));
+        assert_eq!(first.used.length_squared(), 1);
+        let second = advance_towards_point(first.position, target, coord_raw(1)).unwrap();
+        assert_eq!(second.position, target);
+        assert_eq!(second.used, vector_raw(0, sy));
+        assert_eq!(second.used.length_squared(), 1);
+    }
+
+    // Exhaustive positive small-grid invariants including no stall: every
+    // non-arrival positive-max call strictly reduces squared distance and
+    // stays inside every target component and max_delta^2.
+    let start = point_raw(17, -11);
+    for tx in -20i32..=20 {
+        for ty in -20i32..=20 {
+            let target = point_raw(start.x.raw() + tx, start.y.raw() + ty);
+            let distance_sq = start.squared_distance(target);
+            let start_sq = start.squared_distance(target);
+            for delta in 0i32..=12 {
+                let max_delta = coord_raw(delta);
+                let moved = advance_towards_point(start, target, max_delta).unwrap();
+                let used_sq = moved.used.length_squared();
+                assert!(used_sq <= (delta as u128) * (delta as u128));
+                if delta == 0 || tx == 0 && ty == 0 {
+                    assert_eq!(moved.position, start);
+                    assert_eq!(moved.used, WorldVector::ZERO);
+                } else if distance_sq <= (delta as u128) * (delta as u128) {
+                    assert_eq!(moved.position, target);
+                    assert_eq!(moved.used, vector_raw(tx, ty));
+                } else {
+                    assert_ne!(
+                        moved.position, start,
+                        "stalled at ({tx},{ty}) delta {delta}"
+                    );
+                    assert!(
+                        moved.position.squared_distance(target) < start_sq,
+                        "no close progress at ({tx},{ty}) delta {delta}"
+                    );
+                }
+                let dx_step = moved.used.dx.raw();
+                let dy_step = moved.used.dy.raw();
+                if tx >= 0 {
+                    assert!(dx_step >= 0 && dx_step <= tx);
+                } else {
+                    assert!(dx_step <= 0 && dx_step >= tx);
+                }
+                if ty >= 0 {
+                    assert!(dy_step >= 0 && dy_step <= ty);
+                } else {
+                    assert!(dy_step <= 0 && dy_step >= ty);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn bounded_scaled_and_direct_advance_boundaries() {
+    let speed_5 = coord_units(5);
+    let diag = UnitVector::normalize(vector_units(1, 1)).unwrap();
+    // Rounded scaling remains the distinct velocity helper and can exceed
+    // nominal squared magnitude; bounded scaling never does.
+    let rounded = diag.scaled(speed_5).unwrap();
+    let bounded = diag.bounded_scaled(speed_5).unwrap();
+    assert_eq!(rounded, vector_raw(231_705, 231_705));
+    assert_eq!(bounded, vector_raw(231_704, 231_704));
+    assert!(rounded.length_squared() > (speed_5.raw() as u128).pow(2));
+    assert!(bounded.length_squared() <= (speed_5.raw() as u128).pow(2));
+
+    // Every turn's unit vector and every quadrant cardinal vector: direct
+    // advance never exceeds max_delta^2, preserves signs or zero, and for
+    // positive max_delta never returns a zero used vector (no tiny stall).
+    let max_values = [
+        0i32,
+        1,
+        2,
+        3,
+        63,
+        64,
+        65,
+        32_767,
+        32_768,
+        65_535,
+        65_536,
+        Q16_16_SCALE,
+        327_680,
+        MAX_WORLD_COORD_RAW - 1,
+        MAX_WORLD_COORD_RAW,
+    ];
+    for raw_turn in (0..=u16::MAX).step_by(257) {
+        let direction = UnitVector::from_turn(Turn::from_raw(raw_turn));
+        for max in max_values {
+            let max_delta = coord_raw(max);
+            let step = direction.bounded_scaled(max_delta).unwrap();
+            assert!(step.length_squared() <= (max as u128) * (max as u128));
+            if max == 0 {
+                assert_eq!(step, WorldVector::ZERO);
+            } else {
+                assert_ne!(step, WorldVector::ZERO, "turn {raw_turn} max {max} stalled");
+            }
+            for (component, unit) in [
+                (step.dx.raw(), direction.raw_x()),
+                (step.dy.raw(), direction.raw_y()),
+            ] {
+                if component != 0 {
+                    assert_eq!(
+                        component.signum(),
+                        unit.signum(),
+                        "component sign reversed at turn {raw_turn} max {max}"
+                    );
+                }
+            }
+            if max <= MAX_WORLD_COORD_RAW {
+                let moved = advance_towards(WorldPoint::ZERO, direction, max_delta).unwrap();
+                assert_eq!(moved.used, step);
+                assert_eq!(moved.position.x.raw(), step.dx.raw());
+                assert_eq!(moved.position.y.raw(), step.dy.raw());
+                assert!(moved.used.length_squared() <= (max as u128) * (max as u128));
+            }
+        }
+    }
+
+    // Explicitly construct boundary-tolerance-but-valid UnitVectors (up to
+    // +2% squared norm) and huge scaled magnitudes; the whole-length cap
+    // must hold for all of them, not only normalized or diagonal inputs.
+    let boundary_units = [
+        (65_536, 0),
+        (0, 65_536),
+        (-65_536, 0),
+        (0, -65_536),
+        (65_536, 5_000),
+        (-65_536, 5_000),
+        (65_536, -5_000),
+        (-65_536, -5_000),
+        (5_000, 65_536),
+        (0, 65_000),
+        (65_000, 0),
+        (46_341, 46_341),
+        (0, 65_536),
+        (65_536, 1),
+    ];
+    for (ux, uy) in boundary_units {
+        let unit = UnitVector::from_raw(ux, uy).unwrap();
+        for max in max_values {
+            let step = unit.bounded_scaled(coord_raw(max)).unwrap();
+            assert!(
+                step.length_squared() <= (max as u128) * (max as u128),
+                "unit ({ux},{uy}) max {max} exceeded max^2: {:?}",
+                step.length_squared()
+            );
+            if max > 0 {
+                assert_ne!(step, WorldVector::ZERO);
+            }
+        }
+    }
+
+    // Direct advance boundary sectors for all 8 cardinal/diagonal sectors.
+    for (dx, dy) in [
+        (1, 0),
+        (1, 1),
+        (0, 1),
+        (-1, 1),
+        (-1, 0),
+        (-1, -1),
+        (0, -1),
+        (1, -1),
+    ] {
+        let direction = UnitVector::normalize_raw(dx, dy).unwrap();
+        for max in [1i32, 2, 32_768, Q16_16_SCALE, MAX_WORLD_COORD_RAW] {
+            let step = direction.bounded_scaled(coord_raw(max)).unwrap();
+            assert!(step.length_squared() <= (max as u128) * (max as u128));
+            if step.dx.raw() != 0 {
+                assert_eq!(step.dx.raw().signum(), dx.signum());
+            }
+            if step.dy.raw() != 0 {
+                assert_eq!(step.dy.raw().signum(), dy.signum());
+            }
+            if max > 0 {
+                assert_ne!(step, WorldVector::ZERO);
+            }
+            if max == MAX_WORLD_COORD_RAW && dx != 0 && dy != 0 {
+                assert!(step.length_squared() <= (max as u128) * (max as u128));
+            }
+        }
+    }
+
+    // Near world edges direct advances either stay in bounds or fail with
+    // explicit Overflow, never wrap or silently truncate.
+    let edge = point_raw(MAX_WORLD_COORD_RAW, 0);
+    assert_eq!(
+        advance_towards(edge, UnitVector::EAST, coord_raw(1)),
+        Err(GeometryError::Overflow)
+    );
+    assert_eq!(
+        advance_towards(
+            point_raw(MIN_WORLD_COORD_RAW, 0),
+            UnitVector::WEST,
+            coord_raw(1)
+        ),
+        Err(GeometryError::Overflow)
+    );
+    let edge_step = advance_towards(edge, UnitVector::WEST, coord_units(1)).unwrap();
+    assert_eq!(
+        edge_step.position,
+        point_raw(MAX_WORLD_COORD_RAW - Q16_16_SCALE, 0)
+    );
+}
+
+/// Deterministic xorshift64* generator for repeatable fuzz-style tests.
+/// Never seeded from wall clock or environment; identical input stream on
+/// native and WASM.
+struct DeterministicRng(u64);
+
+impl DeterministicRng {
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    fn i32_inclusive(&mut self, min: i32, max: i32) -> i32 {
+        let span = i128::from(max) - i128::from(min) + 1;
+        let value = (self.next() as i128) % span;
+        (i128::from(min) + value) as i32
+    }
+
+    fn choose(&mut self, options: &[i32]) -> i32 {
+        let index = (self.next() as usize) % options.len();
+        options[index]
+    }
+}
+
+#[test]
+fn deterministic_extreme_point_advance_fuzz() {
+    let mut rng = DeterministicRng(0x9E37_79B9_7F4A_7C15);
+    let max = MAX_WORLD_COORD_RAW;
+    let min = MIN_WORLD_COORD_RAW;
+    let interesting_values = [
+        0,
+        1,
+        2,
+        3,
+        -1,
+        -2,
+        65_535,
+        65_536,
+        98_304,
+        327_680,
+        464_683,
+        1_000_000_000,
+        max - 1,
+        max,
+        min,
+        min + 1,
+    ];
+    for iteration in 0..200_000u32 {
+        // Mix full-range random points, interesting extreme coordinates,
+        // and near-boundary targets so both huge and tiny deltas are hit.
+        let from = match iteration % 4 {
+            0 => point_raw(rng.i32_inclusive(min, max), rng.i32_inclusive(min, max)),
+            1 => point_raw(
+                rng.choose(&interesting_values),
+                rng.choose(&interesting_values),
+            ),
+            2 => point_raw(rng.i32_inclusive(min, max), rng.i32_inclusive(min, 0)),
+            _ => point_raw(rng.i32_inclusive(min, max), rng.i32_inclusive(0, max)),
+        };
+        let target = match iteration % 5 {
+            0 => point_raw(
+                from.x
+                    .raw()
+                    .saturating_add(rng.i32_inclusive(-4_000_000, 4_000_000))
+                    .clamp(min, max),
+                from.y
+                    .raw()
+                    .saturating_add(rng.i32_inclusive(-4_000_000, 4_000_000))
+                    .clamp(min, max),
+            ),
+            1 => point_raw(
+                rng.choose(&interesting_values),
+                rng.choose(&interesting_values),
+            ),
+            2 => point_raw(rng.i32_inclusive(min, max), rng.i32_inclusive(min, max)),
+            3 => point_raw(
+                from.x
+                    .raw()
+                    .saturating_add(rng.i32_inclusive(-3, 3))
+                    .clamp(min, max),
+                from.y
+                    .raw()
+                    .saturating_add(rng.i32_inclusive(-3, 3))
+                    .clamp(min, max),
+            ),
+            _ => point_raw(rng.i32_inclusive(min, 1), rng.i32_inclusive(-1, 1)),
+        };
+        let max_delta_raw = match iteration % 7 {
+            0 => 0,
+            1 => rng.i32_inclusive(0, 12),
+            2 => rng.i32_inclusive(65_000, 65_600),
+            3 => rng.i32_inclusive(0, max),
+            4 => rng.choose(&interesting_values).max(0),
+            5 => {
+                // Near the exact distance boundary: floor/ceil around
+                // sqrt-like magnitude approximated by max coordinate delta.
+                let dx = (i128::from(target.x.raw()) - i128::from(from.x.raw())).abs();
+                let dy = (i128::from(target.y.raw()) - i128::from(from.y.raw())).abs();
+                let bound = dx.max(dy).min(i128::from(max)) as i32;
+                (bound + rng.i32_inclusive(-2, 2)).clamp(0, max)
+            }
+            _ => rng.i32_inclusive(0, 200_000),
+        };
+        let max_delta = coord_raw(max_delta_raw);
+
+        let advance = match advance_towards_point(from, target, max_delta) {
+            Ok(value) => value,
+            Err(error) => panic!(
+                "iteration {iteration}: unexpected error {error:?} for from {:?} target {:?} max {max_delta_raw}",
+                from, target
+            ),
+        };
+        let used_sq = advance.used.length_squared();
+        let max_sq = (max_delta_raw as u128) * (max_delta_raw as u128);
+        assert!(
+            used_sq <= max_sq,
+            "iteration {iteration}: used^2 {used_sq} > max^2 {max_sq} for {from:?}->{target:?} max {max_delta_raw}"
+        );
+        let dx = i128::from(target.x.raw()) - i128::from(from.x.raw());
+        let dy = i128::from(target.y.raw()) - i128::from(from.y.raw());
+        let distance_sq = (dx * dx + dy * dy) as u128;
+        let step_x = advance.used.dx.raw();
+        let step_y = advance.used.dy.raw();
+        assert!(advance.position.x.raw() >= min && advance.position.x.raw() <= max);
+        assert!(advance.position.y.raw() >= min && advance.position.y.raw() <= max);
+        assert_eq!(
+            advance.position,
+            from.checked_add_vector(advance.used).unwrap(),
+            "iteration {iteration}: position mismatch"
+        );
+        if max_delta_raw == 0 || from == target {
+            assert_eq!(advance.position, from);
+            assert_eq!(advance.used, WorldVector::ZERO);
+            continue;
+        }
+        if distance_sq <= max_sq {
+            assert_eq!(advance.position, target);
+            assert_eq!(step_x as i128, dx);
+            assert_eq!(step_y as i128, dy);
+        } else {
+            assert_ne!(advance.position, from, "iteration {iteration}: stalled");
+            assert!(
+                advance.position.squared_distance(target) < from.squared_distance(target),
+                "iteration {iteration}: no progress"
+            );
+            // No component crosses the target, and nonzero steps keep the
+            // target quadrant sign (no reversal/artificial opposite motion).
+            for (step, delta) in [(step_x as i128, dx), (step_y as i128, dy)] {
+                if delta == 0 {
+                    assert_eq!(step, 0, "iteration {iteration}: moved zero-delta axis");
+                } else if delta > 0 {
+                    assert!(
+                        step >= 0 && step <= delta,
+                        "iteration {iteration}: x/y overshoot +"
+                    );
+                } else {
+                    assert!(
+                        step <= 0 && step >= delta,
+                        "iteration {iteration}: x/y overshoot -"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn deterministic_extreme_direct_advance_fuzz() {
+    let mut rng = DeterministicRng(0xD1B5_4A32_D192_ED03);
+    let max = MAX_WORLD_COORD_RAW;
+    let min = MIN_WORLD_COORD_RAW;
+    for iteration in 0..40_000u32 {
+        let direction =
+            match iteration % 6 {
+                0 => UnitVector::from_turn(Turn::from_raw(rng.next() as u16)),
+                1 => {
+                    let dx = rng.i32_inclusive(-max, max);
+                    let dy = rng.i32_inclusive(-max, max);
+                    if dx == 0 && dy == 0 {
+                        UnitVector::EAST
+                    } else {
+                        UnitVector::normalize_raw(dx, dy).unwrap_or(UnitVector::EAST)
+                    }
+                }
+                2 => {
+                    // Valid boundary tolerance vectors around each quadrant.
+                    let (sx, sy) = match rng.next() % 4 {
+                        0 => (1i32, 1i32),
+                        1 => (-1, 1),
+                        2 => (-1, -1),
+                        _ => (1, -1),
+                    };
+                    let extra = rng.i32_inclusive(-5_000, 5_000);
+                    UnitVector::from_raw(sx * 65_536, sy * extra.clamp(-5_000, 5_000)).unwrap()
+                }
+                3 => UnitVector::normalize(vector_raw(
+                    rng.i32_inclusive(-65_536, 65_536),
+                    rng.i32_inclusive(-65_536, 65_536),
+                ))
+                .unwrap_or(UnitVector::NORTH),
+                4 => UnitVector::from_raw(0, if rng.next() & 1 == 0 { 65_536 } else { -65_536 })
+                    .unwrap(),
+                _ => UnitVector::from_raw(if rng.next() & 1 == 0 { 65_536 } else { -65_536 }, 0)
+                    .unwrap(),
+            };
+        let max_raw = match iteration % 5 {
+            0 => 0,
+            1 => rng.i32_inclusive(0, 8),
+            2 => rng.i32_inclusive(0, 70_000),
+            3 => rng.i32_inclusive(0, max),
+            _ => max,
+        };
+        let max_delta = coord_raw(max_raw);
+        let step = direction.bounded_scaled(max_delta).unwrap();
+        let used_sq = step.length_squared();
+        let max_sq = (max_raw as u128) * (max_raw as u128);
+        assert!(
+            used_sq <= max_sq,
+            "iteration {iteration}: bounded_scaled used^2 {used_sq} > max^2 {max_sq} dir {:?} max {max_raw}",
+            direction.raw_components()
+        );
+        if max_raw == 0 {
+            assert_eq!(step, WorldVector::ZERO);
+        } else {
+            assert_ne!(step, WorldVector::ZERO, "iteration {iteration}: tiny stall");
+        }
+        for (component, unit) in [
+            (step.dx.raw(), direction.raw_x()),
+            (step.dy.raw(), direction.raw_y()),
+        ] {
+            if component != 0 {
+                assert_eq!(component.signum(), unit.signum(), "sign reversed");
+            }
+        }
+
+        let from = point_raw(rng.i32_inclusive(min, max), rng.i32_inclusive(min, max));
+        let expected = match from.checked_add_vector(step) {
+            Ok(position) => Ok(Advance {
+                position,
+                used: step,
+            }),
+            Err(_) => Err(GeometryError::Overflow),
+        };
+        let actual = advance_towards(from, direction, max_delta);
+        assert_eq!(
+            actual, expected,
+            "iteration {iteration}: direct advance mismatch from {from:?} step {step:?}"
+        );
+    }
+}
+
+#[test]
 fn deterministic_movement_sequence_golden() {
     // Deterministic command sequence used by native tests and the external
     // WASM smoke harness: three east ticks at 5 units, then two diagonal
@@ -1152,11 +1911,12 @@ fn deterministic_movement_sequence_golden() {
     let diagonal = UnitVector::normalize(vector_units(1, 1)).unwrap();
     for _ in 0..2 {
         let step = advance_towards(position, diagonal, speed).unwrap();
-        assert_eq!(step.used, vector_raw(231_705, 231_705));
+        assert_eq!(step.used, vector_raw(231_704, 231_704));
+        assert!(step.used.length_squared() <= (speed.raw() as u128).pow(2));
         position = step.position;
         history.push(position);
     }
-    assert_eq!(position, point_raw(1_446_450, 463_410));
+    assert_eq!(position, point_raw(1_446_448, 463_408));
     assert_eq!(history.last(), Some(&position));
 
     // Recomputing the same copied commands is bit-identical.
