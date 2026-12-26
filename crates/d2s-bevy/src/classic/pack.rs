@@ -1,12 +1,16 @@
-//! Native Classic probe scene loader/resolver over an explicit
-//! [`LocalClassicPack`] root and provenance file.
+//! Dual-target Classic probe scene loader/resolver over an explicit pack
+//! reader, plus the staged browser asset-plan driver.
 //!
-//! This module is compiled only for non-WASM targets: all reads go through the
-//! validated pack guard (`LocalClassicPack` canonical root, symlink rejection,
-//! retained media group checks, bounded reads, verified manifest hashes). The
-//! loader is synchronous for the bounded native debug scene; no browser asset
-//! transport is implied. Pure visual mapping, placement and prepared-scene
-//! types remain available on WASM.
+//! All reads go through the synchronous read-only [`ClassicPackReader`] seam.
+//! Native hosts use `LocalClassicPack` (canonical root, symlink rejection,
+//! retained media group checks, bounded reads, verified manifest hashes)
+//! through `ClassicFrameResolver::open` and `prepare_classic_probe_scene`.
+//! Browser hosts derive the exact bounded
+//! requests from Rust and stage immutable bytes into `MemoryClassicPack`
+//! through [`ClassicBrowserPackPlan`], which builds and validates the same
+//! [`PreparedClassicScene`] before sealing successfully loaded media. The generic resolver and plan compile on native
+//! and WASM; no browser fetch, network or filesystem fallback exists here and
+//! the native filesystem factory is `cfg`-gated to non-WASM targets.
 //!
 //! # Lazy, bounded loading
 //!
@@ -29,16 +33,20 @@
 //! a procedural placeholder.
 
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
 use std::sync::Arc;
 
+#[cfg(not(target_arch = "wasm32"))]
+use d2s_classic_assets::LocalClassicPack;
 use d2s_classic_assets::direction::DirectionLut;
 use d2s_classic_assets::geometry::PixelSize;
 use d2s_classic_assets::{
-    AssetRelPath, ClassicAssetError, GearBinLimits, GearClassManifest, GearClassProfile,
-    GearComposeLimits, GearCompositionPass, GearEquipment, GearFacing, GearMetadata,
-    LocalClassicPack, MonsterByteTotals, PackedSheet, PngDecodeLimits, SLICE_MAX_FILE_BYTES,
-    SheetFrame, TerrainManifest, TimingsDocument, compose_resolved_gear_frame, decode_png_rgba8,
+    AssetRelPath, ClassicAssetError, ClassicPackReader, GearBinLimits, GearClassManifest,
+    GearClassProfile, GearComposeLimits, GearCompositionPass, GearEquipment, GearFacing,
+    GearMetadata, MemoryClassicPack, MemoryPackLimits, MonsterByteTotals, PackProvenance,
+    PackRequest, PackedSheet, PngDecodeLimits, SLICE_MAX_FILE_BYTES, SheetFrame, TerrainManifest,
+    TimingsDocument, compose_resolved_gear_frame, decode_png_rgba8, gear_bin_asset_path,
     load_resolved_gear_sheets_with_stats, read_png_dimensions, resolve_idle_gear_animation,
     sha256_bytes, to_hex, validate_packed_sheet_totals,
 };
@@ -86,9 +94,35 @@ struct FallenState {
     timing_fps: f64,
 }
 
+const MONSTERS_MANIFEST_PATH: &str = "monsters.json";
+const TIMINGS_MANIFEST_PATH: &str = "timings.json";
+
+/// Target-default pack reader for a bare `ClassicFrameResolver`.
+///
+/// On native targets bare `ClassicFrameResolver` means
+/// `ClassicFrameResolver<LocalClassicPack>` exactly as before; on WASM (where
+/// `LocalClassicPack` is not compiled) it means
+/// `ClassicFrameResolver<MemoryClassicPack>`. Explicit generic parameters
+/// (`ClassicFrameResolver<MemoryClassicPack>`, `ClassicFrameResolver<&MemoryClassicPack>`)
+/// always work on both targets.
+#[cfg(not(target_arch = "wasm32"))]
+pub type ClassicDefaultPackReader = LocalClassicPack;
+/// Target-default pack reader for a bare `ClassicFrameResolver` (WASM).
+#[cfg(target_arch = "wasm32")]
+pub type ClassicDefaultPackReader = MemoryClassicPack;
+
 /// Renderer-local Classic probe frame resolver with lazy bounded caches.
-pub struct ClassicFrameResolver {
-    pack: LocalClassicPack,
+///
+/// Generic over the synchronous read-only [`ClassicPackReader`] seam with a
+/// target-specific default: native bare `ClassicFrameResolver` is
+/// `ClassicFrameResolver<LocalClassicPack>` (preserving `open`/`pack`), while
+/// browser hosts use explicit `ClassicFrameResolver<MemoryClassicPack>` /
+/// `ClassicFrameResolver<&MemoryClassicPack>` or drive a sealed
+/// `MemoryClassicPack` through [`ClassicBrowserPackPlan`]. Loading/caching
+/// behavior is identical for every reader; no filesystem, network, clock or
+/// simulation state is touched here.
+pub struct ClassicFrameResolver<P: ClassicPackReader = ClassicDefaultPackReader> {
+    pack: P,
     gear: Option<GearState>,
     fallen: Option<FallenState>,
     terrain: Option<TerrainManifest>,
@@ -97,15 +131,19 @@ pub struct ClassicFrameResolver {
     stats: ClassicResolverStats,
 }
 
-impl ClassicFrameResolver {
+#[cfg(not(target_arch = "wasm32"))]
+impl ClassicFrameResolver<LocalClassicPack> {
     /// Open an explicit root + provenance file through the validated pack guard.
     pub fn open(root: &Path, provenance: &Path) -> Result<Self, ClassicSceneError> {
         let pack = LocalClassicPack::open(root, provenance)?;
         Ok(Self::from_pack(pack))
     }
+}
 
-    /// Wrap an already-opened validated local pack.
-    pub fn from_pack(pack: LocalClassicPack) -> Self {
+impl<P: ClassicPackReader> ClassicFrameResolver<P> {
+    /// Wrap an already-opened validated pack (native `LocalClassicPack` or
+    /// sealed `MemoryClassicPack`, borrowed or owned).
+    pub fn from_pack(pack: P) -> Self {
         Self {
             pack,
             gear: None,
@@ -121,7 +159,7 @@ impl ClassicFrameResolver {
         }
     }
 
-    pub fn pack(&self) -> &LocalClassicPack {
+    pub fn pack(&self) -> &P {
         &self.pack
     }
 
@@ -276,9 +314,9 @@ impl ClassicFrameResolver {
         if self.fallen.is_some() {
             return Ok(());
         }
-        let monsters_bytes = self.read_verified_manifest("monsters.json")?;
+        let monsters_bytes = self.read_verified_manifest(MONSTERS_MANIFEST_PATH)?;
         let totals = MonsterByteTotals::from_json_bytes(&monsters_bytes)?;
-        let timings_bytes = self.read_verified_manifest("timings.json")?;
+        let timings_bytes = self.read_verified_manifest(TIMINGS_MANIFEST_PATH)?;
         let timings = TimingsDocument::from_json_bytes(&timings_bytes)?;
         let fallen_rel = AssetRelPath::parse(FALLEN1_MANIFEST_PATH)?;
         let fallen_bytes = self.read_retained(&fallen_rel)?;
@@ -758,6 +796,446 @@ impl ClassicFrameResolver {
     }
 }
 
+/// Explicit phase of a [`ClassicBrowserPackPlan`].
+///
+/// Requests only ever move forward (`TopLevelManifests` -> `RootRetained` ->
+/// `LeafRetained` -> `Ready`); any staging or parse failure leaves the phase at
+/// its previous value so the host can recover by supplying the correct bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClassicBrowserPackPhase {
+    /// The four provenance-hashed top-level manifests (`gear.json`,
+    /// `monsters.json`, `tiles.json`, `timings.json`) are pending/supplied.
+    TopLevelManifests,
+    /// Retained root files derived from the top-level manifests
+    /// (`gear/sorceress.json`, `sprites/monsters/fallen1.json` and the Blood
+    /// Moor atlas path from `tiles.json`) are pending/supplied.
+    RootRetained,
+    /// Gear `.bin` sheets and packed monster pages derived from the retained
+    /// manifests are pending/supplied.
+    LeafRetained,
+    /// Every derived request is staged; [`finish`] validates the complete
+    /// scene, then seals only after successful construction.
+    ///
+    /// [`finish`]: ClassicBrowserPackPlan::finish
+    Ready,
+}
+
+/// Rust-driven staged asset plan for the bounded Classic probe scene on WASM
+/// or any host that wants to supply pack bytes without filesystem reads.
+///
+/// The host only ever sees typed [`PackRequest`] values derived by Rust:
+///
+/// 1. [`from_provenance_bytes`](Self::from_provenance_bytes) parses provenance
+///    and requests the four hashed top-level manifests.
+/// 2. Repeatedly call [`pending_requests`](Self::pending_requests); for every
+///    returned request fetch/read that exact relative path and call
+///    [`stage_file`](Self::stage_file) once with the bytes. After the current
+///    phase is fully staged the next `pending_requests` call parses the
+///    already-verified manifests strictly and derives the next retained
+///    requests (never a path supplied by JavaScript, never file enumeration
+///    and never a guessed tree). Stage/parse errors propagate as typed
+///    [`ClassicSceneError`] values with no placeholder fallback.
+/// 3. When `pending_requests` returns an empty list,
+///    [`finish`](Self::finish) validates the complete build from the staged
+///    bytes through a requested-path reader, and only then calls
+///    `MemoryClassicPack::seal()` and returns the [`PreparedClassicScene`].
+///    A failed `finish` (missing request, decode/gear/scene error) propagates
+///    the original typed error, returns no scene/pixels, leaves the plan
+///    unsealed (phase `Ready`, staged bytes and state unchanged for inspection
+///    and repeated failure) so the host can correct the upstream source and
+///    perform an explicit full [`reset`](Self::reset); re-supplying an
+///    already-staged path in place remains `DuplicateSource`. A supply/request
+///    after a successful seal is the typed `SourceAfterSeal` failure, and the
+///    resolver rejects any newly needed path with `SourceAfterSeal` instead of
+///    requesting ambient bytes.
+///
+/// The default budgets are [`MemoryPackLimits::default()`]: 4 MiB per file
+/// (`DEFAULT_MEMORY_MAX_FILE_BYTES`) and 16 MiB total
+/// (`DEFAULT_MEMORY_MAX_TOTAL_BYTES`) for this bounded probe scene. They are
+/// deliberately not a whole-game pack budget. The driver performs no network,
+/// filesystem, clock or simulation access; it holds only the immutable
+/// `MemoryClassicPack` plus resolved metadata.
+pub struct ClassicBrowserPackPlan {
+    pack: MemoryClassicPack,
+    phase: ClassicBrowserPackPhase,
+    gear_metadata: Option<GearMetadata>,
+    monster_totals: Option<MonsterByteTotals>,
+    timings: Option<TimingsDocument>,
+}
+
+impl ClassicBrowserPackPlan {
+    const MAX_PHASE_TRANSITIONS: usize = 4;
+
+    /// Initialize from provenance bytes with the bounded default budgets.
+    ///
+    /// Equivalent to `from_provenance_bytes_with_limits(bytes,
+    /// MemoryPackLimits::default())`; fails typed (`UnverifiedPack`, or
+    /// `MissingHash` when any of the four scene manifests is not hashed by
+    /// provenance).
+    pub fn from_provenance_bytes(provenance_bytes: &[u8]) -> Result<Self, ClassicSceneError> {
+        Self::from_provenance_bytes_with_limits(provenance_bytes, MemoryPackLimits::default())
+    }
+
+    /// Initialize from provenance bytes with explicit per-file/total staging
+    /// budgets (see [`MemoryPackLimits`]).
+    pub fn from_provenance_bytes_with_limits(
+        provenance_bytes: &[u8],
+        limits: MemoryPackLimits,
+    ) -> Result<Self, ClassicSceneError> {
+        let mut pack =
+            MemoryClassicPack::from_provenance_bytes_with_limits(provenance_bytes, limits)?;
+        for path in [
+            GEAR_METADATA_PATH,
+            MONSTERS_MANIFEST_PATH,
+            TERRAIN_MANIFEST_PATH,
+            TIMINGS_MANIFEST_PATH,
+        ] {
+            let rel = AssetRelPath::parse(path)?;
+            pack.require_manifest(&rel)?;
+        }
+        Ok(Self {
+            pack,
+            phase: ClassicBrowserPackPhase::TopLevelManifests,
+            gear_metadata: None,
+            monster_totals: None,
+            timings: None,
+        })
+    }
+
+    /// Current explicit driver phase.
+    pub fn phase(&self) -> ClassicBrowserPackPhase {
+        self.phase
+    }
+
+    /// Whether [`finish`](Self::finish) has successfully sealed the memory pack.
+    pub fn is_sealed(&self) -> bool {
+        self.pack.is_sealed()
+    }
+
+    /// Configured per-file/total staging budgets.
+    pub fn limits(&self) -> MemoryPackLimits {
+        self.pack.limits()
+    }
+
+    /// Total bytes currently held in immutable staged storage.
+    pub fn staged_total_bytes(&self) -> u64 {
+        self.pack.staged_total_bytes()
+    }
+
+    /// All Rust-derived requests (staged and pending), stably ordered with
+    /// manifests first, then retained files by path.
+    pub fn requests(&self) -> Vec<PackRequest> {
+        self.pack.requests()
+    }
+
+    /// Advance Rust-side request derivation when the current phase is fully
+    /// staged, then return the requests still awaiting host supply.
+    ///
+    /// Safe to call repeatedly: it is idempotent while requests are pending.
+    /// Stage/parse failures from derived manifests propagate as typed errors
+    /// without advancing the phase or sealing the pack.
+    pub fn pending_requests(&mut self) -> Result<Vec<PackRequest>, ClassicSceneError> {
+        let mut transitions = 0usize;
+        loop {
+            let pending = self.pack.pending_requests();
+            if !pending.is_empty() {
+                return Ok(pending);
+            }
+            match self.phase {
+                ClassicBrowserPackPhase::Ready => return Ok(pending),
+                ClassicBrowserPackPhase::TopLevelManifests => {
+                    if transitions >= Self::MAX_PHASE_TRANSITIONS {
+                        return Err(ClassicSceneError::InvalidPreparedScene {
+                            reason: "browser pack plan phase transitions exceeded bound"
+                                .to_string(),
+                        });
+                    }
+                    transitions += 1;
+                    self.derive_root_retained_requests()?;
+                }
+                ClassicBrowserPackPhase::RootRetained => {
+                    if transitions >= Self::MAX_PHASE_TRANSITIONS {
+                        return Err(ClassicSceneError::InvalidPreparedScene {
+                            reason: "browser pack plan phase transitions exceeded bound"
+                                .to_string(),
+                        });
+                    }
+                    transitions += 1;
+                    self.derive_leaf_retained_requests()?;
+                }
+                ClassicBrowserPackPhase::LeafRetained => {
+                    self.phase = ClassicBrowserPackPhase::Ready;
+                }
+            }
+        }
+    }
+
+    /// Supply one requested file exactly once.
+    ///
+    /// All failure modes are the typed `MemoryClassicPack::stage_file` errors
+    /// (`SourceAfterSeal`, `UnexpectedSource`, `DuplicateSource`,
+    /// `MissingRetained`, `LimitExceeded`, `HashMismatch`). Failures are atomic:
+    /// no bytes or budget are consumed and the current phase/previous good
+    /// state is preserved so the host may retry with the correct bytes.
+    pub fn stage_file(
+        &mut self,
+        path: &AssetRelPath,
+        bytes: &[u8],
+    ) -> Result<(), ClassicSceneError> {
+        self.pack.stage_file(path, bytes)?;
+        Ok(())
+    }
+
+    /// Validate and build the bounded probe scene from the staged bytes, then
+    /// seal the memory pack.
+    ///
+    /// Refuses typed before seal when any request is still pending
+    /// (`MissingRequiredContent` for the first pending path), preserving the
+    /// resumable unsealed state. When every request is staged, the complete
+    /// scene is built through a requested-path reader over the unsealed
+    /// `MemoryClassicPack` (whose read methods are valid before seal), so any
+    /// corrupt retained bytes, decode/gear failure or geometry error surfaces
+    /// as the original typed error with no scene/pixels and `is_sealed()` still
+    /// `false`, phase `Ready`, and staged bytes unchanged. Only after a
+    /// successful build is `MemoryClassicPack::seal()` called; a repeated
+    /// successful `finish` is idempotent and returns the same scene.
+    ///
+    /// Recovery from a failed `finish` is the explicit full
+    /// [`reset`](Self::reset) (fresh immutable bytes), never in-place mutation
+    /// of already-staged buffers.
+    pub fn finish(&mut self) -> Result<PreparedClassicScene, ClassicSceneError> {
+        let pending = self.pending_requests()?;
+        if let Some(request) = pending.first() {
+            return Err(ClassicSceneError::Asset(
+                ClassicAssetError::MissingRequiredContent {
+                    path: request.path.clone(),
+                },
+            ));
+        }
+        let scene = {
+            let requested: BTreeSet<AssetRelPath> = self
+                .pack
+                .requests()
+                .into_iter()
+                .map(|request| request.path)
+                .collect();
+            let reader = PlanReader {
+                pack: &self.pack,
+                requested,
+            };
+            let mut resolver = ClassicFrameResolver::from_pack(reader);
+            resolver.build_probe_scene()?
+        };
+        self.pack.seal()?;
+        Ok(scene)
+    }
+
+    /// Explicitly discard the entire current plan and start over from
+    /// `provenance_bytes` with the same [`MemoryPackLimits`].
+    ///
+    /// This is the recovery path after a failed [`finish`](Self::finish)
+    /// (corrupt retained bytes, decode or gear failure) or to restart from
+    /// scratch: already-staged immutable bytes, derived manifest metadata and
+    /// sealed state are dropped together and never mutated in place. The
+    /// candidate is built and verified first; its parsed provenance must equal
+    /// the active plan's provenance (probe, build identity, manifest digests,
+    /// media roots), so a reset cannot silently switch to a different pack.
+    /// On any validation or provenance-mismatch error the active plan is left
+    /// completely untouched and the typed error is returned. On success the
+    /// plan is `TopLevelManifests`, unsealed, holds zero staged bytes and
+    /// requests exactly the four hashed top-level manifests again; previously
+    /// retained-only paths must be rediscovered through the normal
+    /// manifest -> retained -> leaf sequence before they can be staged, and no
+    /// prior image/scene state survives. Valid reset is idempotent.
+    pub fn reset(&mut self, provenance_bytes: &[u8]) -> Result<(), ClassicSceneError> {
+        let candidate =
+            Self::from_provenance_bytes_with_limits(provenance_bytes, self.pack.limits())?;
+        if candidate.pack.provenance() != self.pack.provenance() {
+            return Err(ClassicSceneError::Asset(ClassicAssetError::UnverifiedPack {
+                reason: "reset provenance differs from the active plan provenance (build/content identity)"
+                    .to_string(),
+            }));
+        }
+        *self = candidate;
+        Ok(())
+    }
+
+    fn read_manifest(&self, path: &str) -> Result<Vec<u8>, ClassicSceneError> {
+        let rel = AssetRelPath::parse(path)?;
+        Ok(self
+            .pack
+            .read_verified_manifest(&rel, SLICE_MAX_FILE_BYTES)?)
+    }
+
+    fn derive_root_retained_requests(&mut self) -> Result<(), ClassicSceneError> {
+        let gear_bytes = self.read_manifest(GEAR_METADATA_PATH)?;
+        let gear_metadata = GearMetadata::from_json_bytes(&gear_bytes)?;
+        let monsters_bytes = self.read_manifest(MONSTERS_MANIFEST_PATH)?;
+        let monster_totals = MonsterByteTotals::from_json_bytes(&monsters_bytes)?;
+        let timings_bytes = self.read_manifest(TIMINGS_MANIFEST_PATH)?;
+        let timings = TimingsDocument::from_json_bytes(&timings_bytes)?;
+        let tiles_bytes = self.read_manifest(TERRAIN_MANIFEST_PATH)?;
+        let terrain = TerrainManifest::from_json_bytes(&tiles_bytes)?;
+        let area_id = PROBE_TERRAIN_AREA.to_string();
+        let area = terrain.require_area(PROBE_TERRAIN_AREA)?;
+        area.ensure_floor_probe_supported(&area_id)?;
+        let paths = [
+            AssetRelPath::parse(SORCERESS_GEAR_MANIFEST_PATH)?,
+            AssetRelPath::parse(FALLEN1_MANIFEST_PATH)?,
+            area.file.clone(),
+        ];
+        for path in &paths {
+            self.pack.provenance().ensure_retained(path)?;
+        }
+        for path in &paths {
+            self.pack.require_retained_file(path)?;
+        }
+        self.gear_metadata = Some(gear_metadata);
+        self.monster_totals = Some(monster_totals);
+        self.timings = Some(timings);
+        self.phase = ClassicBrowserPackPhase::RootRetained;
+        Ok(())
+    }
+
+    fn derive_leaf_retained_requests(&mut self) -> Result<(), ClassicSceneError> {
+        let gear_metadata =
+            self.gear_metadata
+                .as_ref()
+                .ok_or_else(|| ClassicSceneError::InvalidPreparedScene {
+                    reason: "browser pack plan gear metadata is missing".to_string(),
+                })?;
+        let monster_totals = self.monster_totals.as_ref().ok_or_else(|| {
+            ClassicSceneError::InvalidPreparedScene {
+                reason: "browser pack plan monster totals are missing".to_string(),
+            }
+        })?;
+        let timings =
+            self.timings
+                .as_ref()
+                .ok_or_else(|| ClassicSceneError::InvalidPreparedScene {
+                    reason: "browser pack plan timings are missing".to_string(),
+                })?;
+
+        let sorceress_rel = AssetRelPath::parse(SORCERESS_GEAR_MANIFEST_PATH)?;
+        let sorceress_bytes = self
+            .pack
+            .read_retained_file(&sorceress_rel, SLICE_MAX_FILE_BYTES)?;
+        let manifest = GearClassManifest::from_json_bytes(&sorceress_bytes)?;
+        let profile = GearClassProfile::sorceress_evidenced();
+        let resolved =
+            resolve_idle_gear_animation(gear_metadata, &manifest, &profile, &GearEquipment::new())?;
+        if resolved.animation_key() != "STF-NU" || resolved.mode() != "NU" {
+            return Err(ClassicSceneError::UnsupportedAsset {
+                subject: profile.class_id().to_string(),
+                reason: format!(
+                    "probe profile requires empty STF-NU idle, resolved {} / {}",
+                    resolved.animation_key(),
+                    resolved.mode()
+                ),
+            });
+        }
+        let mut paths = Vec::new();
+        for layer in resolved.layers() {
+            if let Some(stem) = layer.sheet_stem() {
+                paths.push(gear_bin_asset_path(profile.class_id(), stem)?);
+            }
+        }
+
+        let fallen_rel = AssetRelPath::parse(FALLEN1_MANIFEST_PATH)?;
+        let fallen_bytes = self
+            .pack
+            .read_retained_file(&fallen_rel, SLICE_MAX_FILE_BYTES)?;
+        let fallen_value = d2s_classic_assets::terrain::parse_strict_json_bytes(
+            &fallen_bytes,
+            FALLEN1_MANIFEST_PATH,
+        )?;
+        let modes =
+            fallen_value
+                .as_object()
+                .ok_or_else(|| ClassicSceneError::UnsupportedAsset {
+                    subject: FALLEN1_MANIFEST_PATH.to_string(),
+                    reason: "monster look manifest is not a mode map object".to_string(),
+                })?;
+        let nu = modes
+            .get("NU")
+            .ok_or_else(|| ClassicSceneError::MissingRequiredContent {
+                subject: format!("{FALLEN1_MANIFEST_PATH} mode NU"),
+            })?;
+        let sheet = PackedSheet::from_manifest_value(nu)?;
+        if monster_totals.declared("fallen1", "NU").is_none() {
+            return Err(ClassicSceneError::MissingRequiredContent {
+                subject: "monsters.json fallen1.NU".to_string(),
+            });
+        }
+        timings.validate_sheet("fallen1", "NU", &sheet)?;
+        if timings.timing("fallen1", "NU").is_none() {
+            return Err(ClassicSceneError::MissingRequiredContent {
+                subject: "timings.json fallen1.NU".to_string(),
+            });
+        }
+        for page in sheet.pages() {
+            paths.push(page.clone());
+        }
+
+        for path in &paths {
+            self.pack.provenance().ensure_retained(path)?;
+        }
+        for path in &paths {
+            self.pack.require_retained_file(path)?;
+        }
+        self.phase = ClassicBrowserPackPhase::LeafRetained;
+        Ok(())
+    }
+}
+
+/// Requested-path reader view over the plan's memory pack.
+///
+/// Used by [`ClassicBrowserPackPlan::finish`] while the pack is still
+/// unsealed (staged bytes are readable before seal) and after success while
+/// sealed. Reads only paths Rust requested before build; a newly needed path
+/// is `MissingRequiredContent` before seal and the typed `SourceAfterSeal`
+/// failure after seal, never a silent request or ambient fallback.
+struct PlanReader<'a> {
+    pack: &'a MemoryClassicPack,
+    requested: BTreeSet<AssetRelPath>,
+}
+
+impl PlanReader<'_> {
+    fn ensure_requested(&self, rel: &AssetRelPath) -> Result<(), ClassicAssetError> {
+        if self.requested.contains(rel) {
+            Ok(())
+        } else if self.pack.is_sealed() {
+            Err(ClassicAssetError::SourceAfterSeal { path: rel.clone() })
+        } else {
+            Err(ClassicAssetError::MissingRequiredContent { path: rel.clone() })
+        }
+    }
+}
+
+impl ClassicPackReader for PlanReader<'_> {
+    fn provenance(&self) -> &PackProvenance {
+        self.pack.provenance()
+    }
+
+    fn read_verified_manifest(
+        &self,
+        rel: &AssetRelPath,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>, ClassicAssetError> {
+        self.ensure_requested(rel)?;
+        self.pack.read_verified_manifest(rel, max_bytes)
+    }
+
+    fn read_retained_file(
+        &self,
+        rel: &AssetRelPath,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>, ClassicAssetError> {
+        self.ensure_requested(rel)?;
+        self.pack.read_retained_file(rel, max_bytes)
+    }
+}
+
 fn actor_report(
     role: ClassicActorRole,
     resolved: &ClassicResolvedFrame,
@@ -830,7 +1308,8 @@ fn actor_report(
 }
 
 /// Open an explicit snapshot root + provenance path and build the bounded
-/// Classic probe scene synchronously.
+/// Classic probe scene synchronously (native filesystem factory only).
+#[cfg(not(target_arch = "wasm32"))]
 pub fn prepare_classic_probe_scene(
     root: &Path,
     provenance: &Path,
@@ -839,15 +1318,30 @@ pub fn prepare_classic_probe_scene(
     resolver.build_probe_scene()
 }
 
-/// Build the bounded probe scene from an already-open validated pack.
-pub fn prepare_classic_probe_scene_from_pack(
-    pack: LocalClassicPack,
+/// Build the bounded probe scene from an already-open validated pack
+/// (native `LocalClassicPack` or a sealed `MemoryClassicPack`).
+pub fn prepare_classic_probe_scene_from_pack<P: ClassicPackReader>(
+    pack: P,
 ) -> Result<PreparedClassicScene, ClassicSceneError> {
     let mut resolver = ClassicFrameResolver::from_pack(pack);
     resolver.build_probe_scene()
 }
 
-#[cfg(test)]
+// WASM compile-time contract: the explicit memory reader and browser plan are
+// constructible without `LocalClassicPack` or any native filesystem factory.
+#[cfg(target_arch = "wasm32")]
+const _: fn(&[u8]) -> Result<ClassicBrowserPackPlan, ClassicSceneError> =
+    ClassicBrowserPackPlan::from_provenance_bytes;
+#[cfg(target_arch = "wasm32")]
+const _: fn(MemoryClassicPack) -> ClassicFrameResolver<MemoryClassicPack> =
+    ClassicFrameResolver::<MemoryClassicPack>::from_pack;
+#[cfg(target_arch = "wasm32")]
+const _: Option<ClassicFrameResolver> = None;
+#[cfg(target_arch = "wasm32")]
+const _: fn(MemoryClassicPack) -> Result<PreparedClassicScene, ClassicSceneError> =
+    prepare_classic_probe_scene_from_pack::<MemoryClassicPack>;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
     use std::io::Write;
@@ -989,6 +1483,92 @@ mod tests {
             other => panic!("expected typed missing content, got {other:?}"),
         }
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn plan_reader_reads_requested_paths_before_and_after_seal_and_rejects_new_paths() {
+        let prov = provenance_bytes_multi(&[("gear.json", b"{}")], &[("tiles", 1)]);
+        let mut pack = d2s_classic_assets::MemoryClassicPack::from_provenance_bytes(&prov).unwrap();
+        let gear_rel = AssetRelPath::parse("gear.json").unwrap();
+        let tile_rel = AssetRelPath::parse("tiles/scene.png").unwrap();
+        pack.require_manifest(&gear_rel).unwrap();
+        pack.require_retained_file(&tile_rel).unwrap();
+        pack.stage_file(&gear_rel, b"{}").unwrap();
+        pack.stage_file(&tile_rel, b"png-bytes").unwrap();
+        assert!(!pack.is_sealed());
+
+        let requested = BTreeSet::from([gear_rel.clone(), tile_rel.clone()]);
+        let reader = PlanReader {
+            pack: &pack,
+            requested: requested.clone(),
+        };
+        // Staged bytes are readable through the requested-path reader before
+        // seal, so finish can validate the full build before sealing.
+        assert_eq!(
+            reader
+                .read_verified_manifest(&gear_rel, SLICE_MAX_FILE_BYTES)
+                .unwrap(),
+            b"{}"
+        );
+        assert_eq!(
+            reader
+                .read_retained_file(&tile_rel, SLICE_MAX_FILE_BYTES)
+                .unwrap(),
+            b"png-bytes"
+        );
+        let before_seal_extra = AssetRelPath::parse("tiles/other.png").unwrap();
+        match reader
+            .read_retained_file(&before_seal_extra, SLICE_MAX_FILE_BYTES)
+            .unwrap_err()
+        {
+            ClassicAssetError::MissingRequiredContent { path } => {
+                assert_eq!(path, before_seal_extra);
+            }
+            other => panic!("expected MissingRequiredContent before seal, got {other:?}"),
+        }
+        assert!(matches!(
+            reader
+                .read_verified_manifest(&tile_rel, SLICE_MAX_FILE_BYTES)
+                .unwrap_err(),
+            ClassicAssetError::MissingHash { .. }
+        ));
+        drop(reader);
+
+        pack.seal().unwrap();
+        match pack.require_retained_file(&before_seal_extra).unwrap_err() {
+            ClassicAssetError::SourceAfterSeal { path } => assert_eq!(path, before_seal_extra),
+            other => panic!("expected SourceAfterSeal from require, got {other:?}"),
+        }
+        match pack.stage_file(&before_seal_extra, b"x").unwrap_err() {
+            ClassicAssetError::SourceAfterSeal { path } => assert_eq!(path, before_seal_extra),
+            other => panic!("expected SourceAfterSeal from stage, got {other:?}"),
+        }
+
+        let reader = PlanReader {
+            pack: &pack,
+            requested,
+        };
+        assert_eq!(
+            reader
+                .read_verified_manifest(&gear_rel, SLICE_MAX_FILE_BYTES)
+                .unwrap(),
+            b"{}"
+        );
+        assert_eq!(
+            reader
+                .read_retained_file(&tile_rel, SLICE_MAX_FILE_BYTES)
+                .unwrap(),
+            b"png-bytes"
+        );
+        match reader
+            .read_retained_file(&before_seal_extra, SLICE_MAX_FILE_BYTES)
+            .unwrap_err()
+        {
+            ClassicAssetError::SourceAfterSeal { path } => {
+                assert_eq!(path, before_seal_extra);
+            }
+            other => panic!("expected SourceAfterSeal from sealed reader, got {other:?}"),
+        }
     }
 
     #[test]
