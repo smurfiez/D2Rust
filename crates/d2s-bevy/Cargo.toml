@@ -9,5 +9,23 @@ publish.workspace = true
 [lints]
 workspace = true
 
+# Restricted Gate 0 feature set is intentional: no default features, no
+# multi_threaded, no 3d/ui/audio/gamepad/pbr/gltf collections.
 [dependencies]
+bevy = { version = "=0.20.1", default-features = false, features = [
+    "2d_bevy_render",
+    "default_app",
+    "bevy_winit",
+    "mouse",
+    "keyboard",
+] }
 d2s-client-api = { path = "../d2s-client-api" }
+
+# Native Linux windowing backends only; never enabled on other targets.
+[target.'cfg(target_os = "linux")'.dependencies]
+bevy = { version = "=0.20.1", default-features = false, features = ["x11", "wayland"] }
+
+# Browser target: WebGL2 renderer (GL backend). The Rust crate is the same on
+# native and wasm; only render_plugin() differs by cfg.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+bevy = { version = "=0.20.1", default-features = false, features = ["webgl2"] }
