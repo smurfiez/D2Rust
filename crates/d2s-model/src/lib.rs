@@ -15,6 +15,7 @@
 //! evidenced primitives and structural invariants.
 
 mod command;
+pub mod geometry;
 mod ids;
 mod numeric;
 mod save;
