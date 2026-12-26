@@ -310,7 +310,7 @@ fn find_section<'a>(html: &'a str, section_id: &str, label: &str) -> Result<&'a 
     Ok(&html[tag_end..close_start])
 }
 
-fn parse_cells(row_html: &str) -> Vec<String> {
+fn parse_raw_cells(row_html: &str) -> Vec<String> {
     let mut cells = Vec::new();
     let mut position = 0;
     while let Some((_start, _name_index, tag_end)) =
@@ -321,13 +321,13 @@ fn parse_cells(row_html: &str) -> Vec<String> {
             position = tag_end;
             continue;
         };
-        cells.push(cell_text(&row_html[tag_end..close_start]));
+        cells.push(row_html[tag_end..close_start].to_owned());
         position = close_end;
     }
     cells
 }
 
-fn parse_rows(table_html: &str) -> Vec<Vec<String>> {
+fn parse_raw_rows(table_html: &str) -> Vec<Vec<String>> {
     let mut rows = Vec::new();
     let mut position = 0;
     while let Some((_start, tag_end)) = find_single_named_open(table_html, "tr", position) {
@@ -335,13 +335,20 @@ fn parse_rows(table_html: &str) -> Vec<Vec<String>> {
             position = tag_end;
             continue;
         };
-        let cells = parse_cells(&table_html[tag_end..close_start]);
+        let cells = parse_raw_cells(&table_html[tag_end..close_start]);
         if !cells.is_empty() {
             rows.push(cells);
         }
         position = close_end;
     }
     rows
+}
+
+fn parse_rows(table_html: &str) -> Vec<Vec<String>> {
+    parse_raw_rows(table_html)
+        .iter()
+        .map(|cells| cells.iter().map(|raw| cell_text(raw)).collect())
+        .collect()
 }
 
 /// Parse all tables in a wiki section as rows of English cell text.
@@ -371,6 +378,159 @@ pub(crate) fn parse_section_tables(
         ));
     }
     Ok(tables)
+}
+
+/// Raw HTML inner content of every table cell in every table of a wiki
+/// section. Only the new narrow Sorceress extractors use this; the four
+/// Gate 0 extractors keep the exact English-cell `parse_section_tables`
+/// behaviour above.
+pub(crate) fn parse_section_raw_tables(
+    html: &str,
+    section_id: &str,
+    label: &str,
+) -> Result<Vec<Vec<Vec<String>>>, ContentError> {
+    let section = find_section(html, section_id, label)?;
+    let mut tables = Vec::new();
+    let mut position = 0;
+    while let Some((_start, tag_end)) = find_single_named_open(section, "table", position) {
+        let Some((close_start, close_end)) = find_closing_tag(section, "table", tag_end) else {
+            position = tag_end;
+            continue;
+        };
+        let rows = parse_raw_rows(&section[tag_end..close_start]);
+        if !rows.is_empty() {
+            tables.push(rows);
+        }
+        position = close_end;
+    }
+    if tables.is_empty() {
+        return Err(wiki_error(
+            "WIKI_TABLE_NOT_FOUND",
+            format!("{label}: no tables found in section #{section_id}"),
+        ));
+    }
+    Ok(tables)
+}
+
+/// Return the raw inner HTML of the single `<section id=...>` block.
+pub(crate) fn section_html<'a>(
+    html: &'a str,
+    section_id: &str,
+    label: &str,
+) -> Result<&'a str, ContentError> {
+    find_section(html, section_id, label)
+}
+
+/// Whether the page contains a `<section id=...>` opening tag.
+pub(crate) fn section_present(html: &str, section_id: &str) -> bool {
+    let mut position = 0;
+    while let Some((start, tag_end)) = find_single_named_open(html, "section", position) {
+        let tag = &html[start..tag_end];
+        if tag_has_id(tag, "section", section_id) {
+            return true;
+        }
+        position = tag_end;
+    }
+    false
+}
+
+/// Raw inner HTML of the single `<article>` block (the page's content,
+/// excluding navigation and site footer).
+pub(crate) fn article_html<'a>(html: &'a str, label: &str) -> Result<&'a str, ContentError> {
+    let mut position = 0;
+    let mut found: Option<(usize, usize)> = None;
+    while let Some((start, tag_end)) = find_single_named_open(html, "article", position) {
+        if found.is_some() {
+            return Err(wiki_error(
+                "EXTRACTOR_LAYOUT_UNSUPPORTED",
+                format!("{label}: multiple article blocks found"),
+            ));
+        }
+        found = Some((start, tag_end));
+        position = tag_end;
+    }
+    let Some((_start, tag_end)) = found else {
+        return Err(wiki_error(
+            "EXTRACTOR_LAYOUT_UNSUPPORTED",
+            format!("{label}: article block was not found"),
+        ));
+    };
+    let Some((close_start, _close_end)) = find_closing_tag(html, "article", tag_end) else {
+        return Err(wiki_error(
+            "EXTRACTOR_LAYOUT_UNSUPPORTED",
+            format!("{label}: article block has no closing tag"),
+        ));
+    };
+    Ok(&html[tag_end..close_start])
+}
+
+/// All English (`data-in="en"`) span texts inside a fragment, in document
+/// order, using the same tag stripping and whitespace collapsing as
+/// `cell_text`/`normalize_text`.
+pub(crate) fn english_span_texts(fragment: &str) -> Vec<String> {
+    let mut texts = Vec::new();
+    let mut position = 0;
+    while let Some((start, tag_end)) = find_single_named_open(fragment, "span", position) {
+        let tag = &fragment[start..tag_end];
+        if tag_has_attr(tag, "data-in=\"en\"")
+            && let Some((close_start, close_end)) = find_closing_tag(fragment, "span", tag_end)
+        {
+            texts.push(collapse_js_whitespace(&strip_tags(
+                &fragment[tag_end..close_start],
+            )));
+            position = close_end;
+            continue;
+        }
+        position = tag_end;
+    }
+    texts
+}
+
+/// Collapsed plain text of an arbitrary HTML fragment (tag stripping plus
+/// entity decoding), matching the whitespace rules used by the extractors.
+pub(crate) fn collapsed_plain_text(fragment: &str) -> String {
+    collapse_js_whitespace(&strip_tags(fragment))
+}
+
+/// Every non-overlapping `<tag ...>...</tag>` block in a fragment, returning
+/// the raw opening tag and the raw inner HTML. Only valid where `tag` does
+/// not nest inside itself (for example `dl`, `dt`, `dd`, `li`, `a`).
+pub(crate) fn element_blocks_with_open(fragment: &str, tag: &str) -> Vec<(String, String)> {
+    let mut blocks = Vec::new();
+    let mut position = 0;
+    while let Some((start, tag_end)) = find_single_named_open(fragment, tag, position) {
+        let open = fragment[start..tag_end].to_owned();
+        let Some((close_start, close_end)) = find_closing_tag(fragment, tag, tag_end) else {
+            position = tag_end;
+            continue;
+        };
+        blocks.push((open, fragment[tag_end..close_start].to_owned()));
+        position = close_end;
+    }
+    blocks
+}
+
+/// Byte ranges `(tag_start, tag_end)` of every opening `<tag ...>` occurrence.
+pub(crate) fn open_tag_ranges(fragment: &str, tag: &str) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let mut position = 0;
+    while let Some((start, tag_end)) = find_single_named_open(fragment, tag, position) {
+        ranges.push((start, tag_end));
+        position = tag_end;
+    }
+    ranges
+}
+
+/// Inner HTML of an element whose opening tag ends at `tag_end`, plus the
+/// end offset after its closing tag. The first closing tag after `tag_end`
+/// must belong to this element (no same-tag nesting).
+pub(crate) fn element_inner_from<'a>(
+    fragment: &'a str,
+    tag: &str,
+    tag_end: usize,
+) -> Option<(&'a str, usize)> {
+    let (close_start, close_end) = find_closing_tag(fragment, tag, tag_end)?;
+    Some((&fragment[tag_end..close_start], close_end))
 }
 
 /// Embedded build/commit stamp extraction result.

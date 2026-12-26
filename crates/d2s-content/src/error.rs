@@ -174,7 +174,7 @@ impl fmt::Display for ContentError {
             }
             ContentError::RecordTypeUnsupported { record_type } => write!(
                 f,
-                "unsupported record type {record_type:?}; supported types are class.base_attributes, class.starting_life, run.first_hand, run.initial_skills"
+                "unsupported record type {record_type:?}; supported types are class.base_attributes, class.starting_life, class.initial_mana, class.opening_skills, run.first_hand, run.initial_skills"
             ),
             ContentError::RecordTypeMismatch {
                 record_id,

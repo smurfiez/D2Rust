@@ -8,13 +8,19 @@ use crate::types::{
     ClassId, RecordId, Sha256Hex, SourceId, expect_bool, expect_object, parse_safe_uint,
 };
 
-/// Exact Gate 0 record type allow-list.
+/// Exact typed record type allow-list: the four Gate 0 record types plus
+/// the two Sorceress opening-evidence record types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RecordType {
     /// `class.base_attributes`
     ClassBaseAttributes,
     /// `class.starting_life`
     ClassStartingLife,
+    /// `class.initial_mana`: class-scoped initial mana rule (Sorceress only).
+    ClassMana,
+    /// `class.opening_skills`: class-scoped basic normal opening skills
+    /// (Sorceress only).
+    ClassOpeningSkills,
     /// `run.first_hand`
     RunFirstHand,
     /// `run.initial_skills`
@@ -22,9 +28,11 @@ pub enum RecordType {
 }
 
 impl RecordType {
-    pub const ALL: [RecordType; 4] = [
+    pub const ALL: [RecordType; 6] = [
         RecordType::ClassBaseAttributes,
         RecordType::ClassStartingLife,
+        RecordType::ClassMana,
+        RecordType::ClassOpeningSkills,
         RecordType::RunFirstHand,
         RecordType::RunInitialSkills,
     ];
@@ -33,6 +41,8 @@ impl RecordType {
         match value {
             "class.base_attributes" => Some(Self::ClassBaseAttributes),
             "class.starting_life" => Some(Self::ClassStartingLife),
+            "class.initial_mana" => Some(Self::ClassMana),
+            "class.opening_skills" => Some(Self::ClassOpeningSkills),
             "run.first_hand" => Some(Self::RunFirstHand),
             "run.initial_skills" => Some(Self::RunInitialSkills),
             _ => None,
@@ -43,18 +53,28 @@ impl RecordType {
         match self {
             Self::ClassBaseAttributes => "class.base_attributes",
             Self::ClassStartingLife => "class.starting_life",
+            Self::ClassMana => "class.initial_mana",
+            Self::ClassOpeningSkills => "class.opening_skills",
             Self::RunFirstHand => "run.first_hand",
             Self::RunInitialSkills => "run.initial_skills",
         }
     }
 
     pub fn is_class_scoped(&self) -> bool {
-        matches!(self, Self::ClassBaseAttributes | Self::ClassStartingLife)
+        matches!(
+            self,
+            Self::ClassBaseAttributes
+                | Self::ClassStartingLife
+                | Self::ClassMana
+                | Self::ClassOpeningSkills
+        )
     }
 
     pub fn required_source_count(&self) -> usize {
         match self {
             Self::ClassBaseAttributes | Self::ClassStartingLife => 1,
+            Self::ClassMana => 2,
+            Self::ClassOpeningSkills => 4,
             Self::RunFirstHand | Self::RunInitialSkills => 2,
         }
     }
@@ -68,6 +88,8 @@ impl RecordType {
         match self {
             Self::ClassBaseAttributes => Some("base_attributes"),
             Self::ClassStartingLife => Some("starting_life"),
+            Self::ClassMana => Some("initial_mana"),
+            Self::ClassOpeningSkills => Some("opening_skills"),
             Self::RunFirstHand | Self::RunInitialSkills => None,
         }
     }
@@ -121,14 +143,18 @@ pub(crate) fn validate_record_class_binding(
 pub enum Extractor {
     WikiClassTableAttributes,
     WikiClassTableStartingLife,
+    WikiClassTableMana,
+    WikiSkillPagesOpeningSkills,
     WikiRunFirstHand,
     WikiRunInitialSkills,
 }
 
 impl Extractor {
-    pub const ALL: [Extractor; 4] = [
+    pub const ALL: [Extractor; 6] = [
         Extractor::WikiClassTableAttributes,
         Extractor::WikiClassTableStartingLife,
+        Extractor::WikiClassTableMana,
+        Extractor::WikiSkillPagesOpeningSkills,
         Extractor::WikiRunFirstHand,
         Extractor::WikiRunInitialSkills,
     ];
@@ -137,6 +163,8 @@ impl Extractor {
         match value {
             "wiki.class_table.attributes" => Some(Self::WikiClassTableAttributes),
             "wiki.class_table.starting_life" => Some(Self::WikiClassTableStartingLife),
+            "wiki.class_table.initial_mana" => Some(Self::WikiClassTableMana),
+            "wiki.skill_pages.opening_skills" => Some(Self::WikiSkillPagesOpeningSkills),
             "wiki.run.first_hand" => Some(Self::WikiRunFirstHand),
             "wiki.run.initial_skills" => Some(Self::WikiRunInitialSkills),
             _ => None,
@@ -147,6 +175,8 @@ impl Extractor {
         match self {
             Self::WikiClassTableAttributes => "wiki.class_table.attributes",
             Self::WikiClassTableStartingLife => "wiki.class_table.starting_life",
+            Self::WikiClassTableMana => "wiki.class_table.initial_mana",
+            Self::WikiSkillPagesOpeningSkills => "wiki.skill_pages.opening_skills",
             Self::WikiRunFirstHand => "wiki.run.first_hand",
             Self::WikiRunInitialSkills => "wiki.run.initial_skills",
         }
@@ -156,6 +186,8 @@ impl Extractor {
         match self {
             Self::WikiClassTableAttributes => RecordType::ClassBaseAttributes,
             Self::WikiClassTableStartingLife => RecordType::ClassStartingLife,
+            Self::WikiClassTableMana => RecordType::ClassMana,
+            Self::WikiSkillPagesOpeningSkills => RecordType::ClassOpeningSkills,
             Self::WikiRunFirstHand => RecordType::RunFirstHand,
             Self::WikiRunInitialSkills => RecordType::RunInitialSkills,
         }
@@ -183,6 +215,11 @@ pub enum RecordData {
     },
     /// `class.starting_life`: class-scoped maximum life at level 1.
     ClassStartingLife { class_id: ClassId, max_life: u64 },
+    /// `class.initial_mana`: class-scoped initial mana rule (Sorceress evidence).
+    ClassMana(crate::sorceress::ClassManaData),
+    /// `class.opening_skills`: class-scoped basic normal opening skills
+    /// (Sorceress evidence).
+    OpeningSkills(Box<crate::sorceress::OpeningSkillsData>),
     /// `run.first_hand`: class-generic first-hand structure.
     RunFirstHand {
         hand_size: u64,
@@ -198,6 +235,8 @@ impl RecordData {
         match self {
             Self::ClassBaseAttributes { .. } => RecordType::ClassBaseAttributes,
             Self::ClassStartingLife { .. } => RecordType::ClassStartingLife,
+            Self::ClassMana(_) => RecordType::ClassMana,
+            Self::OpeningSkills(_) => RecordType::ClassOpeningSkills,
             Self::RunFirstHand { .. } => RecordType::RunFirstHand,
             Self::RunInitialSkills { .. } => RecordType::RunInitialSkills,
         }
@@ -207,6 +246,8 @@ impl RecordData {
         match self {
             Self::ClassBaseAttributes { class_id, .. }
             | Self::ClassStartingLife { class_id, .. } => Some(class_id),
+            Self::ClassMana(data) => Some(data.class_id()),
+            Self::OpeningSkills(data) => Some(data.class_id()),
             Self::RunFirstHand { .. } | Self::RunInitialSkills { .. } => None,
         }
     }
@@ -241,6 +282,12 @@ impl RecordData {
             }
             Self::ClassStartingLife { max_life, .. } => {
                 check_safe(*max_life, "max_life")?;
+            }
+            Self::ClassMana(data) => {
+                data.validate(record_id)?;
+            }
+            Self::OpeningSkills(data) => {
+                data.validate(record_id)?;
             }
             Self::RunFirstHand {
                 hand_size,
@@ -304,6 +351,8 @@ impl RecordData {
                 );
                 object.insert("max_life".to_owned(), Value::from(*max_life));
             }
+            Self::ClassMana(data) => return data.to_json_value(),
+            Self::OpeningSkills(data) => return data.to_json_value(),
             Self::RunFirstHand {
                 hand_size,
                 one_per_tree,
@@ -379,6 +428,12 @@ impl RecordData {
                 data.validate(record_id)?;
                 Ok(data)
             }
+            RecordType::ClassMana => Ok(Self::ClassMana(
+                crate::sorceress::ClassManaData::from_object(object, record_id, path)?,
+            )),
+            RecordType::ClassOpeningSkills => Ok(Self::OpeningSkills(Box::new(
+                crate::sorceress::OpeningSkillsData::from_object(object, record_id, path)?,
+            ))),
             RecordType::RunFirstHand => {
                 if object.contains_key("class_id") {
                     return Err(ContentError::ClassGenericFieldForbidden {
@@ -439,7 +494,7 @@ impl RecordData {
     }
 }
 
-fn parse_class_id_field(
+pub(crate) fn parse_class_id_field(
     object: &Map<String, Value>,
     path: &str,
     record_id: &str,

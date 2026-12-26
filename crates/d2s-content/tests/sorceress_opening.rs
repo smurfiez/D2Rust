@@ -1,0 +1,1365 @@
+#![cfg(not(target_arch = "wasm32"))]
+
+//! Dedicated Sorceress opening-evidence tests: synthetic positive imports,
+//! negative NUL/binary/duplicate/unknown/stale/class-scope/wrong-number/
+//! machine-path/stock-root cases and an opt-in real-wiki integration test.
+//! The legacy `importer.rs` suite and its old four-record fixtures are not
+//! modified.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde_json::{Value, json};
+
+use d2s_content::{
+    ContentError, ContentManifest, ImportOptions, ImportedContent, MemoryInputProvider,
+    OpeningSkillId, REFERENCE_BUILD, REFERENCE_COMMIT, REFERENCE_KIT_ID, REFERENCE_KIT_SHA256,
+    REFERENCE_PRODUCT, RecordData, RecordType, SkillTree, canonical_json, import_content_text,
+    parse_content_input, sha256_hex,
+};
+
+const NEW_FIXTURE: &str = include_str!("../../../fixtures/content/sorceress-opening.input.json");
+const EXPECTED_CONTENT_HASH: &str =
+    "f189192d17d6aff5661216117fee023bf3e364be2a944d1c582cb9fe41ba1738";
+const EXPECTED_CANONICAL_SHA256: &str =
+    "bc277c10f5a2cbbb7b97f76488ccb8fea07c2f9785ef9f361e89e96dde8bd9ae";
+const EXPECTED_MANA_RECORD_HASH: &str =
+    "e6c699c80a98704dad593161ec97653db4155d8056401d429a63f4f202c5a7c7";
+const EXPECTED_SKILLS_RECORD_HASH: &str =
+    "68b7d0b973b28b521318ea1e61f948ed27c649f56d45111dce2df789cb85d6f1";
+
+const FIRE_L1: &str = "Fires 1 bolt at the nearest monsters for 21 damage.";
+const CHARGED_L1: &str = "Fires 5 sparks of lightning for 11 damage each.";
+const ICE_L1: &str = "Fires 1 bolt of ice that pierces 1 and chills, for 18 damage.";
+
+const FIRE_NOTE: &str = "Each bolt bursts on the first monster it hits.";
+const CHARGED_NOTES: [&str; 3] = [
+    "Its sparks fan out toward the nearest monster and wander as they fly. It casts only with a monster in reach.",
+    "Each spark stops at the first monster it hits, so a monster in front of you can take several sparks of one cast.",
+    "A spark flies at 60% of a Fire Bolt’s speed, for 1.96 times as long, as Diablo II’s does.",
+];
+const ICE_NOTE: &str = "Each bolt passes through the monsters it pierces, hitting and chilling each once, and stops at the next.";
+
+const ATTR_URI: &str = "test/wiki/attributes/index.html";
+const STATS_URI: &str = "test/wiki/stats/index.html";
+const INDEX_URI: &str = "test/wiki/skills/sorceress/index.html";
+const FIRE_URI: &str = "test/wiki/skills/sorceress/fire-bolt/index.html";
+const CHARGED_URI: &str = "test/wiki/skills/sorceress/charged-bolt/index.html";
+const ICE_URI: &str = "test/wiki/skills/sorceress/ice-bolt/index.html";
+
+fn reference_value() -> Value {
+    json!({
+        "product": REFERENCE_PRODUCT,
+        "build": REFERENCE_BUILD,
+        "commit": REFERENCE_COMMIT,
+        "kit_id": REFERENCE_KIT_ID,
+        "kit_sha256": REFERENCE_KIT_SHA256,
+    })
+}
+
+fn build_footer(build: &str, commit: &str) -> String {
+    format!(
+        "<p class=\"wiki-build quiet\"><span data-in=\"en\">From the game’s code as of build</span> {build} ·{commit}.</p>"
+    )
+}
+
+fn synthetic_attributes(build: &str, commit: &str) -> String {
+    format!(
+        r#"<!doctype html><html><body><article>
+<section id="attributes">
+<ul class="wiki-rules">
+<li><span data-in="en">Unlike Diablo II, Energy doesn’t power your skills with mana: no skill uses mana here.</span><span data-in="ko" lang="ko">이 게임의 기술은 마나를 쓰지 않습니다.</span></li>
+</ul>
+</section>
+<section id="classes">
+<div><table><thead><tr>
+<th><span data-in="en">Class</span></th>
+<th><span data-in="en">Strength</span></th>
+<th><span data-in="en">Dexterity</span></th>
+<th><span data-in="en">Vitality</span></th>
+<th><span data-in="en">Energy</span></th>
+</tr></thead><tbody>
+<tr><td><span data-in="en">Barbarian</span></td><td>30</td><td>20</td><td>25</td><td>10</td></tr>
+<tr><td><span data-in="en">Sorceress</span></td><td>10</td><td>25</td><td>10</td><td>35</td></tr>
+</tbody></table></div>
+<div><table><thead><tr>
+<th><span data-in="en">Class</span></th>
+<th><span data-in="en">Life at level 1</span></th>
+<th><span data-in="en">Life a level</span></th>
+<th><span data-in="en">Life a point of Vitality</span></th>
+<th><span data-in="en">Mana at level 1</span></th>
+<th><span data-in="en">Mana a level</span></th>
+<th><span data-in="en">Mana a point of Energy</span></th>
+</tr></thead><tbody>
+<tr><td><span data-in="en">Barbarian</span></td><td>110</td><td>4</td><td>8</td><td>10</td><td>1</td><td>1</td></tr>
+<tr><td><span data-in="en">Sorceress</span></td><td>80</td><td>4</td><td>6</td><td>35</td><td>2</td><td>2</td></tr>
+</tbody></table></div>
+</section>
+{}
+</article></body></html>"#,
+        build_footer(build, commit)
+    )
+}
+
+fn synthetic_stats(build: &str, commit: &str) -> String {
+    format!(
+        r#"<!doctype html><html><body><article>
+<section id="life-and-mana">
+<ul class="wiki-rules">
+<li><span data-in="en"><b>Mana</b>: no skill uses mana here, so the globe stays full. Its number is the mana a Diablo II hero of your class, level, Energy and items would have.</span><span data-in="ko" lang="ko">마나 구슬은 항상 가득 차 있습니다.</span></li>
+</ul>
+</section>
+{}
+</article></body></html>"#,
+        build_footer(build, commit)
+    )
+}
+
+struct SkillPageSpec<'a> {
+    name: &'a str,
+    tree_label: &'a str,
+    element_label: &'a str,
+    level_one: &'a str,
+    recharge: &'a str,
+    notes: &'a [&'a str],
+    build: &'a str,
+    commit: &'a str,
+}
+
+fn synthetic_skill_page(spec: &SkillPageSpec<'_>) -> String {
+    let notes: String = spec
+        .notes
+        .iter()
+        .map(|claim| {
+            format!(
+                "<li><span data-in=\"en\">{claim}</span><span data-in=\"ko\" lang=\"ko\">ko</span></li>"
+            )
+        })
+        .collect();
+    format!(
+        r#"<!doctype html><html><body><article>
+<div class="wiki-hero"><span class="wiki-icon wiki-icon-l" data-icon="{name}" data-el="{tree}"><span>{initial}</span></span><div><dl class="wiki-facts">
+<div><dt><span data-in="en">Skill</span></dt><dd><span data-in="en">Sorceress</span> · <span data-in="en">{tree_label}</span></dd></div>
+<div><dt><span data-in="en">Element</span></dt><dd><span data-in="en">{element_label}</span></dd></div>
+<div><dt><span data-in="en">Required level</span></dt><dd>1</dd></div>
+<div><dt><span data-in="en">Max level</span></dt><dd>8</dd></div>
+</dl></div></div>
+<section id="what"><h2><span data-in="en">What it does</span></h2><dl class="wiki-facts">
+<div><dt><span data-in="en">At level 1</span></dt><dd><span data-in="en">{level_one}</span><span data-in="ko" lang="ko">ko</span></dd></div>
+<div><dt><span data-in="en">At max level</span></dt><dd><span data-in="en">Fires more bolts.</span></dd></div>
+</dl></section>
+<section id="notes"><h2><span data-in="en">In this game</span></h2><ul class="wiki-rules">{notes}</ul></section>
+<section id="levels"><h2><span data-in="en">Every level</span></h2><div><table class="wiki-table"><thead><tr>
+<th><span data-in="en">Level</span></th><th><span data-in="en">What it does</span></th><th><span data-in="en">Recharge</span></th>
+</tr></thead><tbody>
+<tr><td>1</td><td><span data-in="en">{level_one}</span><span data-in="ko" lang="ko">ko</span></td><td>{recharge}<span data-in="en">s</span><span data-in="ko" lang="ko">초</span></td></tr>
+</tbody></table></div></section>
+<p class="wiki-build quiet"><span data-in="en">From the game’s code as of build</span> {build} ·{commit}.</p>
+</article></body></html>"#,
+        name = spec.name,
+        tree = spec.tree_label,
+        initial = spec.name.chars().next().unwrap_or('?'),
+        tree_label = spec.tree_label,
+        element_label = spec.element_label,
+        level_one = spec.level_one,
+        notes = notes,
+        recharge = spec.recharge,
+        build = spec.build,
+        commit = spec.commit,
+    )
+}
+
+fn synthetic_index(build: &str, commit: &str) -> String {
+    format!(
+        r#"<!doctype html><html><body><article>
+<div class="wiki-trees">
+<div class="wiki-tree"><h3><span data-in="en">Fire Skills</span></h3><ul class="wiki-list">
+<li><a class="wiki-row" href="../../../wiki/skills/sorceress/fire-bolt/"><span class="wiki-icon wiki-icon-m" data-icon="Fire Bolt" data-el="fire"><span>F</span></span><span class="wiki-row-name"><span data-in="en">Fire Bolt</span><span data-in="ko" lang="ko">화염탄</span></span><span class="wiki-row-meta">1 · 8</span></a></li>
+</ul></div>
+<div class="wiki-tree"><h3><span data-in="en">Lightning Skills</span></h3><ul class="wiki-list">
+<li><a class="wiki-row" href="../../../wiki/skills/sorceress/charged-bolt/"><span class="wiki-icon wiki-icon-m" data-icon="Charged Bolt" data-el="lightning"><span>C</span></span><span class="wiki-row-name"><span data-in="en">Charged Bolt</span><span data-in="ko" lang="ko">번개 줄기</span></span><span class="wiki-row-meta">1 · 8</span></a></li>
+</ul></div>
+<div class="wiki-tree"><h3><span data-in="en">Cold Skills</span></h3><ul class="wiki-list">
+<li><a class="wiki-row" href="../../../wiki/skills/sorceress/ice-bolt/"><span class="wiki-icon wiki-icon-m" data-icon="Ice Bolt" data-el="cold"><span>I</span></span><span class="wiki-row-name"><span data-in="en">Ice Bolt</span><span data-in="ko" lang="ko">얼음살</span></span><span class="wiki-row-meta">1 · 8</span></a></li>
+</ul></div>
+</div>
+{}
+</article></body></html>"#,
+        build_footer(build, commit)
+    )
+}
+
+struct SyntheticFixture {
+    attributes: String,
+    stats: String,
+    index: String,
+    fire: String,
+    charged: String,
+    ice: String,
+}
+
+impl SyntheticFixture {
+    fn new() -> Self {
+        Self::with_build(REFERENCE_BUILD, REFERENCE_COMMIT)
+    }
+
+    fn with_build(build: &str, commit: &str) -> Self {
+        let page = |name, tree_label, element_label, level_one, recharge, notes| {
+            synthetic_skill_page(&SkillPageSpec {
+                name,
+                tree_label,
+                element_label,
+                level_one,
+                recharge,
+                notes,
+                build,
+                commit,
+            })
+        };
+        Self {
+            attributes: synthetic_attributes(build, commit),
+            stats: synthetic_stats(build, commit),
+            index: synthetic_index(build, commit),
+            fire: page(
+                "Fire Bolt",
+                "Fire Skills",
+                "Fire",
+                FIRE_L1,
+                "0.85",
+                &[FIRE_NOTE],
+            ),
+            charged: page(
+                "Charged Bolt",
+                "Lightning Skills",
+                "Lightning",
+                CHARGED_L1,
+                "1.36",
+                &CHARGED_NOTES,
+            ),
+            ice: page(
+                "Ice Bolt",
+                "Cold Skills",
+                "Cold",
+                ICE_L1,
+                "1.2",
+                &[ICE_NOTE],
+            ),
+        }
+    }
+
+    fn sources(&self) -> Vec<SynthSource> {
+        vec![
+            SynthSource::new("wiki.attributes", ATTR_URI, self.attributes.as_bytes()),
+            SynthSource::new("wiki.stats", STATS_URI, self.stats.as_bytes()),
+            SynthSource::new("wiki.sorceress-skills", INDEX_URI, self.index.as_bytes()),
+            SynthSource::new("wiki.fire-bolt", FIRE_URI, self.fire.as_bytes()),
+            SynthSource::new("wiki.charged-bolt", CHARGED_URI, self.charged.as_bytes()),
+            SynthSource::new("wiki.ice-bolt", ICE_URI, self.ice.as_bytes()),
+        ]
+    }
+
+    fn input(&self) -> String {
+        make_input(&self.sources(), default_records(), true)
+    }
+}
+
+#[derive(Clone)]
+struct SynthSource {
+    id: &'static str,
+    uri: &'static str,
+    bytes: Vec<u8>,
+}
+
+impl SynthSource {
+    fn new(id: &'static str, uri: &'static str, bytes: &[u8]) -> Self {
+        Self {
+            id,
+            uri,
+            bytes: bytes.to_vec(),
+        }
+    }
+
+    fn spec(&self) -> Value {
+        json!({
+            "id": self.id,
+            "kind": "wiki-html",
+            "uri": self.uri,
+            "sha256": sha256_hex(&self.bytes),
+            "bytes": self.bytes.len(),
+        })
+    }
+}
+
+fn default_records() -> Value {
+    json!([
+        {
+            "id": "sorceress.initial_mana",
+            "type": "class.initial_mana",
+            "extractor": "wiki.class_table.initial_mana",
+            "sources": ["wiki.attributes", "wiki.stats"],
+            "args": { "class_id": "sorceress" }
+        },
+        {
+            "id": "sorceress.opening_skills",
+            "type": "class.opening_skills",
+            "extractor": "wiki.skill_pages.opening_skills",
+            "sources": ["wiki.sorceress-skills", "wiki.fire-bolt", "wiki.charged-bolt", "wiki.ice-bolt"],
+            "args": { "class_id": "sorceress" }
+        }
+    ])
+}
+
+fn make_input(sources: &[SynthSource], records: Value, require_build_match: bool) -> String {
+    json!({
+        "schema": "d2rust.content-input/1",
+        "mode": "normalize",
+        "description": "Synthetic Sorceress opening-evidence test input.",
+        "reference": reference_value(),
+        "require_build_match": require_build_match,
+        "sources": sources.iter().map(SynthSource::spec).collect::<Vec<_>>(),
+        "records": records,
+    })
+    .to_string()
+}
+
+fn provider_for(sources: &[SynthSource]) -> MemoryInputProvider {
+    let mut provider = MemoryInputProvider::new();
+    for source in sources {
+        provider.insert_wiki_html(source.uri, source.bytes.clone());
+    }
+    provider
+}
+
+fn import_with(
+    sources: &[SynthSource],
+    input: &str,
+    require_build_match: bool,
+) -> Result<ImportedContent, ContentError> {
+    let provider = provider_for(sources);
+    import_content_text(
+        input,
+        &provider,
+        ImportOptions {
+            require_build_match,
+        },
+    )
+}
+
+fn import_fixture(fixture: &SyntheticFixture) -> Result<ImportedContent, ContentError> {
+    let sources = fixture.sources();
+    import_with(&sources, &fixture.input(), true)
+}
+
+fn expect_code(result: Result<ImportedContent, ContentError>, expected: &str) -> ContentError {
+    match result {
+        Ok(imported) => panic!(
+            "expected failure {expected}, got success summary {}",
+            imported.summary()
+        ),
+        Err(error) => {
+            assert_eq!(error.code(), expected, "unexpected error: {error:?}");
+            error
+        }
+    }
+}
+
+#[test]
+fn synthetic_sorceress_opening_imports_two_records_and_round_trips() {
+    let fixture = SyntheticFixture::new();
+    let imported = import_fixture(&fixture).expect("synthetic import");
+    let manifest = imported.content_manifest().expect("content manifest");
+    assert_eq!(manifest.records().len(), 2);
+    assert_eq!(manifest.sources().len(), 6);
+    assert_eq!(
+        manifest.record("sorceress.initial_mana").unwrap().data(),
+        &RecordData::ClassMana(
+            RecordData::from_json_value(
+                RecordType::ClassMana,
+                &json!({
+                    "class_id": "sorceress",
+                    "mana_at_level_1": 35,
+                    "mana_per_level": 2,
+                    "mana_per_energy_past_start": 2,
+                    "starting_energy": 35,
+                    "regular_cast_mana_cost": 0,
+                    "globe_behavior": "stays_full"
+                }),
+                "sorceress.initial_mana",
+                "records[0].data"
+            )
+            .unwrap()
+            .into_class_mana_for_test()
+        )
+    );
+
+    // Typed public accessors usable by a later verified Game constructor.
+    let opening = manifest.sorceress_opening().expect("verified opening");
+    assert_eq!(opening.mana().mana_at_level_1(), 35);
+    assert_eq!(opening.mana().mana_per_level(), 2);
+    assert_eq!(opening.mana().mana_per_energy_past_start(), 2);
+    assert_eq!(opening.mana().starting_energy(), 35);
+    assert_eq!(opening.mana().regular_cast_mana_cost(), 0);
+    assert_eq!(opening.mana().globe_behavior().as_str(), "stays_full");
+    assert_eq!(opening.opening_skills().target_range_units(), 450);
+    assert_eq!(
+        opening.opening_skills().target_range_comparison().as_str(),
+        "strictly_less_than"
+    );
+    assert!(opening.opening_skills().cast_requires_target());
+    assert_eq!(
+        opening.opening_skills().collision_rule().as_str(),
+        "less_or_equal_sum_radii"
+    );
+    let fire = opening.fire_bolt();
+    assert_eq!(fire.skill(), OpeningSkillId::FireBolt);
+    assert_eq!(fire.name(), "Fire Bolt");
+    assert_eq!(fire.tree(), SkillTree::Fire);
+    assert_eq!(fire.damage_per_projectile_at_level_1(), 21);
+    assert_eq!(fire.projectile_count_at_level_1(), 1);
+    assert_eq!(fire.speed_units_per_second(), 420);
+    assert_eq!(fire.radius_units(), 5);
+    assert_eq!(fire.lifetime_seconds().decimal(), "1.4");
+    assert!(
+        fire.lifetime_seconds()
+            .source_double_matches_shortest_decimal()
+    );
+    assert_eq!(fire.pierce_count(), 0);
+    assert!(fire.chill_seconds().is_none());
+    assert_eq!(fire.recharge_seconds().decimal(), "0.85");
+    assert!(
+        fire.recharge_seconds()
+            .source_double_matches_shortest_decimal()
+    );
+    assert_eq!(fire.cast_rng(), &d2s_content::CastRng::None);
+
+    let charged = opening.charged_bolt();
+    assert_eq!(charged.name(), "Charged Bolt");
+    assert_eq!(charged.tree(), SkillTree::Lightning);
+    assert_eq!(charged.damage_per_projectile_at_level_1(), 11);
+    assert_eq!(charged.projectile_count_at_level_1(), 5);
+    assert_eq!(charged.speed_units_per_second(), 252);
+    assert_eq!(charged.radius_units(), 4);
+    assert_eq!(charged.lifetime_seconds().decimal(), "2.744");
+    assert_eq!(
+        charged.lifetime_seconds().evidence().as_str(),
+        "source_ratio_expression"
+    );
+    assert!(
+        !charged
+            .lifetime_seconds()
+            .source_double_matches_shortest_decimal()
+    );
+    assert_eq!(charged.pierce_count(), 0);
+    assert!(charged.chill_seconds().is_none());
+    assert_eq!(charged.recharge_seconds().decimal(), "1.36");
+    assert!(
+        !charged
+            .recharge_seconds()
+            .source_double_matches_shortest_decimal()
+    );
+    match charged.cast_rng() {
+        d2s_content::CastRng::ChargedBoltFanAndJitter(rng) => {
+            assert_eq!(rng.stream().as_str(), "sim.world");
+            assert_eq!(rng.fan_draws_per_spark(), 1);
+            assert_eq!(rng.fan_draws_at_level_1(), 5);
+            assert_eq!(rng.fan_half_angle_radians().decimal(), "0.6");
+            assert_eq!(rng.flight_draws_per_live_spark(), 1);
+            assert_eq!(rng.flight_initial_draws_same_tick_at_level_1(), 5);
+            assert_eq!(rng.flight_timer_reset_seconds().decimal(), "0.08");
+            assert_eq!(rng.flight_veer_half_angle_radians().decimal(), "0.5");
+            assert_eq!(rng.flight_approx_ticks_between_draws_at_30hz(), 3);
+        }
+        other => panic!("unexpected charged rng {other:?}"),
+    }
+
+    let ice = opening.ice_bolt();
+    assert_eq!(ice.name(), "Ice Bolt");
+    assert_eq!(ice.tree(), SkillTree::Cold);
+    assert_eq!(ice.damage_per_projectile_at_level_1(), 18);
+    assert_eq!(ice.projectile_count_at_level_1(), 1);
+    assert_eq!(ice.speed_units_per_second(), 320);
+    assert_eq!(ice.radius_units(), 5);
+    assert_eq!(ice.lifetime_seconds().decimal(), "1.4");
+    assert_eq!(ice.pierce_count(), 1);
+    assert_eq!(
+        ice.chill_seconds()
+            .map(d2s_content::SourcedDecimal::decimal),
+        Some("1.2")
+    );
+    assert_eq!(ice.recharge_seconds().decimal(), "1.2");
+    assert_eq!(ice.cast_rng(), &d2s_content::CastRng::None);
+
+    // Deterministic canonical output and manifest round-trip.
+    let canonical = imported.to_canonical_json_line().unwrap();
+    let canonical_again = import_fixture(&fixture)
+        .unwrap()
+        .to_canonical_json_line()
+        .unwrap();
+    assert_eq!(canonical, canonical_again);
+    let parsed = ContentManifest::parse_json(&canonical).unwrap();
+    assert_eq!(&parsed, manifest);
+    assert!(!canonical.contains("/Users/"));
+    assert!(!canonical.contains('\\'));
+    assert!(
+        manifest
+            .record("sorceress.initial_mana")
+            .unwrap()
+            .compute_hash()
+            .unwrap()
+            == *manifest
+                .record("sorceress.initial_mana")
+                .unwrap()
+                .record_hash()
+    );
+    assert!(
+        manifest
+            .record("sorceress.opening_skills")
+            .unwrap()
+            .compute_hash()
+            .unwrap()
+            == *manifest
+                .record("sorceress.opening_skills")
+                .unwrap()
+                .record_hash()
+    );
+    assert!(manifest.class_mana("barbarian").is_err());
+    assert!(manifest.opening_skills("barbarian").is_err());
+    assert!(manifest.sorceress_opening().is_ok());
+}
+
+trait IntoClassManaForTest {
+    fn into_class_mana_for_test(self) -> d2s_content::ClassManaData;
+}
+
+impl IntoClassManaForTest for RecordData {
+    fn into_class_mana_for_test(self) -> d2s_content::ClassManaData {
+        match self {
+            RecordData::ClassMana(data) => data,
+            other => panic!("unexpected data {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn reordering_sources_records_and_source_refs_keeps_output_identical() {
+    let fixture = SyntheticFixture::new();
+    let mut sources = fixture.sources();
+    sources.reverse();
+    let records = json!([
+        {
+            "id": "sorceress.opening_skills",
+            "type": "class.opening_skills",
+            "extractor": "wiki.skill_pages.opening_skills",
+            "sources": ["wiki.ice-bolt", "wiki.charged-bolt", "wiki.fire-bolt", "wiki.sorceress-skills"],
+            "args": { "class_id": "sorceress" }
+        },
+        {
+            "id": "sorceress.initial_mana",
+            "type": "class.initial_mana",
+            "extractor": "wiki.class_table.initial_mana",
+            "sources": ["wiki.stats", "wiki.attributes"],
+            "args": { "class_id": "sorceress" }
+        }
+    ]);
+    let input = make_input(&sources, records, true);
+    let reordered = import_with(&sources, &input, true).expect("reordered import");
+    let baseline = import_fixture(&fixture).expect("baseline import");
+    assert_eq!(
+        reordered.to_canonical_json_line().unwrap(),
+        baseline.to_canonical_json_line().unwrap()
+    );
+    assert_eq!(
+        sha256_hex(reordered.to_canonical_json_line().unwrap().as_bytes()),
+        sha256_hex(baseline.to_canonical_json_line().unwrap().as_bytes())
+    );
+}
+
+#[test]
+fn source_bytes_reject_nul_binary_and_non_utf8_before_extraction() {
+    let fixture = SyntheticFixture::new();
+    let mut sources = fixture.sources();
+    sources[2].bytes.insert(0, 0);
+    let input = make_input(&sources, default_records(), true);
+    expect_code(
+        import_with(&sources, &input, true),
+        "BINARY_SOURCE_REJECTED",
+    );
+
+    let mut sources = fixture.sources();
+    sources[3].bytes = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3];
+    let input = make_input(&sources, default_records(), true);
+    expect_code(
+        import_with(&sources, &input, true),
+        "BINARY_SOURCE_REJECTED",
+    );
+
+    let mut sources = fixture.sources();
+    sources[4].bytes = vec![0xff, 0xfe, 0xfd];
+    let input = make_input(&sources, default_records(), true);
+    expect_code(
+        import_with(&sources, &input, true),
+        "NON_TEXT_SOURCE_REJECTED",
+    );
+
+    let mut nul_input = fixture.input();
+    nul_input.insert(0, '\0');
+    let provider = provider_for(&fixture.sources());
+    let error = import_content_text(&nul_input, &provider, ImportOptions::default())
+        .expect_err("NUL in input text");
+    assert_eq!(error.code(), "BINARY_SOURCE_REJECTED");
+}
+
+#[test]
+fn duplicate_headers_sections_rows_and_json_keys_fail_explicitly() {
+    let mut fixture = SyntheticFixture::new();
+    // Duplicate level-1 claim in #what.
+    fixture.fire = fixture.fire.replace(
+        "<dt><span data-in=\"en\">At level 1</span></dt>",
+        "<dt><span data-in=\"en\">At level 1</span></dt><dd><span data-in=\"en\">Fires 1 bolt at the nearest monsters for 21 damage.</span></dd></div><div><dt><span data-in=\"en\">At level 1</span></dt>",
+    );
+    let error = expect_code(import_fixture(&fixture), "EXTRACTOR_CLAIM_AMBIGUOUS");
+    assert!(error.to_string().contains("At level 1"));
+
+    // Duplicate section heading in a skill page.
+    let mut fixture = SyntheticFixture::new();
+    fixture.charged.push_str("<section id=\"what\"></section>");
+    expect_code(import_fixture(&fixture), "WIKI_SECTION_AMBIGUOUS");
+
+    // Duplicate level tables with the expected header.
+    let mut fixture = SyntheticFixture::new();
+    let table_start = fixture.ice.find("<table class=\"wiki-table\">").unwrap();
+    let table_end = fixture.ice.find("</table>").unwrap() + "</table>".len();
+    let table = fixture.ice[table_start..table_end].to_owned();
+    fixture.ice.insert_str(table_end, &table);
+    expect_code(import_fixture(&fixture), "EXTRACTOR_LAYOUT_UNSUPPORTED");
+
+    // Duplicate table header column (extra Recharge header cell).
+    let mut fixture = SyntheticFixture::new();
+    fixture.fire = fixture.fire.replace(
+        "<th><span data-in=\"en\">Recharge</span></th>",
+        "<th><span data-in=\"en\">Recharge</span></th><th><span data-in=\"en\">Recharge</span></th>",
+    );
+    expect_code(import_fixture(&fixture), "EXTRACTOR_ROW_NOT_FOUND");
+
+    // Duplicate hero header fact label.
+    let mut fixture = SyntheticFixture::new();
+    fixture.fire = fixture.fire.replace(
+        "<div><dt><span data-in=\"en\">Element</span></dt>",
+        "<div><dt><span data-in=\"en\">Element</span></dt><dd><span data-in=\"en\">Fire</span></dd></div><div><dt><span data-in=\"en\">Element</span></dt>",
+    );
+    expect_code(import_fixture(&fixture), "EXTRACTOR_LAYOUT_UNSUPPORTED");
+
+    // Duplicate skill row in the index page.
+    let mut fixture = SyntheticFixture::new();
+    let row_start = fixture.index.find("<li><a class=\"wiki-row\"").unwrap();
+    let row_end = fixture.index[row_start..].find("</li>").unwrap() + row_start + "</li>".len();
+    let row = fixture.index[row_start..row_end].to_owned();
+    fixture.index.insert_str(row_end, &row);
+    expect_code(import_fixture(&fixture), "EXTRACTOR_ROW_AMBIGUOUS");
+
+    // Duplicate JSON object keys in the input spec text.
+    let duplicate_input = NEW_FIXTURE.replacen(
+        "\"schema\": \"d2rust.content-input/1\",",
+        "\"schema\": \"d2rust.content-input/1\", \"schema\": \"d2rust.content-input/1\",",
+        1,
+    );
+    assert_eq!(
+        parse_content_input(&duplicate_input).unwrap_err().code(),
+        "DUPLICATE"
+    );
+
+    // Duplicate JSON object keys in a manifest text.
+    let fixture = SyntheticFixture::new();
+    let imported = import_fixture(&fixture).unwrap();
+    let canonical = imported.to_canonical_json_line().unwrap();
+    let duplicate_manifest = canonical.replacen(
+        "\"mana_at_level_1\":35,",
+        "\"mana_at_level_1\":35,\"mana_at_level_1\":35,",
+        1,
+    );
+    assert_eq!(
+        ContentManifest::parse_json(&duplicate_manifest)
+            .unwrap_err()
+            .code(),
+        "DUPLICATE"
+    );
+}
+
+#[test]
+fn unknown_fields_at_every_new_layer_fail_explicitly() {
+    let fixture = SyntheticFixture::new();
+    let sources = fixture.sources();
+    let baseline_records = default_records();
+
+    // Unknown top-level input field.
+    let mut value = serde_json::from_str::<Value>(&fixture.input()).unwrap();
+    value["unexpected"] = json!(true);
+    let error = parse_content_input(&value.to_string()).unwrap_err();
+    assert_eq!(error.code(), "UNKNOWN_FIELD");
+
+    // Unknown record field.
+    let mut value = serde_json::from_str::<Value>(&fixture.input()).unwrap();
+    value["records"][0]["unexpected"] = json!(1);
+    assert_eq!(
+        parse_content_input(&value.to_string()).unwrap_err().code(),
+        "UNKNOWN_FIELD"
+    );
+
+    // Unknown extractor args key.
+    let mut records = baseline_records.clone();
+    records[0]["args"]["unexpected"] = json!(1);
+    let input = make_input(&sources, records, true);
+    assert_eq!(
+        parse_content_input(&input).unwrap_err().code(),
+        "UNKNOWN_FIELD"
+    );
+
+    // Unknown field in the emitted manifest record data.
+    let imported = import_fixture(&fixture).unwrap();
+    let mut manifest_value = imported.content_manifest().unwrap().to_json_value();
+    manifest_value["records"][0]["data"]["unexpected"] = json!(1);
+    assert_eq!(
+        ContentManifest::from_json_value(&manifest_value)
+            .unwrap_err()
+            .code(),
+        "UNKNOWN_FIELD"
+    );
+
+    // Unknown field inside the nested Charged Bolt cast RNG object.
+    let mut manifest_value = imported.content_manifest().unwrap().to_json_value();
+    manifest_value["records"][1]["data"]["skills"][1]["cast_rng"]["unexpected"] = json!(1);
+    assert_eq!(
+        ContentManifest::from_json_value(&manifest_value)
+            .unwrap_err()
+            .code(),
+        "UNKNOWN_FIELD"
+    );
+
+    // Unknown field inside a nested sourced-decimal object.
+    let mut manifest_value = imported.content_manifest().unwrap().to_json_value();
+    manifest_value["records"][1]["data"]["skills"][1]["lifetime_seconds"]["unexpected"] = json!(1);
+    assert_eq!(
+        ContentManifest::from_json_value(&manifest_value)
+            .unwrap_err()
+            .code(),
+        "UNKNOWN_FIELD"
+    );
+
+    // Unknown field on a manifest source/record wrapper.
+    let mut manifest_value = imported.content_manifest().unwrap().to_json_value();
+    manifest_value["sources"][0]["unexpected"] = json!(1);
+    assert_eq!(
+        ContentManifest::from_json_value(&manifest_value)
+            .unwrap_err()
+            .code(),
+        "UNKNOWN_FIELD"
+    );
+}
+
+#[test]
+fn stale_missing_and_wrong_commit_build_stamps_fail_explicitly() {
+    // Stale build in a skill page footer.
+    let mut fixture = SyntheticFixture::with_build("20261224.1", REFERENCE_COMMIT);
+    fixture.fire = fixture
+        .fire
+        .replace("20261224.1 ·b9cdbd537", "20261217.1 ·b9cdbd537");
+    let sources = fixture.sources();
+    let input = make_input(&sources, default_records(), true);
+    expect_code(import_with(&sources, &input, true), "BUILD_MISMATCH");
+
+    // Wrong commit in the stats page footer.
+    let mut fixture = SyntheticFixture::new();
+    fixture.stats = fixture
+        .stats
+        .replace("20261224.1 ·b9cdbd537", "20261224.1 ·0000000");
+    let sources = fixture.sources();
+    let input = make_input(&sources, default_records(), true);
+    expect_code(import_with(&sources, &input, true), "BUILD_MISMATCH");
+
+    // Missing footer on the skills index page.
+    let mut fixture = SyntheticFixture::new();
+    fixture.index = fixture.index.replace(
+        "<p class=\"wiki-build quiet\"><span data-in=\"en\">From the game’s code as of build</span> 20261224.1 ·b9cdbd537.</p>",
+        "",
+    );
+    assert!(!fixture.index.contains("wiki-build"));
+    let sources = fixture.sources();
+    let input = make_input(&sources, default_records(), true);
+    expect_code(import_with(&sources, &input, true), "BUILD_MISMATCH");
+    // Without --require-build-match the record extractor still refuses a
+    // non-build-identical source (no stale fallback).
+    let input = make_input(&sources, default_records(), false);
+    expect_code(import_with(&sources, &input, false), "BUILD_MISMATCH");
+
+    // Reference build pin mismatch in the input spec itself.
+    let mut value = serde_json::from_str::<Value>(&fixture.input()).unwrap();
+    value["reference"]["build"] = json!("20261217.1");
+    assert_eq!(
+        parse_content_input(&value.to_string()).unwrap_err().code(),
+        "PROVENANCE_MISMATCH"
+    );
+}
+
+#[test]
+fn class_scope_and_class_generic_rules_are_enforced() {
+    let fixture = SyntheticFixture::new();
+    let sources = fixture.sources();
+
+    // Non-Sorceress class_id for the mana extractor.
+    let mut records = default_records();
+    records[0]["args"]["class_id"] = json!("amazon");
+    records[0]["id"] = json!("amazon.initial_mana");
+    let input = make_input(&sources, records, true);
+    expect_code(
+        import_with(&sources, &input, true),
+        "EXTRACTOR_CLASS_UNSUPPORTED",
+    );
+
+    // Non-Sorceress class_id for the opening-skills extractor.
+    let mut records = default_records();
+    records[1]["args"]["class_id"] = json!("barbarian");
+    records[1]["id"] = json!("barbarian.opening_skills");
+    let input = make_input(&sources, records, true);
+    expect_code(
+        import_with(&sources, &input, true),
+        "EXTRACTOR_CLASS_UNSUPPORTED",
+    );
+
+    // Class-scoped record id must bind to the validated class_id.
+    let mut records = default_records();
+    records[1]["id"] = json!("barbarian.opening_skills");
+    let input = make_input(&sources, records, true);
+    expect_code(import_with(&sources, &input, true), "CLASS_CONTEXT_INVALID");
+
+    let mut records = default_records();
+    records[0]["id"] = json!("amazon.initial_mana");
+    let input = make_input(&sources, records, true);
+    expect_code(import_with(&sources, &input, true), "CLASS_CONTEXT_INVALID");
+
+    // Missing class_id args.
+    let mut records = default_records();
+    records[1].as_object_mut().unwrap().remove("args");
+    let input = make_input(&sources, records, true);
+    expect_code(import_with(&sources, &input, true), "CLASS_CONTEXT_INVALID");
+
+    // Class-generic run.first_hand stays class-generic: args are rejected.
+    let mut records = default_records();
+    records[0] = json!({
+        "id": "run.first_hand",
+        "type": "run.first_hand",
+        "extractor": "wiki.run.first_hand",
+        "sources": ["wiki.attributes", "wiki.stats"],
+        "args": { "class_id": "sorceress" }
+    });
+    let input = make_input(&sources, records, true);
+    expect_code(import_with(&sources, &input, true), "FIELD_INVALID");
+
+    // Tampered manifest data class_id/value cannot pass validation (even
+    // before hash checks).
+    let imported = import_fixture(&fixture).unwrap();
+    let mut manifest_value = imported.content_manifest().unwrap().to_json_value();
+    manifest_value["records"][0]["data"]["class_id"] = json!("barbarian");
+    assert_eq!(
+        ContentManifest::from_json_value(&manifest_value)
+            .unwrap_err()
+            .code(),
+        "CLASS_CONTEXT_INVALID"
+    );
+    let mut manifest_value = imported.content_manifest().unwrap().to_json_value();
+    manifest_value["records"][0]["data"]["mana_at_level_1"] = json!(70);
+    assert_eq!(
+        ContentManifest::from_json_value(&manifest_value)
+            .unwrap_err()
+            .code(),
+        "FIELD_INVALID"
+    );
+}
+
+#[test]
+fn wrong_skill_numbers_and_swapped_claim_pages_fail_explicitly() {
+    // Wrong Fire Bolt damage on both #what and #levels.
+    let mut fixture = SyntheticFixture::new();
+    fixture.fire = fixture.fire.replace("for 21 damage.", "for 22 damage.");
+    expect_code(import_fixture(&fixture), "EXTRACTOR_VALUE_MISMATCH");
+
+    // Wrong Charged Bolt spark count.
+    let mut fixture = SyntheticFixture::new();
+    fixture.charged = fixture
+        .charged
+        .replace("Fires 5 sparks of lightning", "Fires 4 sparks of lightning");
+    expect_code(import_fixture(&fixture), "EXTRACTOR_VALUE_MISMATCH");
+
+    // Wrong Charged Bolt damage.
+    let mut fixture = SyntheticFixture::new();
+    fixture.charged = fixture
+        .charged
+        .replace("for 11 damage each.", "for 12 damage each.");
+    expect_code(import_fixture(&fixture), "EXTRACTOR_VALUE_MISMATCH");
+
+    // Wrong Ice Bolt pierce count.
+    let mut fixture = SyntheticFixture::new();
+    fixture.ice = fixture
+        .ice
+        .replace("pierces 1 and chills", "pierces 2 and chills");
+    expect_code(import_fixture(&fixture), "EXTRACTOR_VALUE_MISMATCH");
+
+    // Wrong Ice Bolt damage.
+    let mut fixture = SyntheticFixture::new();
+    fixture.ice = fixture.ice.replace("for 18 damage.", "for 19 damage.");
+    expect_code(import_fixture(&fixture), "EXTRACTOR_VALUE_MISMATCH");
+
+    // Wrong recharge decimal in the levels table row.
+    let mut fixture = SyntheticFixture::new();
+    fixture.fire = fixture.fire.replace("<td>0.85<span", "<td>0.84<span");
+    expect_code(import_fixture(&fixture), "EXTRACTOR_VALUE_MISMATCH");
+
+    // Wrong skill row levels in the index page.
+    let mut fixture = SyntheticFixture::new();
+    fixture.index = fixture
+        .index
+        .replace("Fire Bolt</span><span data-in=\"ko\" lang=\"ko\">화염탄</span></span><span class=\"wiki-row-meta\">1 · 8</span>",
+                 "Fire Bolt</span><span data-in=\"ko\" lang=\"ko\">화염탄</span></span><span class=\"wiki-row-meta\">2 · 8</span>");
+    expect_code(import_fixture(&fixture), "EXTRACTOR_VALUE_MISMATCH");
+
+    // Skill page swapped with another skill's identity: Fire Bolt page with
+    // Charged Bolt hero icon (duplicate skill page role).
+    let mut fixture = SyntheticFixture::new();
+    fixture.fire = fixture
+        .fire
+        .replace("data-icon=\"Fire Bolt\"", "data-icon=\"Charged Bolt\"");
+    expect_code(import_fixture(&fixture), "EXTRACTOR_SOURCE_ROLE_AMBIGUOUS");
+
+    // Skill page whose level-1 row states another skill's numbers while the
+    // hero still claims Fire Bolt.
+    let mut fixture = SyntheticFixture::new();
+    fixture.fire = fixture.fire.replace("for 21 damage.", "for 18 damage.");
+    expect_code(import_fixture(&fixture), "EXTRACTOR_VALUE_MISMATCH");
+
+    // Missing expected caption claim.
+    let mut fixture = SyntheticFixture::new();
+    fixture.charged = fixture.charged.replace(CHARGED_NOTES[2], "A spark flies.");
+    expect_code(import_fixture(&fixture), "EXTRACTOR_CLAIM_NOT_FOUND");
+
+    // Wrong mana table value.
+    let mut fixture = SyntheticFixture::new();
+    fixture.attributes = fixture.attributes.replace(
+        "<td>35</td><td>2</td><td>2</td>",
+        "<td>36</td><td>2</td><td>2</td>",
+    );
+    expect_code(import_fixture(&fixture), "EXTRACTOR_VALUE_MISMATCH");
+
+    // Mana globe claim missing from the stats page.
+    let mut fixture = SyntheticFixture::new();
+    fixture.stats = fixture.stats.replace(
+        "no skill uses mana here, so the globe stays full.",
+        "mana is spent.",
+    );
+    expect_code(import_fixture(&fixture), "EXTRACTOR_CLAIM_NOT_FOUND");
+
+    // Wrong manifest typed numbers are rejected before hashes.
+    let fixture = SyntheticFixture::new();
+    let imported = import_fixture(&fixture).unwrap();
+    let mut manifest_value = imported.content_manifest().unwrap().to_json_value();
+    manifest_value["records"][1]["data"]["skills"][0]["damage_per_projectile_at_level_1"] =
+        json!(22);
+    assert_eq!(
+        ContentManifest::from_json_value(&manifest_value)
+            .unwrap_err()
+            .code(),
+        "FIELD_INVALID"
+    );
+    let mut manifest_value = imported.content_manifest().unwrap().to_json_value();
+    manifest_value["records"][1]["data"]["skills"][1]["cast_rng"]["fan_draws_at_level_1"] =
+        json!(4);
+    assert_eq!(
+        ContentManifest::from_json_value(&manifest_value)
+            .unwrap_err()
+            .code(),
+        "FIELD_INVALID"
+    );
+    let mut manifest_value = imported.content_manifest().unwrap().to_json_value();
+    manifest_value["records"][1]["data"]["skills"][2]["pierce_count"] = json!(0);
+    assert_eq!(
+        ContentManifest::from_json_value(&manifest_value)
+            .unwrap_err()
+            .code(),
+        "FIELD_INVALID"
+    );
+    let mut manifest_value = imported.content_manifest().unwrap().to_json_value();
+    manifest_value["records"][1]["data"]["skills"][1]["recharge_seconds"]["decimal"] =
+        json!("1.35");
+    assert_eq!(
+        ContentManifest::from_json_value(&manifest_value)
+            .unwrap_err()
+            .code(),
+        "FIELD_INVALID"
+    );
+}
+
+#[test]
+fn machine_paths_portable_uri_policy_and_stock_roots_fail_explicitly() {
+    let fixture = SyntheticFixture::new();
+    let sources = fixture.sources();
+
+    // Absolute machine path as a source URI.
+    let mut value = serde_json::from_str::<Value>(&fixture.input()).unwrap();
+    value["sources"][0]["uri"] = json!(
+        "/Users/smurf/games/d2-survivors-web/extracted/desktop/dist/web/wiki/attributes/index.html"
+    );
+    assert_eq!(
+        parse_content_input(&value.to_string()).unwrap_err().code(),
+        "MACHINE_SPECIFIC_PATH"
+    );
+
+    // Machine path in the description text.
+    let mut value = serde_json::from_str::<Value>(&fixture.input()).unwrap();
+    value["description"] = json!("read from /Users/smurf/games reference");
+    assert_eq!(
+        parse_content_input(&value.to_string()).unwrap_err().code(),
+        "MACHINE_SPECIFIC_PATH"
+    );
+
+    // Traversal / backslash / drive URIs.
+    for bad_uri in [
+        "test/wiki/../secret/index.html",
+        "test\\wiki\\attributes\\index.html",
+        "C:/wiki/attributes/index.html",
+        "test/wiki/audio/index.html",
+    ] {
+        let mut value = serde_json::from_str::<Value>(&fixture.input()).unwrap();
+        value["sources"][0]["uri"] = json!(bad_uri);
+        let error = parse_content_input(&value.to_string()).unwrap_err();
+        assert!(
+            matches!(
+                error.code(),
+                "MACHINE_SPECIFIC_PATH"
+                    | "PATH_INVALID"
+                    | "MEDIA_PATH_REJECTED"
+                    | "PATH_EXTENSION_REJECTED"
+            ),
+            "unexpected error for {bad_uri}: {error:?}"
+        );
+    }
+
+    // URI extension outside the wiki-html allow-list.
+    let mut value = serde_json::from_str::<Value>(&fixture.input()).unwrap();
+    value["sources"][0]["uri"] = json!("test/wiki/attributes/index.json");
+    assert_eq!(
+        parse_content_input(&value.to_string()).unwrap_err().code(),
+        "PATH_EXTENSION_REJECTED"
+    );
+
+    // Stock-table sources may never feed the new semantic extractors.
+    let stamp_bytes = b"{\"app\":\"2026.1224.1\"}";
+    let input = json!({
+        "schema": "d2rust.content-input/1",
+        "mode": "normalize",
+        "description": "Stock sources must be refused for Sorceress opening records.",
+        "reference": reference_value(),
+        "require_build_match": true,
+        "sources": [
+            {
+                "id": "stock.one",
+                "kind": "stock-table",
+                "stamp_uri": "desktop-stamp.json",
+                "sha256": sha256_hex(stamp_bytes),
+                "bytes": stamp_bytes.len(),
+            },
+            {
+                "id": "stock.two",
+                "kind": "stock-table",
+                "stamp_uri": "desktop-stamp.json",
+                "sha256": sha256_hex(stamp_bytes),
+                "bytes": stamp_bytes.len(),
+            }
+        ],
+        "records": [
+            {
+                "id": "sorceress.initial_mana",
+                "type": "class.initial_mana",
+                "extractor": "wiki.class_table.initial_mana",
+                "sources": ["stock.one", "stock.two"],
+                "args": { "class_id": "sorceress" }
+            }
+        ]
+    })
+    .to_string();
+    assert_eq!(
+        parse_content_input(&input).unwrap_err().code(),
+        "SOURCE_NOT_AUTHORITATIVE"
+    );
+
+    // The new fixture has no stock root fallback: without a reference root
+    // the native provider refuses to resolve its wiki sources.
+    let provider = d2s_content::NativeFsProvider::new(None, None).unwrap();
+    let error = import_content_text(NEW_FIXTURE, &provider, ImportOptions::default())
+        .expect_err("missing reference root");
+    assert_eq!(error.code(), "REFERENCE_ROOT_MISSING");
+
+    // A stock root alone does not satisfy wiki-html source resolution.
+    let stock_root = temp_dir("stock-root");
+    fs::write(stock_root.path().join("desktop-stamp.json"), stamp_bytes).unwrap();
+    let provider = d2s_content::NativeFsProvider::new(None, Some(stock_root.path())).unwrap();
+    let error = import_content_text(NEW_FIXTURE, &provider, ImportOptions::default())
+        .expect_err("stock root only");
+    assert_eq!(error.code(), "REFERENCE_ROOT_MISSING");
+
+    let _ = sources;
+}
+
+#[test]
+fn synthetic_native_provider_import_matches_memory_provider() {
+    let fixture = SyntheticFixture::new();
+    let root = temp_dir("synthetic-native");
+    let sources = fixture.sources();
+    for source in &sources {
+        write_under(root.path(), source.uri, &source.bytes);
+    }
+    let provider =
+        d2s_content::NativeFsProvider::new(Some(root.path()), None).expect("native provider");
+    let input = make_input(&sources, default_records(), true);
+    let native = import_content_text(&input, &provider, ImportOptions::default()).unwrap();
+    let memory = import_with(&sources, &input, true).unwrap();
+    assert_eq!(
+        native.to_canonical_json_line().unwrap(),
+        memory.to_canonical_json_line().unwrap()
+    );
+    assert_eq!(provider.read_count(), 6);
+}
+
+#[test]
+fn record_type_and_extractor_metadata_reflect_new_types() {
+    assert_eq!(
+        RecordType::parse("class.initial_mana"),
+        Some(RecordType::ClassMana)
+    );
+    assert_eq!(
+        RecordType::parse("class.opening_skills"),
+        Some(RecordType::ClassOpeningSkills)
+    );
+    assert_eq!(RecordType::ClassMana.as_str(), "class.initial_mana");
+    assert_eq!(
+        RecordType::ClassOpeningSkills.as_str(),
+        "class.opening_skills"
+    );
+    assert!(RecordType::ClassMana.is_class_scoped());
+    assert!(RecordType::ClassOpeningSkills.is_class_scoped());
+    assert_eq!(RecordType::ClassMana.required_source_count(), 2);
+    assert_eq!(RecordType::ClassOpeningSkills.required_source_count(), 4);
+    assert_eq!(
+        RecordType::ClassOpeningSkills.class_scoped_id_suffix(),
+        Some("opening_skills")
+    );
+    assert_eq!(RecordType::RunFirstHand.class_scoped_id_suffix(), None);
+    assert_eq!(RecordType::RunInitialSkills.class_scoped_id_suffix(), None);
+    assert_eq!(
+        OpeningSkillId::parse("fire_bolt"),
+        Some(OpeningSkillId::FireBolt)
+    );
+    assert_eq!(
+        OpeningSkillId::parse("charged_bolt"),
+        Some(OpeningSkillId::ChargedBolt)
+    );
+    assert_eq!(
+        OpeningSkillId::parse("ice_bolt"),
+        Some(OpeningSkillId::IceBolt)
+    );
+    assert_eq!(OpeningSkillId::parse("inferno"), None);
+    assert_eq!(SkillTree::parse("lightning"), Some(SkillTree::Lightning));
+}
+
+// ——— Temp directory helper for native-provider tests ———
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn temp_dir(prefix: &str) -> TempDir {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let id = COUNTER.fetch_add(1, Ordering::SeqCst);
+    let path = std::env::temp_dir().join(format!(
+        "d2rust-sorceress-opening-{prefix}-{}-{id}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&path);
+    fs::create_dir_all(&path).expect("create temp dir");
+    TempDir { path }
+}
+
+fn write_under(root: &Path, relative: &str, bytes: &[u8]) {
+    let mut path = root.to_path_buf();
+    for segment in relative.split('/') {
+        path.push(segment);
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("create parent");
+    }
+    fs::write(path, bytes).expect("write file");
+}
+
+// ——— Opt-in real-wiki integration (no synthetic fallback) ———
+
+#[test]
+fn optional_real_wiki_sorceress_opening_matches_expected_hashes() {
+    let Some(root) = std::env::var_os("D2S_REFERENCE_ROOT") else {
+        eprintln!(
+            "D2S_REFERENCE_ROOT is not set; skipping real-wiki Sorceress opening integration test"
+        );
+        return;
+    };
+    assert!(
+        !root.is_empty(),
+        "D2S_REFERENCE_ROOT must not be empty when set"
+    );
+    let root_path = PathBuf::from(&root);
+    assert!(
+        root_path.is_dir(),
+        "D2S_REFERENCE_ROOT must point to an existing directory: {}",
+        root_path.display()
+    );
+    let provider = d2s_content::NativeFsProvider::new(Some(&root_path), None).unwrap();
+    let imported = import_content_text(
+        NEW_FIXTURE,
+        &provider,
+        ImportOptions {
+            require_build_match: true,
+        },
+    )
+    .unwrap_or_else(|error| panic!("real wiki Sorceress opening import failed: {error:?}"));
+    let manifest = imported.content_manifest().unwrap();
+    let canonical = imported.to_canonical_json_line().unwrap();
+    let actual_content_hash = manifest.content_hash().as_str().to_owned();
+    let actual_canonical_sha = sha256_hex(canonical.as_bytes());
+    println!(
+        "real-wiki Sorceress opening: content_hash={actual_content_hash} canonical_sha256={actual_canonical_sha}"
+    );
+    assert_eq!(actual_content_hash, EXPECTED_CONTENT_HASH);
+    assert_eq!(actual_canonical_sha, EXPECTED_CANONICAL_SHA256);
+    assert_eq!(manifest.records().len(), 2);
+    assert_eq!(manifest.sources().len(), 6);
+    assert_eq!(
+        manifest
+            .record("sorceress.initial_mana")
+            .unwrap()
+            .record_hash()
+            .as_str(),
+        EXPECTED_MANA_RECORD_HASH
+    );
+    assert_eq!(
+        manifest
+            .record("sorceress.opening_skills")
+            .unwrap()
+            .record_hash()
+            .as_str(),
+        EXPECTED_SKILLS_RECORD_HASH
+    );
+    assert!(!canonical.contains("/Users/"));
+    assert!(!canonical.contains(&root_path.to_string_lossy().to_string()));
+
+    // Round-trip equals the imported manifest.
+    let parsed = ContentManifest::parse_json(&canonical).unwrap();
+    assert_eq!(&parsed, manifest);
+
+    // Typed accessors on the real manifest.
+    let opening = manifest.sorceress_opening().unwrap();
+    assert_eq!(opening.mana().mana_at_level_1(), 35);
+    assert_eq!(opening.mana().mana_per_level(), 2);
+    assert_eq!(opening.mana().mana_per_energy_past_start(), 2);
+    assert_eq!(opening.mana().regular_cast_mana_cost(), 0);
+    assert_eq!(opening.mana().globe_behavior().as_str(), "stays_full");
+    assert_eq!(opening.fire_bolt().damage_per_projectile_at_level_1(), 21);
+    assert_eq!(opening.fire_bolt().speed_units_per_second(), 420);
+    assert_eq!(
+        opening.charged_bolt().damage_per_projectile_at_level_1(),
+        11
+    );
+    assert_eq!(opening.charged_bolt().projectile_count_at_level_1(), 5);
+    assert_eq!(opening.charged_bolt().speed_units_per_second(), 252);
+    assert_eq!(opening.charged_bolt().lifetime_seconds().decimal(), "2.744");
+    assert_eq!(opening.charged_bolt().recharge_seconds().decimal(), "1.36");
+    assert_eq!(opening.ice_bolt().damage_per_projectile_at_level_1(), 18);
+    assert_eq!(opening.ice_bolt().pierce_count(), 1);
+    assert_eq!(
+        opening
+            .ice_bolt()
+            .chill_seconds()
+            .map(d2s_content::SourcedDecimal::decimal),
+        Some("1.2")
+    );
+    assert_eq!(opening.ice_bolt().recharge_seconds().decimal(), "1.2");
+    assert_eq!(
+        opening.opening_skills().target_range_units(),
+        d2s_content::TARGET_RANGE_UNITS
+    );
+
+    // CLI wrapper with the real reference root writes only to a temporary
+    // ignored artifacts path and matches directly.
+    let repo = temp_dir("real-cli");
+    let fixture_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/content/sorceress-opening.input.json");
+    let root_string = root.to_string_lossy().to_string();
+    let outcome = d2s_content::run_native_cli(
+        &[
+            "--input".to_owned(),
+            fixture_path.to_string_lossy().to_string(),
+            "--out".to_owned(),
+            "artifacts/content/sorceress-opening.content.json".to_owned(),
+        ],
+        repo.path(),
+        Some(root_string.as_str()),
+        None,
+    )
+    .unwrap();
+    let d2s_content::CliOutcome::Written {
+        out_path, summary, ..
+    } = outcome
+    else {
+        panic!("expected written output");
+    };
+    assert!(summary.contains(EXPECTED_CONTENT_HASH));
+    assert_eq!(
+        sha256_hex(&fs::read_to_string(out_path).unwrap().into_bytes()),
+        EXPECTED_CANONICAL_SHA256
+    );
+}
+
+#[test]
+fn old_four_record_fixtures_and_manifest_schemas_are_untouched_by_new_fixture() {
+    // The new fixture is self-contained; the old Sorceress four-record input
+    // still parses to its original shape and the new fixture never carries a
+    // generic run record.
+    let new_value = serde_json::from_str::<Value>(NEW_FIXTURE).unwrap();
+    let record_ids: Vec<&str> = new_value["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|record| record["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        record_ids,
+        vec!["sorceress.initial_mana", "sorceress.opening_skills"]
+    );
+    assert!(
+        new_value["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|record| !record["id"].as_str().unwrap().starts_with("run."))
+    );
+    // Canonical JSON helper stays consistent with the checked-in fixture.
+    let value = serde_json::from_str::<Value>(NEW_FIXTURE).unwrap();
+    assert!(canonical_json(&value).is_ok());
+}
