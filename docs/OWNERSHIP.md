@@ -1,33 +1,49 @@
 # Ownership and dependency DAG
 
-The integration parent assigns exclusive write scopes per thread. A worker must never guess ownership from directory names alone; its prompt is authoritative.
+The integration parent assigns exclusive write scopes per thread. A worker must never guess ownership from directory names alone; its prompt is authoritative. Specific worker allocation of a normally shared file/directory is allowed but must be explicit and non-overlapping.
 
 ## Integration-owned unless explicitly delegated
 
-- Root `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `AGENTS.md` and this DAG
+- `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `AGENTS.md`, `README.md` and this DAG
 - Cross-crate interfaces and shared save/content formats before they are frozen
 - Common `lib.rs`/`mod.rs` files that re-export assigned modules
-- `docs/OWNERSHIP.md`, `docs/COVERAGE.md`, `docs/SWARM.md`
+- `docs/OWNERSHIP.md`, `docs/COVERAGE.md`, `docs/SWARM.md`, `docs/BUILD-PIN.md`, `docs/DETERMINISM.md`, `docs/MECHANICS.md` and `docs/VALIDATION.md`
+- Shared `tools/`, `fixtures/`, `oracle/` and foundation `apps/` unless a named worker has explicit ownership
 - Plan task statuses and accepted gate reports
 - Final integration branches and merges
 
-## Allowed dependency direction
+## Dependency direction
+
+**`A → B` means “B depends on A.” Arrows show consumption, not reverse build order.** No line in the diagram grants a dependency not allowed by the text below it.
 
 ```text
-d2s-content ───────────────┐
-                           ▼
-d2s-model → d2s-sim → d2s-client-api
-                           ├→ d2s-classic-assets
-                           ├→ d2s-bevy → apps/d2s-desktop + apps/d2s-web
-                           └→ /Users/smurf/games/D2RustReplay (separate private repo, later)
-               
-d2s-enhanced-d2r (optional) may depend on client-api and D2R asset adapters.
-Simulation crates never depend on Bevy, web-host, a renderer or replay I/O.
-Replay/server code belongs in sibling private repos, never in this public client repo.
-The public repo can expose versioned client simulation interfaces for a private replay repo to consume.
+d2s-content → d2s-model → d2s-sim → d2s-client-api
+
+d2s-content and d2s-client-api → d2s-classic-assets
+d2s-client-api and d2s-classic-assets → d2s-bevy
+d2s-bevy → apps/d2s-desktop
+d2s-bevy → apps/d2s-web
+
+d2s-client-api → /Users/smurf/games/D2RustReplay
+  (a separate private project created only when replay work begins)
+
+client-api plus an optional later d2s-d2r-assets → d2s-enhanced-d2r
+  (optional, never on the Classic critical path)
 ```
 
-The raw crate skeletons are not all created in Gate 0. Each owner creates its assigned crate and does not touch shared registrations; the integration parent updates root manifests/lockfile while merging accepted branches.
+Rules:
+
+- Simulation crates never depend on Bevy, web-host, a renderer or replay I/O.
+- `d2s-sim` depends only on model/content primitives, never on the renderer-facing client API.
+- Replay/server code belongs in sibling private repos, never in this public client repo.
+- The public repo may expose versioned client simulation interfaces for a private replay repo to consume.
+- `d2s-d2r-assets` is a proposed later crate, not permission to introduce it before the optional D2R track starts.
+
+## Registration before implementation
+
+Gate 0 registers only the two foundation apps. Before each later implementation wave, integration creates and registers each crate skeleton using workspace package/lint inheritance, then generates the shared `Cargo.lock`. Workers receive exclusive paths and exact `cargo test -p <crate> --locked` commands. `cargo test --workspace --locked` must execute the registered crate's tests rather than silently skip it.
+
+Workers may edit a root lockfile only when their task explicitly delegates dependency changes. Otherwise integration resolves shared manifests and lockfile conflicts during merge. Workers never create a hidden nested workspace to bypass registration or the workspace's `unsafe_code = "forbid"` rule.
 
 ## Initial dependency gates
 
@@ -36,11 +52,11 @@ The raw crate skeletons are not all created in Gate 0. Each owner creates its as
 3. **Gate 2:** one complete offline Classic run with save/load and deterministic command reproduction.
 4. **Gate 3:** parallel shared combat/world/item/class/act/mode behavior.
 5. **Gate 4:** complete Classic client and real platform coverage.
-6. **Gate 5:** new-engine recording and replay verification.
+6. **Gate 5:** new-engine recording and replay verification in the private replay sibling.
 7. **Gate 6:** optional Enhanced D2R presentation without delaying Classic.
 
 Shared schema/API changes must finish and be reviewed before dependent waves start. Content-only balance work should not require simulator interface changes. Conflict-prone shared files are not made concurrent simply to increase agent count.
 
 ## Build capacity
 
-Worker worktrees and target caches consume substantial disk/RSS. The integration parent must account for machine resources and provider limits before choosing wave size. A target of 24–48 writers is a post-vertical-slice maximum, not a requirement to run uncontrolled compiles or overlap ownership.
+Worker worktrees and target caches consume substantial disk/RSS; the host currently has 10 CPU cores, 34 GB RAM and roughly 68 GiB free disk. The integration parent must account for these resources and provider limits before choosing wave size. A target of 24–48 writers is a post-vertical-slice maximum, not permission for uncontrolled compilation or duplicate media/target caches. Share reference data read-only; keep D2/D2R staging under the single ignored `.local/imports/` root in the appropriate worktree or a documented shared read-only location.

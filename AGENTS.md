@@ -48,8 +48,8 @@ Every integrated delivery must receive independent reviews from both `river/moon
 - `D2Rust` is the public client-only repository.
 - Replay verification belongs in a separate private `/Users/smurf/games/D2RustReplay` project, introduced after the core stabilizes.
 - Server integration belongs in a separate private `/Users/smurf/games/D2RustServer` project. Do not add playback/verification workers here.
-- Fresh D2/D2R re-imports are permitted into ignored local staging only. Do not modify source installs or existing saves.
+- Fresh D2/D2R re-imports go only into the ignored `.local/imports/` staging directory. Do not modify source installs or existing saves.
 
 ## Review
 
-Every implementation delivery needs independent review before integration. Keep findings in the assigned child thread until requested by the parent; do not create competing integration branches or merge others' work. Report exact changed files, tests, remaining unsupported behavior and known deviations.
+Every implementation delivery needs both independent reviews before integration. Keep findings in the assigned child thread until requested by the parent; do not create competing integration branches or merge others' work. Report exact changed files, tests, remaining unsupported behavior and known deviations.

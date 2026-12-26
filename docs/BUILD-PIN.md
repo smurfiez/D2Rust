@@ -17,7 +17,7 @@ The current game is a semantic/mechanic reference. JavaScript runtime quirks, JS
 - Rust toolchain: `1.99.1` (`58cf8f9c3`, 2026-10-13).
 - Rust edition: 2024.
 - Native build host: `aarch64-apple-darwin`.
-- Installed compilation targets include Windows GNU/MSVC and GNU Linux plus `wasm32-unknown-unknown`; target installation is not platform acceptance.
+- The repository also has `x86_64-unknown-linux-gnu` installed explicitly under the pinned `1.99.1` toolchain for compile checks; cross-compilation is not a Linux runtime acceptance test.
 - Node reference/tooling: `v26.15.1`.
 - Bevy dependency version is intentionally unset until a native+WASM rendering probe selects a compatible release and lockfile.
 
@@ -29,7 +29,7 @@ The current game is a semantic/mechanic reference. JavaScript runtime quirks, JS
 - `/Users/smurf/games/D2RustReplay` — private sibling created at https://github.com/smurfiez/D2RustReplay; empty until replay work starts.
 - `/Users/smurf/games/D2RustServer` — private sibling created at https://github.com/smurfiez/D2RustServer; empty until server work starts.
 
-The public D2Rust repository is client-only. Simulation code needed by the client may be public; replay workers, queue/server logic and verification-specific private integration live in those sibling projects. Fresh D2/D2R re-imports may be staged locally for provenance, but existing installs and saves must remain untouched.
+The public D2Rust repository is client-only. Simulation code needed by the client may be public; replay workers, queue/server logic and verification-specific private integration live in those sibling projects. Fresh D2/D2R re-imports may be staged under the ignored `.local/imports/` directory for provenance, but existing installs and saves must remain untouched.
 
 ## Redistribution gate
 

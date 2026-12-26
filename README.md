@@ -16,7 +16,7 @@ A clean, ground-up Rust/Bevy implementation of D2 Survivors.
 
 - Review decision-making/orchestration: Kimi 3.1 Pro, max effort. Every integrated delivery requires independent reviews from both Kimi and DeepSeek, each at 1M context and max effort.
 - Repository boundaries: `D2Rust` is the public client-only repo. `/Users/smurf/games/D2RustReplay` and `/Users/smurf/games/D2RustServer` are separate private replay/server projects created when those tracks start; no replay verifier or server code belongs in this client repo.
-- Fresh D2/D2R re-imports are allowed into ignored local staging for provenance; existing installs/saves remain untouched and no third-party media is committed.
+- Fresh D2/D2R re-imports are allowed into the ignored `.local/imports/` staging directory for provenance; existing installs/saves remain untouched and no third-party media is committed.
 
 ## Repositories
 
@@ -35,9 +35,12 @@ No copyrighted game bundle, sprite, texture, audio, model, CASC/MPQ archive or O
 The workspace currently contains only foundation binaries; this is not a playable application.
 
 ```bash
-cargo test --workspace
-cargo build -p d2s-desktop
-cargo build -p d2s-web --target wasm32-unknown-unknown
+cargo test --workspace --locked
+cargo test --workspace --release --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo build -p d2s-desktop --locked
+cargo build -p d2s-web --target wasm32-unknown-unknown --locked
+node --test tools/asset-check/check-assets.test.mjs
 node tools/asset-check/check-assets.mjs
 ```
 

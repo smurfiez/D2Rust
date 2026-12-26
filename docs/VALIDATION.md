@@ -8,10 +8,12 @@ Run from repository root:
 
 ```bash
 cargo fmt --all -- --check
-cargo test --workspace
-cargo test --workspace --release
-cargo build -p d2s-desktop
-cargo build -p d2s-web --target wasm32-unknown-unknown
+cargo test --workspace --locked
+cargo test --workspace --release --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo build -p d2s-desktop --locked
+cargo build -p d2s-web --target wasm32-unknown-unknown --locked
+node --test tools/asset-check/check-assets.test.mjs
 node tools/asset-check/check-assets.mjs
 ```
 
