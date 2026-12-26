@@ -61,9 +61,11 @@ pub mod ids;
 pub mod monster;
 pub mod movement;
 pub mod opening;
+pub mod projectiles;
 pub mod projection;
 pub mod rng;
 pub mod save;
+pub mod skill_casts;
 pub mod synthetic;
 pub mod timers;
 
