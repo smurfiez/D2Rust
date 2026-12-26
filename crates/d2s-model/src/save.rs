@@ -6,12 +6,17 @@
 //! stream; it does not allocate a new session (only a genuinely new game or
 //! an abandoned prior stream receives a fresh `SessionId`).
 //!
-//! The header also owns the canonical command-ledger snapshot (accepted
+//! The header also owns the canonical command-ledger snapshot (admitted
 //! `CommandId` history and per-tick sequence cursors) and the presentation
 //! slot-allocator snapshot (generation, high-water limit and tombstones). Both
 //! are mandatory on serialization/restore so a preserved `SessionId` and
 //! `GenerationId` cannot silently recreate duplicate command admission or
 //! ABA slot identities on load. Missing/mismatched snapshots fail explicitly.
+//!
+//! The ledger is an admission ledger: every pending admitted command is already
+//! covered by its seen ids and per-tick `next_seq` cursor. Pending commands are
+//! not re-recorded on load. An exhausted `u32` sequence cursor is explicitly
+//! unsupported for save/snapshot persistence under the current schema.
 //!
 //! The authoritative simulation payload is generic because its detailed
 //! state (phase, hero/world state, named RNG stream states, scheduled events)
@@ -26,7 +31,7 @@ use serde::de::{self, Deserializer, Error as DeError, MapAccess, Visitor};
 use serde::ser::SerializeStruct;
 use serde::{Deserialize, Serialize, Serializer};
 
-use crate::command::{CommandEnvelope, CommandLedger};
+use crate::command::{CommandEnvelope, CommandLedger, CommandLedgerSnapshotError};
 use crate::ids::{CommandId, GenerationId, PresentationSlotAllocator, SessionId};
 use crate::numeric::{NumericError, SafeU64, check_u64, deserialize_map_object};
 use crate::time::Tick;
@@ -296,6 +301,22 @@ pub enum SaveStateError {
     PendingGenerationMismatch { command_id: CommandId },
     /// A pending command id is duplicated in the saved queue.
     DuplicatePendingCommandId { id: CommandId },
+    /// A pending admitted envelope's id is not present in the command ledger
+    /// (the ledger is an admission ledger, so pending commands must be
+    /// covered by its seen `CommandId`s).
+    PendingCommandNotInLedger { command_id: CommandId },
+    /// The ledger's per-tick sequence cursor does not cover an admitted pending
+    /// envelope's sequence (pending `seq` must be below the cursor's next
+    /// expected sequence).
+    PendingSequenceNotCovered {
+        command_id: CommandId,
+        target_tick: Tick,
+        seq: u32,
+        next_seq: u32,
+    },
+    /// The ledger contains an exhausted sequence cursor that cannot be
+    /// represented/validated by the current snapshot schema.
+    UnsupportedExhaustedSequence { target_tick: Tick },
     /// The saved command ledger belongs to a different session than the save.
     LedgerSessionMismatch {
         expected: SessionId,
@@ -325,6 +346,29 @@ impl fmt::Display for SaveStateError {
             Self::DuplicatePendingCommandId { id } => {
                 write!(f, "pending command id {} appears more than once", id.get())
             }
+            Self::PendingCommandNotInLedger { command_id } => write!(
+                f,
+                "pending command {} is not covered by the saved command ledger",
+                command_id.get()
+            ),
+            Self::PendingSequenceNotCovered {
+                command_id,
+                target_tick,
+                seq,
+                next_seq,
+            } => write!(
+                f,
+                "pending command {} seq {} for tick {} is not covered by ledger next_seq {}",
+                command_id.get(),
+                seq,
+                target_tick.get(),
+                next_seq
+            ),
+            Self::UnsupportedExhaustedSequence { target_tick } => write!(
+                f,
+                "unsupported exhausted sequence cursor for tick {} in saved command ledger",
+                target_tick.get()
+            ),
             Self::LedgerSessionMismatch { expected, found } => write!(
                 f,
                 "saved command ledger session {} does not match save session {}",
@@ -343,17 +387,38 @@ impl fmt::Display for SaveStateError {
 
 impl std::error::Error for SaveStateError {}
 
+impl From<CommandLedgerSnapshotError> for SaveStateError {
+    fn from(error: CommandLedgerSnapshotError) -> Self {
+        match error {
+            CommandLedgerSnapshotError::UnsupportedExhaustedSequence { target_tick } => {
+                Self::UnsupportedExhaustedSequence { target_tick }
+            }
+        }
+    }
+}
+
 /// Canonical save header, including preserved identity, pending admitted
 /// envelopes, the validated command ledger, the validated presentation slot
 /// allocator and content/save-schema versions.
 ///
-/// Construction and deserialization enforce that pending commands and the
-/// command ledger belong to the preserved session, that the pending commands
-/// have unique command ids and match the preserved generation, and that the
-/// slot allocator belongs to the preserved generation. Restoring a save does
-/// not fall back to an empty ledger or a zeroed allocator if those snapshots
-/// are absent or malformed. This is structural integrity only; command
-/// legality and target-tick admission remain controller-owned.
+/// The command ledger is an **admission ledger**: its seen ids cover every
+/// admitted command, including admitted-but-not-yet-executed pending
+/// envelopes. Construction and deserialization therefore enforce:
+///
+/// - pending commands and the command ledger belong to the preserved session;
+/// - pending commands match the preserved generation and have unique ids;
+/// - every pending id is covered by the ledger's seen ids (pending commands
+///   must not be re-recorded on load; they are already admitted);
+/// - for each pending envelope's target tick, the ledger's `next_seq` cursor is
+///   strictly greater than the pending `seq` (the cursor cannot lag behind
+///   admitted pending commands);
+/// - the ledger is snapshottable (no unsupported exhausted cursor);
+/// - the slot allocator belongs to the preserved generation.
+///
+/// Restoring a save does not fall back to an empty ledger or a zeroed
+/// allocator if those snapshots are absent or malformed. This is structural
+/// integrity only; command legality and target-tick admission remain
+/// controller-owned.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SaveStateHeader {
     schema_version: SaveSchemaVersion,
@@ -389,6 +454,11 @@ impl SaveStateHeader {
                 found: presentation_slots.generation(),
             });
         }
+        // The ledger must be representable/restorable by the current schema;
+        // an exhausted cursor is explicitly unsupported even with no pending
+        // commands.
+        command_ledger.snapshot().map_err(SaveStateError::from)?;
+
         let mut ids = BTreeSet::new();
         for envelope in &pending_commands {
             if envelope.session() != identity.session() {
@@ -403,6 +473,30 @@ impl SaveStateHeader {
             }
             if !ids.insert(envelope.id()) {
                 return Err(SaveStateError::DuplicatePendingCommandId { id: envelope.id() });
+            }
+        }
+        // Admission-ledger consistency: every pending admitted command is
+        // already covered by the ledger's seen ids and by its per-tick cursor.
+        // Pending commands are not re-recorded on resume; they execute from
+        // the pending queue.
+        for envelope in &pending_commands {
+            if !command_ledger.contains_command_id(envelope.id()) {
+                return Err(SaveStateError::PendingCommandNotInLedger {
+                    command_id: envelope.id(),
+                });
+            }
+            let next_seq = command_ledger
+                .next_expected_seq(envelope.target_tick())
+                .map_err(|_| SaveStateError::UnsupportedExhaustedSequence {
+                    target_tick: envelope.target_tick(),
+                })?;
+            if envelope.seq() >= next_seq {
+                return Err(SaveStateError::PendingSequenceNotCovered {
+                    command_id: envelope.id(),
+                    target_tick: envelope.target_tick(),
+                    seq: envelope.seq(),
+                    next_seq,
+                });
             }
         }
         Ok(Self {
@@ -509,6 +603,12 @@ impl Serialize for SaveStateHeader {
     where
         S: Serializer,
     {
+        // Defensive: a validated header cannot hold an exhausted ledger cursor,
+        // but fail explicitly before emitting partial data if that invariant
+        // is ever bypassed.
+        self.command_ledger
+            .snapshot()
+            .map_err(<S::Error as serde::ser::Error>::custom)?;
         let mut state = serializer.serialize_struct("SaveStateHeader", 7)?;
         state.serialize_field("schema_version", &self.schema_version)?;
         state.serialize_field("content_version", &self.content_version)?;
@@ -944,6 +1044,13 @@ mod tests {
             loaded_header.command_ledger().next_expected_seq(tick(12)),
             Ok(2)
         );
+        // Pending commands are already admitted/seen in the restored ledger;
+        // they must not be re-recorded as new admissions on resume.
+        let loaded_pending = loaded_header.pending_commands().to_vec();
+        assert_eq!(
+            loaded_header.command_ledger().check_batch(&loaded_pending),
+            Err(CommandSequenceError::DuplicateCommandId { id: command_id(1) })
+        );
         let restored_slots = loaded_header.presentation_slots();
         assert_eq!(restored_slots, &slots);
         assert!(restored_slots.is_retired(retired));
@@ -1111,11 +1218,26 @@ mod tests {
 
         for bad_ledger in [
             ("\"seen_ids\":[1]", "\"seen_ids\":[1,1]"),
+            ("\"seen_ids\":[1]", "\"seen_ids\":[2]"),
             ("{\"available\":1}", "{\"available\":0}"),
             ("{\"available\":1}", "{\"available\":2}"),
             ("{\"available\":1}", "{\"available\":9007199254740992}"),
             ("{\"available\":1}", "\"available\""),
             ("{\"available\":1}", "{\"available\":4294967296}"),
+            ("{\"available\":1}", "\"exhausted\""),
+            ("\"seq\":0", "\"seq\":1"),
+            (
+                "{\"target_tick\":12,\"next_seq\":{\"available\":1}}",
+                "{\"target_tick\":12,\"next_seq\":{\"available\":1},\"extra\":1}",
+            ),
+            (
+                "\"next_seq\":{\"available\":1}",
+                "\"next_seq\":{\"available\":1,\"extra\":1}",
+            ),
+            (
+                "\"command_ledger\":{\"session\":7",
+                "\"command_ledger\":{\"extra\":1,\"session\":7",
+            ),
         ] {
             let tampered = encoded.replace(bad_ledger.0, bad_ledger.1);
             assert_ne!(tampered, encoded, "tamper must change JSON");
@@ -1124,6 +1246,27 @@ mod tests {
                 "tampered save must fail: {tampered}"
             );
         }
+
+        // Exhausted cursor tampering fails explicitly as unsupported.
+        let exhausted = encoded.replace("{\"available\":1}", "\"exhausted\"");
+        assert_ne!(exhausted, encoded);
+        let exhausted_error = serde_json::from_str::<SaveState<TestSimState>>(&exhausted)
+            .expect_err("exhausted ledger cursor must not load");
+        assert!(
+            exhausted_error
+                .to_string()
+                .contains("unsupported exhausted sequence cursor"),
+            "unexpected error: {exhausted_error}"
+        );
+
+        // Pending id not covered by ledger seen ids is rejected by cross-check
+        // (replacing ledger seen_ids [1] with [2] keeps count consistent).
+        let pending_not_in_ledger = encoded.replace(
+            "\"command_ledger\":{\"session\":7,\"seen_ids\":[1]",
+            "\"command_ledger\":{\"session\":7,\"seen_ids\":[2]",
+        );
+        assert_ne!(pending_not_in_ledger, encoded);
+        assert!(serde_json::from_str::<SaveState<TestSimState>>(&pending_not_in_ledger).is_err());
 
         assert!(
             serde_json::from_str::<SaveState<TestSimState>>(
@@ -1270,47 +1413,182 @@ mod tests {
     }
 
     #[test]
-    fn save_reload_preserves_exhausted_ledger_cursor() {
+    fn save_rejects_pending_commands_not_covered_by_admitted_ledger() {
         let s = session(7);
         let g = generation(2);
-        let snapshot = CommandLedgerSnapshot::new(
-            s,
-            vec![command_id(1)],
-            vec![TickSequenceSnapshot::new(
-                tick(12),
-                NextSeqSnapshot::Exhausted,
-            )],
-        )
-        .unwrap();
-        let ledger = CommandLedger::restore(snapshot).unwrap();
-        let header = SaveStateHeader::new(
+        let id = identity(s, g, tick(11));
+
+        // Pending present with empty ledger must fail: pending is admitted and
+        // therefore must already be covered by the ledger's seen ids.
+        assert_eq!(
+            SaveStateHeader::new(
+                SaveSchemaVersion::CURRENT,
+                content(),
+                id,
+                ResumeSupport::Resumable,
+                vec![pending_env(1, s, g, tick(12), 0)],
+                empty_ledger(s),
+                empty_slots(g),
+            ),
+            Err(SaveStateError::PendingCommandNotInLedger {
+                command_id: command_id(1),
+            })
+        );
+
+        // Ledger contains a different admitted id; pending id is mismatched.
+        let mut other_ledger = CommandLedger::new(s);
+        other_ledger
+            .record_batch(std::slice::from_ref(&pending_env(2, s, g, tick(12), 0)))
+            .unwrap();
+        assert_eq!(
+            SaveStateHeader::new(
+                SaveSchemaVersion::CURRENT,
+                content(),
+                id,
+                ResumeSupport::Resumable,
+                vec![pending_env(1, s, g, tick(12), 0)],
+                other_ledger,
+                empty_slots(g),
+            ),
+            Err(SaveStateError::PendingCommandNotInLedger {
+                command_id: command_id(1),
+            })
+        );
+
+        // Pending id is in ledger, but its target tick cursor has not admitted
+        // that sequence (pending begins past/at the expected next seq).
+        let mut ledger = CommandLedger::new(s);
+        ledger
+            .record_batch(std::slice::from_ref(&pending_env(1, s, g, tick(12), 0)))
+            .unwrap();
+        assert_eq!(
+            SaveStateHeader::new(
+                SaveSchemaVersion::CURRENT,
+                content(),
+                id,
+                ResumeSupport::Resumable,
+                vec![pending_env(1, s, g, tick(12), 1)],
+                ledger.clone(),
+                empty_slots(g),
+            ),
+            Err(SaveStateError::PendingSequenceNotCovered {
+                command_id: command_id(1),
+                target_tick: tick(12),
+                seq: 1,
+                next_seq: 1,
+            })
+        );
+
+        // Id admitted at another tick does not cover its use as pending on a
+        // tick whose cursor is still 0.
+        let mut wrong_tick_ledger = CommandLedger::new(s);
+        wrong_tick_ledger
+            .record_batch(std::slice::from_ref(&pending_env(1, s, g, tick(11), 0)))
+            .unwrap();
+        assert_eq!(
+            SaveStateHeader::new(
+                SaveSchemaVersion::CURRENT,
+                content(),
+                id,
+                ResumeSupport::Resumable,
+                vec![pending_env(1, s, g, tick(12), 0)],
+                wrong_tick_ledger,
+                empty_slots(g),
+            ),
+            Err(SaveStateError::PendingSequenceNotCovered {
+                command_id: command_id(1),
+                target_tick: tick(12),
+                seq: 0,
+                next_seq: 0,
+            })
+        );
+
+        // Pending seq beyond the admitted cursor (next=2, seq=2) is rejected.
+        let mut two_admitted = CommandLedger::new(s);
+        two_admitted
+            .record_batch(&[
+                pending_env(1, s, g, tick(12), 0),
+                pending_env(2, s, g, tick(12), 1),
+            ])
+            .unwrap();
+        assert_eq!(
+            SaveStateHeader::new(
+                SaveSchemaVersion::CURRENT,
+                content(),
+                id,
+                ResumeSupport::Resumable,
+                vec![pending_env(2, s, g, tick(12), 2)],
+                two_admitted.clone(),
+                empty_slots(g),
+            ),
+            Err(SaveStateError::PendingSequenceNotCovered {
+                command_id: command_id(2),
+                target_tick: tick(12),
+                seq: 2,
+                next_seq: 2,
+            })
+        );
+
+        // A pending subset of admitted commands (the earlier admitted command
+        // already executed) is normal and accepted without reactivation.
+        let accepted = SaveStateHeader::new(
             SaveSchemaVersion::CURRENT,
             content(),
-            identity(s, g, tick(11)),
+            id,
             ResumeSupport::Resumable,
-            vec![],
-            ledger,
+            vec![pending_env(2, s, g, tick(12), 1)],
+            two_admitted,
             empty_slots(g),
         )
         .unwrap();
-        let save = SaveState::new(header, test_state("playing"));
-        let encoded = serde_json::to_string(&save).unwrap();
-        assert!(encoded.contains(r#""seq_state":[{"target_tick":12,"next_seq":"exhausted"}]"#));
-        let loaded: SaveState<TestSimState> = serde_json::from_str(&encoded).unwrap();
-        let restored = loaded.command_ledger();
-        assert!(restored.contains_command_id(command_id(1)));
+        assert_eq!(accepted.pending_commands().len(), 1);
+        assert!(accepted.command_ledger().contains_command_id(command_id(2)));
+        // Re-activating (re-recording) an admitted pending command would be a
+        // duplicate rejection; pending executes from the queue instead.
+        let pending = accepted.pending_commands().to_vec();
         assert_eq!(
-            restored.next_expected_seq(tick(12)),
-            Err(CommandSequenceError::SequenceOverflow {
-                target_tick: tick(12)
+            accepted.command_ledger().check_batch(&pending),
+            Err(CommandSequenceError::DuplicateCommandId { id: command_id(2) })
+        );
+    }
+
+    #[test]
+    fn save_rejects_unsupported_exhausted_ledger_state() {
+        let s = session(7);
+        let g = generation(2);
+        let id = identity(s, g, tick(11));
+        let mut ledger = empty_ledger(s);
+        ledger.force_exhausted_tick_for_test(tick(12), command_id(1));
+        assert_eq!(
+            SaveStateHeader::new(
+                SaveSchemaVersion::CURRENT,
+                content(),
+                id,
+                ResumeSupport::Resumable,
+                vec![],
+                ledger,
+                empty_slots(g),
+            ),
+            Err(SaveStateError::UnsupportedExhaustedSequence {
+                target_tick: tick(12),
             })
         );
-        let extra = pending_env(2, s, g, tick(12), u32::MAX);
+
+        // Snapshot construction itself rejects exhausted state as unsupported.
         assert_eq!(
-            restored.check_batch(std::slice::from_ref(&extra)),
-            Err(CommandSequenceError::SequenceOverflow {
-                target_tick: tick(12)
-            })
+            CommandLedgerSnapshot::new(
+                s,
+                vec![command_id(1)],
+                vec![TickSequenceSnapshot::new(
+                    tick(12),
+                    NextSeqSnapshot::Exhausted,
+                )],
+            ),
+            Err(
+                crate::command::CommandLedgerRestoreError::UnsupportedExhaustedSequence {
+                    target_tick: tick(12),
+                }
+            )
         );
     }
 }
