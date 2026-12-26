@@ -15,7 +15,9 @@ pub mod bridge;
 pub mod plugin;
 pub mod view;
 
-pub use bridge::{FrameOutcome, FrameRejection, PresentationBridge, PresentationEntityState};
+pub use bridge::{
+    EntitySection, FrameOutcome, FrameRejection, PresentationBridge, PresentationEntityState,
+};
 pub use plugin::{
     ClassicPresentationPlugin, MAX_FRAMES_PER_UPDATE, PresentationAnimation,
     PresentationAppearance, PresentationEntityRef, PresentationFacing, PresentationFrameCursor,
@@ -25,6 +27,6 @@ pub use view::{
     AnimSemanticView, AnimStateView, AppearanceView, CosmeticEventView, DeltaView,
     EntityUpdateView, FacingView, FrameHeaderView, GenerationId, KeyframeView,
     PRESENTATION_VIEW_SCHEMA_VERSION, PositionView, PresentationEntityId, PresentationEntityView,
-    PresentationFrameView, PresentationPayloadView, SessionId, SnapshotId, Tick, UiScreenView,
-    UiSnapshotView, VisualIdView,
+    PresentationFrameView, PresentationPayloadView, SessionId, SnapshotId, Tick, TickDurationView,
+    UiScreenView, UiSnapshotView, VerifiedPayloadDigest, VisualIdView,
 };

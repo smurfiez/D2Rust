@@ -12,8 +12,6 @@
 //! There is no command, authoritative input or simulation reference in this
 //! module. Renderer state is presentation-only and never written back.
 
-use std::time::Duration;
-
 /// Version checked by [`super::PresentationBridge`] for this stable view.
 ///
 /// This is intentionally local to `d2s-bevy`; it is not the `d2s-client-api`
@@ -73,6 +71,74 @@ impl SnapshotId {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Tick(pub u64);
 
+/// Exact rational authoritative tick duration in seconds.
+///
+/// The protocol pins `TICK = 1/30` (30 Hz). This view keeps the exact rational
+/// (`numerator / denominator`) instead of converting it to a lossy
+/// [`std::time::Duration`] or floating-point constant. Presentation
+/// interpolation converts the rational to `f64` only when computing its
+/// display alpha; accepted state preserves the exact canonical value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TickDurationView {
+    /// Rational numerator in seconds.
+    pub numerator: u64,
+    /// Rational denominator; never zero for a valid duration.
+    pub denominator: u64,
+}
+
+impl TickDurationView {
+    /// Canonical authoritative tick duration: exactly `1/30` second.
+    pub const CANONICAL_1_30: Self = Self {
+        numerator: 1,
+        denominator: 30,
+    };
+
+    /// Constructs an exact rational tick duration.
+    pub const fn new(numerator: u64, denominator: u64) -> Self {
+        Self {
+            numerator,
+            denominator,
+        }
+    }
+
+    /// Whether the fraction is mathematically well-formed and positive.
+    pub const fn is_well_formed(self) -> bool {
+        self.numerator > 0 && self.denominator > 0
+    }
+
+    /// Converts the exact rational to seconds without a lossy `Duration` step.
+    pub fn as_seconds_f64(self) -> f64 {
+        self.numerator as f64 / self.denominator as f64
+    }
+}
+
+/// Whole-payload SHA-256 digest verified by the `d2s-client-api` adapter.
+///
+/// The bridge does **not** hash the renderer view or accept arbitrary caller
+/// bytes as a fingerprint. The only constructor is the explicit client-api
+/// adapter boundary: the caller MUST pass the already-verified whole-structured
+/// SHA-256 digest computed by `d2s-client-api` over the canonical schema
+/// version plus the structured snapshot fields (keyframe entities/UI or delta
+/// spawns/updates/retired/cosmetic events/UI). The bridge only compares this
+/// verified digest for idempotent replay and conflicting duplicate identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct VerifiedPayloadDigest([u8; 32]);
+
+impl VerifiedPayloadDigest {
+    /// Wraps a digest verified by the `d2s-client-api` validated frame adapter.
+    ///
+    /// Do not pass arbitrary bytes or a bare snapshot ID. See the type-level
+    /// contract above for the exact SHA-256 input.
+    pub const fn from_client_api_sha256(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    /// Returns the verified digest bytes for diagnostics and equality checks.
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
 /// Renderer-side 2D position already converted from the protocol transport.
 ///
 /// Fixed-point transport decoding belongs to the client-api adapter; this view
@@ -128,6 +194,8 @@ pub struct VisualIdView(pub u32);
 /// The current Classic 2D presentation has no external assets; each appearance
 /// is drawn as a colored square. A later `d2s-classic-assets` adapter replaces
 /// this resolution while keeping spawn/static appearance update semantics.
+/// This type and its rendering are presentation-only: changing the placeholder
+/// resolution cannot affect simulation state, commands or saves.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AppearanceView {
     /// Stable semantic visual ID.
@@ -303,12 +371,22 @@ impl EntityUpdateView {
         self.appearance = Some(appearance);
         self
     }
+
+    /// True when no facet is present; such an update is invalid on the wire/view.
+    pub const fn is_empty(&self) -> bool {
+        self.position.is_none()
+            && self.facing.is_none()
+            && self.animation.is_none()
+            && self.appearance.is_none()
+    }
 }
 
 /// Opaque cosmetic presentation event token.
 ///
 /// Cosmetic events are droppable ordering hints, never game state. Their source
-/// order is preserved in [`DeltaView::cosmetic_events`].
+/// order is preserved in [`DeltaView::cosmetic_events`]. Presentation-side
+/// cosmetic handling is intentionally allowed to differ or skip work without
+/// affecting simulation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct CosmeticEventView(pub u32);
 
@@ -316,7 +394,9 @@ pub struct CosmeticEventView(pub u32);
 ///
 /// The bridge stores the latest screen directly and never interpolates UI.
 /// `UiScreenView::None` is the explicit empty screen, distinct from a delta's
-/// `ui: None` meaning "no UI change".
+/// `ui: None` meaning "no UI change". This is a presentation-only projection of
+/// the controller-owned UI revision; the renderer never authors revisions or
+/// mutates authoritative UI state.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UiSnapshotView {
     /// Controller-owned UI revision projected read-only into this snapshot.
@@ -419,13 +499,13 @@ pub struct FrameHeaderView {
     pub base: Option<SnapshotId>,
     /// Post-step tick boundary.
     pub tick: Tick,
-    /// Duration of one authoritative tick, used only for presentation interpolation.
-    pub tick_duration: Duration,
+    /// Exact rational authoritative tick duration, canonical `1/30` second.
+    pub tick_duration: TickDurationView,
 }
 
 impl FrameHeaderView {
     /// Creates a keyframe header with the current view schema version.
-    pub fn keyframe(snapshot: SnapshotId, tick: Tick, tick_duration: Duration) -> Self {
+    pub fn keyframe(snapshot: SnapshotId, tick: Tick, tick_duration: TickDurationView) -> Self {
         Self {
             schema: PRESENTATION_VIEW_SCHEMA_VERSION,
             snapshot,
@@ -440,7 +520,7 @@ impl FrameHeaderView {
         snapshot: SnapshotId,
         base: SnapshotId,
         tick: Tick,
-        tick_duration: Duration,
+        tick_duration: TickDurationView,
     ) -> Self {
         Self {
             schema: PRESENTATION_VIEW_SCHEMA_VERSION,
@@ -470,10 +550,11 @@ pub struct PresentationFrameView {
     pub payload: PresentationPayloadView,
     /// Whole-payload SHA-256 digest verified by the client-api/frame adapter.
     ///
-    /// The renderer compares this digest for idempotent replay and conflicting
-    /// duplicate identity; it never invents a digest or treats a bare snapshot
-    /// ID as sufficient.
-    pub payload_digest: [u8; 32],
+    /// The renderer compares this verified digest for idempotent replay and
+    /// conflicting duplicate identity; it never hashes the view itself, never
+    /// accepts arbitrary caller bytes as a fingerprint, and never treats a bare
+    /// snapshot ID as sufficient.
+    pub payload_digest: VerifiedPayloadDigest,
 }
 
 impl PresentationFrameView {
@@ -481,8 +562,8 @@ impl PresentationFrameView {
     pub fn keyframe(
         snapshot: SnapshotId,
         tick: Tick,
-        tick_duration: Duration,
-        payload_digest: [u8; 32],
+        tick_duration: TickDurationView,
+        payload_digest: VerifiedPayloadDigest,
         keyframe: KeyframeView,
     ) -> Self {
         Self {
@@ -497,8 +578,8 @@ impl PresentationFrameView {
         snapshot: SnapshotId,
         base: SnapshotId,
         tick: Tick,
-        tick_duration: Duration,
-        payload_digest: [u8; 32],
+        tick_duration: TickDurationView,
+        payload_digest: VerifiedPayloadDigest,
         delta: DeltaView,
     ) -> Self {
         Self {

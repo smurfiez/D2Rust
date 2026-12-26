@@ -5,18 +5,47 @@
 //! mutable simulation reference, and it exposes no command/authoritative input
 //! channel. A rejected frame changes no presentation entity, UI or accepted
 //! base, but latches `needs_keyframe` so only a self-contained keyframe recovers.
+//!
+//! ## Recovery and presentation-only mutation
+//!
+//! When a frame is rejected the bridge latches `needs_keyframe` and keeps the
+//! rejection that caused the latch until a valid keyframe clears it. While
+//! latched, deltas are always rejected with [`FrameRejection::NeedsKeyframe`]
+//! (including an otherwise idempotent replay of an accepted delta). Replaying
+//! the identical accepted keyframe is the recovery path: it revalidates and
+//! fully reapplies that keyframe, clears the latch/request/rejection and bumps
+//! the renderer-local `render_epoch` so presentation objects/caches are rebuilt.
+//! It never changes a controller/session `GenerationId`, command acceptance or
+//! simulation state. [`PresentationBridge::request_fresh_keyframe`] marks the
+//! same presentation-only recovery path for renderer-local cache/context loss.
+//!
+//! Slot history (`high_water` plus tombstones) persists across routine
+//! keyframes within one session/generation, so historical IDs are never freed
+//! by a checkpoint. Only a new authoritative session or generation resets it.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Duration;
 
 use bevy::prelude::Resource;
 
 use super::view::{
     AnimStateView, AppearanceView, CosmeticEventView, DeltaView, EntityUpdateView, FacingView,
-    FrameHeaderView, KeyframeView, PRESENTATION_VIEW_SCHEMA_VERSION, PositionView,
+    FrameHeaderView, GenerationId, KeyframeView, PRESENTATION_VIEW_SCHEMA_VERSION, PositionView,
     PresentationEntityId, PresentationEntityView, PresentationFrameView, PresentationPayloadView,
-    SnapshotId, Tick, UiSnapshotView,
+    SessionId, SnapshotId, Tick, TickDurationView, UiSnapshotView, VerifiedPayloadDigest,
 };
+
+/// Entity-list section named by [`FrameRejection::NonCanonicalOrder`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EntitySection {
+    /// `KeyframeView::entities`.
+    Keyframe,
+    /// `DeltaView::spawns`.
+    Spawns,
+    /// `DeltaView::updates`.
+    Updates,
+    /// `DeltaView::retired`.
+    Retired,
+}
 
 /// Typed reason a candidate frame was rejected without changing render state.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,15 +62,18 @@ pub enum FrameRejection {
         /// Invalid sequence carried by the frame.
         got: u64,
     },
-    /// A zero tick duration cannot drive interpolation.
-    InvalidTickDuration,
+    /// Tick duration is not the exact canonical `1/30` rational.
+    UnsupportedTickDuration {
+        /// Duration carried by the frame.
+        got: TickDurationView,
+    },
     /// Keyframe header carried a base snapshot.
     KeyframeHasBase,
     /// Delta header omitted its required base snapshot.
     DeltaWithoutBase,
     /// Delta arrived before any keyframe initialized the bridge.
     MissingAcceptedBase,
-    /// Delta arrived while the bridge is latched awaiting a keyframe.
+    /// Delta (including an accepted delta replay) arrived while latched.
     NeedsKeyframe,
     /// Delta base did not equal the accepted snapshot.
     WrongBase {
@@ -53,16 +85,16 @@ pub enum FrameRejection {
     /// Delta snapshot session does not match its base/session.
     WrongSession {
         /// Expected session.
-        expected: super::view::SessionId,
+        expected: SessionId,
         /// Got session.
-        got: super::view::SessionId,
+        got: SessionId,
     },
     /// Delta snapshot generation does not match its base generation.
     WrongGeneration {
         /// Expected generation.
-        expected: super::view::GenerationId,
+        expected: GenerationId,
         /// Got generation.
-        got: super::view::GenerationId,
+        got: GenerationId,
     },
     /// Delta is not exactly one sequence after its base.
     NonAdjacentSequence {
@@ -76,6 +108,19 @@ pub enum FrameRejection {
         /// Base sequence that cannot be incremented.
         base: u64,
     },
+    /// Post-step tick regressed while the snapshot sequence advanced.
+    TickRegressed {
+        /// Accepted tick boundary.
+        accepted: Tick,
+        /// Regressed tick carried by the frame.
+        got: Tick,
+    },
+    /// Same accepted snapshot replay carried a different compatible header
+    /// tick/duration despite an identical payload digest.
+    ReplayHeaderMismatch {
+        /// Conflicting snapshot identity.
+        snapshot: SnapshotId,
+    },
     /// An older snapshot for the accepted session/generation arrived.
     StaleSnapshot {
         /// Snapshot the bridge accepted.
@@ -86,16 +131,25 @@ pub enum FrameRejection {
     /// An older generation for the accepted session arrived.
     StaleGeneration {
         /// Generation the bridge accepted.
-        accepted: super::view::GenerationId,
+        accepted: GenerationId,
         /// Stale generation offered.
-        got: super::view::GenerationId,
+        got: GenerationId,
     },
-    /// Same snapshot identity arrived with a conflicting payload digest.
+    /// Same snapshot identity arrived with a conflicting digest or frame kind.
     DigestMismatch {
         /// Conflicting snapshot identity.
         snapshot: SnapshotId,
     },
-    /// An entity appeared more than once across a keyframe/delta sections.
+    /// Entity IDs in a section were not strictly increasing by slot.
+    NonCanonicalOrder {
+        /// Section with non-canonical order.
+        section: EntitySection,
+        /// Previous slot in the section.
+        previous_slot: u32,
+        /// Current slot that was not strictly greater.
+        next_slot: u32,
+    },
+    /// An entity appeared more than once in a frame or across sections.
     DuplicateEntity {
         /// Duplicated identity.
         id: PresentationEntityId,
@@ -105,7 +159,7 @@ pub enum FrameRejection {
         /// Offending entity identity.
         id: PresentationEntityId,
         /// Frame generation.
-        frame_generation: super::view::GenerationId,
+        frame_generation: GenerationId,
     },
     /// Update or retire referenced an entity absent from accepted state.
     MissingEntity {
@@ -117,6 +171,23 @@ pub enum FrameRejection {
         /// Existing identity.
         id: PresentationEntityId,
     },
+    /// New slot was not strictly greater than the generation high-water mark.
+    SlotAlreadyUsed {
+        /// Offending identity.
+        id: PresentationEntityId,
+        /// Highest slot ever allocated in the current generation.
+        high_water: u32,
+    },
+    /// Retired or checkpoint-dropped slot was resurrected in the same generation.
+    RetiredSlotResurrected {
+        /// Tombstoned identity.
+        id: PresentationEntityId,
+    },
+    /// `EntityUpdateView` carried no change at all.
+    EmptyEntityUpdate {
+        /// Offending identity.
+        id: PresentationEntityId,
+    },
     /// Position was non-finite.
     InvalidPosition,
     /// Facing was non-finite.
@@ -125,6 +196,25 @@ pub enum FrameRejection {
     InvalidAppearance,
     /// Animation state was invalid (for example zero duration ticks).
     InvalidAnimation,
+    /// Delta UI revision was not strictly greater than the accepted revision.
+    UiRevisionNotIncreasing {
+        /// Accepted UI revision.
+        previous: u64,
+        /// Revision carried by the delta.
+        got: u64,
+    },
+    /// Keyframe UI revision regressed within one session/generation.
+    UiRevisionRegressed {
+        /// Accepted UI revision.
+        previous: u64,
+        /// Revision carried by the keyframe.
+        got: u64,
+    },
+    /// Delta changed UI revision but repeated the same complete screen.
+    UiNotChanged {
+        /// Revision carried by the delta.
+        revision: u64,
+    },
 }
 
 /// Successful frame application outcome.
@@ -132,8 +222,9 @@ pub enum FrameRejection {
 pub enum FrameOutcome {
     /// A keyframe was accepted and became the new accepted base.
     AppliedKeyframe {
-        /// True when state was initialized or recovered/reset since the prior
-        /// accepted frame; the renderer drops mapped objects/caches and snaps.
+        /// True when state was initialized, recovered after a latch, or reset by
+        /// a session/generation transition; the renderer drops mapped objects and
+        /// caches and snaps to the new state.
         lifecycle_reset: bool,
         /// Number of entities in the new keyframe.
         entity_count: usize,
@@ -147,17 +238,61 @@ pub enum FrameOutcome {
         /// Number of retired entities.
         retired: usize,
     },
-    /// An identical previously accepted frame was replayed unchanged.
+    /// An identical previously accepted frame was replayed unchanged while
+    /// the bridge was not latched.
     IdempotentReplay,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AcceptedKind {
+    Keyframe,
+    Delta,
+}
+
+impl AcceptedKind {
+    fn from_payload(payload: &PresentationPayloadView) -> Self {
+        match payload {
+            PresentationPayloadView::Keyframe(_) => Self::Keyframe,
+            PresentationPayloadView::Delta(_) => Self::Delta,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct AcceptedFrame {
     schema: u16,
+    kind: AcceptedKind,
     snapshot: SnapshotId,
     tick: Tick,
-    tick_duration: Duration,
-    payload_digest: [u8; 32],
+    tick_duration: TickDurationView,
+    payload_digest: VerifiedPayloadDigest,
+}
+
+/// Per-generation slot allocation history, presentation-only.
+#[derive(Clone, Debug, Default)]
+struct GenerationHistory {
+    session: Option<SessionId>,
+    generation: Option<GenerationId>,
+    /// Highest slot allocated in this generation, if any slot was seen.
+    high_water: Option<u32>,
+    /// Slots freed/tombstoned in this generation; never reusable until a new
+    /// authoritative session or generation resets the history.
+    retired: BTreeSet<u32>,
+}
+
+impl GenerationHistory {
+    fn new(session: SessionId, generation: GenerationId) -> Self {
+        Self {
+            session: Some(session),
+            generation: Some(generation),
+            high_water: None,
+            retired: BTreeSet::new(),
+        }
+    }
+
+    fn matches(&self, snapshot: SnapshotId) -> bool {
+        self.session == Some(snapshot.session) && self.generation == Some(snapshot.generation)
+    }
 }
 
 /// Accepted presentation entity state.
@@ -204,10 +339,14 @@ impl PresentationEntityState {
 
 /// Presentation-only bridge state and frame validator.
 ///
-/// The bridge consumes validated frame views from a cursor or host helper. It
+/// The bridge consumes validated frame views from a cursor or host adapter and
 /// holds no authoritative simulation or UI revision authority: accepted UI is
 /// stored only as a read-only projection for the display layer and is never
-/// interpolated.
+/// interpolated. Presentation-side mutations that are safe to differ from
+/// simulation are limited to procedural appearance resolution, cosmetic event
+/// consumption, interpolation/playheads, renderer-local keyframe requests and
+/// the renderer epoch; none of these change accepted authoritative identity,
+/// generation, command acceptance or saves.
 #[derive(Resource, Debug)]
 pub struct PresentationBridge {
     accepted: Option<AcceptedFrame>,
@@ -217,6 +356,7 @@ pub struct PresentationBridge {
     ui: UiSnapshotView,
     last_cosmetic_events: Vec<CosmeticEventView>,
     last_rejection: Option<FrameRejection>,
+    history: GenerationHistory,
     render_epoch: u64,
     next_serial: u64,
     accepted_frames: u64,
@@ -233,6 +373,7 @@ impl Default for PresentationBridge {
             ui: UiSnapshotView::none(),
             last_cosmetic_events: Vec::new(),
             last_rejection: None,
+            history: GenerationHistory::default(),
             render_epoch: 0,
             next_serial: 1,
             accepted_frames: 0,
@@ -257,15 +398,15 @@ impl PresentationBridge {
         self.accepted.as_ref().map(|accepted| accepted.tick)
     }
 
-    /// Accepted tick duration used only for presentation interpolation.
-    pub fn accepted_tick_duration(&self) -> Option<Duration> {
+    /// Accepted exact rational tick duration, if any frame has been accepted.
+    pub fn accepted_tick_duration(&self) -> Option<TickDurationView> {
         self.accepted
             .as_ref()
             .map(|accepted| accepted.tick_duration)
     }
 
-    /// Latched recovery flag: true after any rejected frame until a valid
-    /// self-contained keyframe clears it.
+    /// Latched recovery flag: true after any rejected frame or renderer-local
+    /// keyframe request until a valid self-contained keyframe clears it.
     pub fn needs_keyframe(&self) -> bool {
         self.needs_keyframe
     }
@@ -290,12 +431,15 @@ impl PresentationBridge {
         &self.last_cosmetic_events
     }
 
-    /// Most recent rejection, cleared by the next accepted keyframe.
+    /// Rejection that caused the current latch (or the first rejection after a
+    /// renderer-local keyframe request). It remains available while latched and
+    /// is cleared by the next accepted keyframe.
     pub fn last_rejection(&self) -> Option<&FrameRejection> {
         self.last_rejection.as_ref()
     }
 
-    /// Count of accepted keyframes/deltas (idempotent replays excluded).
+    /// Count of accepted keyframes/deltas (idempotent replays excluded; a
+    /// keyframe replay that performs latch recovery counts as applied).
     pub fn accepted_frame_count(&self) -> u64 {
         self.accepted_frames
     }
@@ -332,8 +476,9 @@ impl PresentationBridge {
     /// Requests a fresh self-contained keyframe without changing accepted IDs,
     /// generation, entities, UI or any authoritative state.
     ///
-    /// Intended for renderer-local cache/context loss. Deltas are rejected
-    /// until a keyframe clears the latch.
+    /// Intended for renderer-local cache/context loss. While latched, deltas are
+    /// rejected; an identical replay of the latest accepted keyframe is a valid
+    /// recovery that rebuilds renderer mapping and bumps `render_epoch`.
     pub fn request_fresh_keyframe(&mut self) {
         self.needs_keyframe = true;
         self.keyframe_request_pending = true;
@@ -354,6 +499,7 @@ impl PresentationBridge {
             payload_digest,
         } = frame;
         let snapshot = header.snapshot;
+        let kind = AcceptedKind::from_payload(&payload);
 
         if header.schema != PRESENTATION_VIEW_SCHEMA_VERSION {
             return Err(self.reject(FrameRejection::UnsupportedSchema {
@@ -364,17 +510,48 @@ impl PresentationBridge {
         if snapshot.seq == 0 {
             return Err(self.reject(FrameRejection::InvalidSequence { got: snapshot.seq }));
         }
-        if header.tick_duration.is_zero() {
-            return Err(self.reject(FrameRejection::InvalidTickDuration));
+        if header.tick_duration != TickDurationView::CANONICAL_1_30 {
+            return Err(self.reject(FrameRejection::UnsupportedTickDuration {
+                got: header.tick_duration,
+            }));
         }
 
-        if let Some(accepted) = &self.accepted {
+        if let Some(accepted) = self.accepted.clone() {
             if accepted.snapshot == snapshot {
-                if accepted.payload_digest == payload_digest {
-                    return Ok(FrameOutcome::IdempotentReplay);
+                if accepted.payload_digest != payload_digest || accepted.kind != kind {
+                    return Err(self.reject(FrameRejection::DigestMismatch { snapshot }));
                 }
-                return Err(self.reject(FrameRejection::DigestMismatch { snapshot }));
+                if accepted.tick != header.tick || accepted.tick_duration != header.tick_duration {
+                    return Err(self.reject(FrameRejection::ReplayHeaderMismatch { snapshot }));
+                }
+                if self.needs_keyframe {
+                    if accepted.kind == AcceptedKind::Delta {
+                        return Err(self.reject(FrameRejection::NeedsKeyframe));
+                    }
+                    let PresentationPayloadView::Keyframe(keyframe) = payload else {
+                        return Err(self.reject(FrameRejection::DigestMismatch { snapshot }));
+                    };
+                    if header.base.is_some() {
+                        return Err(self.reject(FrameRejection::KeyframeHasBase));
+                    }
+                    let history = self.history.clone();
+                    if let Err(rejection) = validate_keyframe(
+                        &snapshot,
+                        &keyframe,
+                        &history,
+                        &self.entities,
+                        &self.ui,
+                        true,
+                    ) {
+                        return Err(self.reject(rejection));
+                    }
+                    // Identical accepted keyframe replay while latched: recover
+                    // by fully reapplying it and rebuilding renderer mapping.
+                    return Ok(self.apply_keyframe(header, payload_digest, keyframe, false));
+                }
+                return Ok(FrameOutcome::IdempotentReplay);
             }
+
             if accepted.snapshot.session == snapshot.session
                 && accepted.snapshot.generation == snapshot.generation
                 && snapshot.seq < accepted.snapshot.seq
@@ -392,6 +569,15 @@ impl PresentationBridge {
                     got: snapshot.generation,
                 }));
             }
+            if accepted.snapshot.session == snapshot.session
+                && accepted.snapshot.generation == snapshot.generation
+                && header.tick < accepted.tick
+            {
+                return Err(self.reject(FrameRejection::TickRegressed {
+                    accepted: accepted.tick,
+                    got: header.tick,
+                }));
+            }
         }
 
         match payload {
@@ -399,10 +585,23 @@ impl PresentationBridge {
                 if header.base.is_some() {
                     return Err(self.reject(FrameRejection::KeyframeHasBase));
                 }
-                if let Err(rejection) = self.validate_keyframe(&snapshot, &keyframe) {
+                let history_reset = !self.history.matches(snapshot);
+                let history = if history_reset {
+                    GenerationHistory::new(snapshot.session, snapshot.generation)
+                } else {
+                    self.history.clone()
+                };
+                if let Err(rejection) = validate_keyframe(
+                    &snapshot,
+                    &keyframe,
+                    &history,
+                    &self.entities,
+                    &self.ui,
+                    !history_reset,
+                ) {
                     return Err(self.reject(rejection));
                 }
-                Ok(self.apply_keyframe(header, payload_digest, keyframe))
+                Ok(self.apply_keyframe(header, payload_digest, keyframe, history_reset))
             }
             PresentationPayloadView::Delta(delta) => {
                 self.validate_delta_header(&header)?;
@@ -413,23 +612,13 @@ impl PresentationBridge {
     }
 
     fn reject(&mut self, rejection: FrameRejection) -> FrameRejection {
-        self.last_rejection = Some(rejection.clone());
+        if !self.needs_keyframe || self.last_rejection.is_none() {
+            self.last_rejection = Some(rejection.clone());
+        }
         self.needs_keyframe = true;
         self.keyframe_request_pending = true;
         self.rejected_frames = self.rejected_frames.saturating_add(1);
         rejection
-    }
-
-    fn validate_keyframe(
-        &self,
-        snapshot: &SnapshotId,
-        keyframe: &KeyframeView,
-    ) -> Result<(), FrameRejection> {
-        let mut seen = BTreeSet::new();
-        for entity in &keyframe.entities {
-            validate_entity(snapshot.generation, entity, &mut seen, None)?;
-        }
-        Ok(())
     }
 
     fn validate_delta_header(&mut self, header: &FrameHeaderView) -> Result<(), FrameRejection> {
@@ -480,22 +669,71 @@ impl PresentationBridge {
     ) -> Result<(), FrameRejection> {
         let generation = snapshot.generation;
         let mut seen = BTreeSet::new();
+
+        let mut previous: Option<u32> = None;
         for id in &delta.retired {
             ensure_entity_generation(*id, generation).map_err(|r| self.reject(r))?;
             if !seen.insert(*id) {
                 return Err(self.reject(FrameRejection::DuplicateEntity { id: *id }));
             }
+            check_order(&mut previous, EntitySection::Retired, *id).map_err(|r| self.reject(r))?;
             if !self.entities.contains_key(id) {
                 return Err(self.reject(FrameRejection::MissingEntity { id: *id }));
             }
         }
+
+        previous = None;
         for spawn in &delta.spawns {
-            validate_entity(generation, spawn, &mut seen, Some(&self.entities))
+            ensure_entity_generation(spawn.id, generation).map_err(|r| self.reject(r))?;
+            if !seen.insert(spawn.id) {
+                return Err(self.reject(FrameRejection::DuplicateEntity { id: spawn.id }));
+            }
+            check_order(&mut previous, EntitySection::Spawns, spawn.id)
                 .map_err(|r| self.reject(r))?;
+            validate_entity_values(spawn).map_err(|r| self.reject(r))?;
+            if self.entities.contains_key(&spawn.id) {
+                return Err(self.reject(FrameRejection::AlreadyExists { id: spawn.id }));
+            }
+            let slot = spawn.id.slot;
+            if self.history.retired.contains(&slot) {
+                return Err(self.reject(FrameRejection::RetiredSlotResurrected { id: spawn.id }));
+            }
+            if let Some(high_water) = self.history.high_water
+                && slot <= high_water
+            {
+                return Err(self.reject(FrameRejection::SlotAlreadyUsed {
+                    id: spawn.id,
+                    high_water,
+                }));
+            }
         }
+
+        previous = None;
         for update in &delta.updates {
-            validate_update(generation, update, &mut seen, &self.entities)
+            ensure_entity_generation(update.id, generation).map_err(|r| self.reject(r))?;
+            if !seen.insert(update.id) {
+                return Err(self.reject(FrameRejection::DuplicateEntity { id: update.id }));
+            }
+            check_order(&mut previous, EntitySection::Updates, update.id)
                 .map_err(|r| self.reject(r))?;
+            if !self.entities.contains_key(&update.id) {
+                return Err(self.reject(FrameRejection::MissingEntity { id: update.id }));
+            }
+            validate_update_values(update).map_err(|r| self.reject(r))?;
+        }
+
+        if let Some(ui) = &delta.ui {
+            if ui.revision <= self.ui.revision {
+                return Err(self.reject(FrameRejection::UiRevisionNotIncreasing {
+                    previous: self.ui.revision,
+                    got: ui.revision,
+                }));
+            }
+            if ui.screen == self.ui.screen {
+                return Err(self.reject(FrameRejection::UiNotChanged {
+                    revision: ui.revision,
+                }));
+            }
         }
         Ok(())
     }
@@ -503,17 +741,34 @@ impl PresentationBridge {
     fn apply_keyframe(
         &mut self,
         header: FrameHeaderView,
-        payload_digest: [u8; 32],
+        payload_digest: VerifiedPayloadDigest,
         keyframe: KeyframeView,
+        history_reset: bool,
     ) -> FrameOutcome {
         let snapshot = header.snapshot;
-        let lifecycle_reset = self.needs_keyframe
-            || self.accepted.as_ref().is_none_or(|accepted| {
-                accepted.snapshot.session != snapshot.session
-                    || accepted.snapshot.generation != snapshot.generation
-            });
+        let lifecycle_reset = self.needs_keyframe || history_reset;
 
-        self.entities.clear();
+        let old_entities = core::mem::take(&mut self.entities);
+        if history_reset {
+            self.history = GenerationHistory::new(snapshot.session, snapshot.generation);
+            self.history.high_water = keyframe.entities.last().map(|entity| entity.id.slot);
+        } else {
+            let new_ids: BTreeSet<PresentationEntityId> =
+                keyframe.entities.iter().map(|entity| entity.id).collect();
+            for id in old_entities.keys() {
+                if !new_ids.contains(id) {
+                    self.history.retired.insert(id.slot);
+                }
+            }
+            if let Some(last) = keyframe.entities.last() {
+                self.history.high_water = Some(
+                    self.history
+                        .high_water
+                        .map_or(last.id.slot, |high_water| high_water.max(last.id.slot)),
+                );
+            }
+        }
+
         let mut next_serial = self.next_serial;
         for entity in keyframe.entities {
             let state = PresentationEntityState {
@@ -532,6 +787,7 @@ impl PresentationBridge {
         self.last_cosmetic_events.clear();
         self.accepted = Some(AcceptedFrame {
             schema: header.schema,
+            kind: AcceptedKind::Keyframe,
             snapshot,
             tick: header.tick,
             tick_duration: header.tick_duration,
@@ -553,7 +809,7 @@ impl PresentationBridge {
     fn apply_delta(
         &mut self,
         header: FrameHeaderView,
-        payload_digest: [u8; 32],
+        payload_digest: VerifiedPayloadDigest,
         delta: DeltaView,
     ) -> FrameOutcome {
         let retired = delta.retired.len();
@@ -563,8 +819,14 @@ impl PresentationBridge {
 
         for id in delta.retired {
             self.entities.remove(&id);
+            self.history.retired.insert(id.slot);
         }
         for spawn in delta.spawns {
+            self.history.high_water = Some(
+                self.history
+                    .high_water
+                    .map_or(spawn.id.slot, |high_water| high_water.max(spawn.id.slot)),
+            );
             let state = PresentationEntityState {
                 id: spawn.id,
                 position: spawn.position,
@@ -607,6 +869,7 @@ impl PresentationBridge {
         }
         self.accepted = Some(AcceptedFrame {
             schema: header.schema,
+            kind: AcceptedKind::Delta,
             snapshot: header.snapshot,
             tick: header.tick,
             tick_duration: header.tick_duration,
@@ -631,9 +894,27 @@ fn fresh_serial(next_serial: &mut u64) -> u64 {
     serial
 }
 
+fn check_order(
+    previous: &mut Option<u32>,
+    section: EntitySection,
+    id: PresentationEntityId,
+) -> Result<(), FrameRejection> {
+    if let Some(previous_slot) = *previous
+        && id.slot <= previous_slot
+    {
+        return Err(FrameRejection::NonCanonicalOrder {
+            section,
+            previous_slot,
+            next_slot: id.slot,
+        });
+    }
+    *previous = Some(id.slot);
+    Ok(())
+}
+
 fn ensure_entity_generation(
     id: PresentationEntityId,
-    frame_generation: super::view::GenerationId,
+    frame_generation: GenerationId,
 ) -> Result<(), FrameRejection> {
     if id.generation != frame_generation {
         Err(FrameRejection::EntityGenerationMismatch {
@@ -645,19 +926,55 @@ fn ensure_entity_generation(
     }
 }
 
-fn validate_entity(
-    generation: super::view::GenerationId,
-    entity: &PresentationEntityView,
-    seen: &mut BTreeSet<PresentationEntityId>,
-    existing: Option<&BTreeMap<PresentationEntityId, PresentationEntityState>>,
+fn validate_keyframe(
+    snapshot: &SnapshotId,
+    keyframe: &KeyframeView,
+    history: &GenerationHistory,
+    current: &BTreeMap<PresentationEntityId, PresentationEntityState>,
+    current_ui: &UiSnapshotView,
+    check_ui_history: bool,
 ) -> Result<(), FrameRejection> {
-    ensure_entity_generation(entity.id, generation)?;
-    if !seen.insert(entity.id) {
-        return Err(FrameRejection::DuplicateEntity { id: entity.id });
+    let mut seen = BTreeSet::new();
+    let mut previous: Option<u32> = None;
+    for entity in &keyframe.entities {
+        ensure_entity_generation(entity.id, snapshot.generation)?;
+        if !seen.insert(entity.id) {
+            return Err(FrameRejection::DuplicateEntity { id: entity.id });
+        }
+        check_order(&mut previous, EntitySection::Keyframe, entity.id)?;
+        validate_entity_values(entity)?;
+        let slot = entity.id.slot;
+        if history.retired.contains(&slot) {
+            return Err(FrameRejection::RetiredSlotResurrected { id: entity.id });
+        }
+        if let Some(high_water) = history.high_water
+            && slot <= high_water
+            && !current.contains_key(&entity.id)
+        {
+            return Err(FrameRejection::SlotAlreadyUsed {
+                id: entity.id,
+                high_water,
+            });
+        }
     }
-    if existing.is_some_and(|entities| entities.contains_key(&entity.id)) {
-        return Err(FrameRejection::AlreadyExists { id: entity.id });
+    if check_ui_history {
+        if keyframe.ui.revision < current_ui.revision {
+            return Err(FrameRejection::UiRevisionRegressed {
+                previous: current_ui.revision,
+                got: keyframe.ui.revision,
+            });
+        }
+        if keyframe.ui.screen != current_ui.screen && keyframe.ui.revision <= current_ui.revision {
+            return Err(FrameRejection::UiRevisionNotIncreasing {
+                previous: current_ui.revision,
+                got: keyframe.ui.revision,
+            });
+        }
     }
+    Ok(())
+}
+
+fn validate_entity_values(entity: &PresentationEntityView) -> Result<(), FrameRejection> {
     if !entity.position.is_valid() {
         return Err(FrameRejection::InvalidPosition);
     }
@@ -673,18 +990,9 @@ fn validate_entity(
     Ok(())
 }
 
-fn validate_update(
-    generation: super::view::GenerationId,
-    update: &EntityUpdateView,
-    seen: &mut BTreeSet<PresentationEntityId>,
-    entities: &BTreeMap<PresentationEntityId, PresentationEntityState>,
-) -> Result<(), FrameRejection> {
-    ensure_entity_generation(update.id, generation)?;
-    if !seen.insert(update.id) {
-        return Err(FrameRejection::DuplicateEntity { id: update.id });
-    }
-    if !entities.contains_key(&update.id) {
-        return Err(FrameRejection::MissingEntity { id: update.id });
+fn validate_update_values(update: &EntityUpdateView) -> Result<(), FrameRejection> {
+    if update.is_empty() {
+        return Err(FrameRejection::EmptyEntityUpdate { id: update.id });
     }
     if let Some(position) = update.position
         && !position.is_valid()
@@ -712,9 +1020,7 @@ fn validate_update(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::presentation::view::{GenerationId, KeyframeView, SessionId};
-
-    const TICK_DURATION: Duration = Duration::from_millis(20);
+    use crate::presentation::view::{KeyframeView, SnapshotId};
 
     fn snapshot(session: u64, generation: u32, seq: u64) -> SnapshotId {
         SnapshotId::new(SessionId(session), GenerationId(generation), seq)
@@ -732,17 +1038,21 @@ mod tests {
         )
     }
 
+    fn digest(byte: u8) -> VerifiedPayloadDigest {
+        VerifiedPayloadDigest::from_client_api_sha256([byte; 32])
+    }
+
     fn keyframe_frame(
         snap: SnapshotId,
-        digest: u8,
+        digest_byte: u8,
         entities: Vec<PresentationEntityView>,
         ui: UiSnapshotView,
     ) -> PresentationFrameView {
         PresentationFrameView::keyframe(
             snap,
             Tick(snap.seq),
-            TICK_DURATION,
-            [digest; 32],
+            TickDurationView::CANONICAL_1_30,
+            digest(digest_byte),
             KeyframeView::new(entities, ui),
         )
     }
@@ -750,15 +1060,15 @@ mod tests {
     fn delta_frame(
         snap: SnapshotId,
         base: SnapshotId,
-        digest: u8,
+        digest_byte: u8,
         delta: DeltaView,
     ) -> PresentationFrameView {
         PresentationFrameView::delta(
             snap,
             base,
             Tick(snap.seq),
-            TICK_DURATION,
-            [digest; 32],
+            TickDurationView::CANONICAL_1_30,
+            digest(digest_byte),
             delta,
         )
     }
@@ -791,6 +1101,10 @@ mod tests {
         assert_eq!(bridge.render_epoch(), 1);
         assert_eq!(bridge.ui(), &UiSnapshotView::screen(1, 10));
         assert_eq!(bridge.accepted_frame_count(), 1);
+        assert_eq!(
+            bridge.accepted_tick_duration(),
+            Some(TickDurationView::CANONICAL_1_30)
+        );
 
         let replay = keyframe_frame(
             snap,
@@ -864,15 +1178,21 @@ mod tests {
             Err(FrameRejection::NeedsKeyframe)
         );
         assert!(bridge.needs_keyframe());
+        assert_eq!(
+            bridge.last_rejection(),
+            Some(&FrameRejection::DigestMismatch { snapshot: snap }),
+            "the rejection that caused the latch remains available while latched"
+        );
 
         // A keyframe recovers the latch, clears the rejection, drops old state
-        // and snaps via a new lifecycle epoch.
+        // and snaps via a new lifecycle epoch. Same generation UI/revision must
+        // not regress; slot 3 is a fresh allocation beyond high-water 2.
         let recovery_snap = snapshot(1, 0, 2);
         let recovery = keyframe_frame(
             recovery_snap,
             4,
             vec![entity(3, 0, 7.0, 8.0)],
-            UiSnapshotView::none(),
+            UiSnapshotView::screen(2, 11),
         );
         assert_eq!(
             bridge.apply_frame(recovery).unwrap(),
@@ -894,7 +1214,7 @@ mod tests {
                 .is_none()
         );
         assert_eq!(bridge.render_epoch(), 2);
-        assert_eq!(bridge.ui(), &UiSnapshotView::none());
+        assert_eq!(bridge.ui(), &UiSnapshotView::screen(2, 11));
     }
 
     #[test]
@@ -1048,7 +1368,9 @@ mod tests {
                     2,
                     DeltaView {
                         spawns: vec![entity(4, 0, 0.0, 0.0)],
-                        updates: vec![EntityUpdateView::new(id4)],
+                        updates: vec![
+                            EntityUpdateView::new(id4).with_position(PositionView::ORIGIN),
+                        ],
                         ..DeltaView::empty()
                     },
                 ),
@@ -1060,7 +1382,9 @@ mod tests {
                     snap,
                     2,
                     DeltaView {
-                        updates: vec![EntityUpdateView::new(id9)],
+                        updates: vec![
+                            EntityUpdateView::new(id9).with_position(PositionView::ORIGIN),
+                        ],
                         ..DeltaView::empty()
                     },
                 ),
@@ -1160,6 +1484,45 @@ mod tests {
                 ),
                 FrameRejection::InvalidAnimation,
             ),
+            (
+                delta_frame(
+                    snapshot(1, 0, 2),
+                    snap,
+                    2,
+                    DeltaView {
+                        updates: vec![EntityUpdateView::new(id1)],
+                        ..DeltaView::empty()
+                    },
+                ),
+                FrameRejection::EmptyEntityUpdate { id: id1 },
+            ),
+            (
+                delta_frame(
+                    snapshot(1, 0, 2),
+                    snap,
+                    2,
+                    DeltaView {
+                        ui: Some(UiSnapshotView::screen(1, 11)),
+                        ..DeltaView::empty()
+                    },
+                ),
+                FrameRejection::UiRevisionNotIncreasing {
+                    previous: 1,
+                    got: 1,
+                },
+            ),
+            (
+                delta_frame(
+                    snapshot(1, 0, 2),
+                    snap,
+                    2,
+                    DeltaView {
+                        ui: Some(UiSnapshotView::screen(2, 10)),
+                        ..DeltaView::empty()
+                    },
+                ),
+                FrameRejection::UiNotChanged { revision: 2 },
+            ),
         ];
 
         let before_count = bridge.entity_count();
@@ -1178,17 +1541,19 @@ mod tests {
     }
 
     #[test]
-    fn session_and_generation_resets_drop_old_entities_and_ui() {
-        let (mut bridge, snap) = valid_keyframe();
+    fn session_and_generation_resets_drop_old_entities_ui_and_history() {
+        let (mut bridge, _snap) = valid_keyframe();
         let old_id = PresentationEntityId {
             slot: 1,
             generation: GenerationId(0),
         };
-        let new_snap = snapshot(2, 1, 1);
+        // A new session resets history even if the new generation starts at 0
+        // and reuses low slots.
+        let new_snap = snapshot(2, 0, 1);
         let new_entity = PresentationEntityView::new(
             PresentationEntityId {
                 slot: 1,
-                generation: GenerationId(1),
+                generation: GenerationId(0),
             },
             PositionView::new(3.0, 4.0),
             AnimStateView::idle(1),
@@ -1211,10 +1576,13 @@ mod tests {
         );
         assert_eq!(bridge.accepted_snapshot(), Some(new_snap));
         assert_eq!(bridge.render_epoch(), 2);
-        assert!(bridge.entity(old_id).is_none());
+        let replacement = bridge
+            .entity(old_id)
+            .expect("new session may reuse the presentation slot with fresh state");
+        assert_eq!(replacement.position(), PositionView::new(3.0, 4.0));
+        assert_eq!(replacement.appearance().visual.0, 4);
         assert_eq!(bridge.entity_count(), 1);
         assert_eq!(bridge.ui(), &UiSnapshotView::none());
-        let _ = snap;
     }
 
     #[test]
@@ -1301,10 +1669,27 @@ mod tests {
             vec![entity(1, 0, 0.0, 0.0)],
             UiSnapshotView::none(),
         );
-        frame.header.tick_duration = Duration::ZERO;
+        frame.header.tick_duration = TickDurationView::new(1, 20);
         assert_eq!(
             bridge.apply_frame(frame),
-            Err(FrameRejection::InvalidTickDuration)
+            Err(FrameRejection::UnsupportedTickDuration {
+                got: TickDurationView::new(1, 20)
+            })
+        );
+
+        let mut frame = keyframe_frame(
+            snapshot(1, 0, 1),
+            1,
+            vec![entity(1, 0, 0.0, 0.0)],
+            UiSnapshotView::none(),
+        );
+        frame.header.tick_duration = TickDurationView::new(2, 60);
+        assert_eq!(
+            bridge.apply_frame(frame),
+            Err(FrameRejection::UnsupportedTickDuration {
+                got: TickDurationView::new(2, 60)
+            }),
+            "the exact canonical 1/30 rational is required, not merely an equivalent fraction"
         );
 
         let mut frame = delta_frame(snapshot(1, 0, 2), snapshot(1, 0, 1), 1, DeltaView::empty());
@@ -1385,7 +1770,8 @@ mod tests {
             })
         );
 
-        // A new generation in the same session resets; an older generation is stale.
+        // A new generation in the same session resets history; an older
+        // generation is stale.
         let generation_one = keyframe_frame(
             snapshot(1, 1, 1),
             11,
@@ -1406,5 +1792,574 @@ mod tests {
                 got: GenerationId(0),
             })
         );
+    }
+
+    #[test]
+    fn accepted_keyframe_replay_recovers_latched_bridge() {
+        let (mut bridge, snap) = valid_keyframe();
+        let epoch_before = bridge.render_epoch();
+        let bad_delta = delta_frame(
+            snapshot(1, 0, 2),
+            snap,
+            2,
+            DeltaView {
+                retired: vec![PresentationEntityId {
+                    slot: 99,
+                    generation: GenerationId(0),
+                }],
+                ..DeltaView::empty()
+            },
+        );
+        assert_eq!(
+            bridge.apply_frame(bad_delta),
+            Err(FrameRejection::MissingEntity {
+                id: PresentationEntityId {
+                    slot: 99,
+                    generation: GenerationId(0)
+                }
+            })
+        );
+        assert!(bridge.needs_keyframe());
+        assert!(bridge.take_keyframe_request());
+        assert!(bridge.last_rejection().is_some());
+
+        // A delta based on accepted K1 while latched still requires a keyframe.
+        let latched_delta = delta_frame(snapshot(1, 0, 2), snap, 5, DeltaView::empty());
+        assert_eq!(
+            bridge.apply_frame(latched_delta),
+            Err(FrameRejection::NeedsKeyframe)
+        );
+        assert!(bridge.needs_keyframe());
+
+        let k1_replay = keyframe_frame(
+            snap,
+            1,
+            vec![entity(1, 0, 0.0, 0.0), entity(2, 0, 5.0, 5.0)],
+            UiSnapshotView::screen(1, 10),
+        );
+        assert_eq!(
+            bridge.apply_frame(k1_replay).unwrap(),
+            FrameOutcome::AppliedKeyframe {
+                lifecycle_reset: true,
+                entity_count: 2
+            }
+        );
+        assert!(!bridge.needs_keyframe());
+        assert!(!bridge.take_keyframe_request());
+        assert_eq!(bridge.last_rejection(), None);
+        assert_eq!(bridge.render_epoch(), epoch_before + 1);
+        assert_eq!(bridge.accepted_snapshot(), Some(snap));
+        assert_eq!(bridge.entity_count(), 2);
+        assert_eq!(bridge.ui(), &UiSnapshotView::screen(1, 10));
+
+        // Normal framing resumes after recovery.
+        let next_delta = delta_frame(
+            snapshot(1, 0, 2),
+            snap,
+            3,
+            DeltaView {
+                updates: vec![
+                    EntityUpdateView::new(PresentationEntityId {
+                        slot: 1,
+                        generation: GenerationId(0),
+                    })
+                    .with_position(PositionView::new(1.0, 1.0)),
+                ],
+                ..DeltaView::empty()
+            },
+        );
+        assert!(bridge.apply_frame(next_delta).is_ok());
+        assert!(!bridge.needs_keyframe());
+    }
+
+    #[test]
+    fn accepted_delta_replay_and_deltas_remain_rejected_while_latched() {
+        let (mut bridge, snap) = valid_keyframe();
+        let delta = delta_frame(
+            snapshot(1, 0, 2),
+            snap,
+            2,
+            DeltaView {
+                updates: vec![
+                    EntityUpdateView::new(PresentationEntityId {
+                        slot: 1,
+                        generation: GenerationId(0),
+                    })
+                    .with_position(PositionView::new(1.0, 1.0)),
+                ],
+                ..DeltaView::empty()
+            },
+        );
+        bridge.apply_frame(delta.clone()).unwrap();
+        assert_eq!(bridge.accepted_snapshot(), Some(snapshot(1, 0, 2)));
+        assert_eq!(
+            bridge.apply_frame(delta.clone()).unwrap(),
+            FrameOutcome::IdempotentReplay,
+            "unlatched identical delta replay preserves true idempotence"
+        );
+
+        let bad_delta = delta_frame(
+            snapshot(1, 0, 3),
+            snapshot(1, 0, 2),
+            3,
+            DeltaView {
+                retired: vec![PresentationEntityId {
+                    slot: 88,
+                    generation: GenerationId(0),
+                }],
+                ..DeltaView::empty()
+            },
+        );
+        assert!(bridge.apply_frame(bad_delta).is_err());
+        assert!(bridge.needs_keyframe());
+
+        // Replaying the previously accepted delta returns OK before the fix;
+        // it now must still require a keyframe and keep the latch.
+        assert_eq!(
+            bridge.apply_frame(delta),
+            Err(FrameRejection::NeedsKeyframe)
+        );
+        assert!(bridge.needs_keyframe());
+        assert_eq!(bridge.accepted_snapshot(), Some(snapshot(1, 0, 2)));
+
+        // A fresh valid delta also remains rejected while latched.
+        let valid_looking_delta =
+            delta_frame(snapshot(1, 0, 3), snapshot(1, 0, 2), 4, DeltaView::empty());
+        assert_eq!(
+            bridge.apply_frame(valid_looking_delta),
+            Err(FrameRejection::NeedsKeyframe)
+        );
+        assert!(bridge.needs_keyframe());
+    }
+
+    #[test]
+    fn fresh_keyframe_request_replaying_latest_accepted_keyframe_resets_epoch() {
+        let (mut bridge, snap) = valid_keyframe();
+        let epoch_before = bridge.render_epoch();
+        bridge.request_fresh_keyframe();
+        assert!(bridge.needs_keyframe());
+        assert!(bridge.take_keyframe_request());
+
+        let replay = keyframe_frame(
+            snap,
+            1,
+            vec![entity(1, 0, 0.0, 0.0), entity(2, 0, 5.0, 5.0)],
+            UiSnapshotView::screen(1, 10),
+        );
+        assert_eq!(
+            bridge.apply_frame(replay).unwrap(),
+            FrameOutcome::AppliedKeyframe {
+                lifecycle_reset: true,
+                entity_count: 2
+            }
+        );
+        assert!(!bridge.needs_keyframe());
+        assert!(!bridge.take_keyframe_request());
+        assert_eq!(bridge.last_rejection(), None);
+        assert_eq!(bridge.render_epoch(), epoch_before + 1);
+        assert_eq!(bridge.accepted_snapshot(), Some(snap));
+        assert_eq!(bridge.entity_count(), 2);
+    }
+
+    #[test]
+    fn slot_lifecycle_rejects_reuse_nonmonotonic_and_resurrection() {
+        let (mut bridge, snap) = valid_keyframe();
+        let id1 = PresentationEntityId {
+            slot: 1,
+            generation: GenerationId(0),
+        };
+        let id3 = PresentationEntityId {
+            slot: 3,
+            generation: GenerationId(0),
+        };
+
+        // Retire slot 1, then attempt to spawn it again in a later delta.
+        let retire = delta_frame(
+            snapshot(1, 0, 2),
+            snap,
+            2,
+            DeltaView {
+                retired: vec![id1],
+                ..DeltaView::empty()
+            },
+        );
+        bridge.apply_frame(retire).unwrap();
+        let resurrect = delta_frame(
+            snapshot(1, 0, 3),
+            snapshot(1, 0, 2),
+            3,
+            DeltaView {
+                spawns: vec![entity(1, 0, 0.0, 0.0)],
+                ..DeltaView::empty()
+            },
+        );
+        assert_eq!(
+            bridge.apply_frame(resurrect),
+            Err(FrameRejection::RetiredSlotResurrected { id: id1 })
+        );
+        assert!(bridge.needs_keyframe());
+
+        // First slot 10 then slot 3 in the same generation is invalid.
+        let mut bridge = PresentationBridge::new();
+        let high = keyframe_frame(
+            snapshot(1, 0, 1),
+            20,
+            vec![entity(10, 0, 0.0, 0.0)],
+            UiSnapshotView::none(),
+        );
+        bridge.apply_frame(high).unwrap();
+        let low_spawn = delta_frame(
+            snapshot(1, 0, 2),
+            snapshot(1, 0, 1),
+            21,
+            DeltaView {
+                spawns: vec![entity(3, 0, 0.0, 0.0)],
+                ..DeltaView::empty()
+            },
+        );
+        assert_eq!(
+            bridge.apply_frame(low_spawn),
+            Err(FrameRejection::SlotAlreadyUsed {
+                id: PresentationEntityId {
+                    slot: 3,
+                    generation: GenerationId(0)
+                },
+                high_water: 10,
+            })
+        );
+        bridge.needs_keyframe = false;
+        bridge.last_rejection = None;
+        let lower_keyframe = keyframe_frame(
+            snapshot(1, 0, 2),
+            22,
+            vec![entity(3, 0, 0.0, 0.0)],
+            UiSnapshotView::none(),
+        );
+        assert_eq!(
+            bridge.apply_frame(lower_keyframe),
+            Err(FrameRejection::SlotAlreadyUsed {
+                id: PresentationEntityId {
+                    slot: 3,
+                    generation: GenerationId(0)
+                },
+                high_water: 10,
+            })
+        );
+
+        // Initial keyframe with out-of-order slots is invalid.
+        let mut bridge = PresentationBridge::new();
+        let unordered = keyframe_frame(
+            snapshot(1, 0, 1),
+            30,
+            vec![entity(10, 0, 0.0, 0.0), entity(3, 0, 0.0, 0.0)],
+            UiSnapshotView::none(),
+        );
+        assert_eq!(
+            bridge.apply_frame(unordered),
+            Err(FrameRejection::NonCanonicalOrder {
+                section: EntitySection::Keyframe,
+                previous_slot: 10,
+                next_slot: 3,
+            })
+        );
+
+        // Routine keyframe omits slot 1 (checkpoint drop), then a later delta
+        // reusing slot 1 or a later keyframe resurrecting it is rejected.
+        let (mut bridge, _snap) = valid_keyframe();
+        let checkpoint = keyframe_frame(
+            snapshot(1, 0, 2),
+            40,
+            vec![entity(2, 0, 5.0, 5.0)],
+            UiSnapshotView::screen(1, 10),
+        );
+        assert_eq!(
+            bridge.apply_frame(checkpoint).unwrap(),
+            FrameOutcome::AppliedKeyframe {
+                lifecycle_reset: false,
+                entity_count: 1
+            }
+        );
+        let reuse_old_slot = delta_frame(
+            snapshot(1, 0, 3),
+            snapshot(1, 0, 2),
+            41,
+            DeltaView {
+                spawns: vec![entity(1, 0, 0.0, 0.0)],
+                ..DeltaView::empty()
+            },
+        );
+        assert_eq!(
+            bridge.apply_frame(reuse_old_slot),
+            Err(FrameRejection::RetiredSlotResurrected { id: id1 })
+        );
+        let resurrect_keyframe = keyframe_frame(
+            snapshot(1, 0, 3),
+            42,
+            vec![entity(1, 0, 0.0, 0.0), entity(2, 0, 5.0, 5.0)],
+            UiSnapshotView::screen(1, 10),
+        );
+        // Reset latch to isolate validation of the resurrection keyframe.
+        bridge.needs_keyframe = false;
+        bridge.last_rejection = None;
+        assert_eq!(
+            bridge.apply_frame(resurrect_keyframe),
+            Err(FrameRejection::RetiredSlotResurrected { id: id1 })
+        );
+
+        // Fresh slot replacement after retirement is valid.
+        let mut bridge = PresentationBridge::new();
+        let k1 = keyframe_frame(
+            snapshot(1, 0, 1),
+            50,
+            vec![entity(1, 0, 0.0, 0.0)],
+            UiSnapshotView::none(),
+        );
+        bridge.apply_frame(k1).unwrap();
+        let replace = delta_frame(
+            snapshot(1, 0, 2),
+            snapshot(1, 0, 1),
+            51,
+            DeltaView {
+                spawns: vec![entity(2, 0, 1.0, 1.0)],
+                retired: vec![id1],
+                ..DeltaView::empty()
+            },
+        );
+        assert_eq!(
+            bridge.apply_frame(replace).unwrap(),
+            FrameOutcome::AppliedDelta {
+                spawned: 1,
+                updated: 0,
+                retired: 1
+            }
+        );
+        assert!(bridge.entity(id1).is_none());
+        assert!(
+            bridge
+                .entity(PresentationEntityId {
+                    slot: 2,
+                    generation: GenerationId(0)
+                })
+                .is_some()
+        );
+        let _ = id3;
+    }
+
+    #[test]
+    fn tick_tick_duration_order_duplicates_and_delta_ui_are_validated() {
+        // Tick regression with advancing sequence.
+        let (mut bridge, snap) = valid_keyframe(); // tick 1
+        let mut delta = delta_frame(snapshot(1, 0, 2), snap, 2, DeltaView::empty());
+        delta.header.tick = Tick(0);
+        assert_eq!(
+            bridge.apply_frame(delta),
+            Err(FrameRejection::TickRegressed {
+                accepted: Tick(1),
+                got: Tick(0)
+            })
+        );
+
+        // Non-canonical duration.
+        let (mut bridge, snap) = valid_keyframe();
+        let mut frame = delta_frame(snapshot(1, 0, 2), snap, 2, DeltaView::empty());
+        frame.header.tick_duration = TickDurationView::new(1, 30 + 1);
+        assert_eq!(
+            bridge.apply_frame(frame),
+            Err(FrameRejection::UnsupportedTickDuration {
+                got: TickDurationView::new(1, 31)
+            })
+        );
+
+        // Duplicate entity in keyframe.
+        let mut bridge = PresentationBridge::new();
+        let dup_keyframe = keyframe_frame(
+            snapshot(1, 0, 1),
+            3,
+            vec![entity(1, 0, 0.0, 0.0), entity(1, 0, 1.0, 1.0)],
+            UiSnapshotView::none(),
+        );
+        assert_eq!(
+            bridge.apply_frame(dup_keyframe),
+            Err(FrameRejection::DuplicateEntity {
+                id: PresentationEntityId {
+                    slot: 1,
+                    generation: GenerationId(0)
+                }
+            })
+        );
+
+        // Unsorted delta spawns.
+        let (mut bridge, snap) = valid_keyframe();
+        let unsorted_spawns = delta_frame(
+            snapshot(1, 0, 2),
+            snap,
+            4,
+            DeltaView {
+                spawns: vec![entity(4, 0, 0.0, 0.0), entity(3, 0, 0.0, 0.0)],
+                ..DeltaView::empty()
+            },
+        );
+        assert_eq!(
+            bridge.apply_frame(unsorted_spawns),
+            Err(FrameRejection::NonCanonicalOrder {
+                section: EntitySection::Spawns,
+                previous_slot: 4,
+                next_slot: 3,
+            })
+        );
+
+        // Unsorted delta updates and retired lists.
+        let (mut bridge, snap) = valid_keyframe();
+        bridge.needs_keyframe = false;
+        let unsorted_updates = delta_frame(
+            snapshot(1, 0, 2),
+            snap,
+            5,
+            DeltaView {
+                updates: vec![
+                    EntityUpdateView::new(PresentationEntityId {
+                        slot: 2,
+                        generation: GenerationId(0),
+                    })
+                    .with_position(PositionView::new(1.0, 0.0)),
+                    EntityUpdateView::new(PresentationEntityId {
+                        slot: 1,
+                        generation: GenerationId(0),
+                    })
+                    .with_position(PositionView::new(1.0, 0.0)),
+                ],
+                ..DeltaView::empty()
+            },
+        );
+        assert_eq!(
+            bridge.apply_frame(unsorted_updates),
+            Err(FrameRejection::NonCanonicalOrder {
+                section: EntitySection::Updates,
+                previous_slot: 2,
+                next_slot: 1,
+            })
+        );
+
+        let (mut bridge, snap) = valid_keyframe();
+        let retired = delta_frame(
+            snapshot(1, 0, 2),
+            snap,
+            6,
+            DeltaView {
+                retired: vec![
+                    PresentationEntityId {
+                        slot: 2,
+                        generation: GenerationId(0),
+                    },
+                    PresentationEntityId {
+                        slot: 1,
+                        generation: GenerationId(0),
+                    },
+                ],
+                ..DeltaView::empty()
+            },
+        );
+        assert_eq!(
+            bridge.apply_frame(retired),
+            Err(FrameRejection::NonCanonicalOrder {
+                section: EntitySection::Retired,
+                previous_slot: 2,
+                next_slot: 1,
+            })
+        );
+
+        // UI delta must change screen with strictly increasing revision.
+        let (mut bridge, snap) = valid_keyframe();
+        bridge.ui = UiSnapshotView::screen(1, 10);
+        let unchanged_ui = delta_frame(
+            snapshot(1, 0, 2),
+            snap,
+            7,
+            DeltaView {
+                ui: Some(UiSnapshotView::screen(2, 10)),
+                ..DeltaView::empty()
+            },
+        );
+        assert_eq!(
+            bridge.apply_frame(unchanged_ui),
+            Err(FrameRejection::UiNotChanged { revision: 2 })
+        );
+        bridge.needs_keyframe = false;
+        bridge.last_rejection = None;
+        let stale_revision = delta_frame(
+            snapshot(1, 0, 2),
+            snap,
+            8,
+            DeltaView {
+                ui: Some(UiSnapshotView::screen(1, 11)),
+                ..DeltaView::empty()
+            },
+        );
+        assert_eq!(
+            bridge.apply_frame(stale_revision),
+            Err(FrameRejection::UiRevisionNotIncreasing {
+                previous: 1,
+                got: 1
+            })
+        );
+        bridge.needs_keyframe = false;
+        bridge.last_rejection = None;
+        let valid_ui = delta_frame(
+            snapshot(1, 0, 2),
+            snap,
+            9,
+            DeltaView {
+                ui: Some(UiSnapshotView::screen(2, 11)),
+                ..DeltaView::empty()
+            },
+        );
+        assert!(bridge.apply_frame(valid_ui).is_ok());
+
+        // Routine keyframe UI revision must not regress within one generation.
+        let (mut bridge, snap) = valid_keyframe();
+        let regressed_ui = keyframe_frame(
+            snapshot(1, 0, 2),
+            10,
+            vec![entity(1, 0, 0.0, 0.0), entity(2, 0, 5.0, 5.0)],
+            UiSnapshotView::none(),
+        );
+        assert_eq!(
+            bridge.apply_frame(regressed_ui),
+            Err(FrameRejection::UiRevisionRegressed {
+                previous: 1,
+                got: 0
+            })
+        );
+        bridge.needs_keyframe = false;
+        bridge.last_rejection = None;
+        let same_revision_new_screen = keyframe_frame(
+            snapshot(1, 0, 2),
+            11,
+            vec![entity(1, 0, 0.0, 0.0), entity(2, 0, 5.0, 5.0)],
+            UiSnapshotView::screen(1, 12),
+        );
+        assert_eq!(
+            bridge.apply_frame(same_revision_new_screen),
+            Err(FrameRejection::UiRevisionNotIncreasing {
+                previous: 1,
+                got: 1
+            })
+        );
+        let _ = snap;
+    }
+
+    #[test]
+    fn verified_digest_wrapper_exposes_adapter_verified_bytes() {
+        let verified = VerifiedPayloadDigest::from_client_api_sha256([7; 32]);
+        assert_eq!(verified.as_bytes(), &[7; 32]);
+        assert_eq!(
+            verified,
+            VerifiedPayloadDigest::from_client_api_sha256([7; 32])
+        );
+        assert_ne!(
+            verified,
+            VerifiedPayloadDigest::from_client_api_sha256([8; 32])
+        );
+        assert_eq!(digest(3).as_bytes(), &[3; 32]);
     }
 }

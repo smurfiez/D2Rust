@@ -31,15 +31,43 @@
 //! UI is therefore data-only in the bridge (`UiSnapshotView`) and is never
 //! interpolated.
 //!
-//! ## Feeding presentation frames
+//! ## Feeding presentation frames: exact adapter contract
 //!
 //! A host (or client-api adapter) implements
 //! [`presentation::PresentationFrameCursor`] over the validated per-tick cursor
 //! and inserts [`presentation::PresentationFrameSource`] as a resource before
 //! running/updating the app. No `Command` type or event channel is introduced;
-//! the renderer pulls validated keyframe/delta views. Interpolation follows
-//! Bevy's `Time<Virtual>`: pausing it holds/snaps the latest accepted state
-//! without interpolation carry, and resuming clears remaining interpolation.
+//! the renderer pulls validated keyframe/delta views.
+//!
+//! The cursor implementation is the validation/identity boundary and MUST:
+//!
+//! 1. Return only frames already validated by the `d2s-client-api` per-tick
+//!    keyframe/delta validator (schema, base, session, generation, sequence,
+//!    entity uniqueness/order, UI revision and slot monotonicity checks).
+//! 2. Supply [`presentation::VerifiedPayloadDigest`] via
+//!    [`VerifiedPayloadDigest::from_client_api_sha256`] using the
+//!    whole-structured SHA-256 computed by `d2s-client-api` over schema version
+//!    plus snapshot fields. Do not pass arbitrary bytes or a bare snapshot ID;
+//!    the renderer only compares this verified digest, it does not hash the
+//!    renderer view itself.
+//! 3. Translate the protocol `TickDuration` to the exact rational canonical
+//!    `1/30` second ([`presentation::TickDurationView::CANONICAL_1_30`]) rather
+//!    than truncating it through a `Duration`.
+//! 4. Treat `request_keyframe()` as a non-authoritative renderer-local hint;
+//!    it must never mutate simulation state, change command acceptance or
+//!    increment a controller generation.
+//!
+//! Frame data is presentation-only after acceptance: procedural placeholder
+//! appearance resolution, cosmetic event handling, interpolation/animation
+//! playheads, renderer-local keyframe requests and the renderer epoch may all
+//! intentionally differ from simulation without affecting saves, RNG, commands
+//! or authoritative state. Rejection latches `needs_keyframe`; replaying the
+//! identical accepted keyframe or delivering a fresh self-contained keyframe
+//! recovers and bumps `render_epoch`, dropping mapped Bevy objects/caches.
+//!
+//! Interpolation follows Bevy's `Time<Virtual>`: pausing it holds/snaps the
+//! latest accepted state without interpolation carry, and resuming clears
+//! remaining interpolation.
 
 use bevy::prelude::*;
 use bevy::render::RenderPlugin;
@@ -54,13 +82,14 @@ pub use bevy::app::{App, AppExit};
 
 pub use presentation::{
     AnimSemanticView, AnimStateView, AppearanceView, ClassicPresentationPlugin, CosmeticEventView,
-    DeltaView, EntityUpdateView, FacingView, FrameHeaderView, FrameOutcome, FrameRejection,
-    GenerationId, KeyframeView, MAX_FRAMES_PER_UPDATE, PRESENTATION_VIEW_SCHEMA_VERSION,
-    PositionView, PresentationAnimation, PresentationAppearance, PresentationBridge,
-    PresentationEntityId, PresentationEntityRef, PresentationEntityState, PresentationEntityView,
-    PresentationFacing, PresentationFrameCursor, PresentationFrameSource, PresentationFrameView,
-    PresentationPayloadView, PresentationPlugin, PresentationSystems, SessionId, SnapshotId, Tick,
-    UiScreenView, UiSnapshotView, VisualIdView,
+    DeltaView, EntitySection, EntityUpdateView, FacingView, FrameHeaderView, FrameOutcome,
+    FrameRejection, GenerationId, KeyframeView, MAX_FRAMES_PER_UPDATE,
+    PRESENTATION_VIEW_SCHEMA_VERSION, PositionView, PresentationAnimation, PresentationAppearance,
+    PresentationBridge, PresentationEntityId, PresentationEntityRef, PresentationEntityState,
+    PresentationEntityView, PresentationFacing, PresentationFrameCursor, PresentationFrameSource,
+    PresentationFrameView, PresentationPayloadView, PresentationPlugin, PresentationSystems,
+    SessionId, SnapshotId, Tick, TickDurationView, UiScreenView, UiSnapshotView,
+    VerifiedPayloadDigest, VisualIdView,
 };
 
 /// Application name used by hosts for logical session/save identification.

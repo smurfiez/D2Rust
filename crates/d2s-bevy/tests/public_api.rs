@@ -1,12 +1,11 @@
 //! Public API contract for the shared Classic 2D presentation helper.
 
-use std::time::Duration;
-
 use d2s_bevy::{
     APP_NAME, APP_VERSION, AnimStateView, App, AppExit, AppearanceView, CANVAS_SELECTOR,
     ClassicPresentationPlugin, DeltaView, GATE_LABEL, GenerationId, KeyframeView, PositionView,
     PresentationBridge, PresentationEntityId, PresentationEntityView, PresentationFrameView,
-    PresentationPlugin, SessionId, SnapshotId, Tick, UiSnapshotView, WINDOW_TITLE, build_app,
+    PresentationPlugin, SessionId, SnapshotId, Tick, TickDurationView, UiSnapshotView,
+    VerifiedPayloadDigest, WINDOW_TITLE, build_app,
 };
 
 #[test]
@@ -42,8 +41,8 @@ fn public_bridge_accepts_a_keyframe_without_simulation_types() {
     let frame = PresentationFrameView::keyframe(
         snapshot,
         Tick(0),
-        Duration::from_millis(20),
-        [1; 32],
+        TickDurationView::CANONICAL_1_30,
+        VerifiedPayloadDigest::from_client_api_sha256([1; 32]),
         KeyframeView::new(vec![entity], UiSnapshotView::none()),
     );
     bridge.apply_frame(frame).expect("valid keyframe");
@@ -55,8 +54,8 @@ fn public_bridge_accepts_a_keyframe_without_simulation_types() {
         SnapshotId::new(session, generation, 2),
         snapshot,
         Tick(1),
-        Duration::from_millis(20),
-        [2; 32],
+        TickDurationView::CANONICAL_1_30,
+        VerifiedPayloadDigest::from_client_api_sha256([2; 32]),
         DeltaView::empty(),
     );
     assert!(bridge.apply_frame(delta).is_ok());

@@ -23,19 +23,34 @@ use super::view::{
 /// remaining frames are consumed on later updates.
 pub const MAX_FRAMES_PER_UPDATE: usize = 256;
 
-/// Read-only per-frame presentation cursor abstraction.
+/// Read-only per-frame presentation cursor abstraction (the adapter boundary).
 ///
 /// Integration implements this over the `d2s-client-api` validated per-tick
 /// cursor (or a test adapter). The renderer pulls frames; the cursor does not
-/// carry commands, authoritative input or mutable simulation state.
+/// carry commands, authoritative input or mutable simulation state. An adapter
+/// implementation MUST:
+///
+/// 1. Return only frames already validated by `d2s-client-api` (schema, base,
+///    session, generation, sequence, entity uniqueness/slot order, UI revision
+///    and slot monotonicity). Never fabricate or repair frames here.
+/// 2. Supply [`crate::presentation::VerifiedPayloadDigest`] via
+///    [`VerifiedPayloadDigest::from_client_api_sha256`] from the
+///    whole-structured SHA-256 computed by `d2s-client-api` over schema version
+///    plus snapshot fields. Pass-through arbitrary bytes or a bare snapshot ID
+///    is not a valid adapter implementation.
+/// 3. Translate the protocol `TickDuration` to the exact rational canonical
+///    `1/30` second ([`crate::presentation::TickDurationView::CANONICAL_1_30`]).
+/// 4. Apply only read-only projections; the frame view and cursor never mutate
+///    controller/game state or make presentation state authoritative.
 pub trait PresentationFrameCursor: Send + Sync {
     /// Returns the next already-validated frame, or `None` if no new frame is
     /// available yet. It must never return unvalidated frames.
     fn next_validated_frame(&mut self) -> Option<PresentationFrameView>;
 
     /// Optional, non-authoritative request to arrange a self-contained
-    /// keyframe on a later pull. It must never mutate simulation state or
-    /// increment a generation; the renderer only latches recovery locally.
+    /// keyframe on a later pull. It must never mutate simulation state, change
+    /// command acceptance or increment a controller generation; the renderer
+    /// only latches recovery locally.
     fn request_keyframe(&mut self) {}
 }
 
@@ -91,22 +106,39 @@ pub struct PresentationAppearance(pub AppearanceView);
 ///
 /// `playhead_seconds` advances only from presentation virtual time while
 /// unpaused; it never changes simulation state or animation sequence numbers.
+/// Playhead timing is presentation-only and safe to differ without changing
+/// simulation, saves or command acceptance.
 #[derive(Component, Debug, Clone, PartialEq)]
 pub struct PresentationAnimation {
     /// Latest accepted animation state from the bridge.
     pub state: AnimStateView,
     /// Presentation-local elapsed animation time.
-    pub playhead_seconds: f32,
+    pub playhead_seconds: f64,
 }
 
 #[derive(Component, Debug, Clone, Copy, PartialEq)]
 struct PresentationMotion {
     from: Vec2,
     to: Vec2,
-    elapsed_seconds: f32,
+    elapsed_seconds: f64,
     motion_serial: u64,
     reset_serial: u64,
 }
+
+/// Named system query for the mutable presentation components on mapped sprites.
+type RenderedPresentationQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static mut Transform,
+        &'static mut Sprite,
+        &'static mut PresentationFacing,
+        &'static mut PresentationAppearance,
+        &'static mut PresentationAnimation,
+        &'static mut PresentationMotion,
+    ),
+    With<PresentationEntityRef>,
+>;
 
 /// Ordered presentation system sets.
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -194,23 +226,12 @@ fn drain_presentation_frames(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn sync_presentation_render_state(
     mut commands: Commands,
     bridge: Res<PresentationBridge>,
     time: Res<Time<Virtual>>,
     mut sync: ResMut<PresentationRenderSync>,
-    mut rendered: Query<
-        (
-            &mut Transform,
-            &mut Sprite,
-            &mut PresentationFacing,
-            &mut PresentationAppearance,
-            &mut PresentationAnimation,
-            &mut PresentationMotion,
-        ),
-        With<PresentationEntityRef>,
-    >,
+    mut rendered: RenderedPresentationQuery<'_, '_>,
 ) {
     let current_epoch = bridge.render_epoch();
     if sync.epoch_seen != Some(current_epoch) {
@@ -269,10 +290,10 @@ fn sync_presentation_render_state(
 
     let paused = time.is_paused();
     let resume_reset = sync.was_paused && !paused;
-    let delta_seconds = if paused { 0.0 } else { time.delta_secs() };
+    let delta_seconds = if paused { 0.0 } else { time.delta_secs_f64() };
     let tick_seconds = bridge
         .accepted_tick_duration()
-        .map(|duration| duration.as_secs_f32())
+        .map(|duration| duration.as_seconds_f64())
         .unwrap_or(0.0);
 
     for state in bridge.entities() {
@@ -320,7 +341,7 @@ fn sync_presentation_render_state(
         } else if alpha >= 1.0 {
             motion.to
         } else {
-            motion.from.lerp(motion.to, alpha)
+            motion.from.lerp(motion.to, alpha as f32)
         };
         transform.translation.x = display.x;
         transform.translation.y = display.y;
@@ -374,11 +395,21 @@ mod tests {
     use crate::presentation::view::{
         AnimSemanticView, AppearanceView, CosmeticEventView, DeltaView, EntityUpdateView,
         GenerationId, KeyframeView, PositionView, PresentationEntityView, SessionId, SnapshotId,
-        Tick, UiSnapshotView,
+        Tick, TickDurationView, UiSnapshotView, VerifiedPayloadDigest,
     };
 
-    const TICK_DURATION: Duration = Duration::from_millis(20);
     const RENDER_STEP: Duration = Duration::from_millis(10);
+
+    fn digest(byte: u8) -> VerifiedPayloadDigest {
+        VerifiedPayloadDigest::from_client_api_sha256([byte; 32])
+    }
+
+    fn assert_approx(actual: f32, expected: f32) {
+        assert!(
+            (actual - expected).abs() < 1e-4,
+            "expected {expected}, got {actual}"
+        );
+    }
 
     struct QueueCursor {
         frames: Arc<Mutex<VecDeque<PresentationFrameView>>>,
@@ -392,6 +423,55 @@ mod tests {
 
         fn request_keyframe(&mut self) {
             self.requests.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Realistic bounded producer/queue model: the producer keeps a capped
+    /// queue filled from a finite script and, on a renderer keyframe request,
+    /// appends its recovery keyframe/tail frames once so the source can catch
+    /// up and then stop yielding `None` forever.
+    struct CappedCursorState {
+        cap: usize,
+        queue: VecDeque<PresentationFrameView>,
+        script: VecDeque<PresentationFrameView>,
+        recovery: VecDeque<PresentationFrameView>,
+        recovery_scheduled: bool,
+    }
+
+    impl CappedCursorState {
+        fn fill(&mut self) {
+            while self.queue.len() < self.cap {
+                let Some(frame) = self.script.pop_front() else {
+                    break;
+                };
+                self.queue.push_back(frame);
+            }
+        }
+    }
+
+    struct CappedCursor {
+        state: Arc<Mutex<CappedCursorState>>,
+        requests: Arc<AtomicUsize>,
+    }
+
+    impl PresentationFrameCursor for CappedCursor {
+        fn next_validated_frame(&mut self) -> Option<PresentationFrameView> {
+            let mut state = self.state.lock().unwrap();
+            state.fill();
+            let frame = state.queue.pop_front();
+            state.fill();
+            frame
+        }
+
+        fn request_keyframe(&mut self) {
+            self.requests.fetch_add(1, Ordering::SeqCst);
+            let mut state = self.state.lock().unwrap();
+            if !state.recovery_scheduled && !state.recovery.is_empty() {
+                state.recovery_scheduled = true;
+                let recovery = core::mem::take(&mut state.recovery);
+                state.script.extend(recovery);
+                state.fill();
+            }
         }
     }
 
@@ -417,6 +497,14 @@ mod tests {
                 app,
                 frames,
                 requests,
+            }
+        }
+
+        fn from_app(app: App) -> Self {
+            Self {
+                app,
+                frames: Arc::new(Mutex::new(VecDeque::new())),
+                requests: Arc::new(AtomicUsize::new(0)),
             }
         }
 
@@ -524,15 +612,15 @@ mod tests {
 
     fn keyframe_frame(
         snap: SnapshotId,
-        digest: u8,
+        digest_byte: u8,
         entities: Vec<PresentationEntityView>,
         ui: UiSnapshotView,
     ) -> PresentationFrameView {
         PresentationFrameView::keyframe(
             snap,
             Tick(snap.seq),
-            TICK_DURATION,
-            [digest; 32],
+            TickDurationView::CANONICAL_1_30,
+            digest(digest_byte),
             KeyframeView::new(entities, ui),
         )
     }
@@ -540,15 +628,15 @@ mod tests {
     fn delta_frame(
         snap: SnapshotId,
         base: SnapshotId,
-        digest: u8,
+        digest_byte: u8,
         delta: DeltaView,
     ) -> PresentationFrameView {
         PresentationFrameView::delta(
             snap,
             base,
             Tick(snap.seq),
-            TICK_DURATION,
-            [digest; 32],
+            TickDurationView::CANONICAL_1_30,
+            digest(digest_byte),
             delta,
         )
     }
@@ -630,11 +718,12 @@ mod tests {
         );
         let entity_c = after_delta[&id(3, 0)].entity;
 
-        harness.update();
-        assert_eq!(harness.rendered()[&id(1, 0)].x, 5.0);
-        harness.update();
+        for expected in [3.0, 6.0, 9.0, 10.0] {
+            harness.update();
+            assert_approx(harness.rendered()[&id(1, 0)].x, expected);
+        }
         let settled = harness.rendered();
-        assert_eq!(settled[&id(1, 0)].x, 10.0);
+        assert_approx(settled[&id(1, 0)].x, 10.0);
 
         // Invalid delta is rejected wholesale; rendered handles/state do not change.
         let before_reject = harness.rendered();
@@ -852,7 +941,7 @@ mod tests {
         ));
         harness.update();
         harness.update();
-        assert_eq!(harness.rendered()[&id(1, 0)].x, 10.0);
+        assert_approx(harness.rendered()[&id(1, 0)].x, 6.0);
 
         let snap3 = snapshot(1, 0, 3);
         harness.push(delta_frame(
@@ -876,7 +965,7 @@ mod tests {
         ));
         harness.update();
         let rendered = harness.rendered();
-        assert_eq!(rendered[&id(1, 0)].x, 30.0);
+        assert_approx(rendered[&id(1, 0)].x, 30.0);
         assert_eq!(rendered[&id(1, 0)].animation.state.sequence, 2);
         assert_eq!(rendered[&id(1, 0)].animation.playhead_seconds, 0.0);
     }
@@ -913,7 +1002,7 @@ mod tests {
         ));
         harness.update();
         harness.update();
-        assert_eq!(harness.rendered()[&id(1, 0)].x, 10.0);
+        assert_approx(harness.rendered()[&id(1, 0)].x, 6.0);
         let playhead_before_pause = harness.rendered()[&id(1, 0)].animation.playhead_seconds;
 
         // Paused presentation shows the latest accepted state and stops clocks.
@@ -923,11 +1012,11 @@ mod tests {
             .resource_mut::<Time<Virtual>>()
             .pause();
         harness.update();
-        assert_eq!(harness.rendered()[&id(1, 0)].x, 20.0);
+        assert_approx(harness.rendered()[&id(1, 0)].x, 20.0);
         let playhead_paused = harness.rendered()[&id(1, 0)].animation.playhead_seconds;
         assert_eq!(playhead_paused, playhead_before_pause);
         harness.update();
-        assert_eq!(harness.rendered()[&id(1, 0)].x, 20.0);
+        assert_approx(harness.rendered()[&id(1, 0)].x, 20.0);
         assert_eq!(
             harness.rendered()[&id(1, 0)].animation.playhead_seconds,
             playhead_paused
@@ -940,9 +1029,9 @@ mod tests {
             .resource_mut::<Time<Virtual>>()
             .unpause();
         harness.update();
-        assert_eq!(harness.rendered()[&id(1, 0)].x, 20.0);
+        assert_approx(harness.rendered()[&id(1, 0)].x, 20.0);
         harness.update();
-        assert_eq!(harness.rendered()[&id(1, 0)].x, 20.0);
+        assert_approx(harness.rendered()[&id(1, 0)].x, 20.0);
 
         // New motion after resume interpolates from the accepted state.
         let snap3 = snapshot(1, 0, 3);
@@ -958,11 +1047,11 @@ mod tests {
             },
         ));
         harness.update();
-        assert_eq!(harness.rendered()[&id(1, 0)].x, 20.0);
-        harness.update();
-        assert_eq!(harness.rendered()[&id(1, 0)].x, 30.0);
-        harness.update();
-        assert_eq!(harness.rendered()[&id(1, 0)].x, 40.0);
+        assert_approx(harness.rendered()[&id(1, 0)].x, 20.0);
+        for expected in [26.0, 32.0, 38.0, 40.0] {
+            harness.update();
+            assert_approx(harness.rendered()[&id(1, 0)].x, expected);
+        }
     }
 
     #[test]
@@ -1000,5 +1089,272 @@ mod tests {
             harness.bridge().accepted_snapshot(),
             Some(snapshot(1, 0, MAX_FRAMES_PER_UPDATE as u64 + 5))
         );
+    }
+
+    fn k1_fixture() -> (SnapshotId, PresentationFrameView) {
+        let snap = snapshot(1, 0, 1);
+        let frame = keyframe_frame(
+            snap,
+            1,
+            vec![
+                entity(1, 0, 0.0, 0.0, red_appearance(), AnimStateView::idle(1)),
+                entity(2, 0, 5.0, 5.0, blue_appearance(), AnimStateView::idle(1)),
+            ],
+            UiSnapshotView::screen(1, 10),
+        );
+        (snap, frame)
+    }
+
+    fn bad_missing_retire_delta(seq: u64, base: SnapshotId) -> PresentationFrameView {
+        delta_frame(
+            snapshot(1, 0, seq),
+            base,
+            2,
+            DeltaView {
+                retired: vec![id(99, 0)],
+                ..DeltaView::empty()
+            },
+        )
+    }
+
+    #[test]
+    fn accepted_keyframe_replay_recovers_latched_plugin_and_remaps_entities() {
+        let mut harness = Harness::new();
+        let (snap, k1) = k1_fixture();
+        harness.push(k1.clone());
+        harness.update();
+        let before = harness.rendered();
+        let old_a = before[&id(1, 0)].entity;
+        let old_b = before[&id(2, 0)].entity;
+        let epoch_before = harness.bridge().render_epoch();
+
+        harness.push(bad_missing_retire_delta(2, snap));
+        harness.update();
+        assert!(harness.bridge().needs_keyframe());
+        assert_eq!(
+            harness.bridge().last_rejection(),
+            Some(&FrameRejection::MissingEntity { id: id(99, 0) })
+        );
+        assert_eq!(harness.requests.load(Ordering::SeqCst), 1);
+        assert_eq!(harness.rendered()[&id(1, 0)].entity, old_a);
+        assert_eq!(harness.rendered()[&id(2, 0)].entity, old_b);
+
+        // Replaying the latest accepted keyframe clears the latch and fully
+        // reruns the mapping: old Bevy objects drop, new ones match K1.
+        harness.push(k1);
+        harness.update();
+        assert!(!harness.bridge().needs_keyframe());
+        assert_eq!(harness.bridge().last_rejection(), None);
+        assert_eq!(harness.bridge().render_epoch(), epoch_before + 1);
+        assert_eq!(harness.bridge().accepted_snapshot(), Some(snap));
+        assert_eq!(harness.bridge().entity_count(), 2);
+        assert_eq!(harness.requests.load(Ordering::SeqCst), 1);
+        assert!(!harness.entity_exists(old_a));
+        assert!(!harness.entity_exists(old_b));
+        let after = harness.rendered();
+        assert_eq!(after.len(), 2);
+        assert_ne!(after[&id(1, 0)].entity, old_a);
+        assert_ne!(after[&id(2, 0)].entity, old_b);
+        assert_approx(after[&id(1, 0)].x, 0.0);
+        assert_approx(after[&id(1, 0)].y, 0.0);
+        assert_approx(after[&id(2, 0)].x, 5.0);
+        assert_approx(after[&id(2, 0)].y, 5.0);
+        assert_eq!(after[&id(1, 0)].color, Color::srgb(0.8, 0.1, 0.1));
+        assert_eq!(after[&id(2, 0)].color, Color::srgb(0.1, 0.2, 0.9));
+        assert_eq!(harness.bridge().ui(), &UiSnapshotView::screen(1, 10));
+
+        // Deltas resume normally after recovery.
+        harness.push(delta_frame(
+            snapshot(1, 0, 2),
+            snap,
+            3,
+            DeltaView {
+                updates: vec![
+                    EntityUpdateView::new(id(1, 0)).with_position(PositionView::new(1.0, 1.0)),
+                ],
+                ..DeltaView::empty()
+            },
+        ));
+        harness.update();
+        assert!(!harness.bridge().needs_keyframe());
+        assert_eq!(
+            harness.bridge().accepted_snapshot(),
+            Some(snapshot(1, 0, 2))
+        );
+        assert_eq!(
+            harness.rendered()[&id(1, 0)].entity,
+            after[&id(1, 0)].entity
+        );
+    }
+
+    #[test]
+    fn renderer_fresh_keyframe_request_replaying_latest_keyframe_resets_epoch_and_mapping() {
+        let mut harness = Harness::new();
+        let (snap, k1) = k1_fixture();
+        harness.push(k1.clone());
+        harness.update();
+        let old_entity = harness.rendered()[&id(1, 0)].entity;
+        let epoch_before = harness.bridge().render_epoch();
+
+        harness
+            .app
+            .world_mut()
+            .resource_mut::<PresentationBridge>()
+            .request_fresh_keyframe();
+        assert!(harness.bridge().needs_keyframe());
+        assert!(
+            harness
+                .app
+                .world_mut()
+                .resource_mut::<PresentationBridge>()
+                .take_keyframe_request()
+        );
+
+        harness.push(k1);
+        harness.update();
+        assert!(!harness.bridge().needs_keyframe());
+        assert_eq!(harness.bridge().last_rejection(), None);
+        assert_eq!(harness.bridge().render_epoch(), epoch_before + 1);
+        assert_eq!(harness.bridge().accepted_snapshot(), Some(snap));
+        assert_eq!(harness.bridge().entity_count(), 2);
+        assert!(!harness.entity_exists(old_entity));
+        let rendered = harness.rendered();
+        assert_ne!(rendered[&id(1, 0)].entity, old_entity);
+        assert_approx(rendered[&id(1, 0)].x, 0.0);
+        assert_eq!(rendered[&id(1, 0)].color, Color::srgb(0.8, 0.1, 0.1));
+        assert_eq!(harness.requests.load(Ordering::SeqCst), 0);
+        assert!(
+            !harness
+                .app
+                .world_mut()
+                .resource_mut::<PresentationBridge>()
+                .take_keyframe_request()
+        );
+    }
+
+    #[test]
+    fn bounded_queue_pressure_reaches_recovery_without_starvation_or_loop() {
+        // Bounded, finite producer/queue: cap 8 frames, K1 plus 300 problematic
+        // deltas in the producer script, then the script stops. On the
+        // renderer's keyframe request the producer catches up by publishing its
+        // latest self-contained keyframe and one tail delta once. The reader
+        // drains at most MAX_FRAMES_PER_UPDATE per update, yet reaches the
+        // recovery frames across updates and never starves or loops.
+        let (snap, k1) = k1_fixture();
+        let recovery_k_snap = snapshot(1, 0, 1000);
+        let latest_keyframe = keyframe_frame(
+            recovery_k_snap,
+            40,
+            vec![entity(
+                2,
+                0,
+                9.0,
+                9.0,
+                blue_appearance(),
+                AnimStateView::idle(1),
+            )],
+            UiSnapshotView::screen(1, 10),
+        );
+        let tail_delta = delta_frame(
+            snapshot(1, 0, 1001),
+            recovery_k_snap,
+            41,
+            DeltaView {
+                updates: vec![
+                    EntityUpdateView::new(id(2, 0)).with_position(PositionView::new(12.0, 7.0)),
+                ],
+                ..DeltaView::empty()
+            },
+        );
+
+        let mut script = VecDeque::new();
+        script.push_back(k1);
+        // All deltas are invalid (retire an absent slot), and once latched the
+        // rest are gap deltas against a rejected base.
+        for seq in 2..=301 {
+            let base = if seq == 2 {
+                snap
+            } else {
+                snapshot(1, 0, seq - 1)
+            };
+            script.push_back(bad_missing_retire_delta(seq, base));
+        }
+        let state = Arc::new(Mutex::new(CappedCursorState {
+            cap: 8,
+            queue: VecDeque::new(),
+            script,
+            recovery: VecDeque::from(vec![latest_keyframe, tail_delta]),
+            recovery_scheduled: false,
+        }));
+        let requests = Arc::new(AtomicUsize::new(0));
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins);
+        app.insert_resource(TimeUpdateStrategy::ManualDuration(RENDER_STEP));
+        app.add_plugins(PresentationPlugin);
+        app.insert_resource(PresentationFrameSource::new(CappedCursor {
+            state: state.clone(),
+            requests: requests.clone(),
+        }));
+        let mut harness = Harness::from_app(app);
+
+        // Update 1: drains exactly MAX_FRAMES_PER_UPDATE, stays latched, keeps
+        // the root rejection reason, and requests a keyframe once. The queue
+        // stays bounded at cap.
+        harness.update();
+        {
+            let state = state.lock().unwrap();
+            assert!(state.queue.len() <= state.cap, "queue stays capped");
+            assert_eq!(state.queue.len(), state.cap);
+            assert!(!state.recovery.is_empty() || state.recovery_scheduled);
+        }
+        assert!(harness.bridge().needs_keyframe());
+        assert_eq!(harness.bridge().accepted_snapshot(), Some(snap));
+        assert_eq!(
+            harness.bridge().last_rejection(),
+            Some(&FrameRejection::MissingEntity { id: id(99, 0) }),
+            "the rejection that caused the latch stays logged while other gaps arrive"
+        );
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        let old_entity = harness.rendered()[&id(1, 0)].entity;
+
+        // Update 2: drains the remaining gaps, the producer's recovery keyframe
+        // and tail delta; recovers fully and maps the new state.
+        harness.update();
+        {
+            let state = state.lock().unwrap();
+            assert_eq!(state.queue.len(), 0, "bounded producer caught up");
+            assert_eq!(state.script.len(), 0, "finite producer stopped");
+            assert!(state.recovery.is_empty());
+            assert!(state.recovery_scheduled);
+        }
+        assert!(!harness.bridge().needs_keyframe());
+        assert_eq!(harness.bridge().last_rejection(), None);
+        assert_eq!(
+            harness.bridge().accepted_snapshot(),
+            Some(snapshot(1, 0, 1001))
+        );
+        assert_eq!(harness.bridge().entity_count(), 1);
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        assert!(!harness.entity_exists(old_entity));
+        let rendered = harness.rendered();
+        assert_eq!(rendered.len(), 1);
+        assert!(rendered.contains_key(&id(2, 0)));
+        assert!(!rendered.contains_key(&id(1, 0)));
+        assert_approx(rendered[&id(2, 0)].x, 12.0);
+        assert_approx(rendered[&id(2, 0)].y, 7.0);
+        let recovered_entity = rendered[&id(2, 0)].entity;
+
+        // Updates with an exhausted bounded queue must not loop requests, latch
+        // again, or change the recovered mapping.
+        for _ in 0..3 {
+            harness.update();
+            assert!(!harness.bridge().needs_keyframe());
+            assert_eq!(requests.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                harness.bridge().accepted_snapshot(),
+                Some(snapshot(1, 0, 1001))
+            );
+            assert_eq!(harness.rendered()[&id(2, 0)].entity, recovered_entity);
+        }
     }
 }
