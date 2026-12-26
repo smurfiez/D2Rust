@@ -5,7 +5,9 @@
 //! PNG page decoding, bounded zlib gear `.bin` decompression/parsing, strict
 //! gear metadata parsing, typed loadout/tint resolution and tight RGBA8
 //! multi-layer gear composition (including explicitly unloaded/absent hand
-//! layers and retry-safe sheet-slot APIs). It never substitutes unknown media,
+//! layers and retry-safe sheet-slot APIs), plus strict `tiles.json` terrain
+//! parsing, deterministic slot-weighted floor selection and atlas cell
+//! geometry. It never substitutes unknown media,
 //! mutates snapshot contents, hardcodes a home directory or eagerly loads the
 //! whole monster media tree. Full feature boundaries (affix/set colors, shadow
 //! rendering pass, any layer blend presence including 0, Necromancer S3 layers
@@ -77,6 +79,7 @@ pub mod manifest;
 pub mod path;
 pub mod png_decode;
 pub mod provenance;
+pub mod terrain;
 pub mod validate;
 
 pub use direction::{
@@ -116,6 +119,12 @@ pub use png_decode::{
     DecodedPng, PngDecodeLimits, PngInputEncoding, RgbaImage, decode_png_rgba8, read_png_dimensions,
 };
 pub use provenance::{LocalClassicPack, PackProvenance, SourceDigest, sha256_bytes, to_hex};
+pub use terrain::{
+    MAX_TERRAIN_AREAS, MAX_TERRAIN_BORDER_ENTRIES, MAX_TERRAIN_PATH_ENTRIES, MAX_TERRAIN_SLOTS,
+    MAX_TERRAIN_TILES, TERRAIN_API_VERSION, TILE_CELL_HEIGHT, TILE_CELL_WIDTH, TILE_STRIDE_X,
+    TILE_STRIDE_Y, TerrainArea, TerrainBorderKind, TerrainBorderTile, TerrainError,
+    TerrainManifest, TerrainSlot, TerrainSlotSource, TerrainTile, floor_cell_hash, tile_center,
+};
 pub use validate::{
     DecodedPageReport, FlatSheetReport, LookReport, SLICE_MAX_FILE_BYTES, SliceReport,
     decode_grid_sheet_page, decode_packed_page, validate_grid_sheet_page,

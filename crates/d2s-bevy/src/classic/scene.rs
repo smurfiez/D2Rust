@@ -1,0 +1,1031 @@
+//! Bevy composition for the prepared bounded Classic probe scene.
+//!
+//! The renderer receives a validated [`PreparedClassicScene`] containing no
+//! Bevy writes and no simulation state. On startup it adds the prepared RGBA8
+//! images and atlas layouts, spawns one explicit-eye `Camera2d` with a fixed
+//! logical `800x600` orthographic projection, then spawns the authored sprite
+//! list in prepared order with deterministic depth. Bevy handles are stored
+//! only inside this crate's presentation state and are never exposed as game
+//! or entity identities.
+//!
+//! Image construction is explicit: every `Image` uses `Rgba8UnormSrgb` with
+//! `ImageSampler::nearest()`. Atlas sprites reference a `TextureAtlas` region
+//! on their page image; the tight Sorceress composition is a standalone image
+//! sprite. There is no procedural colored-rectangle fallback.
+//!
+//! An optional native capture driver (enabled only by the desktop
+//! `--classic-capture` flag) waits a bounded number of rendered updates, emits
+//! `Screenshot::primary_window()` once, records filename/dimensions/raw RGBA
+//! SHA-256 on `ScreenshotCaptured`, verifies the bounded output file exists and
+//! is non-empty, then requests `AppExit::Success`. It never runs during normal
+//! startup or tests unless a capture config is supplied.
+
+use std::collections::BTreeMap;
+
+use bevy::asset::RenderAssetUsages;
+use bevy::camera::ScalingMode;
+use bevy::image::ImageSampler;
+use bevy::prelude::*;
+use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+
+#[cfg(not(target_arch = "wasm32"))]
+use bevy::app::AppExit;
+#[cfg(not(target_arch = "wasm32"))]
+use bevy::render::view::window::screenshot::{Screenshot, ScreenshotCaptured, save_to_disk};
+
+use super::placement::{
+    ClassicCameraConfig, ClassicDepthKey, LOGICAL_VIEWPORT_HEIGHT_F32, LOGICAL_VIEWPORT_WIDTH_F32,
+    LogicalPoint, logical_to_bevy_translation, sprite_bevy_translation,
+};
+use super::prepared::{
+    ClassicActorRole, ClassicImageKey, ClassicSceneReport, ClassicSpriteRole, PreparedAtlas,
+    PreparedClassicScene, PreparedSprite,
+};
+use super::visual::ClassicSceneError;
+
+/// Window title for the bounded native Classic visual probe scene.
+pub const CLASSIC_SCENE_WINDOW_TITLE: &str = "D2Rust - Classic 2D scene probe (not simulation)";
+
+/// A sprite spawned by the prepared scene; carries only presentation metadata.
+#[derive(Component, Debug, Clone, PartialEq)]
+pub struct ClassicSpriteInfo {
+    pub role: ClassicSpriteRole,
+    pub image_key: ClassicImageKey,
+    pub atlas_region: Option<usize>,
+    pub foot_logical: LogicalPoint,
+    pub center_offset: LogicalPoint,
+    pub logical_center: LogicalPoint,
+    pub depth_key: ClassicDepthKey,
+}
+
+/// Presentation-only state of assets/spawns created by the Classic scene
+/// plugin. Bevy handles live only here and are never used as game ids.
+#[derive(Resource, Debug, Default, Clone, PartialEq, Eq)]
+pub struct ClassicSceneState {
+    pub loaded: bool,
+    pub image_count: usize,
+    pub atlas_count: usize,
+    pub sprite_count: usize,
+    pub camera_spawned: bool,
+    pub floor_sprite_count: usize,
+    pub actor_sprite_count: usize,
+}
+
+#[derive(Resource)]
+struct PreparedClassicSceneResource(PreparedClassicScene);
+
+#[derive(Resource, Default)]
+struct ClassicRenderHandles {
+    images: BTreeMap<ClassicImageKey, Handle<Image>>,
+    atlases: BTreeMap<ClassicImageKey, Handle<TextureAtlasLayout>>,
+}
+
+/// Optional bounded native screenshot capture configuration. Capture is only
+/// enabled when a host explicitly supplies this config.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClassicCaptureConfig {
+    pub path: std::path::PathBuf,
+    /// Number of `Update` steps to let the visible scene upload/draw before
+    /// requesting one screenshot. Bounded to 1..=120.
+    pub after_frames: u32,
+    pub exit_on_capture: bool,
+}
+
+impl ClassicCaptureConfig {
+    /// Default bounded wait (rendered update count) before requesting capture.
+    pub const DEFAULT_AFTER_FRAMES: u32 = 4;
+    /// Maximum bounded wait before capture is requested.
+    pub const MAX_AFTER_FRAMES: u32 = 120;
+
+    pub fn new(path: impl Into<std::path::PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            after_frames: Self::DEFAULT_AFTER_FRAMES,
+            exit_on_capture: true,
+        }
+    }
+
+    pub fn with_after_frames(mut self, after_frames: u32) -> Self {
+        self.after_frames = after_frames;
+        self
+    }
+
+    /// Validate the capture path shape without touching the filesystem.
+    pub fn validate_shape(&self) -> Result<(), ClassicSceneError> {
+        if self.path.as_os_str().is_empty() {
+            return Err(ClassicSceneError::InvalidCapturePath {
+                reason: "capture path must not be empty".to_string(),
+            });
+        }
+        if self.path.file_name().is_none() {
+            return Err(ClassicSceneError::InvalidCapturePath {
+                reason: format!("capture path {} has no file name", self.path.display()),
+            });
+        }
+        let is_png = self
+            .path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("png"));
+        if !is_png {
+            return Err(ClassicSceneError::InvalidCapturePath {
+                reason: format!(
+                    "capture path {} must use the .png extension",
+                    self.path.display()
+                ),
+            });
+        }
+        if self.after_frames == 0 || self.after_frames > Self::MAX_AFTER_FRAMES {
+            return Err(ClassicSceneError::InvalidCapturePath {
+                reason: format!(
+                    "capture after_frames {} is outside 1..={}",
+                    self.after_frames,
+                    Self::MAX_AFTER_FRAMES
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    /// Refuse a capture artifact inside the read-only Classic pack root: the
+    /// debug scene must never write runtime files under the pack. The output
+    /// parent directory must already exist.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn ensure_outside_pack_root(
+        &self,
+        pack_root: &std::path::Path,
+    ) -> Result<(), ClassicSceneError> {
+        self.validate_shape()?;
+        let root = std::fs::canonicalize(pack_root).map_err(|error| {
+            ClassicSceneError::InvalidCapturePath {
+                reason: format!(
+                    "pack root {} could not be canonicalized: {error}",
+                    pack_root.display()
+                ),
+            }
+        })?;
+        let parent = self
+            .path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        let parent = std::fs::canonicalize(parent).map_err(|error| {
+            ClassicSceneError::InvalidCapturePath {
+                reason: format!(
+                    "capture parent {} could not be canonicalized: {error}",
+                    parent.display()
+                ),
+            }
+        })?;
+        let metadata =
+            std::fs::metadata(&parent).map_err(|error| ClassicSceneError::InvalidCapturePath {
+                reason: format!(
+                    "capture parent {} metadata failed: {error}",
+                    parent.display()
+                ),
+            })?;
+        if !metadata.is_dir() {
+            return Err(ClassicSceneError::InvalidCapturePath {
+                reason: format!("capture parent {} is not a directory", parent.display()),
+            });
+        }
+        if parent.starts_with(&root) {
+            return Err(ClassicSceneError::InvalidCapturePath {
+                reason: format!(
+                    "capture path {} is inside the read-only pack root {}",
+                    self.path.display(),
+                    root.display()
+                ),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Renderer-local Classic probe plugin for one prepared scene.
+#[derive(Debug, Clone)]
+pub struct ClassicScenePlugin {
+    prepared: PreparedClassicScene,
+    capture: Option<ClassicCaptureConfig>,
+}
+
+impl ClassicScenePlugin {
+    /// Construct the plugin after validating the prepared scene and capture
+    /// configuration. Invalid input is a typed error, never a partial scene.
+    pub fn new(
+        prepared: PreparedClassicScene,
+        capture: Option<ClassicCaptureConfig>,
+    ) -> Result<Self, ClassicSceneError> {
+        prepared.validate()?;
+        if let Some(config) = &capture {
+            config.validate_shape()?;
+        }
+        Ok(Self { prepared, capture })
+    }
+
+    pub fn prepared(&self) -> &PreparedClassicScene {
+        &self.prepared
+    }
+}
+
+impl Plugin for ClassicScenePlugin {
+    fn build(&self, app: &mut App) {
+        #[cfg(target_arch = "wasm32")]
+        let _ = &self.capture;
+        app.insert_resource(ClearColor(crate::CLEAR_COLOR))
+            .insert_resource(PreparedClassicSceneResource(self.prepared.clone()))
+            .init_resource::<ClassicRenderHandles>()
+            .init_resource::<ClassicSceneState>()
+            .add_systems(Startup, spawn_prepared_classic_scene);
+
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(config) = &self.capture {
+            app.insert_resource(ClassicCaptureRuntime::new(config.clone()))
+                .add_systems(
+                    Update,
+                    (drive_classic_capture, finish_classic_capture).chain(),
+                );
+        }
+    }
+}
+
+/// Build a Bevy `Image` for a prepared RGBA8 buffer using the pinned 2D
+/// profile: `TextureFormat::Rgba8UnormSrgb`, 2D single-layer, explicit
+/// `ImageSampler::nearest()`.
+pub fn image_from_rgba8(
+    width: u32,
+    height: u32,
+    rgba8: Vec<u8>,
+) -> Result<Image, ClassicSceneError> {
+    if width == 0 || height == 0 {
+        return Err(ClassicSceneError::InvalidPreparedScene {
+            reason: "image width and height must be non-zero".to_string(),
+        });
+    }
+    let expected = u64::from(width)
+        .checked_mul(u64::from(height))
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| ClassicSceneError::InvalidPreparedScene {
+            reason: "image byte size overflowed".to_string(),
+        })?;
+    if expected != rgba8.len() as u64 {
+        return Err(ClassicSceneError::InvalidPreparedScene {
+            reason: format!(
+                "image buffer is {} bytes, expected {expected} for {width}x{height} RGBA8",
+                rgba8.len()
+            ),
+        });
+    }
+    let mut image = Image::new(
+        Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        rgba8,
+        TextureFormat::Rgba8UnormSrgb,
+        RenderAssetUsages::default(),
+    );
+    image.sampler = ImageSampler::nearest();
+    Ok(image)
+}
+
+/// Build a Bevy `TextureAtlasLayout` from a prepared atlas page.
+pub fn atlas_layout_from_prepared(atlas: &PreparedAtlas) -> TextureAtlasLayout {
+    let textures = atlas
+        .rects
+        .iter()
+        .map(|rect| bevy::math::URect {
+            min: UVec2::new(rect.x, rect.y),
+            max: UVec2::new(rect.x + rect.width, rect.y + rect.height),
+        })
+        .collect();
+    TextureAtlasLayout {
+        size: UVec2::new(atlas.page_width, atlas.page_height),
+        textures,
+    }
+}
+
+fn spawn_prepared_classic_scene(
+    mut commands: Commands,
+    prepared: Res<PreparedClassicSceneResource>,
+    mut images: ResMut<Assets<Image>>,
+    mut atlases: ResMut<Assets<TextureAtlasLayout>>,
+    mut handles: ResMut<ClassicRenderHandles>,
+    mut state: ResMut<ClassicSceneState>,
+) {
+    if state.loaded {
+        return;
+    }
+    let scene = &prepared.0;
+    if let Err(error) = scene.validate() {
+        error!("classic scene validation failed before spawn: {error}");
+        return;
+    }
+
+    for prepared_image in &scene.images {
+        let Ok(image) = image_from_rgba8(
+            prepared_image.width,
+            prepared_image.height,
+            prepared_image.rgba8.clone(),
+        ) else {
+            error!("classic scene image preparation failed");
+            return;
+        };
+        let handle = images.add(image);
+        handles.images.insert(prepared_image.key.clone(), handle);
+    }
+
+    for prepared_atlas in &scene.atlases {
+        let handle = atlases.add(atlas_layout_from_prepared(prepared_atlas));
+        handles
+            .atlases
+            .insert(prepared_atlas.page_key.clone(), handle);
+    }
+
+    match camera_bundle(scene.camera) {
+        Ok((camera, projection, transform)) => {
+            commands.spawn((camera, projection, transform));
+            state.camera_spawned = true;
+        }
+        Err(error) => {
+            error!("classic scene camera placement failed: {error}");
+            return;
+        }
+    }
+
+    let mut spawned = 0usize;
+    for sprite in &scene.sprites {
+        let Some(image_handle) = handles.images.get(&sprite.image_key) else {
+            error!("classic scene sprite references an image that was not added");
+            return;
+        };
+        let Ok(translation) =
+            sprite_bevy_translation(sprite.foot_logical, sprite.center_offset, sprite.z)
+        else {
+            error!("classic scene sprite placement failed");
+            return;
+        };
+        let mut component = match sprite.atlas_region {
+            Some(region) => {
+                let Some(atlas_handle) = handles.atlases.get(&sprite.image_key) else {
+                    error!("classic scene sprite references a missing atlas");
+                    return;
+                };
+                Sprite::from_atlas_image(
+                    image_handle.clone(),
+                    TextureAtlas {
+                        layout: atlas_handle.clone(),
+                        index: region,
+                    },
+                )
+            }
+            None => Sprite::from_image(image_handle.clone()),
+        };
+        component.color = Color::WHITE;
+        commands.spawn((
+            component,
+            Transform::from_xyz(translation[0], translation[1], translation[2]),
+            ClassicSpriteInfo {
+                role: sprite.role,
+                image_key: sprite.image_key.clone(),
+                atlas_region: sprite.atlas_region,
+                foot_logical: sprite.foot_logical,
+                center_offset: sprite.center_offset,
+                logical_center: sprite.logical_center,
+                depth_key: sprite.depth_key,
+            },
+        ));
+        spawned += 1;
+        match sprite.role {
+            ClassicSpriteRole::FloorTile { .. } => state.floor_sprite_count += 1,
+            ClassicSpriteRole::Actor(_) => state.actor_sprite_count += 1,
+        }
+    }
+
+    state.loaded = true;
+    state.image_count = scene.images.len();
+    state.atlas_count = scene.atlases.len();
+    state.sprite_count = spawned;
+    let report = &scene.report;
+    for line in report.summary_lines() {
+        info!("{line}");
+    }
+}
+
+fn camera_bundle(
+    camera: ClassicCameraConfig,
+) -> Result<(Camera2d, Projection, Transform), ClassicSceneError> {
+    let translation = camera.camera_bevy_translation()?;
+    let projection = OrthographicProjection {
+        scaling_mode: ScalingMode::Fixed {
+            width: LOGICAL_VIEWPORT_WIDTH_F32,
+            height: LOGICAL_VIEWPORT_HEIGHT_F32,
+        },
+        scale: 1.0,
+        near: -1000.0,
+        far: 1000.0,
+        viewport_origin: Vec2::new(0.5, 0.5),
+        ..OrthographicProjection::default_2d()
+    };
+    Ok((
+        Camera2d,
+        Projection::Orthographic(projection),
+        Transform::from_xyz(translation[0], translation[1], translation[2]),
+    ))
+}
+
+/// Classic probe camera transform for external diagnostics/tests.
+pub fn classic_camera_translation(
+    camera: ClassicCameraConfig,
+) -> Result<[f32; 3], ClassicSceneError> {
+    Ok(camera.camera_bevy_translation()?)
+}
+
+/// Classic probe sprite transform for a prepared sprite, via the pure
+/// placement functions (kept public for exact transform tests).
+pub fn classic_sprite_translation(sprite: &PreparedSprite) -> Result<[f32; 3], ClassicSceneError> {
+    let _ = logical_to_bevy_translation(sprite.logical_center, sprite.z)?;
+    Ok(sprite_bevy_translation(
+        sprite.foot_logical,
+        sprite.center_offset,
+        sprite.z,
+    )?)
+}
+
+/// Report accessor for hosts/tests that want the bounded evidence summary.
+pub fn classic_scene_report(prepared: &PreparedClassicScene) -> &ClassicSceneReport {
+    &prepared.report
+}
+
+/// Actor role helper for tests: identify the two calibration actors in a
+/// prepared sprite list without using Bevy entity ids.
+pub fn actor_role(role: ClassicSpriteRole) -> Option<ClassicActorRole> {
+    match role {
+        ClassicSpriteRole::Actor(actor) => Some(actor),
+        ClassicSpriteRole::FloorTile { .. } => None,
+    }
+}
+
+// --- Native-only bounded screenshot capture driver -------------------------
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Resource)]
+struct ClassicCaptureRuntime {
+    config: ClassicCaptureConfig,
+    updates_seen: u32,
+    requested: bool,
+    captured: bool,
+    captured_width: u32,
+    captured_height: u32,
+    captured_bytes: usize,
+    captured_sha256: String,
+    captured_format: String,
+    finish_checks: u32,
+    finished: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ClassicCaptureRuntime {
+    fn new(config: ClassicCaptureConfig) -> Self {
+        Self {
+            config,
+            updates_seen: 0,
+            requested: false,
+            captured: false,
+            captured_width: 0,
+            captured_height: 0,
+            captured_bytes: 0,
+            captured_sha256: String::new(),
+            captured_format: String::new(),
+            finish_checks: 0,
+            finished: false,
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn drive_classic_capture(
+    mut commands: Commands,
+    mut runtime: ResMut<ClassicCaptureRuntime>,
+    state: Res<ClassicSceneState>,
+) {
+    if runtime.requested || !state.loaded {
+        return;
+    }
+    runtime.updates_seen = runtime.updates_seen.saturating_add(1);
+    if runtime.updates_seen < runtime.config.after_frames {
+        return;
+    }
+    runtime.requested = true;
+    let path = runtime.config.path.clone();
+    info!(
+        "[classic-capture] request path={} after_updates={} images={} atlases={} sprites={}",
+        path.display(),
+        runtime.updates_seen,
+        state.image_count,
+        state.atlas_count,
+        state.sprite_count
+    );
+    commands
+        .spawn(Screenshot::primary_window())
+        .observe(save_to_disk(path))
+        .observe(on_classic_capture_captured);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn on_classic_capture_captured(
+    captured: On<ScreenshotCaptured>,
+    mut runtime: ResMut<ClassicCaptureRuntime>,
+) {
+    let image = &captured.image;
+    let size = image.size();
+    let data = image.data.as_deref().unwrap_or(&[]);
+    let hash = d2s_classic_assets::to_hex(&d2s_classic_assets::sha256_bytes(data));
+    let format = format!("{:?}", image.texture_descriptor.format);
+    runtime.captured = true;
+    runtime.captured_width = size.x;
+    runtime.captured_height = size.y;
+    runtime.captured_bytes = data.len();
+    runtime.captured_sha256 = hash.clone();
+    runtime.captured_format = format.clone();
+    info!(
+        "[classic-capture] captured path={} width={} height={} raw_bytes={} format={} raw_rgba_sha256={}",
+        runtime.config.path.display(),
+        size.x,
+        size.y,
+        data.len(),
+        format,
+        hash
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn finish_classic_capture(
+    mut runtime: ResMut<ClassicCaptureRuntime>,
+    mut exit: MessageWriter<AppExit>,
+) {
+    if runtime.finished || !runtime.captured {
+        return;
+    }
+    runtime.finish_checks = runtime.finish_checks.saturating_add(1);
+    let path = runtime.config.path.clone();
+    let metadata = std::fs::metadata(&path);
+    let file_ok = metadata
+        .as_ref()
+        .is_ok_and(|meta| meta.is_file() && meta.len() > 0);
+    if file_ok || runtime.finish_checks >= 30 {
+        runtime.finished = true;
+        match metadata {
+            Ok(meta) if meta.is_file() && meta.len() > 0 => {
+                info!(
+                    "[classic-capture] complete path={} file_bytes={} width={} height={} raw_bytes={} format={} raw_rgba_sha256={}",
+                    path.display(),
+                    meta.len(),
+                    runtime.captured_width,
+                    runtime.captured_height,
+                    runtime.captured_bytes,
+                    runtime.captured_format,
+                    runtime.captured_sha256
+                );
+                if runtime.config.exit_on_capture {
+                    exit.write(AppExit::Success);
+                }
+            }
+            _ => {
+                error!(
+                    "[classic-capture] FAILED path={} file_missing_or_empty_after_checks={}",
+                    path.display(),
+                    runtime.finish_checks
+                );
+                if runtime.config.exit_on_capture {
+                    exit.write(AppExit::error());
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::classic::placement::{
+        ACTOR_Z_BASE, FLOOR_Z, LOGICAL_VIEWPORT_HEIGHT, LOGICAL_VIEWPORT_WIDTH,
+    };
+    use crate::classic::prepared::{
+        ClassicActorReport, ClassicFloorReport, ClassicImageKey, ClassicSceneReport,
+        ClassicSpriteRole, MAX_PREPARED_IMAGE_BYTES, PreparedAtlas, PreparedImage, PreparedSprite,
+    };
+    use crate::classic::visual::{
+        CLASSIC_PROBE_DOWN_DIRECTION, CLASSIC_PROBE_FALLEN1_FOOT, CLASSIC_PROBE_FRAME,
+        CLASSIC_PROBE_SORCERESS_FOOT, CLASSIC_PROBE_VARIANT, CLASSIC_PROBE_VISUAL_FALLEN1,
+        CLASSIC_PROBE_VISUAL_MAP_VERSION, CLASSIC_PROBE_VISUAL_SORCERESS, ClassicFrameKey,
+        PROBE_FLOOR_GRID_RADIUS, PROBE_TERRAIN_AREA,
+    };
+    use bevy::ecs::system::RunSystemOnce;
+    use d2s_classic_assets::geometry::URect;
+    use d2s_classic_assets::path::AssetRelPath;
+
+    fn test_scene() -> PreparedClassicScene {
+        let page_path = AssetRelPath::parse("tiles/test.png").unwrap();
+        let page_key = ClassicImageKey::Page {
+            path: page_path.clone(),
+        };
+        let gear_key = ClassicImageKey::ActorImage {
+            frame: ClassicFrameKey::new(
+                CLASSIC_PROBE_VISUAL_SORCERESS,
+                CLASSIC_PROBE_VARIANT,
+                CLASSIC_PROBE_DOWN_DIRECTION,
+                CLASSIC_PROBE_FRAME,
+            ),
+        };
+        let fallen_key = ClassicImageKey::ActorImage {
+            frame: ClassicFrameKey::new(
+                CLASSIC_PROBE_VISUAL_FALLEN1,
+                CLASSIC_PROBE_VARIANT,
+                CLASSIC_PROBE_DOWN_DIRECTION,
+                CLASSIC_PROBE_FRAME,
+            ),
+        };
+        let gear_offset = LogicalPoint::new(-13.0, -32.0);
+        let fallen_offset = LogicalPoint::new(-1.0, -23.5);
+        let tile_center = LogicalPoint::new(0.0, 0.0);
+        let tile_depth = ClassicDepthKey::new(tile_center.y, 0).unwrap();
+        let gear_center = CLASSIC_PROBE_SORCERESS_FOOT
+            .checked_add(gear_offset)
+            .unwrap();
+        let fallen_center = CLASSIC_PROBE_FALLEN1_FOOT
+            .checked_add(fallen_offset)
+            .unwrap();
+        PreparedClassicScene {
+            camera: ClassicCameraConfig::classic_probe(),
+            images: vec![
+                PreparedImage {
+                    key: gear_key.clone(),
+                    width: 1,
+                    height: 1,
+                    rgba8: vec![1, 2, 3, 255],
+                },
+                PreparedImage {
+                    key: fallen_key.clone(),
+                    width: 1,
+                    height: 1,
+                    rgba8: vec![4, 5, 6, 255],
+                },
+                PreparedImage {
+                    key: page_key.clone(),
+                    width: 2,
+                    height: 1,
+                    rgba8: vec![7, 8, 9, 255, 10, 11, 12, 255],
+                },
+            ],
+            atlases: vec![PreparedAtlas {
+                page_key: page_key.clone(),
+                page_width: 2,
+                page_height: 1,
+                rects: vec![URect::new(0, 0, 1, 1)],
+            }],
+            sprites: vec![
+                PreparedSprite {
+                    role: ClassicSpriteRole::FloorTile {
+                        tx: 1,
+                        ty: 0,
+                        tile_index: 0,
+                    },
+                    image_key: page_key.clone(),
+                    atlas_region: Some(0),
+                    visible_size: [1.0, 1.0],
+                    foot_logical: tile_center,
+                    center_offset: LogicalPoint::ORIGIN,
+                    logical_center: tile_center,
+                    z: FLOOR_Z,
+                    depth_key: tile_depth,
+                },
+                PreparedSprite {
+                    role: ClassicSpriteRole::Actor(ClassicActorRole::RootCalibrationSorceress),
+                    image_key: gear_key,
+                    atlas_region: None,
+                    visible_size: [1.0, 1.0],
+                    foot_logical: CLASSIC_PROBE_SORCERESS_FOOT,
+                    center_offset: gear_offset,
+                    logical_center: gear_center,
+                    z: ACTOR_Z_BASE,
+                    depth_key: ClassicDepthKey::new(CLASSIC_PROBE_SORCERESS_FOOT.y, 1).unwrap(),
+                },
+                PreparedSprite {
+                    role: ClassicSpriteRole::Actor(ClassicActorRole::CalibrationFallen1),
+                    image_key: fallen_key,
+                    atlas_region: None,
+                    visible_size: [1.0, 1.0],
+                    foot_logical: CLASSIC_PROBE_FALLEN1_FOOT,
+                    center_offset: fallen_offset,
+                    logical_center: fallen_center,
+                    z: crate::classic::placement::actor_depth_z(CLASSIC_PROBE_FALLEN1_FOOT.y)
+                        .unwrap(),
+                    depth_key: ClassicDepthKey::new(CLASSIC_PROBE_FALLEN1_FOOT.y, 2).unwrap(),
+                },
+            ],
+            report: ClassicSceneReport {
+                map_version: CLASSIC_PROBE_VISUAL_MAP_VERSION,
+                pack_build: "unit-test".to_string(),
+                sorceress: ClassicActorReport {
+                    role: ClassicActorRole::RootCalibrationSorceress,
+                    visual: CLASSIC_PROBE_VISUAL_SORCERESS,
+                    variant: CLASSIC_PROBE_VARIANT,
+                    direction: CLASSIC_PROBE_DOWN_DIRECTION,
+                    frame: CLASSIC_PROBE_FRAME,
+                    width: 1,
+                    height: 1,
+                    center_offset: gear_offset,
+                    fps: 12.5,
+                    bounds_xy: Some((-40, -68)),
+                    opaque_pixels: Some(1),
+                    source_rect: None,
+                    trim: None,
+                    frame_box: None,
+                    sha256: "aa".to_string(),
+                },
+                fallen1: ClassicActorReport {
+                    role: ClassicActorRole::CalibrationFallen1,
+                    visual: CLASSIC_PROBE_VISUAL_FALLEN1,
+                    variant: CLASSIC_PROBE_VARIANT,
+                    direction: CLASSIC_PROBE_DOWN_DIRECTION,
+                    frame: CLASSIC_PROBE_FRAME,
+                    width: 1,
+                    height: 1,
+                    center_offset: fallen_offset,
+                    fps: 25.0,
+                    bounds_xy: None,
+                    opaque_pixels: None,
+                    source_rect: None,
+                    trim: None,
+                    frame_box: None,
+                    sha256: "bb".to_string(),
+                },
+                floor: ClassicFloorReport {
+                    area: PROBE_TERRAIN_AREA.to_string(),
+                    atlas_path: page_path,
+                    atlas_width: 2,
+                    atlas_height: 1,
+                    grid_radius: PROBE_FLOOR_GRID_RADIUS,
+                    cell_count: 1,
+                    distinct_tile_indices: 1,
+                    distinct_source_rects: 1,
+                },
+                image_count: 3,
+                image_bytes: 4 + 4 + 8,
+                atlas_count: 1,
+                sprite_count: 3,
+            },
+        }
+    }
+
+    fn headless_app(scene: PreparedClassicScene) -> App {
+        let plugin = ClassicScenePlugin::new(scene, None).expect("valid scene plugin");
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins);
+        app.insert_resource(Assets::<Image>::default());
+        app.insert_resource(Assets::<TextureAtlasLayout>::default());
+        app.add_plugins(plugin);
+        app
+    }
+
+    #[test]
+    fn image_creation_uses_rgba8_srgb_and_explicit_nearest_sampling() {
+        let image = image_from_rgba8(2, 1, vec![1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+        assert_eq!(image.size(), UVec2::new(2, 1));
+        assert_eq!(
+            image.texture_descriptor.format,
+            TextureFormat::Rgba8UnormSrgb
+        );
+        assert_eq!(image.texture_descriptor.dimension, TextureDimension::D2);
+        assert_eq!(image.texture_descriptor.size.width, 2);
+        assert_eq!(image.texture_descriptor.size.height, 1);
+        match image.sampler {
+            ImageSampler::Descriptor(descriptor) => {
+                assert_eq!(descriptor.mag_filter, bevy::image::ImageFilterMode::Nearest);
+                assert_eq!(descriptor.min_filter, bevy::image::ImageFilterMode::Nearest);
+                assert_eq!(
+                    descriptor.mipmap_filter,
+                    bevy::image::ImageFilterMode::Nearest
+                );
+                let expected = bevy::image::ImageSamplerDescriptor::nearest();
+                assert_eq!(descriptor, expected);
+            }
+            other => panic!("expected explicit nearest sampler, got {other:?}"),
+        }
+        assert_eq!(image.data.as_deref(), Some(&[1, 2, 3, 4, 5, 6, 7, 8][..]));
+        assert!(image_from_rgba8(0, 1, vec![]).is_err());
+        assert!(image_from_rgba8(2, 1, vec![0; 7]).is_err());
+        assert!(image_from_rgba8(u32::MAX, u32::MAX, vec![]).is_err());
+    }
+
+    #[test]
+    fn atlas_layout_conversion_keeps_prepared_rects_exact() {
+        let atlas = PreparedAtlas {
+            page_key: ClassicImageKey::Page {
+                path: AssetRelPath::parse("tiles/blood-moor.png").unwrap(),
+            },
+            page_width: 1296,
+            page_height: 738,
+            rects: vec![URect::new(0, 0, 160, 80), URect::new(1134, 0, 160, 80)],
+        };
+        let layout = atlas_layout_from_prepared(&atlas);
+        assert_eq!(layout.size, UVec2::new(1296, 738));
+        assert_eq!(layout.textures.len(), 2);
+        assert_eq!(layout.textures[0].min, UVec2::new(0, 0));
+        assert_eq!(layout.textures[0].max, UVec2::new(160, 80));
+        assert_eq!(layout.textures[1].min, UVec2::new(1134, 0));
+        assert_eq!(layout.textures[1].max, UVec2::new(1294, 80));
+    }
+
+    #[test]
+    fn headless_app_spawns_bounded_scene_with_expected_transforms_and_assets() {
+        let mut app = headless_app(test_scene());
+        // Startup runs on the first update; a second update proves the spawn
+        // is idempotent and bounded (one camera, one sprite set).
+        app.update();
+        app.update();
+
+        let state = app.world().resource::<ClassicSceneState>().clone();
+        assert!(state.loaded);
+        assert_eq!(state.image_count, 3);
+        assert_eq!(state.atlas_count, 1);
+        assert_eq!(state.sprite_count, 3);
+        assert_eq!(state.floor_sprite_count, 1);
+        assert_eq!(state.actor_sprite_count, 2);
+        assert!(state.camera_spawned);
+
+        let images = app.world().resource::<Assets<Image>>();
+        assert_eq!(images.len(), 3);
+        for (_, image) in images.iter() {
+            assert_eq!(
+                image.texture_descriptor.format,
+                TextureFormat::Rgba8UnormSrgb
+            );
+            match &image.sampler {
+                ImageSampler::Descriptor(descriptor) => {
+                    assert_eq!(*descriptor, bevy::image::ImageSamplerDescriptor::nearest());
+                }
+                other => panic!("unexpected sampler {other:?}"),
+            }
+        }
+        let atlases = app.world().resource::<Assets<TextureAtlasLayout>>();
+        assert_eq!(atlases.len(), 1);
+        let layout = atlases.iter().next().unwrap().1;
+        assert_eq!(layout.size, UVec2::new(2, 1));
+        assert_eq!(
+            layout.textures,
+            vec![bevy::math::URect {
+                min: UVec2::new(0, 0),
+                max: UVec2::new(1, 1),
+            }]
+        );
+
+        // Exactly one Camera2d at the explicit eye with fixed logical viewport.
+        let mut camera_query = app
+            .world_mut()
+            .query::<(&Camera2d, &Projection, &Transform)>();
+        let cameras: Vec<_> = camera_query
+            .iter(app.world())
+            .map(|(_, projection, transform)| (projection.clone(), transform.translation))
+            .collect();
+        assert_eq!(cameras.len(), 1);
+        let (projection, translation) = &cameras[0];
+        assert_eq!(*translation, Vec3::new(0.0, 0.0, 0.0));
+        match projection {
+            Projection::Orthographic(ortho) => {
+                match ortho.scaling_mode {
+                    ScalingMode::Fixed { width, height } => {
+                        assert_eq!(width, LOGICAL_VIEWPORT_WIDTH_F32);
+                        assert_eq!(height, LOGICAL_VIEWPORT_HEIGHT_F32);
+                    }
+                    other => panic!("expected fixed logical viewport, got {other:?}"),
+                }
+                assert_eq!(ortho.viewport_origin, Vec2::new(0.5, 0.5));
+            }
+            other => panic!("expected orthographic 2D projection, got {other:?}"),
+        }
+
+        // Sprites: one atlas sprite, two standalone images, exact transforms.
+        let mut sprite_query = app
+            .world_mut()
+            .query::<(&Sprite, &Transform, &ClassicSpriteInfo)>();
+        let mut sprites: Vec<_> = sprite_query
+            .iter(app.world())
+            .map(|(sprite, transform, info)| {
+                (
+                    info.role,
+                    info.atlas_region,
+                    sprite.texture_atlas.clone(),
+                    sprite.custom_size,
+                    transform.translation,
+                    info.depth_key,
+                )
+            })
+            .collect();
+        assert_eq!(sprites.len(), 3);
+        sprites.sort_by_key(|entry| entry.5);
+        let floor = &sprites[0];
+        assert!(matches!(floor.0, ClassicSpriteRole::FloorTile { .. }));
+        assert_eq!(floor.1, Some(0));
+        assert!(floor.2.is_some());
+        assert_eq!(floor.4, Vec3::new(0.0, 0.0, FLOOR_Z));
+
+        let sorceress = &sprites[1];
+        assert!(matches!(
+            sorceress.0,
+            ClassicSpriteRole::Actor(ClassicActorRole::RootCalibrationSorceress)
+        ));
+        assert!(sorceress.2.is_none());
+        assert_eq!(sorceress.4, Vec3::new(-13.0, 32.0, ACTOR_Z_BASE));
+
+        let fallen = &sprites[2];
+        assert!(matches!(
+            fallen.0,
+            ClassicSpriteRole::Actor(ClassicActorRole::CalibrationFallen1)
+        ));
+        assert!(fallen.2.is_none());
+        // foot (140,40) + center offset (-1,-23.5) -> (139, 16.5) logical -> Bevy (139, -16.5)
+        assert_eq!(fallen.4.x, 139.0);
+        assert_eq!(fallen.4.y, -16.5);
+        assert!(fallen.4.z > sorceress.4.z, "higher world y draws in front");
+        assert!(sorceress.4.z > floor.4.z, "actors draw in front of floor");
+        assert_eq!(LOGICAL_VIEWPORT_WIDTH, 800);
+        assert_eq!(LOGICAL_VIEWPORT_HEIGHT, 600);
+        let _ = MAX_PREPARED_IMAGE_BYTES;
+    }
+
+    #[test]
+    fn capture_config_rejects_bad_shape_and_paths_inside_pack_root() {
+        let good = ClassicCaptureConfig::new("artifact.png");
+        good.validate_shape().unwrap();
+        assert!(ClassicCaptureConfig::new("").validate_shape().is_err());
+        assert!(
+            ClassicCaptureConfig::new("artifact.jpg")
+                .validate_shape()
+                .is_err()
+        );
+        assert!(
+            ClassicCaptureConfig::new("artifact.png")
+                .with_after_frames(0)
+                .validate_shape()
+                .is_err()
+        );
+        assert!(
+            ClassicCaptureConfig::new("artifact.png")
+                .with_after_frames(ClassicCaptureConfig::MAX_AFTER_FRAMES + 1)
+                .validate_shape()
+                .is_err()
+        );
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let base = std::env::temp_dir().join(format!(
+                "d2s-bevy-capture-guard-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            ));
+            let pack = base.join("pack");
+            let out = base.join("out");
+            std::fs::create_dir_all(pack.join("inside")).unwrap();
+            std::fs::create_dir_all(&out).unwrap();
+            let inside = pack.join("inside/shot.png");
+            assert!(matches!(
+                ClassicCaptureConfig::new(&inside).ensure_outside_pack_root(&pack),
+                Err(ClassicSceneError::InvalidCapturePath { .. })
+            ));
+            let outside = out.join("shot.png");
+            ClassicCaptureConfig::new(&outside)
+                .ensure_outside_pack_root(&pack)
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&base);
+        }
+    }
+
+    #[test]
+    fn invalid_scene_rejected_by_plugin_before_app_creation() {
+        let mut scene = test_scene();
+        scene.images[0].rgba8.clear();
+        assert!(matches!(
+            ClassicScenePlugin::new(scene, None),
+            Err(ClassicSceneError::InvalidPreparedScene { .. })
+        ));
+    }
+
+    #[test]
+    fn world_run_system_once_is_available_for_headless_tests() {
+        // Ensure minimal headless world setup supports direct system runs for
+        // future probe diagnostics without DefaultPlugins/window/render device.
+        let mut app = headless_app(test_scene());
+        app.world_mut()
+            .run_system_once(|mut commands: Commands| {
+                commands.spawn_empty();
+            })
+            .unwrap();
+    }
+}

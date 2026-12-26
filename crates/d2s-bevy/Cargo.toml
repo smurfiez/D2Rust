@@ -20,6 +20,8 @@ bevy = { version = "=0.20.1", default-features = false, features = [
     "keyboard",
 ] }
 d2s-client-api = { path = "../d2s-client-api" }
+d2s-classic-assets = { path = "../d2s-classic-assets" }
+serde_json = { workspace = true }
 
 # Native Linux windowing backends only; never enabled on other targets.
 [target.'cfg(target_os = "linux")'.dependencies]

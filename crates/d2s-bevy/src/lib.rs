@@ -81,11 +81,38 @@ use bevy::render::RenderPlugin;
 #[cfg(target_arch = "wasm32")]
 use bevy::render::settings::RenderCreation;
 use bevy::render::settings::{Backends, WgpuSettings, WgpuSettingsPriority};
-use bevy::window::WindowPlugin;
+use bevy::window::{WindowPlugin, WindowResolution};
 
+pub mod classic;
 pub mod presentation;
 
 pub use bevy::app::{App, AppExit};
+
+pub use classic::{
+    ACTOR_Z_BASE, BoundedLruCache, CLASSIC_PROBE_DOWN_DIRECTION, CLASSIC_PROBE_FALLEN1_FOOT,
+    CLASSIC_PROBE_FRAME, CLASSIC_PROBE_SORCERESS_FOOT, CLASSIC_PROBE_VARIANT,
+    CLASSIC_PROBE_VISUAL_FALLEN1, CLASSIC_PROBE_VISUAL_MAP_VERSION, CLASSIC_PROBE_VISUAL_SORCERESS,
+    CLASSIC_SCENE_WINDOW_TITLE, ClassicActorReport, ClassicActorRole, ClassicCameraConfig,
+    ClassicCaptureConfig, ClassicDepthKey, ClassicFacing, ClassicFloorReport,
+    ClassicFrameDiagnostics, ClassicFrameKey, ClassicImageKey, ClassicPageImage,
+    ClassicResolvedFrame, ClassicResolvedSurface, ClassicSceneError, ClassicScenePlugin,
+    ClassicSceneReport, ClassicSceneState, ClassicSpriteInfo, ClassicSpriteRole,
+    ClassicVisualProfile, FALLEN1_MANIFEST_PATH, FLOOR_Z, GEAR_METADATA_PATH,
+    LOGICAL_VIEWPORT_HEIGHT, LOGICAL_VIEWPORT_HEIGHT_F32, LOGICAL_VIEWPORT_WIDTH,
+    LOGICAL_VIEWPORT_WIDTH_F32, LogicalPoint, MAX_CACHED_FRAMES, MAX_CACHED_PAGES,
+    MAX_PREPARED_ATLASES, MAX_PREPARED_IMAGE_BYTES, MAX_PREPARED_IMAGES, MAX_PREPARED_SPRITES,
+    PROBE_FLOOR_GRID_RADIUS, PROBE_TERRAIN_AREA, PlacementError, PreparedAtlas,
+    PreparedClassicScene, PreparedImage, PreparedSprite, SORCERESS_GEAR_MANIFEST_PATH,
+    TERRAIN_MANIFEST_PATH, actor_depth_z, actor_role, atlas_layout_from_prepared,
+    classic_camera_translation, classic_facing, classic_scene_report, classic_sprite_translation,
+    gear_frame_center, grid_frame_center, image_from_rgba8, logical_to_bevy_point,
+    logical_to_bevy_translation, packed_frame_center, sprite_bevy_translation, tile_center_logical,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use classic::{
+    ClassicFrameResolver, ClassicResolverStats, prepare_classic_probe_scene,
+    prepare_classic_probe_scene_from_pack,
+};
 
 pub use presentation::{
     AdapterShared, AdapterStats, AdapterStatus, AnimSemanticView, AnimStateView, AppearanceView,
@@ -209,8 +236,25 @@ pub fn render_plugin() -> RenderPlugin {
 ///
 /// Exposed to crate tests so default App composition can be asserted without
 /// constructing a winit event loop inside a test worker thread.
+fn shell_plugin_group_with_window(window: WindowPlugin) -> bevy::app::PluginGroupBuilder {
+    DefaultPlugins.set(window).set(render_plugin())
+}
+
 fn shell_plugin_group() -> bevy::app::PluginGroupBuilder {
-    DefaultPlugins.set(window_plugin()).set(render_plugin())
+    shell_plugin_group_with_window(window_plugin())
+}
+
+/// Classic probe window plugin: fixed logical `800x600` viewport for the
+/// bounded classic art scene. The shared default [`window_plugin`] is kept
+/// unchanged for [`build_app`].
+fn classic_window_plugin() -> WindowPlugin {
+    let mut window = primary_window();
+    window.title = CLASSIC_SCENE_WINDOW_TITLE.to_owned();
+    window.resolution = WindowResolution::new(800, 600).with_scale_factor_override(1.0);
+    WindowPlugin {
+        primary_window: Some(window),
+        ..default()
+    }
 }
 
 /// Builds the shared Classic 2D Bevy application without running it.
@@ -226,6 +270,25 @@ pub fn build_app() -> App {
     app.add_plugins(shell_plugin_group());
     app.add_plugins(ClassicPresentationPlugin);
     app
+}
+
+/// Builds the bounded Classic visual probe app from an already validated
+/// [`PreparedClassicScene`] without running it.
+///
+/// Reuses the same restricted [`DefaultPlugins`] group and shared window
+/// setup as [`build_app`], adding [`ClassicScenePlugin`] instead of the
+/// procedural probe square. It contains no simulation, no frame cursor and no
+/// authoritative timing; the optional native capture config enables the
+/// bounded screenshot driver only when explicitly supplied.
+pub fn build_classic_scene_app(
+    prepared: PreparedClassicScene,
+    capture: Option<ClassicCaptureConfig>,
+) -> Result<App, ClassicSceneError> {
+    let plugin = ClassicScenePlugin::new(prepared, capture)?;
+    let mut app = App::new();
+    app.add_plugins(shell_plugin_group_with_window(classic_window_plugin()));
+    app.add_plugins(plugin);
+    Ok(app)
 }
 
 #[cfg(test)]
