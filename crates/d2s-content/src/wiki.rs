@@ -108,6 +108,32 @@ fn skipped_visible_element(name: &str) -> bool {
     )
 }
 
+/// Visibility predicate for evidence lookups: the element itself and every
+/// ancestor up to the bounded DOM depth must be non-skipped visible document
+/// content. A node nested inside `<title>`/`<textarea>`/`<iframe>`/`<xmp>`/
+/// `<noembed>`/`<noframes>` (including HTML integration points inside SVG),
+/// `<script>`, `<style>`, `<template>` or `<noscript>` is never evidence even
+/// if an anchor selector starts directly at or below it. The ancestor walk is
+/// bounded by [`MAX_DOM_DEPTH`]; a deeper chain is not visible evidence.
+pub(crate) fn element_is_visible_evidence(element: ElementRef<'_>) -> bool {
+    if skipped_visible_element(element.value().name()) {
+        return false;
+    }
+    let mut depth = 0usize;
+    for ancestor in element.ancestors() {
+        depth += 1;
+        if depth > MAX_DOM_DEPTH {
+            return false;
+        }
+        if let Some(ancestor_element) = ElementRef::wrap(ancestor)
+            && skipped_visible_element(ancestor_element.value().name())
+        {
+            return false;
+        }
+    }
+    true
+}
+
 /// One duplicate-attribute occurrence observed on a real tokenizer tag
 /// token. The HTML5 tokenizer keeps the first attribute and drops later
 /// duplicates silently, exposing only the boolean flag plus the retained
@@ -266,17 +292,22 @@ pub(crate) fn element_has_class(element: ElementRef<'_>, token: &str) -> bool {
         .is_some_and(|value| value.split_whitespace().any(|part| part == token))
 }
 
-/// All descendant elements (self included, like `ElementRef::descendent_elements`)
-/// with the given lowercase HTML local name.
+/// All visible descendant elements (self included, like
+/// `ElementRef::descendent_elements`) with the given lowercase HTML local
+/// name. Elements hidden by `skipped_visible_element` self/ancestor are
+/// excluded, and a hidden scope yields no matches.
 pub(crate) fn elements_named<'a>(scope: ElementRef<'a>, name: &str) -> Vec<ElementRef<'a>> {
+    if !element_is_visible_evidence(scope) {
+        return Vec::new();
+    }
     scope
         .descendent_elements()
-        .filter(|element| element.value().name() == name)
+        .filter(|element| element.value().name() == name && element_is_visible_evidence(*element))
         .collect()
 }
 
 fn collect_visible_text_children(element: ElementRef<'_>, out: &mut String, depth: usize) {
-    if depth > MAX_DOM_DEPTH {
+    if depth > MAX_DOM_DEPTH || !element_is_visible_evidence(element) {
         return;
     }
     for child in element.children() {
@@ -325,16 +356,13 @@ pub(crate) fn normalize_text(html: &str, label: &str) -> Result<String, ContentE
 }
 
 fn collect_element_text_all(element: ElementRef<'_>, out: &mut String, depth: usize) {
-    if depth > MAX_DOM_DEPTH {
+    if depth > MAX_DOM_DEPTH || !element_is_visible_evidence(element) {
         return;
     }
     for child in element.children() {
         match child.value() {
             Node::Text(text) => out.push_str(text),
-            Node::Element(element) => {
-                if skipped_visible_element(element.name()) {
-                    continue;
-                }
+            Node::Element(_) => {
                 if let Some(child_element) = ElementRef::wrap(child) {
                     collect_element_text_all(child_element, out, depth + 1);
                 }
@@ -349,8 +377,12 @@ fn collect_element_text_all(element: ElementRef<'_>, out: &mut String, depth: us
 /// classification tables; the new Sorceress extractors use complete English
 /// views below.
 fn legacy_cell_text(cell: ElementRef<'_>) -> String {
+    if !element_is_visible_evidence(cell) {
+        return String::new();
+    }
     let english = cell.descendent_elements().find(|element| {
         element.value().name() == "span"
+            && element_is_visible_evidence(*element)
             && element
                 .attr("data-in")
                 .is_some_and(|value| value.eq_ignore_ascii_case("en"))
@@ -373,11 +405,9 @@ pub(crate) fn parse_section_tables(
 ) -> Result<Vec<Vec<Vec<String>>>, ContentError> {
     let document = parse_evidence_document(html, label)?;
     let root = document.root_element();
-    let sections: Vec<ElementRef<'_>> = root
-        .descendent_elements()
-        .filter(|element| {
-            element.value().name() == "section" && element.attr("id") == Some(section_id)
-        })
+    let sections: Vec<ElementRef<'_>> = elements_named(root, "section")
+        .into_iter()
+        .filter(|element| element.attr("id") == Some(section_id))
         .collect();
     let section = match sections.len() {
         1 => sections[0],
@@ -395,18 +425,14 @@ pub(crate) fn parse_section_tables(
         }
     };
     let mut tables: Vec<Vec<Vec<String>>> = Vec::new();
-    for table in section
-        .descendent_elements()
-        .filter(|element| element.value().name() == "table")
-    {
+    for table in elements_named(section, "table") {
         let mut rows: Vec<Vec<String>> = Vec::new();
-        for row in table
-            .descendent_elements()
-            .filter(|element| element.value().name() == "tr")
-        {
+        for row in elements_named(table, "tr") {
             let cells: Vec<String> = row
                 .child_elements()
-                .filter(|cell| matches!(cell.value().name(), "td" | "th"))
+                .filter(|cell| {
+                    matches!(cell.value().name(), "td" | "th") && element_is_visible_evidence(*cell)
+                })
                 .map(legacy_cell_text)
                 .collect();
             if !cells.is_empty() {
@@ -436,6 +462,7 @@ pub(crate) struct EnglishRender {
     pub english_spans: Vec<String>,
     pub other_spans: Vec<(String, String)>,
     pub depth_exceeded: bool,
+    pub visible: bool,
 }
 
 fn render_english_children(
@@ -450,6 +477,9 @@ fn render_english_children(
         *depth_exceeded = true;
         return;
     }
+    if !element_is_visible_evidence(element) {
+        return;
+    }
     for child in element.children() {
         match child.value() {
             Node::Text(text) => out.push_str(text),
@@ -461,6 +491,9 @@ fn render_english_children(
                 let Some(child_element) = ElementRef::wrap(child) else {
                     continue;
                 };
+                if !element_is_visible_evidence(child_element) {
+                    continue;
+                }
                 if name == "span"
                     && let Some(language) = child_element.attr("data-in")
                 {
@@ -504,6 +537,16 @@ fn render_english_children(
 /// text and recorded; comments and script/style/template content never
 /// contribute; English nested formatting spans keep their text.
 pub(crate) fn render_english(element: ElementRef<'_>) -> EnglishRender {
+    let visible = element_is_visible_evidence(element);
+    if !visible {
+        return EnglishRender {
+            text: String::new(),
+            english_spans: Vec::new(),
+            other_spans: Vec::new(),
+            depth_exceeded: false,
+            visible: false,
+        };
+    }
     let mut out = String::new();
     let mut english_spans = Vec::new();
     let mut other_spans = Vec::new();
@@ -521,6 +564,7 @@ pub(crate) fn render_english(element: ElementRef<'_>) -> EnglishRender {
         english_spans,
         other_spans,
         depth_exceeded,
+        visible,
     }
 }
 
@@ -659,6 +703,102 @@ mod tests {
             "hidden", "script", "style", "title", "ta", "fr", "x", "ne", "nf", "ns",
         ] {
             assert!(!visible.split_whitespace().any(|word| word == hidden));
+        }
+    }
+
+    #[test]
+    fn visibility_predicate_checks_self_and_every_ancestor_for_all_evidence_lookups() {
+        // SVG `<title>` is an HTML integration point: the `<section>`/`<span>`
+        // inside it are active DOM nodes whose ancestor is hidden, so anchor
+        // selectors, cell rendering and legacy cell text must all exclude them.
+        let html = "<html><body><svg><title><section id=\"hidden\"><dl class=\"wiki-facts\"><div><dt>A</dt><dd><span data-in=\"en\">10</span></dd></div></dl></section></title></svg><section id=\"visible\"><dl class=\"wiki-facts\"><div><dt>B</dt><dd><span data-in=\"en\">20</span></dd></div></dl></section></body></html>";
+        let document = parse_evidence_document(html, "unit.html").unwrap();
+        let root = document.root_element();
+        assert!(element_is_visible_evidence(root));
+
+        // Anchor queries from the document root never see the hidden section
+        // or the hidden facts list; the visible one is found exactly once.
+        let hidden_sections: Vec<_> = elements_named(root, "section")
+            .into_iter()
+            .filter(|element| element.attr("id") == Some("hidden"))
+            .collect();
+        assert!(hidden_sections.is_empty());
+        let visible_sections: Vec<_> = elements_named(root, "section")
+            .into_iter()
+            .filter(|element| element.attr("id") == Some("visible"))
+            .collect();
+        assert_eq!(visible_sections.len(), 1);
+        assert_eq!(elements_named(root, "dl").len(), 1);
+
+        // Even if a caller already holds a descendant inside the hidden
+        // subtree, the predicate rejects it (self/ancestor walk), and every
+        // text/English/legacy helper yields nothing for it.
+        let hidden_section = root
+            .descendent_elements()
+            .find(|element| element.value().name() == "section")
+            .unwrap();
+        assert_eq!(hidden_section.attr("id"), Some("hidden"));
+        assert!(!element_is_visible_evidence(hidden_section));
+        let hidden_span = hidden_section
+            .descendent_elements()
+            .find(|element| element.value().name() == "span")
+            .unwrap();
+        assert!(!element_is_visible_evidence(hidden_span));
+        assert!(elements_named(hidden_section, "dl").is_empty());
+        assert!(elements_named(hidden_span, "span").is_empty());
+        let rendered = render_english(hidden_span);
+        assert!(!rendered.visible);
+        assert!(rendered.text.is_empty());
+        assert!(rendered.english_spans.is_empty());
+        assert!(visible_text_of_element(hidden_section).is_empty());
+        assert!(legacy_cell_text(hidden_section).is_empty());
+        assert!(legacy_cell_text(hidden_span).is_empty());
+
+        // The visible sibling still renders and is visible evidence.
+        let visible_dd = visible_sections[0]
+            .descendent_elements()
+            .find(|element| element.value().name() == "dd")
+            .unwrap();
+        assert!(element_is_visible_evidence(visible_dd));
+        assert_eq!(render_english(visible_dd).text, "20");
+        assert_eq!(legacy_cell_text(visible_dd), "20");
+
+        // Table cells starting at a hidden descendant (legacy class tables)
+        // are empty and never look up an English span inside them.
+        let table_html = "<table><tr><td><svg><title><span data-in=\"en\">30</span></title></svg></td><td><span data-in=\"en\">40</span></td></tr></table>";
+        let table_document = parse_evidence_document(table_html, "unit.html").unwrap();
+        let table_root = table_document.root_element();
+        let cells: Vec<_> = table_root
+            .descendent_elements()
+            .filter(|element| element.value().name() == "td")
+            .collect();
+        assert_eq!(cells.len(), 2);
+        assert!(legacy_cell_text(cells[0]).is_empty());
+        assert_eq!(legacy_cell_text(cells[1]), "40");
+        let hidden_english_span = cells[0]
+            .descendent_elements()
+            .find(|element| element.value().name() == "span")
+            .unwrap();
+        assert!(!element_is_visible_evidence(hidden_english_span));
+        assert!(legacy_cell_text(hidden_english_span).is_empty());
+
+        // `parse_section_tables` uses the same visible section lookup: a
+        // hidden section is missing, not selected.
+        let hidden_section_html = "<html><body><svg><title><section id=\"classes\"><table><tr><td><span data-in=\"en\">30</span></td></tr></table></section></title></svg></body></html>";
+        let error = parse_section_tables(hidden_section_html, "classes", "unit.html").unwrap_err();
+        assert_eq!(error.code(), "WIKI_SECTION_NOT_FOUND");
+
+        // Other raw-text/RCDATA ancestors behave the same as SVG title.
+        for tag in [
+            "textarea", "iframe", "xmp", "noembed", "noframes", "script", "style",
+        ] {
+            let html = format!(
+                "<div><{tag}><section id=\"classes\"><table><tr><td>1</td></tr></table></section></{tag}></div>"
+            );
+            let document = parse_evidence_document(&html, "unit.html").unwrap();
+            let root = document.root_element();
+            assert!(elements_named(root, "section").is_empty(), "{tag}");
+            assert!(elements_named(root, "table").is_empty(), "{tag}");
         }
     }
 

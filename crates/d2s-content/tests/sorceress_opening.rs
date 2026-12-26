@@ -2509,6 +2509,119 @@ fn real_wiki_corrigendum_attacks(root_path: &Path) {
         );
     }
 
+    // ——— SVG integration-point title wraps: structural anchors and cells
+    // inside hidden raw-text/RCDATA ancestors are not evidence ———
+    let fire_what_wrapped = replace_exactly_one(
+        &replace_exactly_one(
+            &fire_html,
+            "<section id=\"what\">",
+            "<svg><title><section id=\"what\">",
+            "wrap what open",
+        ),
+        "</dl></section><section id=\"notes\">",
+        "</dl></section></title></svg><section id=\"notes\">",
+        "wrap what close",
+    );
+    run_attack_code(
+        "svg-title-wrapped-what-section",
+        &fire_uri,
+        fire_what_wrapped.into_bytes(),
+        &[
+            "WIKI_SECTION_NOT_FOUND",
+            "EXTRACTOR_LAYOUT_UNSUPPORTED",
+            "EXTRACTOR_SOURCE_ROLE_AMBIGUOUS",
+        ],
+        None,
+        "wiki.fire-bolt",
+    );
+    let fire_what_facts_wrapped = replace_exactly_one(
+        &replace_exactly_one(
+            &fire_html,
+            FIRE_WHAT_HEAD,
+            "<section id=\"what\"><h2><span data-in=\"en\">What it does</span><span data-in=\"ko\" lang=\"ko\">효과</span></h2><svg><title><dl class=\"wiki-facts\">",
+            "wrap what facts open",
+        ),
+        WHAT_TAIL,
+        "</dl></title></svg></section><section id=\"notes\">",
+        "wrap what facts close",
+    );
+    run_attack_code(
+        "svg-title-wrapped-what-facts-list",
+        &fire_uri,
+        fire_what_facts_wrapped.into_bytes(),
+        &[
+            "EXTRACTOR_LAYOUT_UNSUPPORTED",
+            "EXTRACTOR_CLAIM_NOT_FOUND",
+            "EXTRACTOR_ROW_NOT_FOUND",
+        ],
+        Some("expected one dl.wiki-facts list inside section#what was not found"),
+        "wiki.fire-bolt",
+    );
+    let fire_levels_wrapped = replace_exactly_one(
+        &replace_exactly_one(
+            &fire_html,
+            "<div class=\"wiki-scroll\"><table class=\"wiki-table wiki-levels\">",
+            "<div class=\"wiki-scroll\"><svg><title><table class=\"wiki-table wiki-levels\">",
+            "wrap levels table open",
+        ),
+        "</table></div><p class=\"quiet\"><span data-in=\"en\">Recharge is before Faster Cast Rate.</span>",
+        "</table></title></svg></div><p class=\"quiet\"><span data-in=\"en\">Recharge is before Faster Cast Rate.</span>",
+        "wrap levels table close",
+    );
+    run_attack_code(
+        "svg-title-wrapped-levels-table",
+        &fire_uri,
+        fire_levels_wrapped.into_bytes(),
+        &[
+            "EXTRACTOR_ROW_NOT_FOUND",
+            "EXTRACTOR_LAYOUT_UNSUPPORTED",
+            "EXTRACTOR_CLAIM_NOT_FOUND",
+        ],
+        Some("no level table with header [Level, What it does, Recharge] was found"),
+        "wiki.fire-bolt",
+    );
+    let fire_notes_wrapped = replace_exactly_one(
+        &replace_exactly_one(
+            &fire_html,
+            "<h2><span data-in=\"en\">In this game</span><span data-in=\"ko\" lang=\"ko\">이 게임에서는</span></h2><ul class=\"wiki-rules\">",
+            "<h2><span data-in=\"en\">In this game</span><span data-in=\"ko\" lang=\"ko\">이 게임에서는</span></h2><svg><title><ul class=\"wiki-rules\">",
+            "wrap notes ul open",
+        ),
+        "</ul></section><section id=\"evolution\">",
+        "</ul></title></svg></section><section id=\"evolution\">",
+        "wrap notes ul close",
+    );
+    run_attack_code(
+        "svg-title-wrapped-notes-list",
+        &fire_uri,
+        fire_notes_wrapped.into_bytes(),
+        &[
+            "EXTRACTOR_CLAIM_NOT_FOUND",
+            "EXTRACTOR_LAYOUT_UNSUPPORTED",
+            "EXTRACTOR_ROW_NOT_FOUND",
+        ],
+        Some("expected Fire Bolt evidence sentence not found"),
+        "wiki.fire-bolt",
+    );
+    let damage_in_svg_title = replace_exactly_one(
+        &fire_html,
+        "<td><span data-in=\"en\">Fires 1 bolt at the nearest monsters for 21 damage.</span>",
+        "<td><svg><title><span data-in=\"en\">Fires 1 bolt at the nearest monsters for 21 damage.</span></title></svg>",
+        "damage statement inside svg title",
+    );
+    run_attack_code(
+        "svg-title-span-in-english-damage-cell",
+        &fire_uri,
+        damage_in_svg_title.into_bytes(),
+        &[
+            "EXTRACTOR_LAYOUT_UNSUPPORTED",
+            "EXTRACTOR_VALUE_MISMATCH",
+            "EXTRACTOR_CLAIM_NOT_FOUND",
+        ],
+        None,
+        "wiki.fire-bolt",
+    );
+
     // ——— Positive mutations: comments ignored, formatting highlights/spaces
     // still match the same complete English grammar ———
     let comment_only_fire = replace_exactly_one(
@@ -3527,6 +3640,229 @@ fn non_visible_raw_text_elements_cannot_forge_build_or_mana_evidence() {
     let error = expect_code(import_fixture(&fixture), "EXTRACTOR_VALUE_MISMATCH");
     assert!(
         error.to_string().contains("level 1 table sentence"),
+        "unexpected message: {error}"
+    );
+}
+
+// ——— Visibility predicate: hidden SVG-title/raw/RCDATA ancestors are never
+// evidence anchors, cells or legacy attribute values ———
+
+fn legacy_attributes_input(
+    fixture: &SyntheticFixture,
+    records: Value,
+) -> (Vec<SynthSource>, String) {
+    let source = SynthSource::new("wiki.attributes", ATTR_URI, fixture.attributes.as_bytes());
+    let input = make_input(std::slice::from_ref(&source), records, true);
+    (vec![source], input)
+}
+
+#[test]
+fn hidden_svg_title_attribute_cells_do_not_import_barbarian_or_sorceress_stats() {
+    let hidden = |value: &str| {
+        format!("<td><svg><title><span data-in=\"en\">{value}</span></title></svg></td>")
+    };
+    let cases: [(&str, &str, &str, &str, &str, &str); 2] = [
+        (
+            "barbarian",
+            "<tr><td><span data-in=\"en\">Barbarian</span></td><td>30</td><td>20</td><td>25</td><td>10</td></tr>",
+            "30",
+            "<tr><td><span data-in=\"en\">Barbarian</span></td><td>110</td><td>4</td><td>8</td><td>10</td><td>1</td><td>1</td></tr>",
+            "110",
+            "barbarian",
+        ),
+        (
+            "sorceress",
+            "<tr><td><span data-in=\"en\">Sorceress</span></td><td>10</td><td>25</td><td>10</td><td>35</td></tr>",
+            "10",
+            "<tr><td><span data-in=\"en\">Sorceress</span></td><td>80</td><td>4</td><td>6</td><td>35</td><td>2</td><td>2</td></tr>",
+            "80",
+            "sorceress",
+        ),
+    ];
+    for (name, strength_row, strength, life_row, life, class_id) in cases {
+        // Hide the strength cell (legacy class.base_attributes extractor).
+        let hidden_strength_row =
+            strength_row.replacen(&format!("<td>{strength}</td>"), &hidden(strength), 1);
+        let mut fixture = SyntheticFixture::new();
+        fixture.attributes = replace_exactly_one(
+            &fixture.attributes,
+            strength_row,
+            &hidden_strength_row,
+            name,
+        );
+        let records = json!([{
+            "id": format!("{class_id}.base_attributes"),
+            "type": "class.base_attributes",
+            "extractor": "wiki.class_table.attributes",
+            "sources": ["wiki.attributes"],
+            "args": { "class_id": class_id }
+        }]);
+        let (sources, input) = legacy_attributes_input(&fixture, records);
+        let error = match import_with(&sources, &input, true) {
+            Ok(imported) => panic!("{name} hidden strength imported: {}", imported.summary()),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(
+                error.code(),
+                "EXTRACTOR_VALUE_NOT_INTEGER" | "EXTRACTOR_VALUE_OUT_OF_RANGE"
+            ),
+            "{name} hidden strength unexpected error: {error:?}"
+        );
+
+        // Hide the life-at-level-1 cell (legacy class.starting_life extractor).
+        let hidden_life_row = life_row.replacen(&format!("<td>{life}</td>"), &hidden(life), 1);
+        let mut fixture = SyntheticFixture::new();
+        fixture.attributes =
+            replace_exactly_one(&fixture.attributes, life_row, &hidden_life_row, name);
+        let records = json!([{
+            "id": format!("{class_id}.starting_life"),
+            "type": "class.starting_life",
+            "extractor": "wiki.class_table.starting_life",
+            "sources": ["wiki.attributes"],
+            "args": { "class_id": class_id }
+        }]);
+        let (sources, input) = legacy_attributes_input(&fixture, records);
+        let error = match import_with(&sources, &input, true) {
+            Ok(imported) => panic!("{name} hidden life imported: {}", imported.summary()),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(
+                error.code(),
+                "EXTRACTOR_VALUE_NOT_INTEGER" | "EXTRACTOR_VALUE_OUT_OF_RANGE"
+            ),
+            "{name} hidden life unexpected error: {error:?}"
+        );
+    }
+}
+
+#[test]
+fn hidden_svg_title_anchors_and_cells_cannot_certify_sorceress_facts() {
+    // Visible #what section with its facts list moved into hidden svg title.
+    let mut fixture = SyntheticFixture::new();
+    let stage = replace_exactly_one(
+        &fixture.fire,
+        SYNTH_WHAT_HEAD,
+        "<section id=\"what\"><h2><span data-in=\"en\">What it does</span></h2><svg><title><dl class=\"wiki-facts\">",
+        "hidden what facts open",
+    );
+    fixture.fire = replace_exactly_one(
+        &stage,
+        SYNTH_WHAT_END,
+        "</dl></title></svg></section>\n<section id=\"notes\">",
+        "hidden what facts close",
+    );
+    let error = expect_code(import_fixture(&fixture), "EXTRACTOR_LAYOUT_UNSUPPORTED");
+    assert!(
+        error
+            .to_string()
+            .contains("expected one dl.wiki-facts list inside section#what was not found"),
+        "unexpected message: {error}"
+    );
+
+    // Entire #what section moved inside hidden svg title.
+    let mut fixture = SyntheticFixture::new();
+    let stage = replace_exactly_one(
+        &fixture.fire,
+        SYNTH_WHAT_HEAD,
+        "<svg><title><section id=\"what\"><h2><span data-in=\"en\">What it does</span></h2><dl class=\"wiki-facts\">",
+        "hidden what section open",
+    );
+    fixture.fire = replace_exactly_one(
+        &stage,
+        SYNTH_WHAT_END,
+        "</dl></section></title></svg>\n<section id=\"notes\">",
+        "hidden what section close",
+    );
+    let error = import_fixture(&fixture).expect_err("hidden #what must not import");
+    assert!(
+        matches!(
+            error.code(),
+            "EXTRACTOR_SOURCE_ROLE_AMBIGUOUS"
+                | "WIKI_SECTION_NOT_FOUND"
+                | "EXTRACTOR_LAYOUT_UNSUPPORTED"
+        ),
+        "unexpected error: {error:?}"
+    );
+
+    // Visible #levels section with its table wrapped in hidden svg title.
+    let mut fixture = SyntheticFixture::new();
+    fixture.fire = replace_exactly_one(
+        &fixture.fire,
+        "<div><table class=\"wiki-table\">",
+        "<div><svg><title><table class=\"wiki-table\">",
+        "hidden levels table open",
+    );
+    fixture.fire = replace_exactly_one(
+        &fixture.fire,
+        "</table></div></section>\n<p class=\"wiki-build quiet\">",
+        "</table></title></svg></div></section>\n<p class=\"wiki-build quiet\">",
+        "hidden levels table close",
+    );
+    let error = expect_code(import_fixture(&fixture), "EXTRACTOR_ROW_NOT_FOUND");
+    assert!(
+        error.to_string().contains("no level table with header"),
+        "unexpected message: {error}"
+    );
+
+    // Visible #notes section with its list wrapped in hidden svg title.
+    let mut fixture = SyntheticFixture::new();
+    fixture.fire = replace_exactly_one(
+        &fixture.fire,
+        "<section id=\"notes\"><h2><span data-in=\"en\">In this game</span></h2><ul class=\"wiki-rules\">",
+        "<section id=\"notes\"><h2><span data-in=\"en\">In this game</span></h2><svg><title><ul class=\"wiki-rules\">",
+        "hidden notes list open",
+    );
+    fixture.fire = replace_exactly_one(
+        &fixture.fire,
+        "</ul></section>\n<section id=\"levels\">",
+        "</ul></title></svg></section>\n<section id=\"levels\">",
+        "hidden notes list close",
+    );
+    let error = expect_code(import_fixture(&fixture), "EXTRACTOR_CLAIM_NOT_FOUND");
+    assert!(
+        error
+            .to_string()
+            .contains("expected Fire Bolt evidence sentence not found"),
+        "unexpected message: {error}"
+    );
+
+    // English damage statement span wrapped in SVG integration-point title.
+    let mut fixture = SyntheticFixture::new();
+    fixture.fire = replace_exactly_one(
+        &fixture.fire,
+        "<td><span data-in=\"en\">Fires 1 bolt at the nearest monsters for 21 damage.</span>",
+        "<td><svg><title><span data-in=\"en\">Fires 1 bolt at the nearest monsters for 21 damage.</span></title></svg>",
+        "hidden damage span",
+    );
+    let error = expect_code(import_fixture(&fixture), "EXTRACTOR_LAYOUT_UNSUPPORTED");
+    assert!(
+        error
+            .to_string()
+            .contains("level 1 damage statement cell must contain exactly one English value, found 0 English values"),
+        "unexpected message: {error}"
+    );
+
+    // Hero section/facts list wrapped in hidden svg title is not used either.
+    let mut fixture = SyntheticFixture::new();
+    fixture.fire = replace_exactly_one(
+        &fixture.fire,
+        "<div class=\"wiki-hero\">",
+        "<svg><title><div class=\"wiki-hero\">",
+        "hidden hero open",
+    );
+    fixture.fire = replace_exactly_one(
+        &fixture.fire,
+        "</dl></div></div>\n<section id=\"what\">",
+        "</dl></div></div></title></svg>\n<section id=\"what\">",
+        "hidden hero close",
+    );
+    let error = expect_code(import_fixture(&fixture), "EXTRACTOR_LAYOUT_UNSUPPORTED");
+    assert!(
+        error
+            .to_string()
+            .contains("expected one hero icon span (wiki-icon-l) was not found"),
         "unexpected message: {error}"
     );
 }

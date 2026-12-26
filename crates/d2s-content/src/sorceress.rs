@@ -123,6 +123,15 @@
 //! `template`/`noscript` and raw-text/RCDATA `title`/`textarea`/`iframe`/
 //! `xmp`/`noembed`/`noframes` bodies) never contributes to cells, claims or
 //! the legacy normalized text used for build-stamp and mana-claim checks.
+//! Visibility is a coherent self-and-ancestor predicate
+//! (`wiki::element_is_visible_evidence`, bounded by the DOM depth cap): an
+//! element nested inside any non-visible element — including HTML
+//! integration points inside SVG `<title>` — is not evidence even when an
+//! anchor selector or cell lookup starts directly at or below it. Structural
+//! anchors (`elements_named`, section/hero/tree/facts/table/row/heading
+//! lookups), every English cell and the legacy `cellText` tables all enforce
+//! the same predicate, so hidden subtrees produce typed missing/ambiguous/
+//! value errors instead of a certifying manifest.
 //!
 //! On top of the parser this module enforces a narrow evidence grammar:
 //! - explicit resource bounds: document node count (`<= 50_000`) and element
@@ -171,8 +180,8 @@ use crate::types::{
     parse_safe_uint,
 };
 use crate::wiki::{
-    element_has_class, elements_named, normalize_text, parse_evidence_document, render_english,
-    visible_text_of_element,
+    MAX_DOM_DEPTH, element_has_class, element_is_visible_evidence, elements_named, normalize_text,
+    parse_evidence_document, render_english, visible_text_of_element,
 };
 
 /// The only class in this narrow evidence scope.
@@ -1923,13 +1932,31 @@ struct EnglishCell {
     other_spans: Vec<(String, String)>,
 }
 
-fn parse_english_cell(element: ElementRef<'_>) -> EnglishCell {
+fn parse_english_cell(
+    element: ElementRef<'_>,
+    label: &str,
+    context: &str,
+) -> Result<EnglishCell, ContentError> {
     let rendered = render_english(element);
-    EnglishCell {
+    if !rendered.visible {
+        return Err(layout_error(
+            label,
+            context,
+            "evidence cell/element is not visible document content (hidden raw-text/RCDATA or inert ancestor)",
+        ));
+    }
+    if rendered.depth_exceeded {
+        return Err(layout_error(
+            label,
+            context,
+            format!("English view exceeds the explicit DOM depth bound of {MAX_DOM_DEPTH}"),
+        ));
+    }
+    Ok(EnglishCell {
         text: rendered.text,
         english_spans: rendered.english_spans,
         other_spans: rendered.other_spans,
-    }
+    })
 }
 
 fn layout_error(label: &str, context: &str, detail: impl Into<String>) -> ContentError {
@@ -2137,8 +2164,18 @@ fn parse_facts_dl(
     label: &str,
     context: &str,
 ) -> Result<Vec<WikiFact>, ContentError> {
+    if !element_is_visible_evidence(dl_element) {
+        return Err(layout_error(
+            label,
+            context,
+            "facts list is not visible document content (hidden raw-text/RCDATA or inert ancestor)",
+        ));
+    }
     let mut facts = Vec::new();
-    for child in dl_element.child_elements() {
+    for child in dl_element
+        .child_elements()
+        .filter(|child| element_is_visible_evidence(*child))
+    {
         if child.value().name() != "div" {
             return Err(layout_error(
                 label,
@@ -2149,7 +2186,10 @@ fn parse_facts_dl(
                 ),
             ));
         }
-        let cells: Vec<ElementRef<'_>> = child.child_elements().collect();
+        let cells: Vec<ElementRef<'_>> = child
+            .child_elements()
+            .filter(|cell| element_is_visible_evidence(*cell))
+            .collect();
         let names: Vec<&str> = cells.iter().map(|cell| cell.value().name()).collect();
         if names != ["dt", "dd"] {
             return Err(layout_error(
@@ -2163,8 +2203,8 @@ fn parse_facts_dl(
             ));
         }
         facts.push(WikiFact {
-            label: parse_english_cell(cells[0]),
-            value: parse_english_cell(cells[1]),
+            label: parse_english_cell(cells[0], label, context)?,
+            value: parse_english_cell(cells[1], label, context)?,
         });
     }
     if facts.is_empty() {
@@ -2276,11 +2316,24 @@ fn table_rows<'a>(
     label: &str,
     context: &str,
 ) -> Result<Vec<ElementRef<'a>>, ContentError> {
+    if !element_is_visible_evidence(table) {
+        return Err(layout_error(
+            label,
+            context,
+            "table is not visible document content (hidden raw-text/RCDATA or inert ancestor)",
+        ));
+    }
     let mut rows = Vec::new();
-    for child in table.child_elements() {
+    for child in table
+        .child_elements()
+        .filter(|child| element_is_visible_evidence(*child))
+    {
         match child.value().name() {
             "thead" | "tbody" | "tfoot" => {
-                for grand in child.child_elements() {
+                for grand in child
+                    .child_elements()
+                    .filter(|grand| element_is_visible_evidence(*grand))
+                {
                     if grand.value().name() != "tr" {
                         return Err(layout_error(
                             label,
@@ -2312,8 +2365,18 @@ fn row_cells<'a>(
     label: &str,
     context: &str,
 ) -> Result<Vec<ElementRef<'a>>, ContentError> {
+    if !element_is_visible_evidence(row) {
+        return Err(layout_error(
+            label,
+            context,
+            "table row is not visible document content (hidden raw-text/RCDATA or inert ancestor)",
+        ));
+    }
     let mut cells = Vec::new();
-    for child in row.child_elements() {
+    for child in row
+        .child_elements()
+        .filter(|child| element_is_visible_evidence(*child))
+    {
         if !matches!(child.value().name(), "th" | "td") {
             return Err(layout_error(
                 label,
@@ -2348,7 +2411,7 @@ fn find_class_row<'a>(
         }
         let mut head_ok = true;
         for (index, expected) in header_prefix.iter().enumerate() {
-            let cell = parse_english_cell(header_cells[index]);
+            let cell = parse_english_cell(header_cells[index], label, context)?;
             if cell.english_spans.len() > 1 {
                 return Err(layout_error(
                     label,
@@ -2377,7 +2440,7 @@ fn find_class_row<'a>(
             if cells.is_empty() {
                 continue;
             }
-            let class_cell = parse_english_cell(cells[0]);
+            let class_cell = parse_english_cell(cells[0], label, context)?;
             if class_cell.english_spans.len() > 1 {
                 return Err(layout_error(
                     label,
@@ -2480,7 +2543,7 @@ pub(crate) fn extract_class_mana(
         ));
     }
     let starting_energy = parse_canonical_uint_cell(
-        &parse_english_cell(attribute_row[4]),
+        &parse_english_cell(attribute_row[4], attributes_label, "class attributes table")?,
         attributes_label,
         "class attributes table",
         "energy cell",
@@ -2509,19 +2572,19 @@ pub(crate) fn extract_class_mana(
         ));
     }
     let mana_at_level_1 = parse_canonical_uint_cell(
-        &parse_english_cell(mana_row[4]),
+        &parse_english_cell(mana_row[4], attributes_label, "class life/mana table")?,
         attributes_label,
         "class life/mana table",
         "mana at level 1 cell",
     )?;
     let mana_per_level = parse_canonical_uint_cell(
-        &parse_english_cell(mana_row[5]),
+        &parse_english_cell(mana_row[5], attributes_label, "class life/mana table")?,
         attributes_label,
         "class life/mana table",
         "mana a level cell",
     )?;
     let mana_per_energy_past_start = parse_canonical_uint_cell(
-        &parse_english_cell(mana_row[6]),
+        &parse_english_cell(mana_row[6], attributes_label, "class life/mana table")?,
         attributes_label,
         "class life/mana table",
         "mana a point of Energy cell",
@@ -2606,6 +2669,13 @@ fn parse_seconds_cell(
     label: &str,
     context: &str,
 ) -> Result<String, ContentError> {
+    if !element_is_visible_evidence(cell_node) {
+        return Err(layout_error(
+            label,
+            context,
+            "recharge cell is not visible document content (hidden raw-text/RCDATA or inert ancestor)",
+        ));
+    }
     let mut prefix = String::new();
     let mut saw_element = false;
     for child in cell_node.children() {
@@ -2623,7 +2693,13 @@ fn parse_seconds_cell(
                     prefix.push_str(text);
                 }
             }
-            Node::Element(_) => saw_element = true,
+            Node::Element(_) => {
+                if ElementRef::wrap(child)
+                    .is_some_and(|element| element_is_visible_evidence(element))
+                {
+                    saw_element = true;
+                }
+            }
             Node::Comment(_) | Node::Doctype(_) | Node::ProcessingInstruction(_) => {}
             Node::Document | Node::Fragment => {}
         }
@@ -2636,7 +2712,7 @@ fn parse_seconds_cell(
             format!("recharge cell prefix {prefix:?} is not a canonical decimal"),
         ));
     }
-    let cell = parse_english_cell(cell_node);
+    let cell = parse_english_cell(cell_node, label, context)?;
     if cell.english_spans != vec!["s".to_owned()] {
         return Err(layout_error(
             label,
@@ -2901,7 +2977,7 @@ fn verify_skill_page(source: &WikiSource<'_>, skill: OpeningSkillId) -> Result<(
         }
         let mut head_ok = true;
         for (index, expected_cell) in header_prefix.iter().enumerate() {
-            let cell = parse_english_cell(header_cells[index]);
+            let cell = parse_english_cell(header_cells[index], label, "#levels table")?;
             if cell.english_spans.len() > 1 {
                 return Err(layout_error(
                     label,
@@ -2948,7 +3024,7 @@ fn verify_skill_page(source: &WikiSource<'_>, skill: OpeningSkillId) -> Result<(
         let Some(first) = cells.first() else {
             continue;
         };
-        let level_cell = parse_english_cell(*first);
+        let level_cell = parse_english_cell(*first, label, "#levels row level cell")?;
         let level = parse_canonical_uint_cell(
             &level_cell,
             label,
@@ -2981,7 +3057,7 @@ fn verify_skill_page(source: &WikiSource<'_>, skill: OpeningSkillId) -> Result<(
             format!("level 1 row has {} cells", row.len()),
         ));
     }
-    let statement_cell = parse_english_cell(row[1]);
+    let statement_cell = parse_english_cell(row[1], label, "#levels row 1")?;
     require_single_english_cell(
         &statement_cell,
         label,
@@ -3020,10 +3096,10 @@ fn verify_skill_page(source: &WikiSource<'_>, skill: OpeningSkillId) -> Result<(
     // English view, never by its first English span; browser list
     // auto-closing yields the real DOM list items.
     let notes_section = section_node(root, "notes", label)?;
-    let note_items: Vec<EnglishCell> = elements_named(notes_section, "li")
-        .into_iter()
-        .map(parse_english_cell)
-        .collect();
+    let mut note_items: Vec<EnglishCell> = Vec::new();
+    for item in elements_named(notes_section, "li") {
+        note_items.push(parse_english_cell(item, label, "#notes li")?);
+    }
     for claim in required_notes_claims(skill) {
         let matching: Vec<&EnglishCell> = note_items
             .iter()
@@ -3081,7 +3157,7 @@ fn row_name_cell(row: ElementRef<'_>, label: &str) -> Result<EnglishCell, Conten
         "EXTRACTOR_LAYOUT_UNSUPPORTED",
         "EXTRACTOR_LAYOUT_UNSUPPORTED",
     )?;
-    Ok(parse_english_cell(name_node))
+    parse_english_cell(name_node, label, "wiki-row")
 }
 
 fn row_meta_text(row: ElementRef<'_>, label: &str) -> Result<String, ContentError> {
@@ -3097,7 +3173,7 @@ fn row_meta_text(row: ElementRef<'_>, label: &str) -> Result<String, ContentErro
         "EXTRACTOR_LAYOUT_UNSUPPORTED",
         "EXTRACTOR_LAYOUT_UNSUPPORTED",
     )?;
-    let cell = parse_english_cell(meta_node);
+    let cell = parse_english_cell(meta_node, label, "wiki-row")?;
     if !cell.english_spans.is_empty() {
         return Err(layout_error(
             label,
@@ -3167,7 +3243,7 @@ fn verify_skills_index(
             "EXTRACTOR_LAYOUT_UNSUPPORTED",
             "EXTRACTOR_LAYOUT_UNSUPPORTED",
         )?;
-        let heading_cell = parse_english_cell(h3_node);
+        let heading_cell = parse_english_cell(h3_node, label, "wiki-tree heading")?;
         require_single_english_cell(
             &heading_cell,
             label,
