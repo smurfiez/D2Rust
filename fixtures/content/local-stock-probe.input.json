@@ -1,0 +1,23 @@
+{
+  "schema": "d2rust.content-input/1",
+  "mode": "source-report",
+  "description": "Read-only build-stamp probe for local D2 Survivors stock tables. Reports build_match against the pinned reference and never imports stock-table numbers as current content.",
+  "reference": {
+    "product": "D2 Survivors",
+    "build": "20261224.1",
+    "commit": "b9cdbd537",
+    "kit_id": "20261224.1-b9cdbd537-2cb7169d4143",
+    "kit_sha256": "2cb7169d4143b226bd4b7f2990aecbb0a39fbad4cf5343d2d342413217ac7b98"
+  },
+  "require_build_match": false,
+  "sources": [
+    {
+      "id": "stock.local",
+      "kind": "stock-table",
+      "stamp_uri": "desktop-stamp.json",
+      "sha256": "3f3b5d5cef70f58ab9c133a7c54b817d8acc07bcd5ba47e7fca92f82864778e0",
+      "bytes": 1757
+    }
+  ],
+  "records": []
+}
