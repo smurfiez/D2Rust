@@ -2522,8 +2522,9 @@ pub(crate) fn extract_class_mana(
     // Wiki claims backing "no skill uses mana; globe stays full". Only
     // active, comment-excluded DOM text counts; hidden comments, script/style
     // or template text cannot satisfy them.
+    let attributes_text = normalize_text(attributes_src.html, attributes_label)?;
     require_unique_sentence(
-        &normalize_text(attributes_src.html),
+        &attributes_text,
         "Unlike Diablo II, Energy doesn’t power your skills with mana: no skill uses mana here.",
         attributes_label,
         "no skill uses mana here (attributes page)",

@@ -290,7 +290,7 @@ fn load_verified_source(
                 BuildPin::Found { build, commit } => SourceBuild::from_game_build(&build, &commit)?,
             };
             let source = spec.bind_verified_source(bytes.as_slice(), build)?;
-            let normalized = normalize_text(&text);
+            let normalized = normalize_text(&text, &label)?;
             Ok(LoadedSource {
                 source,
                 html: Some(text),

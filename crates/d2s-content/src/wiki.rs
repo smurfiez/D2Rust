@@ -340,14 +340,6 @@ pub(crate) fn parse_evidence_document(html: &str, label: &str) -> Result<Html, C
     Ok(document)
 }
 
-/// Parse a document without evidence bounds (legacy text/build helpers);
-/// still uses the maintained HTML5 parser and never treats comments or
-/// script/style/template text as visible content.
-fn parse_plain_document(html: &str) -> Html {
-    let _ = check_duplicate_attributes(html, "html");
-    Html::parse_document(html)
-}
-
 /// True when an element has the exact ASCII class token (same token rule as
 /// `Element::has_class`, case-sensitive).
 pub(crate) fn element_has_class(element: ElementRef<'_>, token: &str) -> bool {
@@ -402,14 +394,16 @@ pub(crate) fn visible_text_of_element(element: ElementRef<'_>) -> String {
 
 /// Document-wide visible text mirroring the previous `normalizeText`: active
 /// comment-excluded text only, with whitespace collapsed. Hidden comments can
-/// no longer expose their bodies or satisfy build/claim checks.
-pub(crate) fn normalize_text(html: &str) -> String {
-    let document = parse_plain_document(html);
+/// no longer expose their bodies or satisfy build/claim checks. Uses the same
+/// bounded evidence-document parse as structural extraction (duplicate
+/// attributes, node count, depth and inert template are typed errors).
+pub(crate) fn normalize_text(html: &str, label: &str) -> Result<String, ContentError> {
+    let document = parse_evidence_document(html, label)?;
     let root = document.root_element();
     let mut out = String::new();
     // Include the root element's own text content (not its tag text).
     collect_visible_text_children(root, &mut out, 0);
-    collapse_js_whitespace(&out)
+    Ok(collapse_js_whitespace(&out))
 }
 
 fn collect_element_text_all(element: ElementRef<'_>, out: &mut String, depth: usize) {
@@ -419,9 +413,8 @@ fn collect_element_text_all(element: ElementRef<'_>, out: &mut String, depth: us
     for child in element.children() {
         match child.value() {
             Node::Text(text) => out.push_str(text),
-            Node::Element(node_element) => {
+            Node::Element(_) => {
                 if let Some(child_element) = ElementRef::wrap(child) {
-                    let _ = node_element;
                     collect_element_text_all(child_element, out, depth + 1);
                 }
             }

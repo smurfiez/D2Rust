@@ -2981,6 +2981,23 @@ fn html5_attribute_quoting_and_duplicate_attributes() {
             .contains("duplicate attribute \"id\" on <section> is unsupported"),
         "unexpected message: {error}"
     );
+
+    // The same typed rejection reaches the legacy normalized-text/build path
+    // (stats page used by claim text; error carries its source label).
+    let mut fixture = SyntheticFixture::new();
+    fixture.stats = replace_exactly_one(
+        &fixture.stats,
+        "<section id=\"life-and-mana\">",
+        "<section id=\"life-and-mana\" class=\"a\" class=\"b\">",
+        "duplicate stats attr",
+    );
+    let error = expect_code(import_fixture(&fixture), "EXTRACTOR_LAYOUT_UNSUPPORTED");
+    let message = error.to_string();
+    assert!(
+        message.contains("test/wiki/stats/index.html")
+            && message.contains("duplicate attribute \"class\" on <section> is unsupported"),
+        "unexpected message: {message}"
+    );
 }
 
 #[test]
