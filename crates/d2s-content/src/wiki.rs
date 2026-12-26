@@ -533,6 +533,51 @@ pub(crate) fn element_inner_from<'a>(
     Some((&fragment[tag_end..close_start], close_end))
 }
 
+/// Inner HTML of an element whose opening tag ends at `tag_end`, tracking
+/// nested same-name tags so an element such as `div` that contains other
+/// `div`s still runs to its own matching closing tag. Returns the inner HTML
+/// and the end offset after the matching closing tag, or `None` when the
+/// element is not closed. Self-closing forms do not occur in the pinned wiki
+/// pages and are treated as openings.
+pub(crate) fn nested_element_inner_from<'a>(
+    fragment: &'a str,
+    tag: &str,
+    tag_end: usize,
+) -> Option<(&'a str, usize)> {
+    let mut depth = 1usize;
+    let mut position = tag_end;
+    loop {
+        let next_open = find_single_named_open(fragment, tag, position);
+        let next_close = find_closing_tag(fragment, tag, position);
+        match (next_open, next_close) {
+            (Some((open_start, open_end)), Some((close_start, close_end))) => {
+                if open_start < close_start {
+                    depth += 1;
+                    position = open_end;
+                } else {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some((&fragment[tag_end..close_start], close_end));
+                    }
+                    position = close_end;
+                }
+            }
+            (Some((_open_start, open_end)), None) => {
+                depth += 1;
+                position = open_end;
+            }
+            (None, Some((close_start, close_end))) => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((&fragment[tag_end..close_start], close_end));
+                }
+                position = close_end;
+            }
+            (None, None) => return None,
+        }
+    }
+}
+
 /// Embedded build/commit stamp extraction result.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum BuildPin {

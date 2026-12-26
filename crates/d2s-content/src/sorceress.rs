@@ -116,8 +116,8 @@ use crate::types::{
 };
 use crate::wiki::{
     article_html, collapsed_plain_text, element_blocks_with_open, element_inner_from,
-    english_span_texts, normalize_text, open_tag_ranges, parse_section_raw_tables,
-    parse_section_tables, section_html, section_present,
+    english_span_texts, nested_element_inner_from, normalize_text, open_tag_ranges,
+    parse_section_raw_tables, parse_section_tables, section_html, section_present,
 };
 
 /// The only class in this narrow evidence scope.
@@ -1923,6 +1923,31 @@ fn unique_fact<'a>(
     }
 }
 
+/// Select exactly one candidate from a scoped wiki structure. Missing or
+/// multiple matching structures are explicit extraction errors; callers must
+/// never take the first of several applicable candidates.
+fn exactly_one<T>(
+    candidates: Vec<T>,
+    label: &str,
+    context: &str,
+    description: &str,
+    missing_code: &'static str,
+    duplicate_code: &'static str,
+) -> Result<T, ContentError> {
+    let mut candidates = candidates;
+    match candidates.len() {
+        1 => Ok(candidates.remove(0)),
+        0 => Err(unsupported(
+            missing_code,
+            format!("{label} ({context}): expected one {description} was not found"),
+        )),
+        count => Err(unsupported(
+            duplicate_code,
+            format!("{label} ({context}): expected exactly one {description}, found {count}"),
+        )),
+    }
+}
+
 fn class_mana_source_role<'a>(
     sources: &'a [WikiSource<'a>],
     record_id: &str,
@@ -2351,17 +2376,43 @@ fn verify_skill_page(source: &WikiSource<'_>, skill: OpeningSkillId) -> Result<(
     }
 
     // Hero header facts (skill class/tree, element, required/max level).
-    let dl_blocks = element_blocks_with_open(article, "dl");
-    let Some((_hero_open, hero_inner)) = dl_blocks
-        .iter()
-        .find(|(open, _)| open_tag_class_contains(open, "wiki-facts"))
+    // Scope the selection to the single `div.wiki-hero` block and require
+    // exactly one applicable `dl.wiki-facts` list inside it; never take the
+    // first matching list of a wider or multi-list scope.
+    let hero_divs: Vec<usize> = open_tag_ranges(article, "div")
+        .into_iter()
+        .filter_map(|(start, tag_end)| {
+            open_tag_class_contains(&article[start..tag_end], "wiki-hero").then_some(tag_end)
+        })
+        .collect();
+    let hero_tag_end = exactly_one(
+        hero_divs,
+        label,
+        "hero",
+        "div.wiki-hero block",
+        "EXTRACTOR_LAYOUT_UNSUPPORTED",
+        "EXTRACTOR_LAYOUT_UNSUPPORTED",
+    )?;
+    let Some((hero_scope, _hero_end)) = nested_element_inner_from(article, "div", hero_tag_end)
     else {
         return Err(unsupported(
             "EXTRACTOR_LAYOUT_UNSUPPORTED",
-            format!("{label}: skill hero facts list was not found"),
+            format!("{label} (hero): div.wiki-hero block has no closing tag"),
         ));
     };
-    let hero_facts = parse_facts_dl(hero_inner, label, "hero")?;
+    let hero_dls: Vec<String> = element_blocks_with_open(hero_scope, "dl")
+        .into_iter()
+        .filter_map(|(open, inner)| open_tag_class_contains(&open, "wiki-facts").then_some(inner))
+        .collect();
+    let hero_inner = exactly_one(
+        hero_dls,
+        label,
+        "hero",
+        "dl.wiki-facts list inside div.wiki-hero",
+        "EXTRACTOR_LAYOUT_UNSUPPORTED",
+        "EXTRACTOR_LAYOUT_UNSUPPORTED",
+    )?;
+    let hero_facts = parse_facts_dl(&hero_inner, label, "hero")?;
     let hero_skill = unique_fact(
         &hero_facts,
         "Skill",
@@ -2433,19 +2484,23 @@ fn verify_skill_page(source: &WikiSource<'_>, skill: OpeningSkillId) -> Result<(
         ));
     }
 
-    // "What it does" -> "At level 1" claim.
+    // "What it does" -> "At level 1" claim. Require exactly one applicable
+    // `dl.wiki-facts` list inside the unique section#what; never take the
+    // first of several lists.
     let what_section = section_html(source.html, "what", label)?;
-    let what_dls = element_blocks_with_open(what_section, "dl");
-    let Some((_what_open, what_dl_inner)) = what_dls
-        .iter()
-        .find(|(open, _)| open_tag_class_contains(open, "wiki-facts"))
-    else {
-        return Err(unsupported(
-            "EXTRACTOR_LAYOUT_UNSUPPORTED",
-            format!("{label}: #what level facts list was not found"),
-        ));
-    };
-    let what_facts = parse_facts_dl(what_dl_inner, label, "#what")?;
+    let what_dls: Vec<String> = element_blocks_with_open(what_section, "dl")
+        .into_iter()
+        .filter_map(|(open, inner)| open_tag_class_contains(&open, "wiki-facts").then_some(inner))
+        .collect();
+    let what_dl_inner = exactly_one(
+        what_dls,
+        label,
+        "#what",
+        "dl.wiki-facts list inside section#what",
+        "EXTRACTOR_LAYOUT_UNSUPPORTED",
+        "EXTRACTOR_LAYOUT_UNSUPPORTED",
+    )?;
+    let what_facts = parse_facts_dl(&what_dl_inner, label, "#what")?;
     let level_one_claim = unique_fact(
         &what_facts,
         "At level 1",
@@ -2619,22 +2674,25 @@ fn verify_skills_index(
     let mut seen_trees: Vec<SkillTree> = Vec::new();
     let mut matched_rows: Vec<(OpeningSkillId, SkillTree)> = Vec::new();
     for tag_end in tree_divs {
-        let Some((tree_inner, _close_end)) = element_inner_from(article, "div", tag_end) else {
+        let Some((tree_inner, _close_end)) = nested_element_inner_from(article, "div", tag_end)
+        else {
             return Err(unsupported(
                 "EXTRACTOR_LAYOUT_UNSUPPORTED",
                 format!("{label}: wiki-tree block has no closing tag"),
             ));
         };
-        let h3_blocks = element_blocks_with_open(tree_inner, "h3");
-        let Some((_h3_open, h3_inner)) = h3_blocks.first() else {
-            return Err(unsupported(
-                "EXTRACTOR_LAYOUT_UNSUPPORTED",
-                format!("{label}: wiki-tree block has no h3 heading"),
-            ));
-        };
-        let heading_texts = english_span_texts(h3_inner);
+        let h3_blocks: Vec<(String, String)> = element_blocks_with_open(tree_inner, "h3");
+        let (_h3_open, h3_inner) = exactly_one(
+            h3_blocks,
+            label,
+            "wiki-tree heading",
+            "h3 heading inside wiki-tree block",
+            "EXTRACTOR_LAYOUT_UNSUPPORTED",
+            "EXTRACTOR_LAYOUT_UNSUPPORTED",
+        )?;
+        let heading_texts = english_span_texts(&h3_inner);
         let heading = if heading_texts.is_empty() {
-            collapsed_plain_text(h3_inner)
+            collapsed_plain_text(&h3_inner)
         } else {
             heading_texts.join(" ")
         };

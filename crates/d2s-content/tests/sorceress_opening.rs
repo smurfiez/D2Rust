@@ -1363,3 +1363,491 @@ fn old_four_record_fixtures_and_manifest_schemas_are_untouched_by_new_fixture() 
     let value = serde_json::from_str::<Value>(NEW_FIXTURE).unwrap();
     assert!(canonical_json(&value).is_ok());
 }
+
+// ——— Corrigendum: duplicated scoped selectors must be ambiguous, not "first wins" ———
+
+const HERO_COLD_LIST: &str = "<dl class=\"wiki-facts\"><div><dt><span data-in=\"en\">Skill</span></dt><dd><span data-in=\"en\">Sorceress</span> · <span data-in=\"en\">Cold Skills</span></dd></div><div><dt><span data-in=\"en\">Element</span></dt><dd><span data-in=\"en\">Cold</span></dd></div></dl>";
+const WHAT_22_LIST: &str = "<dl class=\"wiki-facts\"><div><dt><span data-in=\"en\">At level 1</span></dt><dd><span data-in=\"en\">Fires 1 bolt at the nearest monsters for 22 damage.</span></dd></div></dl>";
+
+#[test]
+fn duplicate_hero_fact_list_fails_explicitly_not_first_wins() {
+    let baseline = import_fixture(&SyntheticFixture::new()).expect("baseline synthetic import");
+    assert_eq!(
+        baseline.content_manifest().unwrap().records()[0].data(),
+        &RecordData::ClassMana(
+            RecordData::from_json_value(
+                RecordType::ClassMana,
+                &json!({
+                    "class_id": "sorceress",
+                    "mana_at_level_1": 35,
+                    "mana_per_level": 2,
+                    "mana_per_energy_past_start": 2,
+                    "starting_energy": 35,
+                    "regular_cast_mana_cost": 0,
+                    "globe_behavior": "stays_full"
+                }),
+                "sorceress.initial_mana",
+                "records[0].data"
+            )
+            .unwrap()
+            .into_class_mana_for_test()
+        )
+    );
+
+    // Second contradictory Cold Skills hero facts list inside the same
+    // div.wiki-hero (after the existing inner div): the first-wins `.find`
+    // selector used to certify the Fire Bolt page silently.
+    let mut fixture = SyntheticFixture::new();
+    let needle = "</dl></div></div>\n<section id=\"what\">";
+    assert_eq!(fixture.fire.matches(needle).count(), 1);
+    fixture.fire = fixture.fire.replacen(
+        needle,
+        &format!("</dl></div>{HERO_COLD_LIST}</div>\n<section id=\"what\">"),
+        1,
+    );
+    // Declared source sha256/bytes are recomputed from the mutated page by
+    // fixture.sources(), so verification passes and extraction is reached.
+    let sources = fixture.sources();
+    let fire_source = sources
+        .iter()
+        .find(|source| source.id == "wiki.fire-bolt")
+        .unwrap();
+    assert_eq!(
+        fire_source.spec()["sha256"].as_str().unwrap(),
+        sha256_hex(fire_source.bytes.as_slice())
+    );
+    let error = expect_code(import_fixture(&fixture), "EXTRACTOR_LAYOUT_UNSUPPORTED");
+    let message = error.to_string();
+    assert!(
+        message.contains("expected exactly one dl.wiki-facts list inside div.wiki-hero, found 2"),
+        "unexpected message: {message}"
+    );
+    assert!(
+        message.contains("wiki.fire-bolt"),
+        "unexpected message: {message}"
+    );
+
+    // The same contradiction inside the inner wrapper div (still hero scope).
+    let mut fixture = SyntheticFixture::new();
+    let inner_needle = "</dl></div></div>\n<section id=\"what\">";
+    fixture.fire = fixture.fire.replacen(
+        inner_needle,
+        &format!("</dl>{HERO_COLD_LIST}</div></div>\n<section id=\"what\">"),
+        1,
+    );
+    expect_code(import_fixture(&fixture), "EXTRACTOR_LAYOUT_UNSUPPORTED");
+
+    // A second div.wiki-hero container is ambiguous too.
+    let mut fixture = SyntheticFixture::new();
+    fixture.fire = fixture.fire.replace(
+        "</article></body></html>",
+        "<div class=\"wiki-hero\"></div></article></body></html>",
+    );
+    let error = expect_code(import_fixture(&fixture), "EXTRACTOR_LAYOUT_UNSUPPORTED");
+    assert!(
+        error
+            .to_string()
+            .contains("expected exactly one div.wiki-hero block, found 2"),
+        "unexpected message: {error}"
+    );
+
+    // Missing hero facts list is explicit.
+    let mut fixture = SyntheticFixture::new();
+    fixture.fire = fixture
+        .fire
+        .replacen("<div><dl class=\"wiki-facts\">", "<div><dl>", 1);
+    let error = expect_code(import_fixture(&fixture), "EXTRACTOR_LAYOUT_UNSUPPORTED");
+    assert!(
+        error
+            .to_string()
+            .contains("expected one dl.wiki-facts list inside div.wiki-hero was not found"),
+        "unexpected message: {error}"
+    );
+}
+
+#[test]
+fn duplicate_what_fact_list_fails_explicitly_not_first_wins() {
+    // Second #what facts list with contradictory 22-damage Fire Bolt: the
+    // first-wins `.find` selector used to certify the 21-damage list.
+    let mut fixture = SyntheticFixture::new();
+    let needle = "</dl></section>\n<section id=\"notes\">";
+    assert_eq!(fixture.fire.matches(needle).count(), 1);
+    fixture.fire = fixture.fire.replacen(
+        needle,
+        &format!("</dl>{WHAT_22_LIST}</section>\n<section id=\"notes\">"),
+        1,
+    );
+    let sources = fixture.sources();
+    let fire_source = sources
+        .iter()
+        .find(|source| source.id == "wiki.fire-bolt")
+        .unwrap();
+    assert_eq!(
+        fire_source.spec()["sha256"].as_str().unwrap(),
+        sha256_hex(fire_source.bytes.as_slice())
+    );
+    let error = expect_code(import_fixture(&fixture), "EXTRACTOR_LAYOUT_UNSUPPORTED");
+    let message = error.to_string();
+    assert!(
+        message.contains("expected exactly one dl.wiki-facts list inside section#what, found 2"),
+        "unexpected message: {message}"
+    );
+    assert!(
+        message.contains("wiki.fire-bolt"),
+        "unexpected message: {message}"
+    );
+
+    // Second #what list placed before the valid one is also ambiguous.
+    let mut fixture = SyntheticFixture::new();
+    let start = "<section id=\"what\"><h2><span data-in=\"en\">What it does</span></h2>";
+    assert_eq!(fixture.fire.matches(start).count(), 1);
+    fixture.fire = fixture
+        .fire
+        .replacen(start, &format!("{start}{WHAT_22_LIST}"), 1);
+    expect_code(import_fixture(&fixture), "EXTRACTOR_LAYOUT_UNSUPPORTED");
+
+    // Missing #what facts list is explicit.
+    let mut fixture = SyntheticFixture::new();
+    fixture.fire = fixture.fire.replacen(
+        "<section id=\"what\"><h2><span data-in=\"en\">What it does</span></h2><dl class=\"wiki-facts\">",
+        "<section id=\"what\"><h2><span data-in=\"en\">What it does</span></h2><dl>",
+        1,
+    );
+    let error = expect_code(import_fixture(&fixture), "EXTRACTOR_LAYOUT_UNSUPPORTED");
+    assert!(
+        error
+            .to_string()
+            .contains("expected one dl.wiki-facts list inside section#what was not found"),
+        "unexpected message: {error}"
+    );
+}
+
+#[test]
+fn duplicate_skill_tree_heading_and_missing_heading_fail_explicitly() {
+    // Second Cold Skills h3 inside the Fire tree: the first-wins `.first()`
+    // heading selector used to certify the Fire tree silently.
+    let mut fixture = SyntheticFixture::new();
+    let fire_heading = "<div class=\"wiki-tree\"><h3><span data-in=\"en\">Fire Skills</span></h3>";
+    assert_eq!(fixture.index.matches(fire_heading).count(), 1);
+    fixture.index = fixture.index.replacen(
+        fire_heading,
+        "<div class=\"wiki-tree\"><h3><span data-in=\"en\">Fire Skills</span></h3><h3><span data-in=\"en\">Cold Skills</span></h3>",
+        1,
+    );
+    let sources = fixture.sources();
+    let index_source = sources
+        .iter()
+        .find(|source| source.id == "wiki.sorceress-skills")
+        .unwrap();
+    assert_eq!(
+        index_source.spec()["sha256"].as_str().unwrap(),
+        sha256_hex(index_source.bytes.as_slice())
+    );
+    let error = expect_code(import_fixture(&fixture), "EXTRACTOR_LAYOUT_UNSUPPORTED");
+    let message = error.to_string();
+    assert!(
+        message.contains("expected exactly one h3 heading inside wiki-tree block, found 2"),
+        "unexpected message: {message}"
+    );
+    assert!(
+        message.contains("wiki.sorceress-skills"),
+        "unexpected message: {message}"
+    );
+
+    // Second identical Fire Skills h3 in the Fire tree is ambiguous too.
+    let mut fixture = SyntheticFixture::new();
+    fixture.index = fixture.index.replacen(
+        fire_heading,
+        "<div class=\"wiki-tree\"><h3><span data-in=\"en\">Fire Skills</span></h3><h3><span data-in=\"en\">Fire Skills</span></h3>",
+        1,
+    );
+    expect_code(import_fixture(&fixture), "EXTRACTOR_LAYOUT_UNSUPPORTED");
+
+    // Missing heading in a tree block is explicit.
+    let mut fixture = SyntheticFixture::new();
+    fixture.index = fixture
+        .index
+        .replacen(fire_heading, "<div class=\"wiki-tree\">", 1);
+    let error = expect_code(import_fixture(&fixture), "EXTRACTOR_LAYOUT_UNSUPPORTED");
+    assert!(
+        error
+            .to_string()
+            .contains("expected one h3 heading inside wiki-tree block was not found"),
+        "unexpected message: {error}"
+    );
+}
+
+#[test]
+fn unrelated_duplicate_content_outside_scopes_is_not_rejected() {
+    let baseline = import_fixture(&SyntheticFixture::new()).unwrap();
+    let baseline_manifest = baseline.content_manifest().unwrap();
+
+    let mut fixture = SyntheticFixture::new();
+    // Extra facts list after #levels: outside div.wiki-hero and section#what.
+    assert_eq!(fixture.fire.matches("</article></body></html>").count(), 1);
+    fixture.fire = fixture.fire.replacen(
+        "</article></body></html>",
+        &format!("{HERO_COLD_LIST}</article></body></html>"),
+        1,
+    );
+    // Extra h3 outside the wiki-tree blocks in the skills index.
+    fixture.index = fixture.index.replacen(
+        "</article></body></html>",
+        "<h3><span data-in=\"en\">Cold Skills</span></h3></article></body></html>",
+        1,
+    );
+    let imported = import_fixture(&fixture)
+        .expect("unrelated duplicates outside selected scopes must not reject");
+    let manifest = imported.content_manifest().unwrap();
+    assert_eq!(manifest.records().len(), 2);
+    for id in ["sorceress.initial_mana", "sorceress.opening_skills"] {
+        assert_eq!(
+            manifest.record(id).unwrap().data(),
+            baseline_manifest.record(id).unwrap().data()
+        );
+        assert_eq!(
+            manifest.record(id).unwrap().record_hash(),
+            baseline_manifest.record(id).unwrap().record_hash()
+        );
+    }
+    assert_ne!(
+        manifest.content_hash(),
+        baseline_manifest.content_hash(),
+        "source bytes changed, so the content hash changes while records stay identical"
+    );
+    let parsed = ContentManifest::parse_json(&imported.to_canonical_json_line().unwrap()).unwrap();
+    assert_eq!(&parsed, manifest);
+    assert_eq!(
+        manifest
+            .sorceress_opening()
+            .unwrap()
+            .fire_bolt()
+            .damage_per_projectile_at_level_1(),
+        21
+    );
+}
+
+fn replace_exactly_one(html: &str, needle: &str, replacement: &str, name: &str) -> String {
+    let count = html.matches(needle).count();
+    assert_eq!(
+        count, 1,
+        "{name}: expected mutation needle to occur exactly once, found {count}"
+    );
+    html.replacen(needle, replacement, 1)
+}
+
+fn real_wiki_corrigendum_attacks(root_path: &Path) {
+    // Load the actual pinned wiki pages read-only and verify their pinned
+    // sha256/bytes before altering anything.
+    let fixture_value: Value = serde_json::from_str(NEW_FIXTURE).unwrap();
+    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+    for spec in fixture_value["sources"].as_array().unwrap() {
+        let uri = spec["uri"].as_str().unwrap().to_owned();
+        let declared_sha = spec["sha256"].as_str().unwrap().to_owned();
+        let declared_len = spec["bytes"].as_u64().unwrap();
+        let bytes = fs::read(root_path.join(&uri))
+            .unwrap_or_else(|error| panic!("cannot read pinned source {uri}: {error}"));
+        assert_eq!(sha256_hex(&bytes), declared_sha, "pinned source hash {uri}");
+        assert_eq!(
+            bytes.len() as u64,
+            declared_len,
+            "pinned source bytes {uri}"
+        );
+        files.push((uri, bytes));
+    }
+
+    // Positive control: unaltered pinned pages still import to the exact
+    // accepted hashes.
+    let mut baseline_provider = MemoryInputProvider::new();
+    for (uri, bytes) in &files {
+        baseline_provider.insert_wiki_html(uri, bytes.clone());
+    }
+    let baseline = import_content_text(
+        NEW_FIXTURE,
+        &baseline_provider,
+        ImportOptions {
+            require_build_match: true,
+        },
+    )
+    .unwrap_or_else(|error| panic!("unaltered pinned import failed: {error:?}"));
+    assert_eq!(
+        baseline.content_manifest().unwrap().content_hash().as_str(),
+        EXPECTED_CONTENT_HASH
+    );
+    assert_eq!(
+        sha256_hex(baseline.to_canonical_json_line().unwrap().as_bytes()),
+        EXPECTED_CANONICAL_SHA256
+    );
+
+    let bytes_for = |suffix: &str| -> Vec<u8> {
+        files
+            .iter()
+            .find(|(uri, _)| uri.ends_with(suffix))
+            .unwrap_or_else(|| panic!("missing source ending with {suffix}"))
+            .1
+            .clone()
+    };
+    let fire_uri = files
+        .iter()
+        .find(|(uri, _)| uri.ends_with("skills/sorceress/fire-bolt/index.html"))
+        .unwrap()
+        .0
+        .clone();
+    let index_uri = files
+        .iter()
+        .find(|(uri, _)| uri.ends_with("skills/sorceress/index.html"))
+        .unwrap()
+        .0
+        .clone();
+
+    let run_attack = |name: &str,
+                      mutated_uri: &str,
+                      mutated_bytes: Vec<u8>,
+                      expected_fragment: &str,
+                      expected_label: &str| {
+        let mutated_sha = sha256_hex(&mutated_bytes);
+        let mutated_len = mutated_bytes.len();
+        let mut provider = MemoryInputProvider::new();
+        for (uri, bytes) in &files {
+            if uri == mutated_uri {
+                provider.insert_wiki_html(uri, mutated_bytes.clone());
+            } else {
+                provider.insert_wiki_html(uri, bytes.clone());
+            }
+        }
+        let mut value = fixture_value.clone();
+        for spec in value["sources"].as_array_mut().unwrap() {
+            if spec["uri"].as_str().unwrap() == mutated_uri {
+                // Update the declared length/sha256 so source verification
+                // passes and the extractor (not hash prevalidation) rejects
+                // the conflicting structure.
+                spec["sha256"] = json!(mutated_sha);
+                spec["bytes"] = json!(mutated_len);
+            }
+        }
+        let input_text = serde_json::to_string(&value).unwrap();
+        let error = match import_content_text(
+            &input_text,
+            &provider,
+            ImportOptions {
+                require_build_match: true,
+            },
+        ) {
+            Ok(imported) => panic!(
+                "{name}: conflicting pinned page was certified ({})",
+                imported.summary()
+            ),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error.code(),
+            "EXTRACTOR_LAYOUT_UNSUPPORTED",
+            "{name}: expected extraction ambiguity error, got {error:?}"
+        );
+        let message = error.to_string();
+        assert!(
+            message.contains("expected exactly one"),
+            "{name}: missing exact-one ambiguity phrasing: {message}"
+        );
+        assert!(
+            message.contains(expected_fragment),
+            "{name}: missing scope phrase {expected_fragment:?}: {message}"
+        );
+        assert!(
+            message.contains(expected_label),
+            "{name}: missing source label {expected_label:?}: {message}"
+        );
+        for forbidden in [
+            "SOURCE_HASH_MISMATCH",
+            "SOURCE_SIZE_MISMATCH",
+            "BUILD_MISMATCH",
+            "NON_TEXT_SOURCE_REJECTED",
+            "BINARY_SOURCE_REJECTED",
+        ] {
+            assert_ne!(error.code(), forbidden, "{name}: wrong rejection stage");
+        }
+        // No manifest exists, so no verified accessor can certify the result.
+        assert!(
+            import_content_text(
+                &input_text,
+                &provider,
+                ImportOptions {
+                    require_build_match: true,
+                },
+            )
+            .is_err()
+        );
+        println!(
+            "real-wiki Sorceress attack {name}: uri={mutated_uri} mutated_bytes={mutated_len} mutated_sha256={mutated_sha} rejected code={} detail={message}",
+            error.code()
+        );
+    };
+
+    let fire_html = String::from_utf8(bytes_for("skills/sorceress/fire-bolt/index.html")).unwrap();
+    // 1. Second contradictory Cold Skills hero facts list inside wiki-hero.
+    let hero_attack = replace_exactly_one(
+        &fire_html,
+        "</dl></div></div><section id=\"what\">",
+        &format!("</dl></div>{HERO_COLD_LIST}</div><section id=\"what\">"),
+        "hero attack",
+    );
+    run_attack(
+        "hero-second-cold-facts-list",
+        &fire_uri,
+        hero_attack.into_bytes(),
+        "dl.wiki-facts list inside div.wiki-hero",
+        "wiki.fire-bolt",
+    );
+    // 2. Second #what facts list stating a contradictory 22-damage Fire Bolt.
+    let what_attack = replace_exactly_one(
+        &fire_html,
+        "</dl></section><section id=\"notes\">",
+        &format!("</dl>{WHAT_22_LIST}</section><section id=\"notes\">"),
+        "what attack",
+    );
+    run_attack(
+        "what-second-22-damage-list",
+        &fire_uri,
+        what_attack.into_bytes(),
+        "dl.wiki-facts list inside section#what",
+        "wiki.fire-bolt",
+    );
+    // 3. Second Cold Skills h3 inside the Fire tree.
+    let index_html = String::from_utf8(bytes_for("skills/sorceress/index.html")).unwrap();
+    let anchor = "<div class=\"wiki-tree\"><h3><span data-in=\"en\">Fire Skills</span>";
+    assert_eq!(index_html.matches(anchor).count(), 1, "fire tree anchor");
+    let anchor_pos = index_html.find(anchor).unwrap();
+    let h3_end = index_html[anchor_pos..]
+        .find("</h3>")
+        .expect("fire heading close")
+        + anchor_pos
+        + "</h3>".len();
+    let mut heading_attack = index_html.clone();
+    heading_attack.insert_str(h3_end, "<h3><span data-in=\"en\">Cold Skills</span></h3>");
+    run_attack(
+        "fire-tree-second-cold-heading",
+        &index_uri,
+        heading_attack.into_bytes(),
+        "h3 heading inside wiki-tree block",
+        "wiki.sorceress-skills",
+    );
+}
+
+#[test]
+fn optional_real_wiki_duplicate_scoped_attacks_fail_at_extraction() {
+    let Some(root) = std::env::var_os("D2S_REFERENCE_ROOT") else {
+        eprintln!("D2S_REFERENCE_ROOT is not set; skipping real-wiki duplicate-scope attack test");
+        return;
+    };
+    assert!(
+        !root.is_empty(),
+        "D2S_REFERENCE_ROOT must not be empty when set"
+    );
+    let root_path = PathBuf::from(&root);
+    assert!(
+        root_path.is_dir(),
+        "D2S_REFERENCE_ROOT must point to an existing directory: {}",
+        root_path.display()
+    );
+    real_wiki_corrigendum_attacks(&root_path);
+}
