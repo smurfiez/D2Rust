@@ -53,6 +53,7 @@ pub mod input;
 pub mod manifest;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod native_fs;
+pub mod normal_runtime;
 pub mod pin;
 pub mod policy;
 pub mod records;
