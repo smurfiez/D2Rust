@@ -330,7 +330,7 @@ fn is_forbidden_key(key: &str) -> Option<&'static str> {
 }
 
 /// JavaScript `\s` whitespace set (ECMAScript WhiteSpace + LineTerminator).
-fn is_js_whitespace(ch: char) -> bool {
+pub(crate) fn is_js_whitespace(ch: char) -> bool {
     matches!(
         ch,
         '\u{0009}'..='\u{000d}'
@@ -502,6 +502,43 @@ fn has_forbidden_binary_signature(bytes: &[u8]) -> bool {
         return true;
     }
     head.len() >= 4 && head[0] == 0x50 && head[1] == 0x4b && head[2] == 0x03 && head[3] == 0x04
+}
+
+/// Decode raw source bytes as strict UTF-8 text with the Node
+/// `decodeTextSource` policy: at most [`MAX_SOURCE_BYTES`], no NUL bytes, no
+/// forbidden binary/media signature and valid UTF-8 only.
+///
+/// This is the byte-level entry point used by the evidence importer and native
+/// readers. A leading UTF-8 BOM is stripped to match `TextDecoder`'s default
+/// BOM handling in the Node tools.
+pub fn decode_text_source(bytes: &[u8], label: &str) -> Result<String, ContentError> {
+    if bytes.len() > MAX_SOURCE_BYTES {
+        return Err(ContentError::Unsupported {
+            code: "SOURCE_TOO_LARGE",
+            detail: format!(
+                "{label}: {} bytes exceeds the {MAX_SOURCE_BYTES}-byte permitted-source limit",
+                bytes.len()
+            ),
+        });
+    }
+    if bytes.contains(&0) {
+        return Err(ContentError::Unsupported {
+            code: "BINARY_SOURCE_REJECTED",
+            detail: format!("{label} contains NUL bytes; media/binary sources are not permitted"),
+        });
+    }
+    if has_forbidden_binary_signature(bytes) {
+        return Err(ContentError::Unsupported {
+            code: "BINARY_SOURCE_REJECTED",
+            detail: format!("{label} starts with a forbidden binary/media signature"),
+        });
+    }
+    let text = std::str::from_utf8(bytes).map_err(|_| ContentError::Unsupported {
+        code: "NON_TEXT_SOURCE_REJECTED",
+        detail: format!("{label} is not valid UTF-8 text"),
+    })?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    Ok(text.to_owned())
 }
 
 /// Validate an in-memory text document with the Node `decodeTextSource`
