@@ -7,14 +7,25 @@
 // read-only under the exact `/pack/` URL prefix with a restricted asset
 // extension allowlist. Without it, `/pack/` requests return 404.
 //
+// An independent explicit `--pack-provenance <file>` opt-in serves one local
+// provenance JSON file read-only at the reserved exact `/pack-provenance.json`
+// URL. It never broadens the pack root, never derives a sibling path from it
+// and never falls back to the artifact root. Without it, that URL returns 404.
+//
 // Usage: node web-host/serve.mjs [--root <dir>] [--host 127.0.0.1] [--port 8080]
-//                                 [--pack-root <dir>]
+//                                 [--pack-root <dir>] [--pack-provenance <file>]
 //
 // The helpers are exported so `node --test web-host/serve.test.mjs` can exercise
 // path safety and MIME handling without starting a browser.
 
-import { createReadStream } from 'node:fs';
-import { realpath, stat } from 'node:fs/promises';
+import {
+  accessSync,
+  constants as fsConstants,
+  createReadStream,
+  realpathSync,
+  statSync,
+} from 'node:fs';
+import { readFile, realpath, stat } from 'node:fs/promises';
 import { createServer as createHttpServer } from 'node:http';
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -47,6 +58,65 @@ export const DEFAULT_MIME_TYPE = 'application/octet-stream';
 
 /** Exact URL prefix for player-owned local pack files (off unless opted in). */
 export const PACK_PREFIX = '/pack/';
+
+/** Reserved exact URL of the opt-in local provenance mount. */
+export const PACK_PROVENANCE_PATH = '/pack-provenance.json';
+
+/** Fixed content type served for the validated real `.json` provenance target. */
+export const PACK_PROVENANCE_MIME_TYPE = 'application/json; charset=utf-8';
+
+function isJsonTargetPath(filePath) {
+  return extname(filePath).toLowerCase() === '.json';
+}
+
+/**
+ * Resolves the explicitly selected provenance file at startup. The selected
+ * path may be a symlink (its own filename does not matter); the canonical
+ * `realpath` target must exist, be readable, be a regular file and have a real
+ * `.json` extension. Returns both the resolved selected path (revalidated on
+ * every request) and the canonical target stored for comparison.
+ *
+ * @param {string} filePath
+ * @returns {{selectedPath: string, realTarget: string}}
+ */
+export function resolvePackProvenanceFile(filePath) {
+  if (typeof filePath !== 'string' || filePath.trim() === '') {
+    throw new TypeError('packProvenance must be a non-empty file path');
+  }
+  const selectedPath = resolve(filePath);
+  let realTarget;
+  try {
+    realTarget = realpathSync(selectedPath);
+  } catch (error) {
+    const failure = new Error(
+      `pack provenance is not readable: ${selectedPath} (${error instanceof Error ? error.message : String(error)})`,
+    );
+    failure.code = 'ERR_PACK_PROVENANCE';
+    throw failure;
+  }
+  let info;
+  try {
+    accessSync(realTarget, fsConstants.R_OK);
+    info = statSync(realTarget);
+  } catch (error) {
+    const failure = new Error(
+      `pack provenance is not readable: ${selectedPath} (${error instanceof Error ? error.message : String(error)})`,
+    );
+    failure.code = 'ERR_PACK_PROVENANCE';
+    throw failure;
+  }
+  if (!info.isFile()) {
+    const failure = new Error(`pack provenance is not a regular file: ${selectedPath}`);
+    failure.code = 'ERR_PACK_PROVENANCE';
+    throw failure;
+  }
+  if (!isJsonTargetPath(realTarget)) {
+    const failure = new Error(`pack provenance is not a .json file: ${selectedPath}`);
+    failure.code = 'ERR_PACK_PROVENANCE';
+    throw failure;
+  }
+  return { selectedPath, realTarget };
+}
 
 /**
  * Extension allowlist for `/pack/` assets. Only passive media/metadata types
@@ -104,6 +174,41 @@ function requestPathPart(requestTarget) {
   if (typeof requestTarget !== 'string' || !requestTarget.startsWith('/')) return null;
   const terminator = requestTarget.search(/[?#]/);
   return terminator === -1 ? requestTarget : requestTarget.slice(0, terminator);
+}
+
+/**
+ * Classifies the reserved provenance route. Only the exact raw
+ * `/pack-provenance.json` path (query stripped) is the mount. Any path
+ * spelling, encoded form, case variant or trailing suffix that could resolve
+ * to the same artifact-root location is reported as `variation` so it is
+ * denied explicitly and can never fall through to artifact resolution or an
+ * artifact-root `index.html` directory fallback.
+ *
+ * @param {unknown} requestTarget
+ * @returns {'exact' | 'variation' | null}
+ */
+function provenanceRouteKind(requestTarget) {
+  const rawPath = requestPathPart(requestTarget);
+  if (rawPath === null) return null;
+  if (rawPath === PACK_PROVENANCE_PATH) return 'exact';
+  if (rawPath.toLowerCase().startsWith(PACK_PROVENANCE_PATH)) return 'variation';
+  let decoded;
+  try {
+    decoded = decodeURIComponent(rawPath);
+  } catch {
+    return null;
+  }
+  if (decoded.includes('\0')) return null;
+  const segments = [];
+  for (const segment of decoded.replace(/\\/g, '/').split('/')) {
+    if (segment === '' || segment === '.') continue;
+    if (segment === '..') return null;
+    segments.push(segment);
+  }
+  if (segments.length > 0 && segments[0].toLowerCase() === 'pack-provenance.json') {
+    return 'variation';
+  }
+  return null;
 }
 
 /**
@@ -381,6 +486,46 @@ export async function resolvePackFile(packRootDir, requestTarget) {
   };
 }
 
+/**
+ * Revalidates the opt-in provenance source on every request. The selected
+ * path's current canonical `realpath` must still equal the canonical target
+ * captured at startup, that target must still have a real `.json` extension
+ * and be a regular file. Any post-start replacement (including a parent
+ * directory or the selected file being swapped to an outside symlink, even
+ * to another otherwise valid `.json`) is rejected with a generic 403/404
+ * denial that never carries machine paths or bytes.
+ *
+ * @param {{selectedPath: string, realTarget: string} | null} provenance
+ * @returns {Promise<{status: 200, filePath: string} | {status: number, reason: string}>}
+ */
+async function resolvePackProvenanceRequest(provenance) {
+  if (provenance === null) {
+    return { status: 404, reason: 'pack provenance is not enabled' };
+  }
+  let currentReal;
+  try {
+    currentReal = await realpath(provenance.selectedPath);
+  } catch {
+    return { status: 404, reason: 'pack provenance is unavailable' };
+  }
+  if (currentReal !== provenance.realTarget) {
+    return { status: 403, reason: 'pack provenance is unavailable' };
+  }
+  if (!isJsonTargetPath(currentReal)) {
+    return { status: 403, reason: 'pack provenance is unavailable' };
+  }
+  let info;
+  try {
+    info = await stat(currentReal);
+  } catch {
+    return { status: 404, reason: 'pack provenance is unavailable' };
+  }
+  if (!info.isFile()) {
+    return { status: 403, reason: 'pack provenance is unavailable' };
+  }
+  return { status: 200, filePath: currentReal };
+}
+
 function baseHeaders(extra) {
   return {
     'Cache-Control': 'no-store',
@@ -416,9 +561,20 @@ function writeText(response, method, status, body, extraHeaders = {}) {
  * raw path starts with the exact `/pack/` prefix never fall back to the
  * artifact root; all other requests follow the existing artifact resolution.
  *
- * @param {{root?: string, packRoot?: string | null}} [options]
+ * `packProvenance` is an independent explicit opt-in: a non-empty path to a
+ * local `.json` file (its selected filename may be a symlink alias) served
+ * read-only at the reserved exact `/pack-provenance.json` URL. It is validated
+ * synchronously at construction and revalidated on every request. Invalid
+ * option values throw typed errors synchronously instead of falling back to
+ * the artifact root or serving an empty document.
+ *
+ * @param {{root?: string, packRoot?: string | null, packProvenance?: string | null}} [options]
  */
-export function createStaticServer({ root = DEFAULT_ROOT, packRoot = null } = {}) {
+export function createStaticServer(options = {}) {
+  if (options === null || typeof options !== 'object' || Array.isArray(options)) {
+    throw new TypeError('server options must be an object');
+  }
+  const { root = DEFAULT_ROOT, packRoot = null, packProvenance = null } = options;
   const rootDir = resolve(root);
   let packRootDir = null;
   if (packRoot !== null && packRoot !== undefined) {
@@ -426,6 +582,13 @@ export function createStaticServer({ root = DEFAULT_ROOT, packRoot = null } = {}
       throw new TypeError('packRoot must be a non-empty directory path');
     }
     packRootDir = resolve(packRoot);
+  }
+  let provenance = null;
+  if (packProvenance !== null && packProvenance !== undefined) {
+    if (typeof packProvenance !== 'string' || packProvenance.trim() === '') {
+      throw new TypeError('packProvenance must be a non-empty file path');
+    }
+    provenance = resolvePackProvenanceFile(packProvenance);
   }
 
   return createHttpServer(async (request, response) => {
@@ -437,6 +600,50 @@ export function createStaticServer({ root = DEFAULT_ROOT, packRoot = null } = {}
       }
 
       const requestTarget = request.url ?? '';
+      const provenanceRoute = provenanceRouteKind(requestTarget);
+      if (provenanceRoute === 'variation') {
+        // Reserved-name variants (trailing/encoded slash, encoded spelling,
+        // extra suffix) never match the mount and never fall through to the
+        // artifact root or its directory index fallback.
+        writeText(response, method, 404, 'file not found');
+        return;
+      }
+      if (provenanceRoute === 'exact') {
+        try {
+          const resolved = await resolvePackProvenanceRequest(provenance);
+          if (resolved.status !== 200) {
+            writeText(response, method, resolved.status, resolved.reason);
+            return;
+          }
+          let body;
+          try {
+            body = await readFile(resolved.filePath);
+          } catch {
+            writeText(response, method, 404, 'pack provenance is unavailable');
+            return;
+          }
+          response.writeHead(
+            200,
+            baseHeaders({
+              'Content-Type': PACK_PROVENANCE_MIME_TYPE,
+              'Content-Length': body.length,
+            }),
+          );
+          if (method === 'HEAD') {
+            response.end();
+          } else {
+            response.end(body);
+          }
+        } catch {
+          if (!response.headersSent) {
+            writeText(response, method, 404, 'pack provenance is unavailable');
+          } else {
+            response.destroy();
+          }
+        }
+        return;
+      }
+
       const rawPath = requestPathPart(requestTarget);
       const isPackRequest = rawPath !== null && rawPath.startsWith(PACK_PREFIX);
       let resolved;
@@ -468,16 +675,16 @@ export function createStaticServer({ root = DEFAULT_ROOT, packRoot = null } = {}
       const stream = createReadStream(resolved.filePath);
       stream.on('error', (error) => {
         if (!response.headersSent) {
-          writeText(response, method, 500, error.message);
+          // Never echo filesystem error details (which can include machine paths).
+          writeText(response, method, 500, 'internal server error');
         } else {
           response.destroy(error);
         }
       });
       stream.pipe(response);
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
+    } catch {
       if (!response.headersSent) {
-        writeText(response, method, 500, message);
+        writeText(response, method, 500, 'internal server error');
       } else {
         response.destroy();
       }
@@ -487,14 +694,17 @@ export function createStaticServer({ root = DEFAULT_ROOT, packRoot = null } = {}
 
 function usage() {
   return [
-    'Usage: node web-host/serve.mjs [--root <dir>] [--host <addr>] [--port <n>] [--pack-root <dir>]',
+    'Usage: node web-host/serve.mjs [--root <dir>] [--host <addr>] [--port <n>] [--pack-root <dir>] [--pack-provenance <file>]',
     '',
-    '  --root <dir>       directory to serve (default: artifacts/web in this repo)',
-    '  --host <addr>      listen address (default: 127.0.0.1)',
-    '  --port <n>         listen port (default: 8080; 0 picks a free port)',
-    '  --pack-root <dir>  opt in to serving player-owned pack files read-only',
-    '                     under the exact /pack/ URL prefix (default: disabled)',
-    '  --help             show this message',
+    '  --root <dir>              directory to serve (default: artifacts/web in this repo)',
+    '  --host <addr>             listen address (default: 127.0.0.1)',
+    '  --port <n>                listen port (default: 8080; 0 picks a free port)',
+    '  --pack-root <dir>         opt in to serving player-owned pack files read-only',
+    '                            under the exact /pack/ URL prefix (default: disabled)',
+    '  --pack-provenance <file>  opt in to serving one local provenance .json file',
+    '                            read-only at the exact /pack-provenance.json URL',
+    '                            (default: disabled)',
+    '  --help                    show this message',
   ].join('\n');
 }
 
@@ -508,6 +718,7 @@ export function parseArgs(argv) {
     host: DEFAULT_HOST,
     port: DEFAULT_PORT,
     packRoot: null,
+    packProvenance: null,
     help: false,
   };
   for (let index = 0; index < argv.length; index += 1) {
@@ -517,7 +728,13 @@ export function parseArgs(argv) {
       options.help = true;
       continue;
     }
-    if (arg === '--root' || arg === '--host' || arg === '--port' || arg === '--pack-root') {
+    if (
+      arg === '--root' ||
+      arg === '--host' ||
+      arg === '--port' ||
+      arg === '--pack-root' ||
+      arg === '--pack-provenance'
+    ) {
       if (value === undefined || value.startsWith('--')) {
         throw new Error(`missing value for ${arg}`);
       }
@@ -531,6 +748,11 @@ export function parseArgs(argv) {
           throw new Error('invalid pack root: empty path');
         }
         options.packRoot = resolve(value);
+      } else if (arg === '--pack-provenance') {
+        if (value.trim() === '') {
+          throw new Error('invalid pack provenance: empty path');
+        }
+        options.packProvenance = resolve(value);
       } else {
         const port = Number(value);
         if (!Number.isInteger(port) || port < 0 || port > 65535 || String(port) !== value) {
@@ -607,7 +829,30 @@ async function main() {
     }
   }
 
-  const server = createStaticServer({ root: rootDir, packRoot: packRootDir });
+  let provenance = null;
+  if (options.packProvenance !== null) {
+    try {
+      provenance = resolvePackProvenanceFile(options.packProvenance);
+    } catch (error) {
+      console.error(error instanceof Error ? error.message : String(error));
+      console.error('Pass --pack-provenance only with an existing regular .json provenance file.');
+      process.exitCode = 1;
+      return;
+    }
+  }
+
+  let server;
+  try {
+    server = createStaticServer({
+      root: rootDir,
+      packRoot: packRootDir,
+      packProvenance: provenance === null ? null : provenance.selectedPath,
+    });
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exitCode = 1;
+    return;
+  }
   server.on('error', (error) => {
     console.error(`web host error: ${error.message}`);
     process.exitCode = 1;
@@ -620,6 +865,11 @@ async function main() {
       console.log(`Pack files: ${packRootDir} read-only at /pack/`);
     } else {
       console.log('Pack files: disabled (pass --pack-root <dir> to opt in)');
+    }
+    if (provenance !== null) {
+      console.log(`Pack provenance: ${provenance.realTarget} read-only at /pack-provenance.json`);
+    } else {
+      console.log('Pack provenance: disabled (pass --pack-provenance <file> to opt in)');
     }
   });
 }
