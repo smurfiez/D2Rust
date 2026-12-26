@@ -790,7 +790,90 @@ mod tests {
         ));
         assert!(!split.contains("smurf"));
         assert!(!split.contains("/Users"));
-        assert!(split.ends_with("<redacted-path> is invalid"));
+        // Tail cut mid-quoted-path: the retained tail must not expose quoted
+        // path content or filenames whose slash-bearing prefix was cut away.
+        {
+            let secret = "CONTROLLED-SOURCE-PATH.json";
+            let base = format!("smurf/private \"{secret}\"");
+            let pad = 256usize.saturating_sub(base.chars().count());
+            let tail = format!("{base}{}", "a".repeat(pad));
+            let input = format!("{}\"/Users/{tail}", "x".repeat(9000));
+            let bounded = browser_diagnostic(&input);
+            assert!(
+                !bounded.contains("CONTROLLED-SOURCE-PATH"),
+                "leaked secret: {bounded}"
+            );
+            assert!(!bounded.contains("smurf"), "leaked user: {bounded}");
+            assert!(!bounded.contains("private"), "leaked path part: {bounded}");
+            assert!(bounded.ends_with("..."), "over-window marker: {bounded}");
+            assert!(bounded.chars().count() <= 512);
+        }
+        // Long quoted path below the window keeps terminal detail in both
+        // implementations (quoted scan spans the full bounded input).
+        {
+            let input = format!("\"/Users/{}\" terminal detail", "z".repeat(5000));
+            let bounded = browser_diagnostic(&input);
+            assert_eq!(bounded, "\"<redacted-path>\" terminal detail");
+        }
+        // Appending a delimiter+slash to a relative path must not preserve the
+        // path-like prefix before the delimiter.
+        for (input, expected) in [
+            (
+                "provenance manifest path \"d2-survivors-web/CONTROLLED-SOURCE-PATH.json?/x\" is invalid: fragment",
+                "provenance manifest path \"<redacted-path>\" is invalid: fragment",
+            ),
+            (
+                "gear metadata field gear.json.anims.CONTROLLED/SECRET?/x is invalid: bad key",
+                "gear metadata field <redacted-path> is invalid: bad key",
+            ),
+            ("gear.json.anims.x1/Users?/x", "<redacted-path>"),
+            ("\"Users/smurf?/x\"", "\"<redacted-path>\""),
+            ("\"Users/smurf#/x\"", "\"<redacted-path>\""),
+            ("\"Users/smurf//x\"", "\"<redacted-path>\""),
+            (
+                "provenance manifest path \"d2-survivors-web/CONTROLLED-SOURCE-PATH.json#/x\" is invalid",
+                "provenance manifest path \"<redacted-path>\" is invalid",
+            ),
+            (
+                "provenance manifest path \"d2-survivors-web/CONTROLLED-SOURCE-PATH.json//x\" is invalid",
+                "provenance manifest path \"<redacted-path>\" is invalid",
+            ),
+        ] {
+            assert_eq!(
+                browser_diagnostic(input),
+                expected,
+                "unexpected delimiter-suffix redaction for {input:?}"
+            );
+        }
+        // Over-window tail whose internal whitespace is inside a quoted path
+        // must not echo the quoted-path suffix.
+        for tail in [
+            "\"Users/smurf/secret file.json\"".to_string(),
+            "\"d2-survivors-web/CONTROLLED SOURCE PATH.json\"".to_string(),
+            format!("\"{} MKRLEAK secret.json\"", "a".repeat(240)),
+        ] {
+            let input = format!("{}{tail}", "x".repeat(10000));
+            let bounded = browser_diagnostic(&input);
+            for forbidden in ["secret", "file.json", "SOURCE", "MKRLEAK", "smurf", "Users"] {
+                assert!(
+                    !bounded.contains(forbidden),
+                    "over-window tail leaked {forbidden:?}: {bounded}"
+                );
+            }
+            assert!(bounded.ends_with("..."));
+        }
+        // Quoted content inside the 8192 window uses a full-window scan in
+        // both implementations (no 4096 cap).
+        assert_eq!(
+            browser_diagnostic(&format!("\"/Users/{}\" tail", "q".repeat(4200))),
+            "\"<redacted-path>\" tail"
+        );
+        // Unicode whitespace inside quoted slash content matches in both.
+        assert_eq!(browser_diagnostic("\"a\u{a0}b/c\""), "\"<redacted-path>\"");
+        assert_eq!(
+            browser_diagnostic("\"secret\u{2028}dir/file\""),
+            "\"<redacted-path>\""
+        );
 
         // An embedded delimiter before a slash is honored before the
         // safe-relative check, even for all-lowercase leftovers.
@@ -862,6 +945,14 @@ mod tests {
             !hash_text.contains("efa4981362548191726d26cf79f8561510c55d284b2528c6f47bad7edb553ead")
         );
 
+        // UnknownAssetContentType display path is redacted too.
+        assert_eq!(
+            ClassicBootstrapError::UnknownAssetContentType {
+                path: "sprites/evil.dat".to_string(),
+            }
+            .to_string(),
+            "asset <redacted-path> has no supported typed media type"
+        );
         let err = ClassicBootstrapError::LimitExceeded {
             path: "/pack/gear.json".to_string(),
             limit: 4,
@@ -890,6 +981,11 @@ mod tests {
         assert!(INDEX_HTML.contains("await withHostFailure(wasm.demo());"));
         assert!(INDEX_HTML.contains("await withHostFailure(wasm.runClassic());"));
         assert!(INDEX_HTML.contains("globalThis.__d2sReportFailure ="));
+        assert!(INDEX_HTML.contains("function clearSceneDataset()"));
+        assert!(INDEX_HTML.contains("const CLASSIC_DATASET_KEYS = ["));
+        assert!(INDEX_HTML.contains("clearSceneDataset();"));
+        assert!(INDEX_HTML.contains("\"classicRendererReady\""));
+        assert!(INDEX_HTML.contains("\"classicStarted\""));
         assert!(INDEX_HTML.contains("__d2sReportFailure"));
         assert!(INDEX_HTML.contains("Promise.race([promise, hostFailure, fallback])"));
         let import_at = INDEX_HTML

@@ -16,8 +16,9 @@ use wasm_bindgen::prelude::*;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{
-    AbortController, AbortSignal, HtmlCanvasElement, HtmlElement, ReadableStreamDefaultReader,
-    Request, RequestCredentials, RequestInit, RequestMode, RequestRedirect, Response,
+    AbortController, AbortSignal, Event, EventTarget, HtmlCanvasElement, HtmlElement,
+    ReadableStreamDefaultReader, Request, RequestCredentials, RequestInit, RequestMode,
+    RequestRedirect, Response,
 };
 
 use d2s_bevy::classic::scene::{ClassicHostHooks, ClassicHostReadinessPlugin};
@@ -41,6 +42,8 @@ const STATUS_ELEMENT_ID: &str = "shell-status";
 const CANVAS_ELEMENT_ID: &str = "bevy";
 const HOST_FAILURE_CALLBACK_GLOBAL: &str = "__d2sReportFailure";
 
+type ContextListener = Closure<dyn FnMut(Event)>;
+
 /// One pending browser-host readiness signal: the JS resolve/reject functions
 /// of the promise awaited by `runClassic`/`demo`. Single-threaded wasm shares
 /// the JS event loop with the Bevy app, so the app's own update system and the
@@ -53,6 +56,9 @@ struct HostSignal {
 
 thread_local! {
     static HOST_SIGNAL: RefCell<Option<HostSignal>> = const { RefCell::new(None) };
+    static ACTIVE_ROUTE_LABEL: RefCell<&'static str> = const { RefCell::new("D2Rust browser presentation") };
+    static CONTEXT_LISTENERS: RefCell<Vec<ContextListener>> = const { RefCell::new(Vec::new()) };
+    static CONTEXT_LOST: RefCell<bool> = const { RefCell::new(false) };
 }
 
 /// Installs the panic bridge: a bounded, redacted visible failure in
@@ -106,7 +112,9 @@ pub async fn demo() -> Result<(), JsValue> {
 }
 
 async fn demo_bootstrap() -> Result<(), ClassicBootstrapError> {
+    ACTIVE_ROUTE_LABEL.with(|label| *label.borrow_mut() = "D2Rust Gate 1 demonstration shell");
     preflight_webgl2()?;
+    install_context_listeners()?;
     let ready = register_host_signal();
     let mut app = build_app();
     install_panic_bridge();
@@ -116,6 +124,16 @@ async fn demo_bootstrap() -> Result<(), ClassicBootstrapError> {
         return Err(ClassicBootstrapError::AppStartupFailed);
     }
     await_host_ready(ready, READINESS_TIMEOUT_MS).await
+}
+
+/// Test-only probe used by the browser lifecycle fixtures to verify that a
+/// wasm panic occurring AFTER startup readiness clears stale success state and
+/// surfaces a bounded visible failure. Never referenced by index.html.
+#[wasm_bindgen(js_name = __d2sTestPostReadyPanic)]
+pub fn test_post_ready_panic() {
+    panic!(
+        "controlled post-ready panic probe: /Users/smurf/games/d2-survivors-web/PANIC-PATH.json"
+    );
 }
 
 /// Classic browser asset bootstrap entrypoint.
@@ -139,6 +157,7 @@ pub async fn run_classic() -> Result<(), JsValue> {
 }
 
 async fn classic_bootstrap() -> Result<(), ClassicBootstrapError> {
+    ACTIVE_ROUTE_LABEL.with(|label| *label.borrow_mut() = CLASSIC_STATUS_LABEL);
     let started_ms = now_ms();
     let deadline_ms = started_ms + f64::from(OVERALL_BOOTSTRAP_TIMEOUT_MS);
 
@@ -230,6 +249,7 @@ async fn start_validated_scene(
         "{CLASSIC_STATUS_LABEL}: starting Classic 2D presentation scene..."
     ));
     preflight_webgl2()?;
+    install_context_listeners()?;
     let ready = register_host_signal();
     let mut app = build_classic_scene_app(prepared, None)?;
     install_panic_bridge();
@@ -327,28 +347,130 @@ fn signal_host_ready() {
     });
 }
 
-/// Report a host-level failure: reject the pending readiness promise (if any)
-/// and notify the page's immediate failure listener so the status text is
-/// shown even when the wasm call stack cannot resume after a trap.
+/// Report a host-level failure: invalidate every ready/prepared/started
+/// attribute, reveal a bounded visible status failure, reject the pending
+/// readiness promise (if any) and ALWAYS notify the page's immediate failure
+/// listener. This is a persistent channel that also runs after readiness
+/// settled, so post-ready panics, AppExit errors, renderer loss and WebGL
+/// context loss can never leave stale success attributes or a silent black
+/// canvas.
 fn report_host_failure(raw: &str) {
     let detail = browser_diagnostic_with_limit(raw, MAX_HOST_FAILURE_CHARS);
-    let notified = HOST_SIGNAL.with(|cell| {
+    clear_scene_attributes();
+    let label = ACTIVE_ROUTE_LABEL.with(|label| *label.borrow());
+    set_status(&format!("{label} failed: {detail}"));
+    HOST_SIGNAL.with(|cell| {
         let mut slot = cell.borrow_mut();
-        match slot.as_mut() {
-            Some(signal) if !signal.settled => {
-                signal.settled = true;
-                let _ = signal
-                    .reject
-                    .call1(&JsValue::UNDEFINED, &JsError::new(&detail).into());
-                true
-            }
-            Some(_) => false,
-            None => true,
+        if let Some(signal) = slot.as_mut()
+            && !signal.settled
+        {
+            signal.settled = true;
+            let _ = signal
+                .reject
+                .call1(&JsValue::UNDEFINED, &JsError::new(&detail).into());
         }
     });
-    if notified {
-        notify_js_failure(&detail);
+    notify_js_failure(&detail);
+}
+
+/// Remove every readiness/prepared/started diagnostic attribute from the
+/// canvas so a failed or lost renderer never claims a ready presentation.
+fn clear_scene_attributes() {
+    const ATTRIBUTES: &[&str] = &[
+        "data-classic-prepared",
+        "data-classic-visual-map-version",
+        "data-classic-images",
+        "data-classic-atlases",
+        "data-classic-sprites",
+        "data-classic-floor-cells",
+        "data-classic-floor-grid-radius",
+        "data-classic-pack-files",
+        "data-classic-pack-bytes",
+        "data-classic-provenance-bytes",
+        "data-classic-renderer-ready",
+        "data-classic-elapsed-ms",
+        "data-classic-started",
+    ];
+    let Some(canvas) = document_element(CANVAS_ELEMENT_ID) else {
+        return;
+    };
+    for name in ATTRIBUTES {
+        let _ = canvas.remove_attribute(name);
     }
+}
+
+/// Attach WebGL context lifecycle listeners to the real `#bevy` canvas.
+///
+/// `webglcontextlost` immediately invalidates the presentation: every
+/// ready/prepared/started attribute is cleared, the status element shows a
+/// bounded visible failure, and the promise/failure channel is notified so no
+/// stale ready state can survive a black canvas. `webglcontextrestored`
+/// surfaces an explicit state and never silently revives stale readiness; an
+/// explicit page reload rebuilds the renderer and Classic scene from scratch.
+fn install_context_listeners() -> Result<(), ClassicBootstrapError> {
+    let window = browser_window()?;
+    let document = window
+        .document()
+        .ok_or(ClassicBootstrapError::BrowserEnvironment {
+            reason: "document is unavailable",
+        })?;
+    let canvas = document
+        .get_element_by_id(CANVAS_ELEMENT_ID)
+        .ok_or(ClassicBootstrapError::BrowserEnvironment {
+            reason: "canvas element #bevy is missing",
+        })?
+        .dyn_into::<HtmlCanvasElement>()
+        .map_err(|_| ClassicBootstrapError::BrowserEnvironment {
+            reason: "canvas element #bevy is not an HTMLCanvasElement",
+        })?;
+    let target: EventTarget = canvas.clone().into();
+    let lost_canvas = canvas.clone();
+    let lost_listener = Closure::<dyn FnMut(Event)>::new(move |event: Event| {
+        // Allow the browser to attempt context restoration; the presentation
+        // remains explicitly not-ready until the page is rebuilt.
+        event.prevent_default();
+        CONTEXT_LOST.with(|flag| *flag.borrow_mut() = true);
+        let _ = lost_canvas.set_attribute("data-classic-context-lost", "true");
+        report_host_failure("WebGL context lost; the Classic renderer is unavailable");
+    });
+    let restored_canvas = canvas;
+    let restored_listener = Closure::<dyn FnMut(Event)>::new(move |_event: Event| {
+        let was_lost = CONTEXT_LOST.with(|flag| *flag.borrow());
+        if !was_lost {
+            return;
+        }
+        let _ = restored_canvas.remove_attribute("data-classic-context-lost");
+        clear_scene_attributes();
+        let detail =
+            "WebGL context was restored after loss; reload the page to rebuild the presentation";
+        let label = ACTIVE_ROUTE_LABEL.with(|label| *label.borrow());
+        set_status(&format!("{label} failed: {detail}"));
+        notify_js_failure(detail);
+    });
+    target
+        .add_event_listener_with_callback(
+            "webglcontextlost",
+            lost_listener.as_ref().unchecked_ref(),
+        )
+        .map_err(|_| ClassicBootstrapError::BrowserEnvironment {
+            reason: "webglcontextlost listener could not be registered",
+        })?;
+    target
+        .add_event_listener_with_callback(
+            "webglcontextrestored",
+            restored_listener.as_ref().unchecked_ref(),
+        )
+        .map_err(|_| ClassicBootstrapError::BrowserEnvironment {
+            reason: "webglcontextrestored listener could not be registered",
+        })?;
+    CONTEXT_LISTENERS.with(|listeners| {
+        let mut slot = listeners.borrow_mut();
+        if slot.is_empty() {
+            slot.push(lost_listener);
+            slot.push(restored_listener);
+        }
+    });
+    Ok(())
 }
 
 fn notify_js_failure(detail: &str) {

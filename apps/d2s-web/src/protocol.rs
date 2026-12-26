@@ -36,7 +36,7 @@ const DIAGNOSTIC_TAIL_BUDGET: usize = 96;
 const REDACTED_PATH: &str = "<redacted-path>";
 /// Bound on the quoted-token scan window; unterminated quoted tokens beyond
 /// this window are never echoed (the remainder is redacted or dropped).
-const MAX_QUOTED_SCAN_CHARS: usize = 4096;
+const MAX_QUOTED_SCAN_CHARS: usize = MAX_DIAGNOSTIC_INPUT_CHARS;
 
 /// Format a trusted Rust-derived transport URL path as relative display text
 /// (no leading slash) so the outward diagnostic sanitizer, which must treat
@@ -172,7 +172,11 @@ impl std::fmt::Display for ClassicBootstrapError {
                 write!(f, "asset URL path {path} is not a bounded raw pack path")
             }
             Self::UnknownAssetContentType { path } => {
-                write!(f, "asset {path} has no supported typed media type")
+                write!(
+                    f,
+                    "asset {} has no supported typed media type",
+                    browser_diagnostic_with_limit(path, MAX_PATH_MESSAGE_CHARS)
+                )
             }
             Self::HttpStatus { path, status } => {
                 write!(
@@ -433,6 +437,15 @@ pub(crate) fn browser_diagnostic_with_limit(raw: &str, max_chars: usize) -> Stri
         Some((idx, c)) => &tail_raw[idx + c.len_utf8()..],
         None => "",
     };
+    // Context-free tail retention: the head/tail cut can fall inside a quoted
+    // token or a path, so any retained tail containing path/quote context is
+    // unsafe to redact independently (a filename after whitespace could be
+    // exposed once its slash-bearing prefix was cut away). Only tails without
+    // such context are kept; otherwise the diagnostic is head + "...".
+    let tail_safe = !tail_aligned.is_empty()
+        && !tail_aligned
+            .chars()
+            .any(|c| matches!(c, '/' | '\\' | '"' | '\'' | '~'));
     let map_ascii = |s: &str| -> String {
         s.chars()
             .map(|c| {
@@ -445,7 +458,11 @@ pub(crate) fn browser_diagnostic_with_limit(raw: &str, max_chars: usize) -> Stri
             .collect()
     };
     let head_clean = map_ascii(&redact_path_like_tokens(&redact_hex_digests(&head)));
-    let tail_clean = map_ascii(&redact_path_like_tokens(&redact_hex_digests(tail_aligned)));
+    let tail_clean = if tail_safe {
+        map_ascii(&redact_path_like_tokens(&redact_hex_digests(tail_aligned)))
+    } else {
+        String::new()
+    };
     let tail_budget = DIAGNOSTIC_TAIL_BUDGET.min(max_chars / 4);
     let head_budget = max_chars.saturating_sub(5 + tail_budget);
     let mut out: String = head_clean.chars().take(head_budget).collect();
@@ -753,8 +770,15 @@ fn push_unquoted_token(token: &str, out: &mut String) {
         return;
     }
     if let Some(index) = embedded_path_start(core) {
-        out.push_str(&core[..index]);
-        out.push_str(REDACTED_PATH);
+        if core[..index].contains('/') {
+            // The text before the delimiter is itself path-like (for example
+            // `gear.json.anims.CONTROLLED/SECRET?/x`): redact the whole token
+            // so no relative path prefix leaks.
+            out.push_str(REDACTED_PATH);
+        } else {
+            out.push_str(&core[..index]);
+            out.push_str(REDACTED_PATH);
+        }
         out.push_str(trailing);
         return;
     }

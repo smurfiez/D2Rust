@@ -145,7 +145,9 @@
         if (
           isPathLikeToken(content) ||
           (content.includes("/") &&
-            /[ \t\n\r\u000b\u000c]/.test(content))
+            /[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]/.test(
+              content,
+            ))
         ) {
           return REDACTED_PATH;
         }
@@ -200,7 +202,13 @@
         }
         const embedded = embeddedPathStart(core);
         if (embedded > 0) {
-          out.push(core.slice(0, embedded) + REDACTED_PATH + trailing);
+          if (core.slice(0, embedded).includes("/")) {
+            // Text before the delimiter is itself path-like (e.g.
+            // gear.json.anims.CONTROLLED/SECRET?/x): redact the whole token.
+            out.push(REDACTED_PATH + trailing);
+          } else {
+            out.push(core.slice(0, embedded) + REDACTED_PATH + trailing);
+          }
           return;
         }
         if (core.includes("/")) {
@@ -340,8 +348,15 @@
         let tailAligned = "";
         const ws = tailRaw.search(/[ \t\n\r\u000b\u000c]/);
         if (ws >= 0) tailAligned = tailRaw.slice(ws + 1);
+        // Context-free tail retention: the head/tail cut can fall inside a
+        // quoted token or path, so a tail containing path/quote context is not
+        // safe to redact independently (a filename after whitespace could be
+        // exposed once its slash-bearing prefix was cut away). Keep only
+        // context-free tails; otherwise head + "...".
+        const tailSafe =
+          tailAligned !== "" && !/[\/\\"'~]/.test(tailAligned);
         const headClean = sanitizeDiagnosticPiece(head);
-        const tailClean = sanitizeDiagnosticPiece(tailAligned);
+        const tailClean = tailSafe ? sanitizeDiagnosticPiece(tailAligned) : "";
         const tailBudget = Math.min(MAX_ERROR_TAIL_BUDGET, Math.floor(MAX_ERROR_TEXT / 4));
         const headBudget = Math.max(0, MAX_ERROR_TEXT - 5 - tailBudget);
         let out = Array.from(headClean).slice(0, headBudget).join("");
@@ -370,8 +385,32 @@
       // Immediate visible failure channel for wasm panics / host errors even
       // when the wasm call stack cannot resume after a trap. Registered before
       // any module import or init call.
+      const CLASSIC_DATASET_KEYS = [
+        "classicPrepared",
+        "classicVisualMapVersion",
+        "classicImages",
+        "classicAtlases",
+        "classicSprites",
+        "classicFloorCells",
+        "classicFloorGridRadius",
+        "classicPackFiles",
+        "classicPackBytes",
+        "classicProvenanceBytes",
+        "classicRendererReady",
+        "classicElapsedMs",
+        "classicStarted",
+      ];
+      function clearSceneDataset() {
+        const canvas = document.getElementById("bevy");
+        if (!canvas || !canvas.dataset) return;
+        for (const key of CLASSIC_DATASET_KEYS) delete canvas.dataset[key];
+      }
+
       globalThis.__d2sReportFailure = (message) => {
         const detail = describeError(message);
+        // Persistent post-ready failure channel: never keep stale success
+        // attributes claiming a ready presentation after a panic/loss.
+        clearSceneDataset();
         showError(`${failurePrefix(activeRoute)}${detail}`);
         if (hostFailureReject) {
           const reject = hostFailureReject;

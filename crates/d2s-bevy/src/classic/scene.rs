@@ -22,7 +22,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use bevy::app::AppExit;
 use bevy::asset::RenderAssetUsages;
@@ -203,6 +203,10 @@ impl ClassicHostHooks {
 struct ClassicHostSignalState {
     ready_reported: bool,
     failed: bool,
+    /// RenderStartup revision the readiness report was issued for.
+    ready_revision: u64,
+    /// Whether the Classic scene was loaded when readiness was reported.
+    ready_scene_loaded: bool,
 }
 
 /// Per-app GPU startup latch inserted into the main world by
@@ -213,6 +217,11 @@ struct ClassicHostSignalState {
 #[derive(Resource, Clone, Default)]
 pub struct ClassicGpuStartupState {
     ran: Arc<AtomicBool>,
+    /// Monotonic per-app render startup revision. Every time this app's
+    /// render world acquires a new `RenderDevice` and runs `RenderStartup`,
+    /// the revision increments, so readiness is tied to a specific device
+    /// initialization rather than a permanent boolean.
+    revision: Arc<AtomicU64>,
 }
 
 impl ClassicGpuStartupState {
@@ -221,21 +230,29 @@ impl ClassicGpuStartupState {
         self.ran.load(Ordering::SeqCst)
     }
 
+    /// Render startup revision (0 before the first `RenderStartup` run).
+    pub fn revision(&self) -> u64 {
+        self.revision.load(Ordering::SeqCst)
+    }
+
     #[cfg(test)]
     fn mark_ran_for_test(&self) {
         self.ran.store(true, Ordering::SeqCst);
+        self.revision.fetch_add(1, Ordering::SeqCst);
     }
 }
 
 /// Render-world resource holding the per-app latch; a `RenderStartup` system
-/// sets it once the real GPU resources for this app exist.
+/// bumps the latch/revision once the real GPU resources for this app exist.
 #[derive(Resource)]
 struct ClassicGpuStartupMarker {
     ran: Arc<AtomicBool>,
+    revision: Arc<AtomicU64>,
 }
 
 fn mark_classic_gpu_startup(marker: Res<ClassicGpuStartupMarker>) {
     marker.ran.store(true, Ordering::SeqCst);
+    marker.revision.fetch_add(1, Ordering::SeqCst);
 }
 
 /// Pure readiness decision used by [`classic_host_signal_system`]: readiness
@@ -282,6 +299,7 @@ impl Plugin for ClassicHostReadinessPlugin {
         if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
             render_app.insert_resource(ClassicGpuStartupMarker {
                 ran: gpu_startup.ran.clone(),
+                revision: gpu_startup.revision.clone(),
             });
             render_app.add_systems(RenderStartup, mark_classic_gpu_startup);
         }
@@ -300,30 +318,56 @@ fn classic_host_signal_system(
     let Some(hooks) = hooks else {
         return;
     };
-    if signal_state.ready_reported || signal_state.failed {
+    // Drain exit messages every update so post-ready failures are observed.
+    let error_exit = exits.read().any(|exit| exit.is_error());
+    if signal_state.failed {
         return;
     }
-    if exits.read().any(|exit| exit.is_error()) {
+    if error_exit {
         signal_state.failed = true;
-        (hooks.on_failure)("Bevy application exited with an error before startup readiness");
+        if signal_state.ready_reported {
+            (hooks.on_failure)("Bevy application exited with an error after startup readiness");
+        } else {
+            (hooks.on_failure)("Bevy application exited with an error before startup readiness");
+        }
         return;
     }
     let renderer_resources_ready = render_device.is_some() && adapter_info.is_some();
     let classic_scene_loaded = scene_state
         .as_deref()
         .is_some_and(|state| state.loaded && state.camera_spawned && state.sprite_count > 0);
-    let gpu_startup_ran = gpu_startup
+    let gpu_startup_revision = gpu_startup
         .as_deref()
-        .is_some_and(ClassicGpuStartupState::ran);
-    if classic_host_readiness(
-        renderer_resources_ready,
-        gpu_startup_ran,
-        hooks.require_classic_scene,
-        classic_scene_loaded,
-    ) == ClassicHostReadiness::Ready
-    {
-        signal_state.ready_reported = true;
-        (hooks.on_ready)();
+        .map(ClassicGpuStartupState::revision)
+        .unwrap_or(0);
+    if !signal_state.ready_reported {
+        if classic_host_readiness(
+            renderer_resources_ready,
+            gpu_startup_revision > 0,
+            hooks.require_classic_scene,
+            classic_scene_loaded,
+        ) == ClassicHostReadiness::Ready
+        {
+            signal_state.ready_reported = true;
+            signal_state.ready_revision = gpu_startup_revision;
+            signal_state.ready_scene_loaded = classic_scene_loaded;
+            (hooks.on_ready)();
+        }
+        return;
+    }
+    // Post-ready invalidation: the readiness report is tied to the render
+    // startup revision and loaded scene it was issued for. A new RenderStartup
+    // (new device), missing renderer resources, or an unloaded scene means the
+    // earlier ready state is stale and must be reported as a failure.
+    let device_replaced = gpu_startup_revision != signal_state.ready_revision;
+    let renderer_missing = !renderer_resources_ready;
+    let scene_invalidated =
+        hooks.require_classic_scene && signal_state.ready_scene_loaded && !classic_scene_loaded;
+    if device_replaced || renderer_missing || scene_invalidated {
+        signal_state.failed = true;
+        (hooks.on_failure)(
+            "renderer device or Classic scene became unavailable after startup readiness",
+        );
     }
 }
 
@@ -1096,15 +1140,22 @@ mod tests {
         let second = ClassicGpuStartupState::default();
         assert!(!first.ran());
         assert!(!second.ran());
+        assert_eq!(first.revision(), 0);
         first.mark_ran_for_test();
         assert!(first.ran());
+        assert_eq!(first.revision(), 1);
         assert!(
             !second.ran(),
             "second app must not observe first app's startup"
         );
+        assert_eq!(second.revision(), 0);
         // Clone shares the same app latch (main/render worlds).
         let first_clone = first.clone();
         assert!(first_clone.ran());
+        assert_eq!(first_clone.revision(), 1);
+        // A later RenderStartup (new device) bumps the revision again.
+        first.mark_ran_for_test();
+        assert_eq!(first_clone.revision(), 2);
     }
 
     #[test]
