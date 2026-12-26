@@ -73,10 +73,11 @@
       const REDACTED_PATH = "<redacted-path>";
 
       // Shared outward diagnostic helper for every JS-originated failure in
-      // both routes: normalize exception/JSError/non-Error, redact long hex
-      // digests and path/URI-shaped tokens (absolute POSIX, Windows
-      // drive/UNC, file:/network URIs, relative ../ paths, quoted paths with
-      // spaces) while preserving only allowlisted typed MIME values and
+      // both routes: normalize exception/JSError/non-Error, redact
+      // path/URI-shaped tokens first (absolute POSIX, Windows drive/UNC,
+      // slash-less drive/URI prefixes, file:/network URIs, relative paths,
+      // quoted paths with spaces) and then long hex digests, while
+      // preserving only allowlisted typed MIME values and
       // typed prose (relative asset paths are redacted), replace
       // control characters, then bound by Unicode scalar values (never
       // splitting surrogate pairs) with an explicit "..." truncation marker.

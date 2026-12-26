@@ -446,7 +446,7 @@ mod tests {
         assert!(text.contains("<html><body>nope"));
         assert!(!text.contains("innerHTML"));
 
-        // Displayed Classic scene failures are digest-redacted, path-redacted,
+        // Displayed Classic scene failures are path-redacted, digest-redacted,
         // sanitized and bounded, so a server-supplied provenance path value
         // cannot flood or leak into the status element.
         let oversized_scene =
@@ -1055,13 +1055,21 @@ mod tests {
                 "under-window leak: {bounded}"
             );
         }
-        // Digest redaction must not erase the drive-letter context: 31 `a`
-        // characters + `C:` would otherwise become `<digest>:Users...`, where
-        // `:` no longer follows an ASCII letter.
-        for prefix in ["C:Users.smurf.private", "file:Users.smurf.private"] {
+        // Digest redaction must not erase the drive-letter context: 31 hex
+        // characters + a drive letter (`C:`, `A:`, `D:`) would otherwise
+        // become `<digest>:Users...`, where `:` no longer follows an ASCII
+        // letter. Cover `a*31 + C:`, `0*32 + A:`, `F*31 + D:`, `file:`, and
+        // quoted variants.
+        for (filler, prefix) in [
+            ("a".repeat(31), "C:Users.smurf.private"),
+            ("0".repeat(32), "A:Users.smurf.private"),
+            ("F".repeat(31), "D:Users.smurf.private"),
+            ("a".repeat(31), "file:Users.smurf.private"),
+            ("f".repeat(31), "E:Users.smurf.private"),
+        ] {
             let input = format!(
                 "{}{}{} CONTROLLED-TAIL.json",
-                "a".repeat(31),
+                filler,
                 prefix,
                 "Q".repeat(234)
             );
@@ -1114,6 +1122,25 @@ mod tests {
                 assert!(!out.contains("CONTROLLED-TAIL"), "scene digest leak: {out}");
             }
         }
+        // Quoted digest-prefixed variant.
+        for prefix in ["C:Users.smurf.private", "file:Users.smurf.private"] {
+            let input = format!(
+                "\"{}{}{} CONTROLLED-TAIL.json\"",
+                "a".repeat(31),
+                prefix,
+                "Q".repeat(234)
+            );
+            let bounded = browser_diagnostic(&input);
+            assert!(!bounded.contains("smurf"), "quoted digest leak: {bounded}");
+            assert!(
+                !bounded.contains("private"),
+                "quoted digest leak: {bounded}"
+            );
+            assert!(
+                !bounded.contains("CONTROLLED-TAIL"),
+                "quoted digest leak: {bounded}"
+            );
+        }
         // Digest redaction still applies to benign hashes after path redaction.
         assert_eq!(
             browser_diagnostic(
@@ -1151,8 +1178,9 @@ mod tests {
             "\"<redacted-path>\""
         );
 
-        // An embedded delimiter before a slash is honored before the
-        // safe-relative check, even for all-lowercase leftovers.
+        // An embedded delimiter before a slash is honored during token
+        // redaction (keeping the typed prefix), even for all-lowercase
+        // leftovers; there is no safe-relative exemption.
         for (input, expected) in [
             (
                 "cache-/private/var/folders/ab/secret.json",

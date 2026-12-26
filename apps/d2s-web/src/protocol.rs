@@ -304,7 +304,7 @@ impl std::fmt::Display for ClassicBootstrapError {
             ),
             Self::Scene(error) => {
                 // Outward display boundary: route every scene error through
-                // the checked label (digest redaction, path-shaped token
+                // the checked label (path-shaped token redaction, digest
                 // redaction, control-character replacement and length bound)
                 // so raw provenance values never reach the page status.
                 write!(f, "classic scene failure: {}", crate::scene_error(error))
@@ -386,14 +386,17 @@ pub(crate) fn expected_mime_for_asset_path(
 /// the browser status label, promise rejection or console.
 ///
 /// The text is processed in this order:
-/// 1. long hexadecimal digests are replaced with `<digest>`;
-/// 2. path/URI-shaped tokens are replaced with `<redacted-path>` — quoted
+/// 1. path/URI-shaped tokens are replaced with `<redacted-path>` — quoted
 ///    tokens (single or double quotes, honor `\"` escapes) are scanned to
 ///    their closing quote so paths containing spaces are redacted whole;
 ///    unquoted tokens are matched on explicit path prefixes/schemes rather
 ///    than a naive slash replacement, so MIME types such as
 ///    `application/json`, HTTP phrases such as `expected HTTP 200` and the
-///    literal `'/'` separator note survive intact;
+///    literal `'/'` separator note survive intact. This runs BEFORE digest
+///    redaction: a hex run ending in a drive letter (for example 31 `a`
+///    characters followed by `C:Users...`) must still see the letter-colon
+///    path prefix, which digest redaction would otherwise erase;
+/// 2. long hexadecimal digests are replaced with `<digest>`;
 /// 3. non-printable characters are replaced with `?` and the result is
 ///    bounded to `max_chars` characters (with a trailing `...` marker).
 ///
