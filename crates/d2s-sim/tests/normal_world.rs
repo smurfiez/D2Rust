@@ -4187,208 +4187,192 @@ fn level_up_life_gain_adds_eight_half_to_current_and_max_per_level_preserving_da
     );
 }
 
-#[test]
-fn lethal_strike_rescued_by_same_tick_level_gain_survives_next_tick() {
-    // Source evidence (pinned Game.ts): the tick runs `guard.run("pickups", () =>
-    // this.gainXp(updatePickups(...)))` (line 6971); only afterwards does it check
-    // `if (player.life <= 0) this.onLifeGone()` (line 7073). `gainXp`'s per-level callback calls
-    // `gainLevelLife(player)` (line 8256) and `gainLevelLife` adds 4 whole life to both
-    // current and maximum (life.ts). A hero at 0 life who levels in the same tick's pickup phase
-    // therefore ends at 4 whole life (8 half) and is alive; with no level she stays dead.
-    let fx = fixtures();
-    let (base_attack_world, _base_rng, _seed) = find_pending_fallen_attack(&fx);
-    let attack = match base_attack_world
-        .actor(MonsterId::new(1))
-        .expect("staged Fallen attacker")
-        .mode()
-    {
-        MonsterMode::Attack {
-            attack,
-            event_fired: false,
-        } => attack,
-        other => panic!("expected pending attack, got {other:?}"),
-    };
-    // Set the pre-event clock so the next tick's +1000 increment reaches the verified event
-    // frame (A1 frame 7 at clock >= 8400; A2 frame 8 at clock >= 9600) without completing.
-    let pre_event_clock = match attack {
-        AttackMode::A1 => 8_000_i64,
-        AttackMode::A2 => 9_000_i64,
-    };
-    let mut base_value = snapshot_value(&base_attack_world);
-    base_value["actors"][0]["action_clock_units"] = json!(pre_event_clock);
-    base_value["hero_health"] = json!({"current": 4, "max": 160});
+/// Pending event-frame attack snapshot with the given staged actor kind/attack/clock and hero
+/// current/max half health (no gems). Used to exercise source damage followed by pickup/level
+/// life in the same tick.
+fn pending_event_attack_snapshot(
+    fx: &Fixtures,
+    kind: MonsterKind,
+    attack: AttackMode,
+    pre_event_clock: i64,
+    hero_current: u32,
+) -> Value {
+    let base = build(fx, OpeningSkillSelection::Empty, &[spawn(1, kind, 20, 0)]);
+    let mut value = snapshot_value(&base);
+    value["actors"][0]["mode"] = json!({
+        "attack": {
+            "attack": match attack {
+                AttackMode::A1 => "a1",
+                AttackMode::A2 => "a2",
+            },
+            "event_fired": false,
+        }
+    });
+    value["actors"][0]["action_clock_units"] = json!(pre_event_clock);
+    value["actors"][0]["cooldown_units"] = json!(0_i64);
+    value["actors"][0]["chilled_for_units"] = json!(0_i64);
+    value["hero_health"] = json!({"current": hero_current, "max": 160});
+    // Sanity: the staged snapshot is structurally/rule valid and round-trips.
+    let restored =
+        restore_value(fx, value.clone()).expect("staged pending attack snapshot restores");
     assert_eq!(
-        base_value["actors"][0]["mode"]["attack"]["event_fired"],
-        json!(false)
-    );
-    assert_eq!(
-        base_attack_world
-            .actor(MonsterId::new(1))
-            .unwrap()
-            .position(),
+        restored.actor(MonsterId::new(1)).unwrap().position(),
         point_units(20, 0)
     );
+    value
+}
 
-    // Find a seed whose first-tick event-frame hit roll succeeds (first gameplay draw).
-    let mut hit_seed = None;
-    for candidate in 0..64u32 {
-        let mut probe = restore_value(&fx, base_value.clone())
-            .expect("pending lethal-attack snapshot restores");
+fn find_event_frame_hit_seed(fx: &Fixtures, base_value: &Value, hero_x: i32) -> u32 {
+    for candidate in 0..128u32 {
+        let mut probe =
+            restore_value(fx, base_value.clone()).expect("pending attack snapshot restores");
         let mut probe_rng = rng_streams(candidate);
         let outcome = probe
-            .step(tick(2), point_units(20, 0), &mut probe_rng)
-            .expect("lethal probe step");
+            .step(tick(2), point_units(hero_x, 0), &mut probe_rng)
+            .expect("probe step");
         if outcome.hero_damage_half > 0 {
-            hit_seed = Some(candidate);
-            break;
+            return candidate;
         }
     }
-    let hit_seed = hit_seed.expect("deterministic seed lands the pending Fallen hit");
+    panic!("no deterministic seed landed the pending event-frame hit");
+}
 
-    // Case 1: 5 XP gem collected in the same tick crosses level 1 -> 2: 0 -> 8 half current,
-    // 160 -> 168 max, hero_died false, and the next tick is allowed.
-    let mut rescue_value = base_value.clone();
-    rescue_value["gems"] = staged_gem_store(&[(20, 0, 5)]);
-    let mut rescued =
-        restore_value(&fx, rescue_value).expect("low-health pending-attack snapshot restores");
-    let mut rng = rng_streams(hit_seed);
-    let outcome = step(&mut rescued, 2, 20, 0, &mut rng);
-    assert!(outcome.advanced);
-    assert_eq!(outcome.blocked, None);
-    assert!(outcome.monster_events.iter().any(|event| matches!(
-        event,
-        MonsterTickEvent::HeroHit { actor, damage_half: 9, .. } if *actor == MonsterId::new(1)
-    )));
-    assert_eq!(
-        outcome.hero_damage_half, 4,
-        "clamped removal only; level life excluded"
-    );
-    assert_eq!(outcome.pickup.collected_xp, 5);
-    assert_eq!(
-        outcome.pickup.levelled,
-        vec![Levelled {
-            level: 2,
-            pending: 1
-        }]
-    );
-    assert_eq!(
-        (
-            outcome.hero_health_after.current(),
-            outcome.hero_health_after.max()
-        ),
-        (8, 168)
-    );
-    assert!(!outcome.hero_died, "post-pickup health is alive");
-    assert!(!outcome.hero_is_dead());
-    assert!(!rescued.is_hero_dead());
-    assert_eq!(
-        (rescued.hero_health().current(), rescued.hero_health().max()),
-        (8, 168)
-    );
-    assert_eq!(
-        (
-            rescued.view().hero_health_half,
-            rescued.view().hero_max_health_half
-        ),
-        (8, 168)
-    );
-    assert_eq!(rescued.level(), 2);
-    assert_eq!(rescued.pending_level_ups(), 1);
-    let after_rescue_snapshot = snapshot_value(&rescued);
-    let after_rescue_rng = rng_value(&rng);
-    let restored_after_rescue =
-        restore_value(&fx, after_rescue_snapshot.clone()).expect("post-rescue snapshot restores");
-    assert_eq!(restored_after_rescue, rescued);
-    let next = step(&mut rescued, 3, 20, 0, &mut rng);
-    assert!(next.advanced, "next eligible tick is allowed after rescue");
-    assert_eq!(next.blocked, None);
-    assert_eq!(
-        next.hero_damage_half, 0,
-        "event already fired; no second hit"
-    );
-    assert_eq!(next.hero_health_after.current(), 8);
-    assert_eq!(next.hero_health_after.max(), 168);
-    assert_ne!(snapshot_value(&rescued), after_rescue_snapshot);
-    // Tick 3 has no further hit event, cast or gem, so the RNG draws stay at the one roll from
-    // the rescue tick; the world itself (actor clocks/positions, hero at 8/168) advanced.
-    assert_eq!(rng_value(&rng), after_rescue_rng);
-    assert_eq!(rng.gameplay().draw_count(), 1);
-    // The restored copy of the post-rescue snapshot continues identically from that point.
-    let mut fresh_restore = restore_value(&fx, snapshot_value(&rescued)).unwrap();
-    let mut fresh_rng = rng.clone();
-    let _ = step(&mut fresh_restore, 4, 20, 0, &mut fresh_rng);
-
-    // Case 2: 14 XP gem crosses 1 -> 2 -> 3 in the same tick: 0 -> 16 half current, 176 max,
-    // hero_died false, pending 2.
-    let mut multi_value = base_value.clone();
-    multi_value["gems"] = staged_gem_store(&[(20, 0, 14)]);
-    let mut multi_rescued =
-        restore_value(&fx, multi_value).expect("multi-level rescue snapshot restores");
-    let mut multi_rng = rng_streams(hit_seed);
-    let multi_out = step(&mut multi_rescued, 2, 20, 0, &mut multi_rng);
-    assert_eq!(multi_out.hero_damage_half, 4);
-    assert_eq!(
-        multi_out.pickup.levelled,
-        vec![
-            Levelled {
-                level: 2,
-                pending: 1
-            },
-            Levelled {
-                level: 3,
-                pending: 2
+#[test]
+fn lethal_strike_rescued_by_same_tick_level_gain_survives_next_tick() {
+    // Source evidence (pinned 20261224.1 / b9cdbd537, read-only):
+    // - `combat.ts:1171` `player.life -= taken;` — damage is NOT clamped before pickups/XP.
+    // - `life.ts:136-141` `gainLevelLife` adds `lifePerLevel(sorceress) = 4` whole life (8 half)
+    //   to both `player.life` and `player.maxLife` for each level gained.
+    // - `Game.ts:6971` pickup phase runs `gainXp(updatePickups(...))`; `gainXp` (line 8250-8256)
+    //   invokes `gainLevelLife(player)` in its per-level callback; only afterwards at line 7073
+    //   does the tick check `if (player.life <= 0) this.onLifeGone();`.
+    // Therefore the post-pickup life is the signed tail
+    //   `pre_strike_current - monster_damage_total + 8 * levels_gained` in half units,
+    // and death is `raw <= 0`; only the committed stored current clamps to `max(raw, 0)`.
+    //
+    // Deep reviewer reproduction (Fallen A1 event frame, 9 half damage):
+    //   4 - 9 + 8 = 3  -> 3/168 alive  (source 2 - 4.5 + 4 = 1.5 whole)
+    //   1 - 9 + 8 = 0  -> 0/168 dead   (source 0.5 - 4.5 + 4 = 0)
+    //   1 - 9 + 16 = 8 -> 8/176 alive  (naive clamp 0 + 16 = 16 is wrong)
+    let fx = fixtures();
+    // Fallen A1 event frame 7 at 25 FPS fires at action clock >= 8_400; A2 frame 8 at >= 9_600.
+    // A1/A2 both deal 9 half; start just before the frame so tick 2 delivers it.
+    type OverkillCase = (u32, Vec<(i32, i32, u64)>, u32, u32, bool, usize);
+    let cases: [OverkillCase; 8] = [
+        // (hero current, gems, expected current, expected max, hero_died, levelled count)
+        (4, vec![(20, 0, 5)], 3, 168, false, 1),
+        (1, vec![(20, 0, 5)], 0, 168, true, 1),
+        (1, vec![(20, 0, 14)], 8, 176, false, 2),
+        (4, vec![(20, 0, 14)], 11, 176, false, 2),
+        (160, vec![(20, 0, 5)], 159, 168, false, 1),
+        (4, Vec::new(), 0, 160, true, 0),
+        (4, vec![(20, 0, 1)], 0, 160, true, 0),
+        (1, vec![(20, 0, 1)], 0, 160, true, 0),
+    ];
+    for (hero_current, gems, expected_current, expected_max, expected_died, levels) in cases {
+        let attack = AttackMode::A1;
+        let pre_event_clock = 8_000_i64;
+        let base_value = pending_event_attack_snapshot(
+            &fx,
+            MonsterKind::Fallen1,
+            attack,
+            pre_event_clock,
+            hero_current,
+        );
+        let hit_seed = find_event_frame_hit_seed(&fx, &base_value, 20);
+        let mut value = base_value.clone();
+        value["gems"] = staged_gem_store(&gems);
+        let mut world = restore_value(&fx, value).expect("lethal/overkill snapshot restores");
+        let mut rng = rng_streams(hit_seed);
+        let outcome = step(&mut world, 2, 20, 0, &mut rng);
+        assert!(outcome.advanced);
+        assert_eq!(outcome.blocked, None);
+        assert!(outcome.monster_events.iter().any(|event| matches!(
+            event,
+            MonsterTickEvent::HeroHit { actor, damage_half: 9, .. } if *actor == MonsterId::new(1)
+        )), "Fallen event-frame 9-half hit must land");
+        // `hero_damage_half` remains the analytic clamped removal `min(health_before, 9)`; it
+        // is not reconstructive HP and does not include level life.
+        assert_eq!(outcome.hero_damage_half, hero_current.min(9));
+        let expected_xp: u64 = gems.iter().map(|(_, _, xp)| *xp).sum();
+        assert_eq!(outcome.pickup.collected_xp, expected_xp);
+        match levels {
+            0 => {
+                assert!(outcome.pickup.levelled.is_empty());
+                assert_eq!(outcome.pending_level_ups, 0);
+                assert_eq!(world.level(), 1);
             }
-        ]
-    );
-    assert_eq!(
-        (
-            multi_out.hero_health_after.current(),
-            multi_out.hero_health_after.max()
-        ),
-        (16, 176)
-    );
-    assert!(!multi_out.hero_died);
-    assert_eq!(multi_rescued.level(), 3);
-    assert_eq!(multi_rescued.pending_level_ups(), 2);
-    let next_multi = step(&mut multi_rescued, 3, 20, 0, &mut multi_rng);
-    assert!(next_multi.advanced);
-    assert_eq!(next_multi.hero_health_after.current(), 16);
-
-    // Controls: same lethal hit with no covering level (no gem, or a 1 XP gem collected but
-    // still level 1). Hero stays dead and every later call is blocked NoAdvance with no
-    // damage, mutation or RNG draw.
-    for gems in [Vec::new(), vec![(20, 0, 1_u64)]] {
-        let mut control_value = base_value.clone();
-        control_value["gems"] = staged_gem_store(&gems);
-        let mut dead =
-            restore_value(&fx, control_value).expect("no-rescue control snapshot restores");
-        let mut dead_rng = rng_streams(hit_seed);
-        let dead_out = step(&mut dead, 2, 20, 0, &mut dead_rng);
-        assert_eq!(dead_out.hero_damage_half, 4);
+            1 => {
+                assert_eq!(
+                    outcome.pickup.levelled,
+                    vec![Levelled {
+                        level: 2,
+                        pending: 1
+                    }]
+                );
+                assert_eq!(outcome.pending_level_ups, 1);
+                assert_eq!(world.level(), 2);
+            }
+            2 => {
+                assert_eq!(
+                    outcome.pickup.levelled,
+                    vec![
+                        Levelled {
+                            level: 2,
+                            pending: 1
+                        },
+                        Levelled {
+                            level: 3,
+                            pending: 2
+                        }
+                    ]
+                );
+                assert_eq!(outcome.pending_level_ups, 2);
+                assert_eq!(world.level(), 3);
+            }
+            _ => unreachable!(),
+        }
         assert_eq!(
             (
-                dead_out.hero_health_after.current(),
-                dead_out.hero_health_after.max()
+                outcome.hero_health_after.current(),
+                outcome.hero_health_after.max()
             ),
-            (0, 160)
+            (expected_current, expected_max),
+            "hero {hero_current} half, {} gems -> signed post-pickup health",
+            gems.len()
         );
-        assert!(dead_out.hero_died);
-        assert!(dead_out.hero_is_dead());
         assert_eq!(
-            dead_out.pickup.collected_xp,
-            gems.iter().map(|(_, _, xp)| *xp).sum::<u64>()
+            (world.hero_health().current(), world.hero_health().max()),
+            (expected_current, expected_max)
         );
-        assert!(dead_out.pickup.levelled.is_empty());
-        assert_eq!(dead.level(), 1);
-        assert_eq!(dead.pending_level_ups(), 0);
+        assert_eq!(world.view().hero_health_half, expected_current);
+        assert_eq!(world.view().hero_max_health_half, expected_max);
+        assert_eq!(outcome.hero_died, expected_died);
+        assert_eq!(outcome.hero_is_dead(), expected_died);
+        assert_eq!(world.is_hero_dead(), expected_died);
+        // Committed snapshot is always nonnegative and restores byte-identically with its
+        // level-derived maximum (current preserves the damage history).
+        let post_snapshot = snapshot_value(&world);
         assert_eq!(
-            (dead.hero_health().current(), dead.hero_health().max()),
-            (0, 160)
+            post_snapshot["hero_health"]["current"],
+            json!(expected_current)
         );
-        let frozen_snapshot = snapshot_value(&dead);
-        let frozen_rng = rng_value(&dead_rng);
-        for offset in 0..3u64 {
-            let blocked = step(&mut dead, 3 + offset, 20, 0, &mut dead_rng);
+        assert_eq!(post_snapshot["hero_health"]["max"], json!(expected_max));
+        let serde_parsed: NormalWorldSnapshot =
+            serde_json::from_value(post_snapshot.clone()).expect("post-tick snapshot parses");
+        let text = serde_json::to_string(&serde_parsed).unwrap();
+        assert_eq!(serde_json::to_string(&serde_parsed).unwrap(), text);
+        let restored_post =
+            NormalCombatWorld::restore(serde_parsed, &fx.base, &fx.opening, &fx.encounter)
+                .expect("post-tick snapshot restores");
+        assert_eq!(restored_post, world);
+
+        let frozen_snapshot = snapshot_value(&world);
+        let frozen_rng = rng_value(&rng);
+        if expected_died {
+            // Dead: next tick and later calls are blocked NoAdvance with no damage, mutation
+            // or RNG draw. Initial dead state likewise remains blocked.
+            let blocked = step(&mut world, 3, 20, 0, &mut rng);
             assert!(!blocked.advanced);
             assert_eq!(blocked.blocked, Some(NormalWorldBlock::HeroDead));
             assert!(blocked.monster_events.is_empty());
@@ -4401,11 +4385,124 @@ fn lethal_strike_rescued_by_same_tick_level_gain_survives_next_tick() {
                     blocked.hero_health_after.current(),
                     blocked.hero_health_after.max()
                 ),
-                (0, 160)
+                (0, expected_max)
             );
             assert!(!blocked.hero_died);
-            assert_eq!(snapshot_value(&dead), frozen_snapshot);
-            assert_eq!(rng_value(&dead_rng), frozen_rng);
+            assert_eq!(snapshot_value(&world), frozen_snapshot);
+            assert_eq!(rng_value(&rng), frozen_rng);
+        } else {
+            // Alive (raw > 0): next eligible tick advances, event already fired so no second
+            // hit, health unchanged, and a restored copy of the post-tick snapshot continues
+            // byte-identically with the same RNG stream state.
+            assert_eq!(
+                rng.gameplay().draw_count(),
+                1,
+                "one event-frame hit roll; level life consumes no RNG"
+            );
+            let mut restored = restored_post;
+            let mut restored_rng = rng.clone();
+            let next = step(&mut world, 3, 20, 0, &mut rng);
+            let restored_next = step(&mut restored, 3, 20, 0, &mut restored_rng);
+            assert_eq!(next, restored_next);
+            assert_eq!(snapshot_value(&world), snapshot_value(&restored));
+            assert_eq!(rng_value(&rng), rng_value(&restored_rng));
+            assert!(
+                next.advanced,
+                "next eligible tick allowed after signed rescue"
+            );
+            assert_eq!(next.blocked, None);
+            assert_eq!(
+                next.hero_damage_half, 0,
+                "event already fired; no second hit"
+            );
+            assert_eq!(
+                (
+                    next.hero_health_after.current(),
+                    next.hero_health_after.max()
+                ),
+                (expected_current, expected_max)
+            );
+            assert!(!next.hero_died);
+            assert_eq!(next.pickup.collected_gems.len(), 0);
+            assert!(next.pickup.levelled.is_empty());
+            assert_eq!(rng_value(&rng), frozen_rng, "no RNG draw on the next tick");
+            assert_ne!(
+                snapshot_value(&world),
+                frozen_snapshot,
+                "world time/actor advanced"
+            );
+        }
+    }
+
+    // Zombie A1 (12 half) negative-remainder cases: 1 - 12 + 8 = -3 stays dead (no implicit
+    // revival), 5 - 12 + 8 = 1 alive at 1/168, 5 - 12 + 16 = 9 alive at 9/176, 5 - 12 dead.
+    let zombie_cases: [OverkillCase; 4] = [
+        (1, vec![(20, 0, 5)], 0, 168, true, 1),
+        (5, vec![(20, 0, 5)], 1, 168, false, 1),
+        (5, vec![(20, 0, 14)], 9, 176, false, 2),
+        (5, Vec::new(), 0, 160, true, 0),
+    ];
+    for (hero_current, gems, expected_current, expected_max, expected_died, levels) in zombie_cases
+    {
+        // Zombie A1 event frame 9 at 25 FPS fires at clock >= 10_800; completion is 19_200.
+        let base_value = pending_event_attack_snapshot(
+            &fx,
+            MonsterKind::Zombie1,
+            AttackMode::A1,
+            10_000,
+            hero_current,
+        );
+        let hit_seed = find_event_frame_hit_seed(&fx, &base_value, 20);
+        let mut value = base_value.clone();
+        value["gems"] = staged_gem_store(&gems);
+        let mut world = restore_value(&fx, value).expect("zombie staged snapshot restores");
+        let mut rng = rng_streams(hit_seed);
+        let outcome = step(&mut world, 2, 20, 0, &mut rng);
+        assert!(outcome.monster_events.iter().any(|event| matches!(
+            event,
+            MonsterTickEvent::HeroHit { actor, damage_half: 12, .. } if *actor == MonsterId::new(1)
+        )), "Zombie event-frame 12-half hit must land");
+        assert_eq!(outcome.hero_damage_half, hero_current.min(12));
+        assert_eq!(
+            (
+                outcome.hero_health_after.current(),
+                outcome.hero_health_after.max()
+            ),
+            (expected_current, expected_max)
+        );
+        assert_eq!(outcome.hero_died, expected_died);
+        assert_eq!(world.is_hero_dead(), expected_died);
+        assert_eq!(outcome.pickup.levelled.len(), levels);
+        assert_eq!(world.level(), 1 + levels as u32);
+        let restored =
+            restore_value(&fx, snapshot_value(&world)).expect("zombie post snapshot restores");
+        assert_eq!(restored, world);
+        if expected_died {
+            let frozen = snapshot_value(&world);
+            let frozen_rng = rng_value(&rng);
+            let blocked = step(&mut world, 3, 20, 0, &mut rng);
+            assert!(!blocked.advanced);
+            assert_eq!(blocked.blocked, Some(NormalWorldBlock::HeroDead));
+            assert_eq!(
+                (
+                    blocked.hero_health_after.current(),
+                    blocked.hero_health_after.max()
+                ),
+                (0, expected_max)
+            );
+            assert_eq!(snapshot_value(&world), frozen);
+            assert_eq!(rng_value(&rng), frozen_rng);
+        } else {
+            let next = step(&mut world, 3, 20, 0, &mut rng);
+            assert!(next.advanced);
+            assert_eq!(next.hero_damage_half, 0);
+            assert_eq!(
+                (
+                    next.hero_health_after.current(),
+                    next.hero_health_after.max()
+                ),
+                (expected_current, expected_max)
+            );
         }
     }
 }
