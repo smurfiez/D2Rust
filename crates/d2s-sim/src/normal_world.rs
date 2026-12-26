@@ -51,9 +51,20 @@
 //!    passed hero point; aim is computed by the skill module at cast time (hero facing is not a
 //!    cast gate).
 //! 3. **Friendly projectiles** via [`crate::projectiles::step_projectiles`] in the same tick,
-//!    including newly spawned projectiles, against the same post-actor actor snapshot. Each
-//!    ordered [`DamageRecord`] is routed back to the matching live/dead actor by its checked
-//!    `MonsterId` ↔ `FoeId` identity and applied **exactly once** through
+//!    including newly spawned projectiles, against post-actor positions. The accepted
+//!    `step_projectiles` API steps a whole store at once, while pinned source `hitEnemy`
+//!    (`effects.ts`) skips `e.dead` and applies `damageEnemy`/`kill` synchronously. This module
+//!    therefore preserves source order without rewriting projectile rules: live projectiles are
+//!    stepped one at a time in stable ascending projectile ID order by projecting each one
+//!    through the accepted public `schema_version = 1` serialized store wire and calling the
+//!    unchanged `step_projectiles` for that single projectile. The returned ordered
+//!    [`DamageRecord`]s are applied immediately, and target liveness is updated before the next
+//!    projectile in the same tick is stepped. A later spark whose source `hitEnemy` would see the
+//!    target already dead therefore skips that body and stays in flight/continues its sweeps
+//!    instead of consuming itself on a stale live flag; stable projectile IDs, RNG draw order,
+//!    hit-ID sets, half-step remainders and expiry stay owned by the projectile module. Each
+//!    ordered [`DamageRecord`] is routed back to the matching actor by its checked `MonsterId`
+//!    ↔ `FoeId` identity and applied **exactly once** through
 //!    [`MonsterActor::apply_ordinary_damage`]: the verified whole-life-unit skill amount is
 //!    converted to half-points by an exact checked `× 2` (so Fire Bolt's 21 removes 42 half
 //!    points: killing a 10-life Fallen outright and leaving a 38-life Zombie at 17 life / 34
@@ -139,7 +150,10 @@ use d2s_content::encounter::{
 use d2s_content::types::Sha256Hex;
 use d2s_content::{ContentError, ContentManifest};
 use d2s_model::geometry::{GeometryError, Turn, UnitVector, WorldCoord, WorldPoint};
-use serde::de::Error as DeError;
+use serde::de::value::StrDeserializer;
+use serde::de::{
+    self, EnumAccess, Error as DeError, MapAccess, SeqAccess, Unexpected, VariantAccess, Visitor,
+};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::game::NormalProfileIdentity;
@@ -152,11 +166,11 @@ use crate::movement::{HERO_SPEED_UNITS_PER_SECOND, MotionEligibility};
 use crate::opening::OpeningSkill;
 use crate::pickups::{
     ExperienceGemStore, ExperienceProgress, GemId, HERO_PICKUP_RADIUS_UNITS, PickupError,
-    PickupStepResult, XP_FOR_LEVEL_1, XP_FOR_LEVEL_2,
+    PickupFrame, PickupStepResult, XP_FOR_LEVEL_1, XP_FOR_LEVEL_2,
 };
 use crate::projectiles::{
-    DamageRecord, ProjectileError, ProjectileEvent, ProjectileId, ProjectileStore,
-    ProjectileUpdateContext, step_projectiles,
+    DamageRecord, PROJECTILE_SCHEMA_VERSION, Projectile, ProjectileError, ProjectileEvent,
+    ProjectileId, ProjectileStepResult, ProjectileStore, ProjectileUpdateContext, step_projectiles,
 };
 use crate::rng::{RngError, RngStreams};
 use crate::skill_casts::{
@@ -1153,19 +1167,93 @@ impl NormalCombatWorld {
         let skill_phase =
             step_skill_casts(rules, skills, projectiles, rng, hero_position, &targets)?;
 
-        // Phase 3: friendly projectiles created above plus existing mid-flight projectiles, then
-        // exact-once damage/kill/gem routing in ordered hit-record order.
-        let projectile_result = step_projectiles(
+        // Phase 3: friendly projectiles created above plus existing mid-flight projectiles,
+        // stepped one projectile at a time in stable ID order through the unchanged
+        // `step_projectiles` API so each projectile's ordered hits update actor liveness before
+        // the next projectile collides (source synchronous `hitEnemy`/`killed.dead` ordering).
+        let mut targets = targets;
+        let projectile_result = step_projectiles_synchronized(
             projectiles,
+            rng,
+            tick,
+            &mut targets,
+            actors,
+            &mut frame,
+        )?;
+
+        // Phase 4: single pickup/XP step on the same per-tick frame.
+        let pickup = frame.step(experience, MotionEligibility::Allowed)?;
+        drop(frame);
+
+        Ok(NormalWorldStepOutcome {
+            tick,
+            advanced: true,
+            blocked: None,
+            monster_events,
+            skill_phase,
+            projectile_events: projectile_result.events,
+            hits: projectile_result.hits,
+            hero_damage_half,
+            hero_health_after: *hero_health,
+            hero_died,
+            pickup,
+            pending_level_ups: experience.pending_level_ups(),
+        })
+    }
+}
+
+/// Result of the synchronized projectile phase: ordered events and ordered hit outcomes.
+struct SynchronizedProjectileStep {
+    events: Vec<ProjectileEvent>,
+    hits: Vec<NormalWorldHitOutcome>,
+}
+
+/// Step every live projectile in stable ascending ID order, applying each projectile's ordered
+/// hit records to actors and updating target liveness before the next projectile is stepped.
+///
+/// `step_projectiles` owns all projectile rules but operates on a whole store with a static
+/// target slice. To keep source synchronous `hitEnemy` (`e.dead` skip + immediate
+/// `damageEnemy`/`kill`) ordering without reimplementing projectile behavior, each original live
+/// projectile is projected alone into a single-projectile store through the accepted public
+/// `schema_version = 1` serialized wire and stepped with the unchanged `step_projectiles`. The
+/// remaining live store is rebuilt with the original monotonic `next_id` and the updated
+/// projectile states. Stable IDs, RNG draws, hit-ID sets, motion remainders and expiry are all
+/// preserved by the projectile module itself.
+fn step_projectiles_synchronized(
+    projectiles: &mut ProjectileStore,
+    rng: &mut RngStreams,
+    tick: Tick,
+    targets: &mut [TargetActor],
+    actors: &mut [MonsterActor],
+    frame: &mut PickupFrame<'_>,
+) -> Result<SynchronizedProjectileStep, NormalWorldError> {
+    projectiles.validate_snapshot()?;
+    let next_id = projectiles.next_id();
+    let originals: Vec<Projectile> = projectiles.projectiles().to_vec();
+    let mut events = Vec::new();
+    let mut hits = Vec::new();
+    let mut survivors: Vec<Projectile> = Vec::with_capacity(originals.len());
+
+    for original in &originals {
+        let single_wire = single_projectile_store_wire(original, next_id)?;
+        let mut single = projectile_store_from_wire(&single_wire)?;
+        let ProjectileStepResult {
+            events: step_events,
+            alive: step_alive,
+            hits: step_hits,
+            ..
+        } = step_projectiles(
+            &mut single,
             rng,
             ProjectileUpdateContext {
                 tick,
-                targets: &targets,
+                targets: &*targets,
             },
         )?;
+        events.extend(step_events);
+        survivors.extend(step_alive);
 
-        let mut hits = Vec::with_capacity(projectile_result.hits.len());
-        for record in &projectile_result.hits {
+        for record in &step_hits {
             let actor_id = MonsterId::new(record.target.get());
             let index = actors
                 .binary_search_by_key(&record.target.get(), |actor| actor.identity().get())
@@ -1195,6 +1283,9 @@ impl NormalCombatWorld {
             {
                 actors[index].apply_chill(chill.duration_units)?;
             }
+            // Source `kill` marks the actor dead immediately; update the collision liveness
+            // snapshot before the next projectile in this tick is stepped.
+            targets[index].alive = actors[index].is_targetable();
             hits.push(NormalWorldHitOutcome {
                 damage: record.clone(),
                 actor: actor_id,
@@ -1205,25 +1296,334 @@ impl NormalCombatWorld {
                 actor_health_after: actors[index].health(),
             });
         }
+    }
 
-        // Phase 4: single pickup/XP step on the same per-tick frame.
-        let pickup = frame.step(experience, MotionEligibility::Allowed)?;
-        drop(frame);
+    let combined_wire = projectile_store_wire(&survivors, next_id)?;
+    *projectiles = projectile_store_from_wire(&combined_wire)?;
+    Ok(SynchronizedProjectileStep { events, hits })
+}
 
-        Ok(NormalWorldStepOutcome {
-            tick,
-            advanced: true,
-            blocked: None,
-            monster_events,
-            skill_phase,
-            projectile_events: projectile_result.events,
-            hits,
-            hero_damage_half,
-            hero_health_after: *hero_health,
-            hero_died,
-            pickup,
-            pending_level_ups: experience.pending_level_ups(),
+/// In-memory projection of the accepted public projectile-store wire schema (`schema_version = 1`)
+/// used only to isolate one projectile for source-ordered stepping. Values are built from public
+/// getters; construction from wire goes through the projectile module's own validated
+/// `Deserialize`, so all per-skill/ID/motion invariants are revalidated by that module.
+#[derive(Debug)]
+enum ProjectileWireValue {
+    Null,
+    Int(i64),
+    Str(&'static str),
+    Seq(Vec<ProjectileWireValue>),
+    Map(Vec<(&'static str, ProjectileWireValue)>),
+}
+
+type WireError = de::value::Error;
+
+fn wire_u64(value: u64, field: &'static str) -> Result<ProjectileWireValue, NormalWorldError> {
+    i64::try_from(value)
+        .map(ProjectileWireValue::Int)
+        .map_err(|_| NormalWorldError::InvalidSnapshot {
+            detail: format!("projectile wire field {field} does not fit the bounded integer wire"),
         })
+}
+
+fn wire_u32(value: u32) -> ProjectileWireValue {
+    ProjectileWireValue::Int(i64::from(value))
+}
+
+fn wire_i64(value: i64) -> ProjectileWireValue {
+    ProjectileWireValue::Int(value)
+}
+
+fn skill_wire_name(kind: SkillKind) -> &'static str {
+    match kind {
+        SkillKind::FireBolt => "FireBolt",
+        SkillKind::ChargedBolt => "ChargedBolt",
+        SkillKind::IceBolt => "IceBolt",
+    }
+}
+
+fn element_wire_name(element: Element) -> &'static str {
+    match element {
+        Element::Fire => "Fire",
+        Element::Lightning => "Lightning",
+        Element::Cold => "Cold",
+    }
+}
+
+fn projectile_wire_value(projectile: &Projectile) -> Result<ProjectileWireValue, NormalWorldError> {
+    let position = projectile.position();
+    let jitter = match projectile.jitter() {
+        None => ProjectileWireValue::Null,
+        Some(jitter) => ProjectileWireValue::Map(vec![
+            ("draws_per_tick", wire_u32(jitter.draws_per_tick)),
+            ("timer_reset_units", wire_i64(jitter.timer_reset_units)),
+            ("veer_half_turn", wire_u32(jitter.veer_half_turn)),
+        ]),
+    };
+    let hit_ids = projectile
+        .hit_ids()
+        .iter()
+        .map(|id| ProjectileWireValue::Int(i64::from(id.get())))
+        .collect();
+    Ok(ProjectileWireValue::Map(vec![
+        ("id", wire_u64(projectile.id().get(), "id")?),
+        (
+            "skill",
+            ProjectileWireValue::Str(skill_wire_name(projectile.skill())),
+        ),
+        (
+            "element",
+            ProjectileWireValue::Str(element_wire_name(projectile.element())),
+        ),
+        (
+            "position",
+            ProjectileWireValue::Map(vec![
+                ("x", wire_i64(i64::from(position.x.raw()))),
+                ("y", wire_i64(i64::from(position.y.raw()))),
+            ]),
+        ),
+        (
+            "direction",
+            wire_u32(u32::from(projectile.direction().raw())),
+        ),
+        (
+            "speed_units_per_second",
+            wire_u32(projectile.speed_units_per_second()),
+        ),
+        ("damage", wire_u32(projectile.damage())),
+        ("radius", wire_i64(i64::from(projectile.radius().raw()))),
+        ("life_units", wire_i64(projectile.life_units())),
+        ("timer_units", wire_i64(projectile.timer_units())),
+        ("hits_remaining", wire_u32(projectile.hits_remaining())),
+        ("chill_units", wire_i64(projectile.chill_units())),
+        ("hit_ids", ProjectileWireValue::Seq(hit_ids)),
+        ("residual_x", wire_u32(u32::from(projectile.residual_x()))),
+        ("residual_y", wire_u32(u32::from(projectile.residual_y()))),
+        ("jitter", jitter),
+    ]))
+}
+
+fn single_projectile_store_wire(
+    projectile: &Projectile,
+    next_id: u64,
+) -> Result<ProjectileWireValue, NormalWorldError> {
+    Ok(ProjectileWireValue::Map(vec![
+        ("schema_version", wire_u32(PROJECTILE_SCHEMA_VERSION)),
+        ("next_id", wire_u64(next_id, "next_id")?),
+        (
+            "projectiles",
+            ProjectileWireValue::Seq(vec![projectile_wire_value(projectile)?]),
+        ),
+    ]))
+}
+
+fn projectile_store_wire(
+    projectiles: &[Projectile],
+    next_id: u64,
+) -> Result<ProjectileWireValue, NormalWorldError> {
+    let mut values = Vec::with_capacity(projectiles.len());
+    for projectile in projectiles {
+        values.push(projectile_wire_value(projectile)?);
+    }
+    Ok(ProjectileWireValue::Map(vec![
+        ("schema_version", wire_u32(PROJECTILE_SCHEMA_VERSION)),
+        ("next_id", wire_u64(next_id, "next_id")?),
+        ("projectiles", ProjectileWireValue::Seq(values)),
+    ]))
+}
+
+fn projectile_store_from_wire(
+    value: &ProjectileWireValue,
+) -> Result<ProjectileStore, NormalWorldError> {
+    ProjectileStore::deserialize(ProjectileWireDeserializer { value }).map_err(|error| {
+        NormalWorldError::Projectile(ProjectileError::InvalidSnapshot(format!(
+            "public projectile-store wire projection rejected: {error}"
+        )))
+    })
+}
+
+struct ProjectileWireDeserializer<'a> {
+    value: &'a ProjectileWireValue,
+}
+
+impl<'de> Deserializer<'de> for ProjectileWireDeserializer<'_> {
+    type Error = WireError;
+
+    fn deserialize_any<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+    where
+        V: Visitor<'de>,
+    {
+        match self.value {
+            ProjectileWireValue::Null => visitor.visit_unit(),
+            ProjectileWireValue::Int(value) => visitor.visit_i64(*value),
+            ProjectileWireValue::Str(value) => visitor.visit_str(value),
+            ProjectileWireValue::Seq(items) => {
+                visitor.visit_seq(ProjectileWireSeqAccess { iter: items.iter() })
+            }
+            ProjectileWireValue::Map(entries) => visitor.visit_map(ProjectileWireMapAccess {
+                entries,
+                index: 0,
+                pending: None,
+            }),
+        }
+    }
+
+    fn deserialize_option<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+    where
+        V: Visitor<'de>,
+    {
+        match self.value {
+            ProjectileWireValue::Null => visitor.visit_none(),
+            _ => visitor.visit_some(self),
+        }
+    }
+
+    fn deserialize_enum<V>(
+        self,
+        _name: &'static str,
+        _variants: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Self::Error>
+    where
+        V: Visitor<'de>,
+    {
+        match self.value {
+            ProjectileWireValue::Str(variant) => {
+                visitor.visit_enum(ProjectileWireEnumAccess { variant })
+            }
+            _ => Err(<WireError as de::Error>::invalid_type(
+                Unexpected::Other("non-string projectile wire enum value"),
+                &"unit enum variant string",
+            )),
+        }
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf
+        unit unit_struct newtype_struct seq tuple tuple_struct map struct identifier ignored_any
+    }
+}
+
+struct ProjectileWireMapAccess<'a> {
+    entries: &'a [(&'static str, ProjectileWireValue)],
+    index: usize,
+    pending: Option<usize>,
+}
+
+impl<'de> MapAccess<'de> for ProjectileWireMapAccess<'_> {
+    type Error = WireError;
+
+    fn next_key_seed<K>(&mut self, seed: K) -> Result<Option<K::Value>, Self::Error>
+    where
+        K: de::DeserializeSeed<'de>,
+    {
+        if self.index >= self.entries.len() {
+            return Ok(None);
+        }
+        let index = self.index;
+        self.index += 1;
+        self.pending = Some(index);
+        let key = self.entries[index].0;
+        seed.deserialize(StrDeserializer::<WireError>::new(key))
+            .map(Some)
+    }
+
+    fn next_value_seed<V>(&mut self, seed: V) -> Result<V::Value, Self::Error>
+    where
+        V: de::DeserializeSeed<'de>,
+    {
+        let index = self.pending.take().ok_or_else(|| {
+            <WireError as de::Error>::custom("projectile wire map value requested before key")
+        })?;
+        let value = &self.entries[index].1;
+        seed.deserialize(ProjectileWireDeserializer { value })
+    }
+
+    fn size_hint(&self) -> Option<usize> {
+        Some(self.entries.len() - self.index)
+    }
+}
+
+struct ProjectileWireSeqAccess<'a> {
+    iter: std::slice::Iter<'a, ProjectileWireValue>,
+}
+
+impl<'de> SeqAccess<'de> for ProjectileWireSeqAccess<'_> {
+    type Error = WireError;
+
+    fn next_element_seed<T>(&mut self, seed: T) -> Result<Option<T::Value>, Self::Error>
+    where
+        T: de::DeserializeSeed<'de>,
+    {
+        self.iter
+            .next()
+            .map(|value| seed.deserialize(ProjectileWireDeserializer { value }))
+            .transpose()
+    }
+
+    fn size_hint(&self) -> Option<usize> {
+        Some(self.iter.len())
+    }
+}
+
+struct ProjectileWireEnumAccess {
+    variant: &'static str,
+}
+
+impl<'de> EnumAccess<'de> for ProjectileWireEnumAccess {
+    type Error = WireError;
+    type Variant = ProjectileWireUnitVariant;
+
+    fn variant_seed<V>(self, seed: V) -> Result<(V::Value, Self::Variant), Self::Error>
+    where
+        V: de::DeserializeSeed<'de>,
+    {
+        let variant = seed.deserialize(StrDeserializer::<WireError>::new(self.variant))?;
+        Ok((variant, ProjectileWireUnitVariant))
+    }
+}
+
+struct ProjectileWireUnitVariant;
+
+impl<'de> VariantAccess<'de> for ProjectileWireUnitVariant {
+    type Error = WireError;
+
+    fn unit_variant(self) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    fn newtype_variant_seed<T>(self, _seed: T) -> Result<T::Value, Self::Error>
+    where
+        T: de::DeserializeSeed<'de>,
+    {
+        Err(<WireError as de::Error>::invalid_type(
+            Unexpected::UnitVariant,
+            &"newtype variant",
+        ))
+    }
+
+    fn tuple_variant<V>(self, _len: usize, _visitor: V) -> Result<V::Value, Self::Error>
+    where
+        V: Visitor<'de>,
+    {
+        Err(<WireError as de::Error>::invalid_type(
+            Unexpected::UnitVariant,
+            &"tuple variant",
+        ))
+    }
+
+    fn struct_variant<V>(
+        self,
+        _fields: &'static [&'static str],
+        _visitor: V,
+    ) -> Result<V::Value, Self::Error>
+    where
+        V: Visitor<'de>,
+    {
+        Err(<WireError as de::Error>::invalid_type(
+            Unexpected::UnitVariant,
+            &"struct variant",
+        ))
     }
 }
 
