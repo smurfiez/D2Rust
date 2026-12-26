@@ -6,6 +6,12 @@
 //! layout. It never substitutes unknown media, mutates snapshot contents,
 //! hardcodes a home directory or eagerly loads the whole monster media tree.
 //!
+//! Selected pack roots are canonicalized at open and every nested read rejects
+//! symlink components, non-regular/non-directory types and canonical escapes
+//! before returning bytes; see `provenance` for the immutable-root/
+//! concurrent-mutation contract. `AssetRelPath` rejects `%` and `#` so manifest
+//! strings are never silently URL-decoded or turned into fragments.
+//!
 //! # Real-media opt-in validation
 //!
 //! No real media is embedded or committed. Unit tests use in-memory PNG
@@ -28,11 +34,13 @@
 //!   /path/to/snapshot /path/to/provenance.json
 //! ```
 //!
-//! The slice verifies provenance hashes for `monsters.json`, `timings.json`
-//! and `classes.json`, cross-indexes all `fallen1` modes against declared page
-//! RGBA byte totals and timings, decodes `fallen1` `NU`/`A1`/`DD` pages, and
-//! validates and decodes the Sorceress `NU` class grid page. It performs no
-//! writes and no network access.
+//! The slice verifies provenance hashes for `monsters.json`, `timings.json`,
+//! `classes.json` and `missiles.json`, parses the flat missile manifest and
+//! validates the `firebolt` page header (without decoding every missile page),
+//! cross-indexes all `fallen1` modes against declared page RGBA byte totals and
+//! timings, decodes `fallen1` `NU`/`A1`/`DD` pages, and validates and decodes
+//! the Sorceress `NU` class grid page. It performs no writes and no network
+//! access.
 
 #![forbid(unsafe_code)]
 
@@ -59,8 +67,8 @@ pub use geometry::{
     URect,
 };
 pub use manifest::{
-    AnimationTiming, GridSheetManifest, MonsterByteTotals, TimingsDocument, parse_grid_sheet,
-    parse_packed_sheet,
+    AnimationTiming, FlatGridSheetManifest, GridSheetManifest, MonsterByteTotals, TimingsDocument,
+    parse_grid_sheet, parse_packed_sheet,
 };
 pub use path::{AssetPathError, AssetRelPath, MAX_ASSET_REL_PATH_LEN};
 pub use png_decode::{
@@ -68,8 +76,9 @@ pub use png_decode::{
 };
 pub use provenance::{LocalClassicPack, PackProvenance, SourceDigest, sha256_bytes, to_hex};
 pub use validate::{
-    DecodedPageReport, LookReport, SLICE_MAX_FILE_BYTES, SliceReport, decode_grid_sheet_page,
-    decode_packed_page, validate_grid_sheet_page, validate_packed_sheet_totals, validate_slice,
+    DecodedPageReport, FlatSheetReport, LookReport, SLICE_MAX_FILE_BYTES, SliceReport,
+    decode_grid_sheet_page, decode_packed_page, validate_grid_sheet_page,
+    validate_packed_sheet_totals, validate_slice,
 };
 
 /// Version of this crate's typed asset interface.

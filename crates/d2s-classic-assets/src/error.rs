@@ -82,6 +82,7 @@ pub enum GeometryError {
         timing: FrameEvents,
     },
     DimensionOverflow,
+    EdgeOverflow,
     AreaOverflow,
 }
 
@@ -166,6 +167,7 @@ impl fmt::Display for GeometryError {
                 )
             }
             Self::DimensionOverflow => write!(f, "sheet dimensions overflow u32"),
+            Self::EdgeOverflow => write!(f, "rectangle edge overflows u32"),
             Self::AreaOverflow => write!(f, "sheet RGBA area total overflows"),
         }
     }
@@ -369,6 +371,21 @@ pub enum ClassicAssetError {
     MissingRetained {
         path: AssetRelPath,
     },
+    SymlinkNotAllowed {
+        path: AssetRelPath,
+        component: String,
+    },
+    PathEscapesRoot {
+        path: AssetRelPath,
+    },
+    NotRegularFile {
+        path: AssetRelPath,
+        kind: &'static str,
+    },
+    NotDirectory {
+        path: AssetRelPath,
+        component: String,
+    },
     DimsMismatch {
         subject: String,
         expected: PixelSize,
@@ -429,6 +446,23 @@ impl fmt::Display for ClassicAssetError {
             Self::MissingRetained { path } => {
                 write!(f, "provenance retains no media group for {path}")
             }
+            Self::SymlinkNotAllowed { path, component } => write!(
+                f,
+                "pack path {path} contains disallowed symlink component {component:?}"
+            ),
+            Self::PathEscapesRoot { path } => {
+                write!(
+                    f,
+                    "pack path {path} resolves outside the canonical pack root"
+                )
+            }
+            Self::NotRegularFile { path, kind } => {
+                write!(f, "pack path {path} is not a regular file ({kind})")
+            }
+            Self::NotDirectory { path, component } => write!(
+                f,
+                "pack path {path} has non-directory component {component:?} before the file"
+            ),
             Self::DimsMismatch {
                 subject,
                 expected,

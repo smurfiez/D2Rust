@@ -103,18 +103,28 @@ impl FrameBox {
         origin_x: i32,
         origin_y: i32,
     ) -> Result<Self, GeometryError> {
-        if width == 0 {
-            return Err(GeometryError::ZeroFrameWidth);
-        }
-        if height == 0 {
-            return Err(GeometryError::ZeroFrameHeight);
-        }
-        Ok(Self {
+        let frame_box = Self {
             width,
             height,
             origin_x,
             origin_y,
-        })
+        };
+        frame_box.validate()?;
+        Ok(frame_box)
+    }
+
+    /// Validate zero dimensions and RGBA-byte representability for this box.
+    pub fn validate(&self) -> Result<(), GeometryError> {
+        if self.width == 0 {
+            return Err(GeometryError::ZeroFrameWidth);
+        }
+        if self.height == 0 {
+            return Err(GeometryError::ZeroFrameHeight);
+        }
+        self.size()
+            .rgba_bytes()
+            .ok_or(GeometryError::AreaOverflow)?;
+        Ok(())
     }
 
     pub fn size(&self) -> PixelSize {
@@ -205,7 +215,7 @@ impl GridSheet {
         }
         validate_fps(fps)?;
         validate_events(&events, frames_per_direction)?;
-        Self {
+        let sheet = Self {
             file,
             directions,
             frames_per_direction,
@@ -213,16 +223,24 @@ impl GridSheet {
             fps,
             events,
             shadow,
-        }
-        .checked_frame_count()
+        };
+        sheet.checked_frame_count()?;
+        // Reject page, edge or RGBA-byte overflow at construction so every
+        // successful GridSheet has valid metrics for all frames_relative calls.
+        sheet.expected_page_size()?;
+        sheet.expected_rgba_bytes()?;
+        Ok(sheet)
     }
 
-    fn checked_frame_count(self) -> Result<Self, GeometryError> {
+    fn checked_frame_count(&self) -> Result<(), GeometryError> {
+        // FrameBox fields are public; validate even when a literal bypassed
+        // FrameBox::new.
+        self.frame_box.validate()?;
         // Ensure the direction x frame product is representable up front.
         self.directions
             .checked_mul(self.frames_per_direction)
             .ok_or(GeometryError::FrameCountOverflow)?;
-        Ok(self)
+        Ok(())
     }
 
     pub fn file(&self) -> &AssetRelPath {
@@ -287,12 +305,11 @@ impl GridSheet {
         let y = direction
             .checked_mul(self.frame_box.height)
             .ok_or(GeometryError::DimensionOverflow)?;
-        Ok(URect::new(
-            x,
-            y,
-            self.frame_box.width,
-            self.frame_box.height,
-        ))
+        let rect = URect::new(x, y, self.frame_box.width, self.frame_box.height);
+        if rect.right().is_none() || rect.bottom().is_none() {
+            return Err(GeometryError::EdgeOverflow);
+        }
+        Ok(rect)
     }
 
     /// Bounds-checked decoded source reference for `(direction, frame)`.
@@ -368,11 +385,13 @@ impl PackedSheet {
         if frames_per_direction == 0 {
             return Err(GeometryError::ZeroFramesPerDirection);
         }
+        frame_box.validate()?;
         validate_fps(fps)?;
         validate_events(&events, frames_per_direction)?;
-        let expected = (directions as usize)
-            .checked_mul(frames_per_direction as usize)
+        let frame_count = directions
+            .checked_mul(frames_per_direction)
             .ok_or(GeometryError::FrameCountOverflow)?;
+        let expected = frame_count as usize;
         if frames.len() != expected {
             return Err(GeometryError::FrameCountMismatch {
                 expected,
@@ -398,6 +417,9 @@ impl PackedSheet {
                         reason: "zero source width or height".to_string(),
                     });
                 }
+                if source.right().is_none() || source.bottom().is_none() {
+                    return Err(GeometryError::EdgeOverflow);
+                }
                 let trim =
                     frame_box.trim_rect(trim_offset.0, trim_offset.1, source.width, source.height);
                 if !frame_box.contains_trim(trim) {
@@ -406,12 +428,6 @@ impl PackedSheet {
                         trim,
                         frame_width: frame_box.width,
                         frame_height: frame_box.height,
-                    });
-                }
-                if source.right().is_none() || source.bottom().is_none() {
-                    return Err(GeometryError::InvalidFrameRecord {
-                        index,
-                        reason: "source rect coordinates overflow".to_string(),
                     });
                 }
             }
@@ -472,8 +488,16 @@ impl PackedSheet {
                 frames_per_direction: self.frames_per_direction,
             });
         }
-        let index = direction as usize * self.frames_per_direction as usize + frame as usize;
-        let packed = self.frames[index];
+        let index = (direction as usize)
+            .checked_mul(self.frames_per_direction as usize)
+            .and_then(|base| base.checked_add(frame as usize))
+            .ok_or(GeometryError::FrameCountOverflow)?;
+        let packed = self.frames.get(index).copied().ok_or({
+            GeometryError::InvalidFrameRecord {
+                index,
+                reason: "frame index is missing from frame table".to_string(),
+            }
+        })?;
         match packed {
             PackedFrame::Empty => Ok(SheetFrame::Empty),
             PackedFrame::Drawable {
@@ -501,6 +525,9 @@ impl PackedSheet {
         for (page, size) in page_sizes.iter().enumerate() {
             if size.width == 0 || size.height == 0 {
                 return Err(GeometryError::PageZeroSize { page });
+            }
+            if size.rgba_bytes().is_none() {
+                return Err(GeometryError::AreaOverflow);
             }
         }
         for (frame_index, frame) in self.frames.iter().enumerate() {
@@ -855,5 +882,157 @@ mod tests {
             .unwrap_err(),
             GeometryError::InvalidFps { fps: 0.0 }
         );
+    }
+    #[test]
+    fn max_u32_dimensions_return_typed_overflow_instead_of_invalid_rects() {
+        assert!(matches!(
+            FrameBox::new(u32::MAX, u32::MAX, 0, 0),
+            Err(GeometryError::AreaOverflow)
+        ));
+
+        // Literal field construction bypasses FrameBox::new; GridSheet::new
+        // must still validate the box, page dimensions and RGBA byte totals.
+        let huge_box = FrameBox {
+            width: u32::MAX,
+            height: u32::MAX,
+            origin_x: 0,
+            origin_y: 0,
+        };
+        assert!(matches!(
+            GridSheet::new(
+                rel("a/b.png"),
+                1,
+                1,
+                huge_box,
+                None,
+                FrameEvents::new(),
+                None
+            ),
+            Err(GeometryError::AreaOverflow)
+        ));
+
+        let wide_box = FrameBox {
+            width: u32::MAX,
+            height: 1,
+            origin_x: 0,
+            origin_y: 0,
+        };
+        assert!(matches!(
+            GridSheet::new(
+                rel("a/b.png"),
+                1,
+                2,
+                wide_box,
+                None,
+                FrameEvents::new(),
+                None
+            ),
+            Err(GeometryError::DimensionOverflow)
+        ));
+
+        let tall_box = FrameBox {
+            width: 1,
+            height: u32::MAX,
+            origin_x: 0,
+            origin_y: 0,
+        };
+        assert!(matches!(
+            GridSheet::new(
+                rel("a/b.png"),
+                2,
+                1,
+                tall_box,
+                None,
+                FrameEvents::new(),
+                None
+            ),
+            Err(GeometryError::DimensionOverflow)
+        ));
+
+        // Non-overflowing max-width page: rect edge is exactly representable.
+        let max_width = GridSheet::new(
+            rel("a/b.png"),
+            1,
+            1,
+            wide_box,
+            None,
+            FrameEvents::new(),
+            None,
+        )
+        .unwrap();
+        let rect = max_width.frames_relative(0, 0).unwrap();
+        assert_eq!(rect, URect::new(0, 0, u32::MAX, 1));
+        assert_eq!(rect.right(), Some(u32::MAX));
+        assert_eq!(rect.bottom(), Some(1));
+        assert_eq!(
+            max_width.expected_rgba_bytes().unwrap(),
+            u64::from(u32::MAX) * 4
+        );
+        assert_eq!(
+            max_width.expected_page_size().unwrap(),
+            PixelSize::new(u32::MAX, 1)
+        );
+
+        // URect edge overflow never yields an apparently valid rect.
+        let edge = URect::new(u32::MAX, 0, 2, 1);
+        assert_eq!(edge.right(), None);
+        assert!(!edge.is_within(PixelSize::new(u32::MAX, u32::MAX)));
+        let edge_bottom = URect::new(0, u32::MAX, 1, 2);
+        assert_eq!(edge_bottom.bottom(), None);
+        assert!(!edge_bottom.is_within(PixelSize::new(u32::MAX, u32::MAX)));
+
+        // Packed constructor rejects source edge overflow and frame-count
+        // overflow identically.
+        assert!(matches!(
+            PackedSheet::new(
+                vec![rel("a/b.png")],
+                1,
+                1,
+                frame_box(),
+                vec![PackedFrame::Drawable {
+                    page: 0,
+                    source: URect::new(u32::MAX, 0, 2, 1),
+                    trim_offset: (0, 0),
+                }],
+                None,
+                FrameEvents::new()
+            ),
+            Err(GeometryError::EdgeOverflow)
+        ));
+        assert!(matches!(
+            PackedSheet::new(
+                vec![rel("a/b.png")],
+                u32::MAX,
+                2,
+                frame_box(),
+                vec![],
+                None,
+                FrameEvents::new()
+            ),
+            Err(GeometryError::FrameCountOverflow)
+        ));
+
+        let packed_ok = PackedSheet::new(
+            vec![rel("a/b.png")],
+            1,
+            1,
+            frame_box(),
+            vec![PackedFrame::Empty],
+            None,
+            FrameEvents::new(),
+        )
+        .unwrap();
+        assert!(matches!(
+            packed_ok.validate_with_page_sizes(&[PixelSize::new(u32::MAX, u32::MAX)]),
+            Err(GeometryError::AreaOverflow)
+        ));
+        assert!(matches!(
+            packed_ok.rgba_area_totals(&[PixelSize::new(u32::MAX, u32::MAX)]),
+            Err(GeometryError::AreaOverflow)
+        ));
+        assert!(matches!(
+            packed_ok.total_rgba_bytes(&[PixelSize::new(u32::MAX, u32::MAX)]),
+            Err(GeometryError::AreaOverflow)
+        ));
     }
 }

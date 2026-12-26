@@ -1,17 +1,20 @@
 //! Bounded validation helpers and a small opt-in snapshot slice.
 //!
 //! The slice intentionally touches only a few small metadata files and pages:
-//! `monsters.json`, `timings.json`, `classes.json`, the `fallen1` look and its
-//! small pages, plus the Sorceress `NU` class grid page. It never enumerates
-//! or loads the multi-gigabyte monster media tree.
+//! `monsters.json`, `timings.json`, `classes.json`, `missiles.json` (metadata
+//! only), the `fallen1` look and its small pages, the Sorceress `NU` class grid
+//! page, and the `firebolt` missile page header. It never enumerates or loads
+//! the multi-gigabyte monster media tree or all missile pages.
 
 use std::collections::BTreeMap;
 
 use serde_json::Value;
 
-use crate::error::{ClassicAssetError, ManifestError};
+use crate::error::{ClassicAssetError, GeometryError, ManifestError};
 use crate::geometry::{GridSheet, PackedSheet, PixelSize};
-use crate::manifest::{GridSheetManifest, MonsterByteTotals, TimingsDocument};
+use crate::manifest::{
+    FlatGridSheetManifest, GridSheetManifest, MonsterByteTotals, TimingsDocument,
+};
 use crate::path::AssetRelPath;
 use crate::png_decode::{
     DecodedPng, PngDecodeLimits, PngInputEncoding, decode_png_rgba8, read_png_dimensions,
@@ -73,12 +76,17 @@ pub fn decode_grid_sheet_page(
     Ok(decoded)
 }
 
-/// Read and decode one packed page, checking dimensions against an expected
-/// page size if supplied.
+/// Read and decode one packed page.
+///
+/// The PNG header dimensions are checked against the decoded frame size. When
+/// `expected_size` is supplied, the header dimensions must also match it
+/// (`DimsMismatch`); when `None`, no external expected size is claimed. This
+/// function never silently skips the dimension check.
 pub fn decode_packed_page(
     pack: &LocalClassicPack,
     sheet: &PackedSheet,
     page_index: usize,
+    expected_size: Option<PixelSize>,
     max_file_bytes: u64,
     limits: PngDecodeLimits,
 ) -> Result<DecodedPng, ClassicAssetError> {
@@ -86,13 +94,31 @@ pub fn decode_packed_page(
         .pages()
         .get(page_index)
         .ok_or(ClassicAssetError::Geometry(
-            crate::error::GeometryError::PageOutOfBounds {
+            GeometryError::PageOutOfBounds {
                 page: u32::try_from(page_index).unwrap_or(u32::MAX),
                 pages: sheet.pages().len(),
             },
         ))?;
     let bytes = pack.read_retained_file(path, max_file_bytes)?;
-    decode_png_rgba8(&bytes, limits)
+    let header_size = read_png_dimensions(&bytes, limits.max_internal_bytes)?;
+    if let Some(expected) = expected_size
+        && header_size != expected
+    {
+        return Err(ClassicAssetError::DimsMismatch {
+            subject: path.to_string(),
+            expected,
+            actual: header_size,
+        });
+    }
+    let decoded = decode_png_rgba8(&bytes, limits)?;
+    if decoded.image.size() != header_size {
+        return Err(ClassicAssetError::DimsMismatch {
+            subject: path.to_string(),
+            expected: header_size,
+            actual: decoded.image.size(),
+        });
+    }
+    Ok(decoded)
 }
 
 /// Report for one validated particle look (`token`/`mode`).
@@ -116,12 +142,24 @@ pub struct DecodedPageReport {
     pub decoded_bytes: usize,
 }
 
+/// Report for one validated flat grid sheet (`missiles.json`, header only).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlatSheetReport {
+    pub token: String,
+    pub path: AssetRelPath,
+    pub page_size: PixelSize,
+    pub directions: u32,
+    pub frames_per_direction: u32,
+}
+
 /// Bounded real-snapshot validation report.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SliceReport {
     pub build: String,
     pub verified_manifests: Vec<AssetRelPath>,
     pub looks: Vec<LookReport>,
+    pub flat_sheet_tokens: usize,
+    pub flat_sheets: Vec<FlatSheetReport>,
     pub decoded_pages: Vec<DecodedPageReport>,
 }
 
@@ -136,8 +174,12 @@ impl SliceReport {
 
 /// Validate a small, bounded slice of a local classic snapshot.
 ///
-/// * Verifies provenance hashes of `monsters.json`, `timings.json` and
-///   `classes.json`.
+/// * Verifies provenance hashes of `monsters.json`, `timings.json`,
+///   `classes.json` and `missiles.json`.
+/// * Parses `classes.json` as a strict nested grid manifest and
+///   `missiles.json` as a strict flat grid manifest (metadata only for all
+///   missile tokens); validates the `firebolt` page header dimensions without
+///   decoding every missile page.
 /// * Validates every mode of the `fallen1` look against `monsters.json`
 ///   declared RGBA byte totals and `timings.json` (all pages read for PNG
 ///   header dimensions; `NU`, `A1` and `DD` are fully decoded).
@@ -166,6 +208,28 @@ pub fn validate_slice(
     let classes_bytes = pack.read_verified_manifest(&classes_rel, SLICE_MAX_FILE_BYTES)?;
     verified_manifests.push(classes_rel);
     let classes = GridSheetManifest::from_json_bytes(&classes_bytes, "classes.json")?;
+
+    let missiles_rel = AssetRelPath::parse("missiles.json")?;
+    let missiles_bytes = pack.read_verified_manifest(&missiles_rel, SLICE_MAX_FILE_BYTES)?;
+    verified_manifests.push(missiles_rel);
+    let missiles = FlatGridSheetManifest::from_json_bytes(&missiles_bytes, "missiles.json")?;
+    let flat_sheet_tokens = missiles.sheets.len();
+    let firebolt = missiles.sheet("firebolt").ok_or_else(|| {
+        ClassicAssetError::Manifest(ManifestError::MissingField {
+            subject: "missiles.json",
+            field: "firebolt".to_string(),
+        })
+    })?;
+    let firebolt_bytes = pack.read_retained_file(firebolt.file(), SLICE_MAX_FILE_BYTES)?;
+    let firebolt_size = read_png_dimensions(&firebolt_bytes, limits.max_internal_bytes)?;
+    validate_grid_sheet_page(firebolt, firebolt_size)?;
+    let flat_sheets = vec![FlatSheetReport {
+        token: "firebolt".to_string(),
+        path: firebolt.file().clone(),
+        page_size: firebolt_size,
+        directions: firebolt.directions(),
+        frames_per_direction: firebolt.frames_per_direction(),
+    }];
 
     let mut looks = Vec::new();
     let mut decoded_pages = Vec::new();
@@ -304,6 +368,8 @@ pub fn validate_slice(
         build: pack.provenance().build().to_string(),
         verified_manifests,
         looks,
+        flat_sheet_tokens,
+        flat_sheets,
         decoded_pages,
     })
 }
@@ -312,7 +378,39 @@ pub fn validate_slice(
 mod tests {
     use super::*;
     use crate::geometry::{FrameBox, PackedFrame, URect};
+    use std::fs;
     use std::io::Write;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "d2s-classic-assets-validate-{tag}-{}-{}",
+                std::process::id(),
+                NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
 
     fn encode_rgba(width: u32, height: u32, pixels: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
@@ -325,6 +423,35 @@ mod tests {
         }
         let _ = out.flush();
         out
+    }
+
+    fn fixture_provenance(media_root: &str) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "probe": "Matching player-owned CLASSIC-install bounded reference snapshot",
+            "build_pin": {"build": "20261224.1"},
+            "run_status": {"exitCode": 0, "error": null},
+            "checks": {
+                "all_selected_manifests_present_and_valid_json": true,
+                "all_selected_pinned_manifest_names_match": true
+            },
+            "parts": [{
+                "part": "Fixture",
+                "manifests": [{
+                    "path": "units.json",
+                    "bytes": 2,
+                    "sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+                }],
+                "media": [{"path": media_root, "files": 1, "tree_sha256": "00"}]
+            }]
+        }))
+        .unwrap()
+    }
+
+    fn write_file(path: &Path, bytes: &[u8]) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, bytes).unwrap();
     }
 
     #[test]
@@ -347,7 +474,108 @@ mod tests {
             validate_grid_sheet_page(&sheet, PixelSize::new(16, 11)),
             Err(ClassicAssetError::DimsMismatch { .. })
         ));
-        let _ = encode_rgba(16, 12, &[0u8; 16 * 12 * 4]);
+    }
+
+    #[test]
+    fn actual_grid_decoder_validates_page_dimensions_from_file() {
+        let temp = TempDir::new("grid-decode");
+        let root = temp.path().join("root");
+        let png = encode_rgba(16, 12, &[7u8, 7, 7, 255].repeat(16 * 12));
+        write_file(&root.join("sprites/classes/test.png"), &png);
+        let provenance = fixture_provenance("sprites/classes");
+        let pack = LocalClassicPack::from_provenance_bytes(&root, &provenance).unwrap();
+
+        let sheet = GridSheet::new(
+            AssetRelPath::parse("sprites/classes/test.png").unwrap(),
+            2,
+            2,
+            FrameBox::new(8, 6, 4, 5).unwrap(),
+            Some(12.5),
+            Default::default(),
+            None,
+        )
+        .unwrap();
+        let decoded =
+            decode_grid_sheet_page(&pack, &sheet, 1024, PngDecodeLimits::default()).unwrap();
+        assert_eq!(decoded.encoding, PngInputEncoding::Rgba8);
+        assert_eq!(decoded.image.size(), PixelSize::new(16, 12));
+        assert_eq!(decoded.image.pixel(0, 0), Some([7, 7, 7, 255]));
+
+        // Same PNG but sheet expects a different page size -> typed mismatch.
+        let wrong_sheet = GridSheet::new(
+            AssetRelPath::parse("sprites/classes/test.png").unwrap(),
+            2,
+            2,
+            FrameBox::new(8, 5, 4, 5).unwrap(),
+            Some(12.5),
+            Default::default(),
+            None,
+        )
+        .unwrap();
+        assert!(matches!(
+            decode_grid_sheet_page(&pack, &wrong_sheet, 1024, PngDecodeLimits::default()),
+            Err(ClassicAssetError::DimsMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn actual_packed_decoder_checks_optional_expected_size_and_header() {
+        let temp = TempDir::new("packed-decode");
+        let root = temp.path().join("root");
+        let png = encode_rgba(4, 3, &[9u8, 9, 9, 255].repeat(4 * 3));
+        write_file(&root.join("sprites/monsters/page.png"), &png);
+        let provenance = fixture_provenance("sprites/monsters");
+        let pack = LocalClassicPack::from_provenance_bytes(&root, &provenance).unwrap();
+        let sheet = PackedSheet::new(
+            vec![AssetRelPath::parse("sprites/monsters/page.png").unwrap()],
+            1,
+            1,
+            FrameBox::new(4, 3, 2, 2).unwrap(),
+            vec![PackedFrame::Drawable {
+                page: 0,
+                source: URect::new(0, 0, 4, 3),
+                trim_offset: (0, 0),
+            }],
+            Some(25.0),
+            Default::default(),
+        )
+        .unwrap();
+
+        let decoded = decode_packed_page(
+            &pack,
+            &sheet,
+            0,
+            Some(PixelSize::new(4, 3)),
+            1024,
+            PngDecodeLimits::default(),
+        )
+        .unwrap();
+        assert_eq!(decoded.image.size(), PixelSize::new(4, 3));
+        assert_eq!(decoded.image.pixel(3, 2), Some([9, 9, 9, 255]));
+
+        // Wrong expected metadata size is caught before claiming validation.
+        assert!(matches!(
+            decode_packed_page(
+                &pack,
+                &sheet,
+                0,
+                Some(PixelSize::new(5, 3)),
+                1024,
+                PngDecodeLimits::default()
+            ),
+            Err(ClassicAssetError::DimsMismatch { .. })
+        ));
+        // None means no expected-size claim, but header vs decoded size is
+        // still checked and decoding still happens.
+        let decoded_no_expected =
+            decode_packed_page(&pack, &sheet, 0, None, 1024, PngDecodeLimits::default()).unwrap();
+        assert_eq!(decoded_no_expected.image.size(), PixelSize::new(4, 3));
+        assert!(matches!(
+            decode_packed_page(&pack, &sheet, 1, None, 1024, PngDecodeLimits::default()),
+            Err(ClassicAssetError::Geometry(
+                GeometryError::PageOutOfBounds { .. }
+            ))
+        ));
     }
 
     #[test]

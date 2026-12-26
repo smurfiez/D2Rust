@@ -42,10 +42,11 @@ fn main() -> ExitCode {
     match validate_slice(&pack, PngDecodeLimits::default()) {
         Ok(report) => {
             println!(
-                "verified build {} ({} manifests), {} looks, {} decoded pages, {} RGBA bytes, {:.1} ms",
+                "verified build {} ({} manifests), {} looks, {} flat grid tokens, {} decoded pages, {} RGBA bytes, {:.1} ms",
                 report.build,
                 report.verified_manifests.len(),
                 report.looks.len(),
+                report.flat_sheet_tokens,
                 report.decoded_pages.len(),
                 report.decoded_bytes(),
                 started.elapsed().as_secs_f64() * 1000.0
@@ -63,6 +64,16 @@ fn main() -> ExitCode {
                         .map(|size| size.to_string())
                         .collect::<Vec<_>>(),
                     look.decoded_pages
+                );
+            }
+            for flat in &report.flat_sheets {
+                println!(
+                    "  flat {} {} {} dims {} {:?} frames",
+                    flat.token,
+                    flat.path,
+                    flat.page_size,
+                    flat.directions,
+                    flat.frames_per_direction
                 );
             }
             for page in &report.decoded_pages {

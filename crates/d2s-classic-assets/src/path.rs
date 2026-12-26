@@ -9,16 +9,29 @@
 //! * Absolute paths, drive letters, URI schemes, NUL, control characters,
 //!   `.`, `..`, empty segments, Windows-reserved device names and
 //!   Windows-invalid characters are rejected.
+//! * `%` and `#` are rejected. Manifest strings are raw relative path text,
+//!   never URL-encoded input: accepting `%2e%2e` or `%2f` would let a later
+//!   URL consumer decode traversal segments, and `#` would become a fragment
+//!   when concatenated into a URL. This crate never percent-decodes manifest
+//!   strings.
 //! * Nesting is component concatenation through [`AssetRelPath::join`]. A
 //!   nested relative URI can never escape its parent because neither side may
-//!   contain `..` or an absolute component. Resolution under a host-selected
-//!   root happens only through [`AssetRelPath::to_path_under`], which pushes
-//!   one validated normal component at a time; it never joins raw strings
-//!   with an OS separator. On Windows this keeps `/` manifests mapped to
-//!   `\` only at the filesystem boundary and prevents drive/UNC escapes. On
-//!   web builds the same string is concatenated to an explicitly mounted
-//!   same-origin URL prefix by the host; no unrestricted filesystem route is
-//!   implied.
+//!   contain `..` or an absolute component.
+//! * Native resolution under a host-selected root goes through
+//!   [`AssetRelPath::to_path_under`], which pushes one validated normal
+//!   component at a time and never interprets `/` as an OS separator alias.
+//!   That function is lexical only: it does not resolve symlinks and must not
+//!   be used as a security boundary on its own. Pack reads use
+//!   `LocalClassicPack`, which canonicalizes the selected root at open, rejects
+//!   symlink components, checks regular-file types and requires
+//!   canonicalized containment under that root before returning bytes.
+//! * Web resolution treats `as_str()` as a same-origin relative URL path under
+//!   an explicitly mounted prefix. Because `%`, `#`, `?`, backslash and
+//!   absolute forms are rejected, concatenating the prefix with the manifest
+//!   path cannot introduce a fragment, scheme, drive or decoded traversal. A
+//!   host that needs to encode characters such as spaces for URL syntax does
+//!   so at its own URL-serialization boundary; it must not percent-decode
+//!   manifest strings. No unrestricted static filesystem route is implied.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -40,6 +53,8 @@ pub enum AssetPathError {
     ControlCharacter { ch: char },
     DriveOrScheme,
     InvalidCharacter { ch: char },
+    PercentEncoding,
+    Fragment,
     DotSegment,
     ParentSegment,
     WindowsReservedName { name: String },
@@ -68,6 +83,12 @@ impl fmt::Display for AssetPathError {
             }
             Self::InvalidCharacter { ch } => {
                 write!(f, "asset path contains non-portable character {ch:?}")
+            }
+            Self::PercentEncoding => {
+                write!(f, "asset path must be raw path text, not percent-encoded")
+            }
+            Self::Fragment => {
+                write!(f, "asset path must not contain URL fragment character '#'")
             }
             Self::DotSegment => write!(f, "asset path contains a '.' segment"),
             Self::ParentSegment => write!(f, "asset path contains a '..' segment"),
@@ -103,6 +124,12 @@ impl AssetRelPath {
         }
         if raw.contains('\\') {
             return Err(AssetPathError::Backslash);
+        }
+        if raw.contains('%') {
+            return Err(AssetPathError::PercentEncoding);
+        }
+        if raw.contains('#') {
+            return Err(AssetPathError::Fragment);
         }
         if raw.starts_with('/') {
             return Err(AssetPathError::Absolute);
@@ -191,11 +218,15 @@ impl AssetRelPath {
         }
     }
 
-    /// Resolve under a host-selected root directory.
+    /// Lexically resolve under a host-selected root directory.
     ///
     /// Each validated component is pushed individually; this never interprets
-    /// `/` as an OS separator alias, never normalizes `..`, and cannot leave
-    /// `root` because every component is a normal path component.
+    /// `/` as an OS separator alias and never normalizes `..`. It is lexical
+    /// only and does not inspect or resolve symlinks: an existing symlink
+    /// below `root` can still redirect the returned path. Filesystem reads
+    /// must go through `LocalClassicPack` (which canonicalizes the root and
+    /// rejects symlink components) or an equivalent containment-checked
+    /// boundary.
     pub fn to_path_under(&self, root: &Path) -> PathBuf {
         let mut out = root.to_path_buf();
         for component in self.components() {
@@ -236,10 +267,14 @@ fn is_windows_reserved(segment: &str) -> bool {
     if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
         return true;
     }
+    // Only ASCII names can be Windows device names; check bytes so a 4-byte
+    // UTF-8 name such as "a€" or a 4-byte musical symbol never slices inside
+    // a multibyte scalar value.
     let bytes = stem.as_bytes();
     if bytes.len() == 4 {
-        let prefix = &stem[..3];
-        if (prefix == "COM" || prefix == "LPT") && bytes[3].is_ascii_digit() && bytes[3] != b'0' {
+        let is_com_or_lpt =
+            bytes[..3].eq_ignore_ascii_case(b"COM") || bytes[..3].eq_ignore_ascii_case(b"LPT");
+        if is_com_or_lpt && bytes[3].is_ascii_digit() && bytes[3] != b'0' {
             return true;
         }
     }
@@ -318,6 +353,17 @@ mod tests {
             ("sprites/name ", |e| {
                 matches!(e, AssetPathError::TrailingDotOrSpace)
             }),
+            ("sprites/%2e%2e/secret", |e| {
+                matches!(e, AssetPathError::PercentEncoding)
+            }),
+            ("sprites/%2f..", |e| {
+                matches!(e, AssetPathError::PercentEncoding)
+            }),
+            ("%2e%2e", |e| matches!(e, AssetPathError::PercentEncoding)),
+            ("sprites/a.png#frag", |e| {
+                matches!(e, AssetPathError::Fragment)
+            }),
+            ("#frag", |e| matches!(e, AssetPathError::Fragment)),
         ];
         for (raw, predicate) in cases {
             let err = AssetRelPath::parse(raw).expect_err(raw);
@@ -328,6 +374,32 @@ mod tests {
             AssetRelPath::parse(&long),
             Err(AssetPathError::TooLong { .. })
         ));
+    }
+
+    #[test]
+    fn multibyte_and_four_byte_names_do_not_panic() {
+        for raw in [
+            "a€",
+            "€a",
+            "𝄞",
+            "sprites/a€.png",
+            "sprites/𝄞-NU.png",
+            "sprites/monsters/fallen1-NU.png",
+        ] {
+            let parsed = AssetRelPath::parse(raw).expect(raw);
+            assert_eq!(parsed.as_str(), raw);
+        }
+        // Four-character ASCII device names remain rejected.
+        assert!(matches!(
+            AssetRelPath::parse("COM1"),
+            Err(AssetPathError::WindowsReservedName { .. })
+        ));
+        assert!(matches!(
+            AssetRelPath::parse("lpt9.png"),
+            Err(AssetPathError::WindowsReservedName { .. })
+        ));
+        // And a 4-byte UTF-8 name is not mistaken for a device name.
+        assert!(AssetRelPath::parse("a€").is_ok());
     }
 
     #[test]

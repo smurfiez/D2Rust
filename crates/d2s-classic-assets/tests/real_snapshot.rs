@@ -8,7 +8,10 @@
 
 use std::path::PathBuf;
 
-use d2s_classic_assets::{LocalClassicPack, PngDecodeLimits, validate_slice};
+use d2s_classic_assets::{
+    AssetRelPath, LocalClassicPack, PngDecodeLimits, PngInputEncoding, decode_png_rgba8,
+    validate_slice,
+};
 
 #[test]
 fn real_snapshot_opt_in() {
@@ -33,7 +36,7 @@ fn real_snapshot_opt_in() {
     };
     let pack = LocalClassicPack::open(&root, &provenance).expect("open local classic pack");
     let report = validate_slice(&pack, PngDecodeLimits::default()).expect("validate slice");
-    assert!(report.verified_manifests.len() >= 3);
+    assert_eq!(report.verified_manifests.len(), 4);
     assert_eq!(report.build, pack.provenance().build());
 
     // fallen1 early sample: 8 directions, all modes cross-indexed.
@@ -77,8 +80,25 @@ fn real_snapshot_opt_in() {
     );
     assert_eq!(
         sorceress.encoding,
-        d2s_classic_assets::PngInputEncoding::Indexed8 { has_trns: true }
+        PngInputEncoding::Indexed {
+            bit_depth: 8,
+            has_trns: true
+        }
     );
+
+    // Flat missiles manifest (token -> sheet) is parsed boundedly and the
+    // firebolt page header is checked without decoding all missile pages.
+    assert_eq!(report.flat_sheet_tokens, 306);
+    assert_eq!(report.flat_sheets.len(), 1);
+    let firebolt = &report.flat_sheets[0];
+    assert_eq!(firebolt.token, "firebolt");
+    assert_eq!(firebolt.path.as_str(), "sprites/missiles/firebolt.png");
+    assert_eq!(
+        firebolt.page_size,
+        d2s_classic_assets::PixelSize::new(580, 1056)
+    );
+    assert_eq!(firebolt.directions, 16);
+    assert_eq!(firebolt.frames_per_direction, 5);
 
     // fallen1 NU decoded page should be present and palette-expanded to RGBA8.
     let fallen_nu = report
@@ -90,4 +110,28 @@ fn real_snapshot_opt_in() {
     assert_eq!(fallen_nu.decoded_bytes, 610 * 645 * 4);
     assert_eq!(report.decoded_pages.len(), 4);
     assert!(report.decoded_bytes() < 16 * 1024 * 1024);
+
+    // Local benign sub-byte indexed pages (1/2/4-bit) expand through the same
+    // bounded decoder; these are small retained snapshot files.
+    let samples = [
+        ("sprites/classes/valkyrie-HTH-NU.png", 1u8, (2u32, 2u32)),
+        ("sprites/classes/chargeBoltSentry-HTH-DD.png", 2, (152, 64)),
+        ("sprites/missiles/blade_shield_missile.png", 4, (100, 11)),
+    ];
+    for (path, bit_depth, (width, height)) in samples {
+        let rel = AssetRelPath::parse(path).unwrap();
+        let bytes = pack
+            .read_retained_file(&rel, d2s_classic_assets::SLICE_MAX_FILE_BYTES)
+            .unwrap();
+        let decoded = decode_png_rgba8(&bytes, PngDecodeLimits::default()).unwrap();
+        assert_eq!(
+            decoded.image.size(),
+            d2s_classic_assets::PixelSize::new(width, height)
+        );
+        assert!(matches!(
+            decoded.encoding,
+            PngInputEncoding::Indexed { bit_depth: found, .. } if found == bit_depth
+        ));
+        assert_eq!(decoded.image.pixels().len(), (width * height * 4) as usize);
+    }
 }

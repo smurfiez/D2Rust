@@ -2,9 +2,12 @@
 //!
 //! Evidence (read-only reference sources):
 //!
-//! * `d2rs/web/assets/itemArt-B-9yAROa.js` (`Ws`/`Rc`/`bae`) and the original
-//!   classic extraction worker (`extract-worker.cjs`, `clockwise`/`cofDirection`)
-//!   implement the same recursive interleave:
+//! * Actual current d2rs bundle files `d2rs/web/assets/itemArt-C93WoGHZ.js`
+//!   (`Ws`, `bae`, `Rc`; verified present) and
+//!   `d2rs/web/assets/itemArt--TgRdH_y.js` (`Rc`, `bae`), plus the original
+//!   classic extraction worker
+//!   `/Users/smurf/games/d2-survivors-web/extracted/desktop/dist/extract-worker.cjs`
+//!   (`clockwise`/`cofDirection`), implement the same recursive interleave:
 //!   `lut(8) = [4,0,5,1,6,2,7,3]`,
 //!   `lut(n) = lut(n/2).flatMap((d, i) => [d, n/2 + i])` for `n` in
 //!   `{16, 32, 64}`.

@@ -185,8 +185,13 @@ impl MonsterByteTotals {
     }
 }
 
-/// Parsed direction-major grid manifest (`classes.json`, `units.json`,
-/// `missiles.json`, `npcs.json` shape: `token -> mode -> sheet`).
+/// Parsed nested direction-major grid manifest (`classes.json`, `units.json`,
+/// `npcs.json`: `token -> mode -> sheet`).
+///
+/// The wrapper validates the two-level shape strictly: a flat
+/// `token -> sheet` record (the `missiles.json` shape) is rejected with a
+/// typed shape error instead of propagating sheet fields as mode names. Use
+/// [`FlatGridSheetManifest`] for flat grid documents.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GridSheetManifest {
     pub sheets: BTreeMap<String, BTreeMap<String, GridSheet>>,
@@ -203,8 +208,22 @@ impl GridSheetManifest {
         let mut sheets = BTreeMap::new();
         for (token, modes_value) in root {
             let modes_obj = as_object(modes_value, subject)?;
+            if looks_like_flat_grid_sheet(modes_obj) {
+                return Err(ManifestError::InvalidField {
+                    subject,
+                    field: token.clone(),
+                    reason: "expected nested token -> mode -> sheet map, found a flat grid-sheet record; use FlatGridSheetManifest".to_string(),
+                });
+            }
             let mut modes = BTreeMap::new();
             for (mode, sheet_value) in modes_obj {
+                if !sheet_value.is_object() {
+                    return Err(ManifestError::InvalidField {
+                        subject,
+                        field: format!("{token}.{mode}"),
+                        reason: "mode record must be a grid-sheet object".to_string(),
+                    });
+                }
                 let sheet = parse_grid_sheet(sheet_value)?;
                 modes.insert(mode.clone(), sheet);
             }
@@ -216,6 +235,57 @@ impl GridSheetManifest {
     pub fn sheet(&self, token: &str, mode: &str) -> Option<&GridSheet> {
         self.sheets.get(token)?.get(mode)
     }
+}
+
+/// Parsed flat direction-major grid manifest (`missiles.json`:
+/// `token -> sheet`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FlatGridSheetManifest {
+    pub sheets: BTreeMap<String, GridSheet>,
+}
+
+impl FlatGridSheetManifest {
+    pub fn from_json_bytes(bytes: &[u8], subject: &'static str) -> Result<Self, ManifestError> {
+        let value = parse_json(bytes, subject)?;
+        Self::from_value(&value, subject)
+    }
+
+    pub fn from_value(value: &Value, subject: &'static str) -> Result<Self, ManifestError> {
+        let root = as_object(value, subject)?;
+        let mut sheets = BTreeMap::new();
+        for (token, sheet_value) in root {
+            let obj = as_object(sheet_value, subject)?;
+            if !obj.contains_key("file")
+                && obj
+                    .values()
+                    .filter_map(Value::as_object)
+                    .any(looks_like_flat_grid_sheet)
+            {
+                return Err(ManifestError::InvalidField {
+                    subject,
+                    field: token.clone(),
+                    reason: "expected a flat token -> sheet grid record, found a nested mode map; use GridSheetManifest".to_string(),
+                });
+            }
+            let sheet = parse_grid_sheet(sheet_value)?;
+            sheets.insert(token.clone(), sheet);
+        }
+        Ok(Self { sheets })
+    }
+
+    pub fn sheet(&self, token: &str) -> Option<&GridSheet> {
+        self.sheets.get(token)
+    }
+
+    pub fn tokens(&self) -> impl Iterator<Item = &str> {
+        self.sheets.keys().map(String::as_str)
+    }
+}
+
+fn looks_like_flat_grid_sheet(obj: &Map<String, Value>) -> bool {
+    obj.get("file").is_some_and(Value::is_string)
+        || obj.get("pages").is_some_and(Value::is_array)
+        || (obj.contains_key("directions") && obj.contains_key("framesPerDirection"))
 }
 
 pub fn parse_grid_sheet(value: &Value) -> Result<GridSheet, ManifestError> {
@@ -296,9 +366,11 @@ pub fn parse_packed_sheet(value: &Value) -> Result<PackedSheet, ManifestError> {
             field: "frames".to_string(),
             reason: "must be a flat array of 7-number frame tuples".to_string(),
         })?;
-    let expected_numbers = (directions as usize)
-        .checked_mul(frames_per_direction as usize)
-        .and_then(|n| n.checked_mul(7))
+    let frame_count = directions
+        .checked_mul(frames_per_direction)
+        .ok_or(GeometryError::FrameCountOverflow)?;
+    let expected_numbers = (frame_count as usize)
+        .checked_mul(7)
         .ok_or(GeometryError::FrameCountOverflow)?;
     if frames_array.len() != expected_numbers {
         return Err(ManifestError::InvalidField {
@@ -869,5 +941,165 @@ mod tests {
                 GeometryError::InvalidEventFrame { .. }
             ))
         ));
+    }
+    #[test]
+    fn nested_and_flat_grid_documents_reject_each_others_shape() {
+        let sheet = json!({
+            "file": "sprites/missiles/firebolt.png",
+            "directions": 16,
+            "framesPerDirection": 5,
+            "frameWidth": 116,
+            "frameHeight": 66,
+            "originX": 58,
+            "originY": 76,
+            "fps": 25,
+            "blend": "add",
+            "light": {"radius": 7, "color": 7}
+        });
+        let flat_doc = json!({ "firebolt": sheet.clone(), "icebolt": sheet.clone() });
+        let flat = FlatGridSheetManifest::from_value(&flat_doc, "missiles.json").unwrap();
+        assert_eq!(
+            flat.tokens().collect::<Vec<_>>(),
+            vec!["firebolt", "icebolt"]
+        );
+        let firebolt = flat.sheet("firebolt").unwrap();
+        assert_eq!(firebolt.directions(), 16);
+        assert_eq!(firebolt.frames_per_direction(), 5);
+        assert_eq!(
+            firebolt.expected_page_size().unwrap(),
+            PixelSize::new(580, 1056)
+        );
+        assert_eq!(flat.sheet("missing"), None);
+
+        // Passing a flat missile document to the nested wrapper must fail on
+        // the shape instead of treating `file`/`directions`/... as mode names.
+        let nested_err = GridSheetManifest::from_value(&flat_doc, "missiles.json").unwrap_err();
+        match nested_err {
+            ManifestError::InvalidField { field, reason, .. } => {
+                assert_eq!(field, "firebolt");
+                assert!(reason.contains("flat grid-sheet record"));
+            }
+            other => panic!("unexpected nested error: {other:?}"),
+        }
+
+        // A nested classes-like document stays valid on the nested wrapper and
+        // is rejected as a flat document.
+        let nested_doc = json!({ "sorceress": { "NU": sheet.clone(), "A1": sheet.clone() } });
+        let nested = GridSheetManifest::from_value(&nested_doc, "classes.json").unwrap();
+        assert!(nested.sheet("sorceress", "NU").is_some());
+        assert!(nested.sheet("sorceress", "A1").is_some());
+        assert!(nested.sheet("sorceress", "file").is_none());
+        let flat_err = FlatGridSheetManifest::from_value(&nested_doc, "classes.json").unwrap_err();
+        match flat_err {
+            ManifestError::InvalidField { field, reason, .. } => {
+                assert_eq!(field, "sorceress");
+                assert!(reason.contains("nested mode map"));
+            }
+            other => panic!("unexpected flat error: {other:?}"),
+        }
+
+        // Scalar or malformed mode values fail explicitly, never become modes
+        // or sheets.
+        assert!(matches!(
+            GridSheetManifest::from_value(
+                &json!({"sorceress": {"NU": "sprites/classes/x.png"}}),
+                "classes.json"
+            ),
+            Err(ManifestError::InvalidField { .. })
+        ));
+        assert!(matches!(
+            GridSheetManifest::from_value(&json!({"sorceress": 7}), "classes.json"),
+            Err(ManifestError::NotAnObject { .. })
+        ));
+        assert!(matches!(
+            FlatGridSheetManifest::from_value(
+                &json!({"firebolt": "sprites/missiles/x.png"}),
+                "missiles.json"
+            ),
+            Err(ManifestError::NotAnObject { .. })
+        ));
+        assert!(matches!(
+            FlatGridSheetManifest::from_value(
+                &json!({"firebolt": {"directions": 16, "framesPerDirection": 5}}),
+                "missiles.json"
+            ),
+            Err(ManifestError::MissingField { .. })
+        ));
+    }
+
+    #[test]
+    fn percent_and_fragment_paths_fail_through_json_fields() {
+        let base = |path: &str| {
+            json!({
+                "file": path,
+                "directions": 1,
+                "framesPerDirection": 1,
+                "frameWidth": 4,
+                "frameHeight": 4,
+                "originX": 2,
+                "originY": 2
+            })
+        };
+        assert!(matches!(
+            parse_grid_sheet(&base("sprites/%2e%2e/x.png")),
+            Err(ManifestError::Path { .. })
+        ));
+        assert!(matches!(
+            parse_grid_sheet(&base("sprites/x.png#frag")),
+            Err(ManifestError::Path { .. })
+        ));
+        // Multibyte file and shadow paths remain valid JSON path inputs.
+        let mut valid = base("sprites/a€.png");
+        valid["shadow"] = json!("sprites/a€-shadow.png");
+        assert_eq!(
+            parse_grid_sheet(&valid).unwrap().file().as_str(),
+            "sprites/a€.png"
+        );
+        assert!(parse_grid_sheet(&base("sprites/a€.png")).is_ok());
+
+        let mut shadow_bad = base("sprites/a€.png");
+        shadow_bad["shadow"] = json!("sprites/x.png#frag");
+        assert!(matches!(
+            parse_grid_sheet(&shadow_bad),
+            Err(ManifestError::Path { .. })
+        ));
+
+        let bad_pages = json!({
+            "pages": ["sprites/monsters/%2e%2e/secret.png"],
+            "directions": 1,
+            "framesPerDirection": 2,
+            "frameWidth": 54,
+            "frameHeight": 62,
+            "originX": 27,
+            "originY": 57,
+            "frames": [0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 1, 1, 0, 0]
+        });
+        assert!(matches!(
+            parse_packed_sheet(&bad_pages),
+            Err(ManifestError::Path { .. })
+        ));
+        let bad_page_frag = {
+            let mut v = bad_pages;
+            v["pages"] = json!(["sprites/monsters/a.png#frag"]);
+            v
+        };
+        assert!(matches!(
+            parse_packed_sheet(&bad_page_frag),
+            Err(ManifestError::Path { .. })
+        ));
+        // A benign 4-byte UTF-8 filename is accepted through the packed
+        // `$pages` field as well as through `$file`/`$shadow` above.
+        let unicode_pages = json!({
+            "pages": ["sprites/monsters/a€.png"],
+            "directions": 1,
+            "framesPerDirection": 2,
+            "frameWidth": 54,
+            "frameHeight": 62,
+            "originX": 27,
+            "originY": 57,
+            "frames": [0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 1, 1, 0, 0]
+        });
+        let parsed = parse_packed_sheet(&unicode_pages).unwrap();
+        assert_eq!(parsed.pages()[0].as_str(), "sprites/monsters/a€.png");
     }
 }

@@ -1,9 +1,14 @@
 //! Classic gear `.bin` layout parser.
 //!
 //! Evidence (`extract-worker.cjs` `packSheet`, and game `zCe`/`BCe` in
-//! `itemArt-B-9yAROa.js`):
+//! `d2-survivors-web/extracted/desktop/dist/web/assets/itemArt-B-9yAROa.js`):
 //!
 //! * The shipped `.bin` is zlib-deflated (`DecompressionStream("deflate")`).
+//! * Gear manifests map sheet keys to `.bin` file names; aliases are allowed
+//!   (`sorceress.json` has 1,289 sheet keys mapping to 1,256 files, 33 aliases).
+//!   Across the seven class manifests an audit of unique referenced files found
+//!   10,586 unique `.bin` paths and all 10,586 existed; the 33 count above is
+//!   sheet-key aliasing, not missing files.
 //! * The decompressed payload is a version-1 layout:
 //!   `u8 directions`, `u16 LE framesPerDirection`, `u8 pageCount`,
 //!   `pageCount * (u16 LE width, u16 LE height)`,
