@@ -985,3 +985,92 @@ test('committed Sorceress timing fixture matches real-reference normalization wh
   assert.equal(result.content_verified, true);
   assert.equal(result.verification, 'full');
 });
+
+test('documented validate commands never mix fixtures across a content manifest', () => {
+  const readmePaths = [
+    '../../../fixtures/README.md',
+    '../README.md',
+  ];
+  const documentedCommands = [];
+  for (const readmePath of readmePaths) {
+    const text = readFileSync(new URL(readmePath, import.meta.url), 'utf8');
+    for (const blockMatch of text.matchAll(/```bash\n([\s\S]*?)```/g)) {
+      let current = '';
+      for (const rawLine of blockMatch[1].split('\n')) {
+        const line = rawLine.trim();
+        if (line.length === 0 || line.startsWith('#')) continue;
+        if (line.endsWith('\\')) {
+          current += `${line.slice(0, -1).trim()} `;
+          continue;
+        }
+        current += line;
+        documentedCommands.push({ readmePath, command: current.trim() });
+        current = '';
+      }
+    }
+  }
+
+  const normalizeMap = new Map();
+  for (const { command } of documentedCommands) {
+    if (!command.includes('tools/content-import/normalize-content.mjs')) continue;
+    const tokens = command.split(/\s+/);
+    const input = tokens[tokens.indexOf('--input') + 1];
+    const out = tokens[tokens.indexOf('--out') + 1];
+    assert.ok(input && out, `normalize command must document --input and --out: ${command}`);
+    if (normalizeMap.has(out)) {
+      assert.equal(normalizeMap.get(out), input, `conflicting documented inputs for manifest ${out}`);
+    }
+    normalizeMap.set(out, input);
+  }
+
+  const readExpectedRecordIds = (relativePath) => {
+    const input = JSON.parse(
+      readFileSync(fileURLToPath(new URL(`../../../${relativePath}`, import.meta.url)), 'utf8'),
+    );
+    return [...new Set(input.records.map((record) => record.id))].sort();
+  };
+  const readFixtureRecordIds = (relativePath) => {
+    const fixture = JSON.parse(
+      readFileSync(fileURLToPath(new URL(`../../../${relativePath}`, import.meta.url)), 'utf8'),
+    );
+    return [...fixture.content.record_ids].sort();
+  };
+
+  const validatedManifests = new Set();
+  for (const { readmePath, command } of documentedCommands) {
+    if (!command.includes('tools/behavior-reference/validate-fixtures.mjs')) continue;
+    const tokens = command.split(/\s+/);
+    const fixtures = [];
+    let content = null;
+    for (let i = 0; i < tokens.length; i += 1) {
+      if (tokens[i] === '--fixture') fixtures.push(tokens[i + 1]);
+      if (tokens[i] === '--content') content = tokens[i + 1];
+    }
+    if (content === null) continue;
+    assert.ok(fixtures.length > 0, `validate command with --content needs --fixture: ${command}`);
+    const inputPath = normalizeMap.get(content);
+    assert.ok(inputPath, `${readmePath} validates ${content} without a documented normalize command for it`);
+    const expectedRecordIds = readExpectedRecordIds(inputPath);
+    for (const fixturePath of fixtures) {
+      assert.ok(fixturePath, `validate command has missing --fixture value: ${command}`);
+      const fixtureRecordIds = readFixtureRecordIds(fixturePath);
+      assert.deepEqual(
+        fixtureRecordIds,
+        expectedRecordIds,
+        `${readmePath}: fixture ${fixturePath} does not belong to manifest ${content} (input ${inputPath})`,
+      );
+    }
+    if (!tokens.includes('--schema-only')) validatedManifests.add(content);
+  }
+
+  for (const expectedManifest of [
+    'artifacts/content/barbarian-fresh-start.content.json',
+    'artifacts/content/sorceress-fresh-start.content.json',
+  ]) {
+    assert.equal(
+      validatedManifests.has(expectedManifest),
+      true,
+      `READMEs must document a full validation command for ${expectedManifest}`,
+    );
+  }
+});

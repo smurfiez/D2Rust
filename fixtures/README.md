@@ -82,7 +82,6 @@ node tools/content-import/normalize-content.mjs \
 D2S_REFERENCE_ROOT=/Users/smurf/games \
 node tools/behavior-reference/validate-fixtures.mjs \
   --fixture fixtures/semantic/barbarian-fresh-start.fixture.json \
-  --fixture fixtures/semantic/sorceress-timing-boundaries.fixture.json \
   --content artifacts/content/barbarian-fresh-start.content.json
 
 D2S_REFERENCE_ROOT=/Users/smurf/games \
@@ -140,10 +139,13 @@ Outcome operators (existing schema, no new format invented):
   negative, non-number and unsafe values).
 
 The `expected_outcomes` array order is the fixture's canonical observation
-ordering; opening `visible` outcomes precede typed `mechanic` outcomes and
-timeline boundaries follow in tick order (`tick_1` offer, `tick_2` command,
-`tick_30` second boundary, paused/levelUp no-advance). Future `d2s-sim` owners
-should map dotted `target` paths to authoritative read-only projections and
+ordering. Outcome surfaces are interleaved in fixture order; there is no global
+grouping of all `visible` outcomes before all `mechanic` outcomes (for example,
+the Sorceress fixture lists `sorceress.attributes.visible` followed by
+`sorceress.max_life.mechanic` and other typed mechanic/visible entries before
+timeline boundaries in tick order: `tick_1` offer, `tick_2` command, `tick_30`
+second boundary, paused/levelUp no-advance). Future `d2s-sim` owners should map
+dotted `target` paths to authoritative read-only projections and
 `surface: "visible"` expectations to `d2s-client-api` projections; Bevy tests
 consume `d2s-client-api`/classic-assets only and never inspect mutable `Game`
 state directly.
