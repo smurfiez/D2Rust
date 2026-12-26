@@ -453,10 +453,7 @@ pub(crate) fn browser_diagnostic_with_limit(raw: &str, max_chars: usize) -> Stri
         .char_indices()
         .find(|(_, c)| matches!(c, ' ' | '\t' | '\n' | '\r' | '\u{000B}' | '\u{000C}'))
         .map(|(idx, c)| idx + c.len_utf8());
-    let aligned_scalar_start = aligned_start.map(|byte_idx| tail_raw[..byte_idx].chars().count());
     let tail_aligned = aligned_start.map(|idx| &tail_raw[idx..]).unwrap_or("");
-    let tail_aligned_unsafe = aligned_scalar_start
-        .is_some_and(|start| tail.iter().skip(start).any(|(_, context)| *context));
     // Context-free tail retention: the head/tail cut can fall inside a quoted
     // token or a path, so any retained tail containing path/quote context is
     // unsafe to redact independently (a filename after whitespace could be
@@ -469,11 +466,12 @@ pub(crate) fn browser_diagnostic_with_limit(raw: &str, max_chars: usize) -> Stri
     // context in the head (separators, quotes, or drive/URI-scheme prefixes
     // like `C:` / `file:`) as unsafe: a path starting in the head can
     // continue through the evicted middle into a filename-only suffix.
+    // `raw_tail_unsafe` already covers the aligned suffix (a subset of the
+    // raw tail), so no separate aligned-tail context check is needed.
     let tail_safe = !head_has_unsafe_context
         && !raw_tail_unsafe
         && !dropped_middle_unsafe
-        && !tail_aligned.is_empty()
-        && !tail_aligned_unsafe;
+        && !tail_aligned.is_empty();
     let map_ascii = |s: &str| -> String {
         s.chars()
             .map(|c| {
@@ -577,6 +575,30 @@ fn has_windows_drive_prefix(value: &str) -> bool {
 
 /// Whether an already-delimited token (quoted content or unquoted word core)
 /// is path/URI-shaped untrusted text that must not be echoed.
+/// Marker for a slash-less Windows-drive or URI-scheme prefix embedded in a
+/// token (for example `C:relative`, `file:relative`, or an attacker-prefixed
+/// run such as `xxxC:Users.smurf.private`): an ASCII alphabetic character
+/// immediately followed by `:` whose next character is not whitespace, a
+/// second `:`, or a slash/backslash (those shapes are handled by the token
+/// boundary, scheme, or separator rules). Returns `true` so the caller treats
+/// the token as path-shaped.
+fn has_slashless_drive_or_uri_prefix(token: &str) -> bool {
+    let mut chars = token.chars().peekable();
+    let mut prev: Option<char> = None;
+    while let Some(ch) = chars.next() {
+        if ch == ':'
+            && prev.is_some_and(|c| c.is_ascii_alphabetic())
+            && let Some(next) = chars.peek().copied()
+            && !next.is_whitespace()
+            && !matches!(next, ':' | '/' | '\\')
+        {
+            return true;
+        }
+        prev = Some(ch);
+    }
+    false
+}
+
 /// Index of a slash inside an otherwise plain unquoted token that starts a
 /// path-shaped substring after a field delimiter (for example
 /// `prefix::/Users/x`, `label:/a/b`, `x=(/a/b)`). Returns the byte index of
@@ -614,6 +636,28 @@ fn is_path_like_token(value: &str) -> bool {
         || value.contains("/../")
         || value.contains("/./")
         || value.contains('\\')
+        || has_slashless_drive_or_uri_prefix(value)
+}
+
+/// Bare filename-like token (for example `secret.json`) that may be the
+/// whitespace-separated filename half of an unquoted path whose path prefix
+/// was just redacted. Only consulted immediately after a redacted path token
+/// so ordinary typed filenames elsewhere (for example a hash-mismatch asset
+/// name) are preserved.
+fn is_bare_filename_token(value: &str) -> bool {
+    if value.len() < 3 || value == "/" || value == "." || value == ".." {
+        return false;
+    }
+    if is_mime_like(value) {
+        return false;
+    }
+    let has_alpha = value.chars().any(|c| c.is_ascii_alphanumeric());
+    let has_dot = value.contains('.');
+    has_alpha
+        && has_dot
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
 /// Redact the inner content of a quoted token when it is path-shaped,
@@ -640,6 +684,10 @@ fn redacted_quoted_content(content: &str) -> Option<String> {
 fn redact_path_like_tokens(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut rest = raw;
+    // Set when the previous token was emitted as `<redacted-path>` so a bare
+    // filename token immediately following it (the whitespace-separated
+    // filename half of an unquoted path) is redacted too.
+    let mut prev_redacted = false;
     while !rest.is_empty() {
         let first = rest.chars().next().expect("non-empty remainder");
         if first == '"' || first == '\'' {
@@ -695,10 +743,18 @@ fn redact_path_like_tokens(raw: &str) -> String {
             } else {
                 (content, false)
             };
-            match redacted_quoted_content(prefix) {
+            let quoted_redaction = redacted_quoted_content(prefix);
+            let quoted_redaction = match quoted_redaction {
+                None if prev_redacted && is_bare_filename_token(prefix) => {
+                    Some(REDACTED_PATH.to_string())
+                }
+                other => other,
+            };
+            match quoted_redaction {
                 Some(redacted) => {
                     out.push(quote);
                     out.push_str(&redacted);
+                    prev_redacted = true;
                     if truncated || close_idx.is_none() {
                         // Unterminated or longer than the scan window: stop
                         // here so no suffix of a huge value can leak.
@@ -708,6 +764,7 @@ fn redact_path_like_tokens(raw: &str) -> String {
                     rest = &after_open[close_idx.expect("checked above") + quote.len_utf8()..];
                 }
                 None => {
+                    prev_redacted = false;
                     if rest_is_unbounded {
                         // Beyond the bounded scan window with no path shape
                         // in the scanned prefix: stop; the final length bound
@@ -742,13 +799,16 @@ fn redact_path_like_tokens(raw: &str) -> String {
             .map(|(idx, _)| idx)
             .unwrap_or(rest.len());
         let token = &rest[..end];
-        push_unquoted_token(token, &mut out);
+        let was_redacted = push_unquoted_token(token, prev_redacted, &mut out);
+        prev_redacted = was_redacted;
         rest = &rest[end..];
     }
     out
 }
 
-fn push_unquoted_token(token: &str, out: &mut String) {
+/// Emit one unquoted token. Returns `true` when the token was emitted as
+/// `<redacted-path>` (so a following bare filename token is redacted too).
+fn push_unquoted_token(token: &str, prev_redacted: bool, out: &mut String) -> bool {
     // Keep trailing sentence punctuation outside the redaction marker.
     let trimmed_len = token
         .char_indices()
@@ -759,7 +819,12 @@ fn push_unquoted_token(token: &str, out: &mut String) {
     let (core, trailing) = token.split_at(trimmed_len);
     if core.is_empty() {
         out.push_str(token);
-        return;
+        return false;
+    }
+    if prev_redacted && is_bare_filename_token(core) {
+        out.push_str(REDACTED_PATH);
+        out.push_str(trailing);
+        return true;
     }
     if let Some((prefix, value)) = core.split_once('=')
         && !prefix.is_empty()
@@ -768,34 +833,40 @@ fn push_unquoted_token(token: &str, out: &mut String) {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
         && !value.is_empty()
     {
-        if is_mime_like(value) && embedded_path_start(value).is_none() && !is_path_like_token(value)
+        if is_mime_like(value)
+            && embedded_path_start(value).is_none()
+            && !is_path_like_token(value)
+            && !(prev_redacted && is_bare_filename_token(value))
         {
             out.push_str(token);
+            return false;
         } else if is_path_like_token(value)
             || embedded_path_start(value).is_some()
             || value.contains('/')
+            || (prev_redacted && is_bare_filename_token(value))
         {
             out.push_str(prefix);
             out.push('=');
             out.push_str(REDACTED_PATH);
             out.push_str(trailing);
+            return true;
         } else {
             out.push_str(token);
+            return false;
         }
-        return;
     }
     if core == "/" {
         out.push_str(token);
-        return;
+        return false;
     }
     if is_path_like_token(core) {
         out.push_str(REDACTED_PATH);
         out.push_str(trailing);
-        return;
+        return true;
     }
     if is_mime_like(core) {
         out.push_str(token);
-        return;
+        return false;
     }
     if let Some(index) = embedded_path_start(core) {
         if core[..index].contains('/') {
@@ -808,14 +879,15 @@ fn push_unquoted_token(token: &str, out: &mut String) {
             out.push_str(REDACTED_PATH);
         }
         out.push_str(trailing);
-        return;
+        return true;
     }
     if core.contains('/') {
         out.push_str(REDACTED_PATH);
         out.push_str(trailing);
-        return;
+        return true;
     }
     out.push_str(token);
+    false
 }
 
 /// Redact long hexadecimal digests from a diagnostic string so a displayed

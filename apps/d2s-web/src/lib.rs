@@ -996,6 +996,78 @@ mod tests {
                 "typed prefix: {out}"
             );
         }
+        // Slash-less drive/URI-scheme prefixes embedded after an alphanumeric
+        // run inside displayed head / full-window output (and the companion
+        // whitespace-separated filename) must not leak either.
+        for prefix in ["C:Users.smurf.private", "file:Users.smurf.private"] {
+            // Over-window: prefix lands in the displayed head.
+            let input = format!(
+                "{}{}{} CONTROLLED-TAIL.json",
+                "x".repeat(362),
+                prefix,
+                "Q".repeat(7800)
+            );
+            let bounded = browser_diagnostic(&input);
+            assert!(!bounded.contains("smurf"), "head leak: {bounded}");
+            assert!(!bounded.contains("private"), "head leak: {bounded}");
+            assert!(!bounded.contains("CONTROLLED-TAIL"), "tail leak: {bounded}");
+            assert!(bounded.ends_with("..."), "marker: {bounded}");
+            // Public scene_error boundaries (35/37-char typed prefixes).
+            for error in [
+                d2s_bevy::ClassicSceneError::UnsupportedAsset {
+                    subject: "probe".to_string(),
+                    reason: format!(
+                        "{}{}{} CONTROLLED-TAIL.json",
+                        "x".repeat(350),
+                        prefix,
+                        "Q".repeat(7800)
+                    ),
+                },
+                d2s_bevy::ClassicSceneError::InvalidPreparedScene {
+                    reason: format!(
+                        "{}{}{} CONTROLLED-TAIL.json",
+                        "x".repeat(350),
+                        prefix,
+                        "Q".repeat(7800)
+                    ),
+                },
+            ] {
+                let out = scene_error(&error);
+                assert!(!out.contains("smurf"), "scene leak: {out}");
+                assert!(!out.contains("private"), "scene leak: {out}");
+                assert!(!out.contains("CONTROLLED-TAIL"), "scene leak: {out}");
+            }
+            // Under-window: embedded prefix plus a separate filename token.
+            let input = format!(
+                "{}{}{} CONTROLLED-TAIL.json",
+                "x".repeat(10),
+                prefix,
+                "Q".repeat(234)
+            );
+            let bounded = browser_diagnostic(&input);
+            assert!(!bounded.contains("smurf"), "under-window leak: {bounded}");
+            assert!(!bounded.contains("private"), "under-window leak: {bounded}");
+            assert!(
+                !bounded.contains("CONTROLLED-TAIL"),
+                "under-window leak: {bounded}"
+            );
+        }
+        // Companion filename redaction only applies directly after a redacted
+        // path token; nominal typed filenames elsewhere survive.
+        assert_eq!(
+            browser_diagnostic("source hash mismatch for gear.json"),
+            "source hash mismatch for gear.json"
+        );
+        assert_eq!(
+            browser_diagnostic(
+                "source hash mismatch for gear.json: expected <digest>, got <digest>"
+            ),
+            "source hash mismatch for gear.json: expected <digest>, got <digest>"
+        );
+        assert_eq!(
+            browser_diagnostic("key=/home/other/secret.txt: tail"),
+            "key=<redacted-path>: tail"
+        );
         // MIME parsing whitelist parity unaffected by U+FEFF/U+0085 trim.
         assert_eq!(
             browser_diagnostic("application/json\u{feff}"),

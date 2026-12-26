@@ -144,6 +144,22 @@
         }
         return true;
       }
+      // Slash-less Windows-drive or URI-scheme prefix embedded in a token
+      // (C:relative, file:relative, or an attacker-prefixed run such as
+      // xxxC:Users.smurf.private): an ASCII alphabetic char followed by ":"
+      // whose next char is not whitespace, a second ":", or a slash/backslash
+      // (those are handled by the token boundary, scheme, or separator rules).
+      function hasSlashlessDriveOrUriPrefix(token) {
+        for (let i = 1; i < token.length; i += 1) {
+          if (token[i] === ":" && /[A-Za-z]/.test(token[i - 1])) {
+            const next = token[i + 1];
+            if (next !== undefined && !isRustWhitespace(next) && next !== ":" && next !== "/" && next !== "\\") {
+              return true;
+            }
+          }
+        }
+        return false;
+      }
       function embeddedPathStart(token) {
         for (let i = 1; i < token.length; i += 1) {
           if (token[i] === "/" && !/[A-Za-z0-9]/.test(token[i - 1])) return i;
@@ -164,7 +180,22 @@
           value.startsWith("../") ||
           value.includes("/../") ||
           value.includes("/./") ||
-          value.includes("\\")
+          value.includes("\\") ||
+          hasSlashlessDriveOrUriPrefix(value)
+        );
+      }
+      // Bare filename-like token (e.g. secret.json) that may be the
+      // whitespace-separated filename half of an unquoted path whose path
+      // prefix was just redacted. Only consulted immediately after a redacted
+      // path token, so ordinary typed filenames elsewhere (e.g. a hash
+      // mismatch asset name) are preserved.
+      function isBareFilenameToken(value) {
+        if (value.length < 3 || value === "/" || value === "." || value === "..") return false;
+        if (isMimeLike(value)) return false;
+        return (
+          /[A-Za-z0-9]/.test(value) &&
+          value.includes(".") &&
+          /^[A-Za-z0-9._-]+$/.test(value)
         );
       }
       function redactedQuotedContent(content) {
@@ -176,7 +207,9 @@
         if (rescanned !== content) return rescanned;
         return null;
       }
-      function pushUnquotedToken(token, out) {
+      // Emit one unquoted token. Returns true when the token was emitted as
+      // REDACTED_PATH (so a following bare filename token is redacted too).
+      function pushUnquotedToken(token, prevRedacted, out) {
         let trimmed = token.length;
         const trailingChars = ",;:)]}.!?";
         while (trimmed > 0 && trailingChars.includes(token[trimmed - 1])) trimmed -= 1;
@@ -184,7 +217,11 @@
         const trailing = token.slice(trimmed);
         if (core === "") {
           out.push(token);
-          return;
+          return false;
+        }
+        if (prevRedacted && isBareFilenameToken(core)) {
+          out.push(REDACTED_PATH + trailing);
+          return true;
         }
         const eq = core.indexOf("=");
         if (eq > 0) {
@@ -194,32 +231,36 @@
             if (
               isMimeLike(value) &&
               embeddedPathStart(value) <= 0 &&
-              !isPathLikeToken(value)
+              !isPathLikeToken(value) &&
+              !(prevRedacted && isBareFilenameToken(value))
             ) {
               out.push(token);
+              return false;
             } else if (
               isPathLikeToken(value) ||
               embeddedPathStart(value) > 0 ||
-              value.includes("/")
+              value.includes("/") ||
+              (prevRedacted && isBareFilenameToken(value))
             ) {
               out.push(key + "=" + REDACTED_PATH + trailing);
+              return true;
             } else {
               out.push(token);
+              return false;
             }
-            return;
           }
         }
         if (core === "/") {
           out.push(token);
-          return;
+          return false;
         }
         if (isPathLikeToken(core)) {
           out.push(REDACTED_PATH + trailing);
-          return;
+          return true;
         }
         if (isMimeLike(core)) {
           out.push(token);
-          return;
+          return false;
         }
         const embedded = embeddedPathStart(core);
         if (embedded > 0) {
@@ -230,17 +271,22 @@
           } else {
             out.push(core.slice(0, embedded) + REDACTED_PATH + trailing);
           }
-          return;
+          return true;
         }
         if (core.includes("/")) {
           out.push(REDACTED_PATH + trailing);
-          return;
+          return true;
         }
         out.push(token);
+        return false;
       }
       function redactPathLikeTokens(raw) {
         let out = "";
         let i = 0;
+        // Set when the previous token was emitted as REDACTED_PATH so a bare
+        // filename token immediately following it (the whitespace-separated
+        // filename half of an unquoted path) is redacted too.
+        let prevRedacted = false;
         while (i < raw.length) {
           const ch = raw[i];
           if (ch === '"' || ch === "'") {
@@ -275,9 +321,13 @@
               j += 1;
             }
             const content = close === -1 ? raw.slice(i + 1) : raw.slice(i + 1, close);
-            const redacted = redactedQuotedContent(content);
+            let redacted = redactedQuotedContent(content);
+            if (redacted === null && prevRedacted && isBareFilenameToken(content)) {
+              redacted = REDACTED_PATH;
+            }
             if (redacted !== null) {
               out += quote + redacted;
+              prevRedacted = true;
               if (close === -1) {
                 return out;
               }
@@ -285,6 +335,7 @@
               i = close + 1;
               continue;
             }
+            prevRedacted = false;
             if (close === -1) {
               out += quote + content;
               return out;
@@ -300,7 +351,9 @@
           }
           let j = i;
           while (j < raw.length && !isRustWhitespace(raw[j]) && !/["']/.test(raw[j])) j += 1;
-          pushUnquotedToken(raw.slice(i, j), { push: (piece) => (out += piece) });
+          prevRedacted = pushUnquotedToken(raw.slice(i, j), prevRedacted, {
+            push: (piece) => (out += piece),
+          });
           i = j;
         }
         return out;
@@ -385,14 +438,8 @@
         const rawTailUnsafe = tail.some((entry) => entry[1]);
         const tailRaw = tail.map((entry) => entry[0]).join("");
         let tailAligned = "";
-        let tailAlignedStart = -1;
         const ws = tailRaw.search(/[ \t\n\r\u000b\u000c]/);
-        if (ws >= 0) {
-          tailAligned = tailRaw.slice(ws + 1);
-          // The whitespace is one UTF-16 code unit, so the scalar offset in
-          // `tail` equals the UTF-16 index ws + 1.
-          tailAlignedStart = ws + 1;
-        }
+        if (ws >= 0) tailAligned = tailRaw.slice(ws + 1);
         // Context-free tail retention: the head/tail cut can fall inside a
         // quoted token or path, so a tail containing path/quote context is not
         // safe to redact independently (a filename after whitespace could be
@@ -405,16 +452,13 @@
         // Path context in the head (separators, quotes, or drive/URI-scheme
         // prefixes like C: / file:) counts, because a path starting in the
         // head can continue through the evicted middle into a filename-only
-        // suffix.
-        const tailAlignedUnsafe =
-          tailAlignedStart >= 0 &&
-          tail.slice(tailAlignedStart).some((entry) => entry[1]);
+        // suffix. rawTailUnsafe already covers the aligned suffix (a subset of
+        // the raw tail), so no separate aligned-tail context check is needed.
         const tailSafe =
           !headHasUnsafeContext &&
           !rawTailUnsafe &&
           !droppedMiddleUnsafe &&
-          tailAligned !== "" &&
-          !tailAlignedUnsafe;
+          tailAligned !== "";
         const headClean = sanitizeDiagnosticPiece(head);
         const tailClean = tailSafe ? sanitizeDiagnosticPiece(tailAligned) : "";
         const tailBudget = Math.min(MAX_ERROR_TAIL_BUDGET, Math.floor(MAX_ERROR_TEXT / 4));
