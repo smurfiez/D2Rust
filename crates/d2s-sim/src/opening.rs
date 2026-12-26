@@ -93,11 +93,30 @@ impl Card {
     }
 }
 
+/// Canonical Sorceress Normal opening hand in reference tree order: one level-1 skill card per
+/// tree — Fire Bolt (Fire), Charged Bolt (Lightning), Ice Bolt (Cold). Every reachable opening
+/// offer must carry exactly these cards in this order; duplicate, reordered or wrong-skill hands
+/// are unreachable and rejected by save validation.
+pub const SORCERESS_OPENING_HAND: [Card; SORCERESS_TREE_COUNT] = [
+    Card::new(OpeningSkill::FireBolt),
+    Card::new(OpeningSkill::ChargedBolt),
+    Card::new(OpeningSkill::IceBolt),
+];
+
+/// Whether `skill` is one of the Sorceress opening hand's skills (the only first-pick actions in
+/// this prototype).
+pub fn is_sorceress_opening_skill(skill: OpeningSkill) -> bool {
+    SORCERESS_OPENING_HAND
+        .iter()
+        .any(|card| card.skill == skill)
+}
+
 /// Roll the opening hand: one card per tree in tree order, consuming one gameplay RNG draw per
 /// non-empty tree candidate list (three draws total for this table, even though each list has one
-/// element). Uses `floor(draw * len)` exactly like the reference `any` helper.
+/// element). Uses `floor(draw * len)` exactly like the reference `any` helper. For the documented
+/// one-candidate table the result always equals [`SORCERESS_OPENING_HAND`].
 pub fn roll_opening_cards(rng: &mut SimRandom) -> [Card; SORCERESS_TREE_COUNT] {
-    let mut cards = [Card::new(OpeningSkill::FireBolt); SORCERESS_TREE_COUNT];
+    let mut cards = SORCERESS_OPENING_HAND;
     for (idx, tree) in SORCERESS_OPENING_CANDIDATES.iter().enumerate() {
         if tree.skills.is_empty() {
             continue;
@@ -161,5 +180,28 @@ mod tests {
                 .iter()
                 .all(|c| c.skills.len() == 1)
         );
+    }
+
+    #[test]
+    fn canonical_opening_hand_is_fixed_tree_order_fire_charged_ice() {
+        let names: Vec<&str> = SORCERESS_OPENING_HAND.iter().map(|c| c.name()).collect();
+        assert_eq!(names, vec!["Fire Bolt", "Charged Bolt", "Ice Bolt"]);
+        let trees: Vec<u8> = SORCERESS_OPENING_HAND.iter().map(|c| c.tree()).collect();
+        assert_eq!(trees, vec![1, 2, 3]);
+        assert!(SORCERESS_OPENING_HAND.iter().all(|c| c.level == 1));
+        for skill in [
+            OpeningSkill::FireBolt,
+            OpeningSkill::ChargedBolt,
+            OpeningSkill::IceBolt,
+        ] {
+            assert!(is_sorceress_opening_skill(skill));
+        }
+        // Every roll for representative seeds matches the canonical fixed hand, still consuming
+        // exactly three draws.
+        for seed in [0u32, 1, 0x1234_5678, u32::MAX] {
+            let mut rng = SimRandom::new(seed);
+            assert_eq!(roll_opening_cards(&mut rng), SORCERESS_OPENING_HAND);
+            assert_eq!(rng.draw_count(), 3);
+        }
     }
 }

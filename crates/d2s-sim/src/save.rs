@@ -24,14 +24,25 @@
 //! and saved state/opening-flag/hero-action combinations must be reachable (no blocked opening
 //! pick or exhausted-LevelUp softlock). Saved `SessionId`/`GenerationId` are always preserved on
 //! load, never reallocated.
+//!
+//! Opening lifecycle validation is exact to the controller transitions: `Tick(0)` is only
+//! pre-offer `Playing`/`Paused` with `opening_pick_pending == true`, no chosen action, no pending
+//! level-ups and zero gameplay RNG draws; `Tick >= 1` has the flag cleared, exactly the three
+//! opening-roll gameplay draws and a chosen opening-hand action for `Playing`/`Paused` (cooldown
+//! zero at `Tick(1)`). `LevelUp` opening offers exist only at `Tick(1)` with the canonical ordered
+//! hand `[Fire Bolt, Charged Bolt, Ice Bolt]` at level 1; duplicate, reordered or wrong-skill
+//! hands are rejected. Explicit unsupported non-opening level-ups exist only at `Tick >= 2` with
+//! an empty hand and the opening action already chosen. Prechosen tick-zero cards or a skipped
+//! offer flag are unreachable and rejected instead of silently skipping opening draws.
 
 use std::collections::BTreeSet;
 use std::fmt;
 
 use crate::command::{ClientCommand, CommandEnvelope};
-use crate::game::{Game, HeroState, LevelUpOffer, PlayState};
+use crate::cooldown::Cooldown;
+use crate::game::{ActionState, Game, HeroState, LevelUpOffer, PlayState};
 use crate::ids::{CommandId, GenerationId, SessionId, Tick};
-use crate::opening::SORCERESS_TREE_COUNT;
+use crate::opening::{SORCERESS_OPENING_HAND, SORCERESS_TREE_COUNT, is_sorceress_opening_skill};
 use crate::rng::{RngError, RngStreams};
 use crate::synthetic::{FoeState, GameTimer, ScenarioError, SyntheticPickup, SyntheticRules};
 use crate::timers::TimerQueue;
@@ -284,10 +295,48 @@ fn validate_pending_suffix(
     Ok(())
 }
 
-/// Validate that saved state, opening-pick flag and hero action agree with the prototype's
-/// reachable states. This rejects tampered/unreachable saves instead of restoring softlocked
-/// combinations (for example an opening pick immediately blocked by an already-chosen action, or
-/// a LevelUp offer with mismatched tick/cards).
+/// Deterministic RNG state reachable at a post-step boundary under the prototype's current
+/// draw schedule: no gameplay draws before the first step (`Tick(0)`); exactly three gameplay
+/// draws for the opening first-choice roll at the end of `Tick(1)`; no other current system
+/// draws gameplay, item-id or Shattered Light evidence randomness. If future mechanics add
+/// authoritative draws, this opening-lifecycle check must be extended with those evidenced draw
+/// positions instead of being relaxed.
+fn expected_rng_for_tick(run_seed: u32, tick: Tick) -> RngStreams {
+    let mut rng = RngStreams::new(run_seed);
+    if tick != Tick::ZERO {
+        for _ in 0..SORCERESS_TREE_COUNT {
+            let _ = rng.draw_gameplay();
+        }
+    }
+    rng
+}
+
+/// Validate that a chosen action is one of the Sorceress opening hand's skills.
+fn validate_opening_action(action: &ActionState) -> Result<(), SaveError> {
+    if !is_sorceress_opening_skill(action.skill) {
+        return Err(SaveError::InvalidPayload {
+            reason: "chosen action skill is not a Sorceress opening hand skill",
+        });
+    }
+    Ok(())
+}
+
+/// Validate that saved state, opening-pick flag, RNG opening lifecycle, offer/card data and hero
+/// action agree with the exact reachable states produced by the controller:
+///
+/// - `Tick(0)` is pre-offer only: `Playing`/`Paused`, `opening_pick_pending == true`, no chosen
+///   action, no pending level-ups and no gameplay RNG draws. A prechosen card, an already-cleared
+///   opening flag or any offer at tick zero is unreachable and rejected instead of restoring a
+///   state that would skip the opening roll.
+/// - `Tick >= 1` has `opening_pick_pending == false` and exactly three opening-roll gameplay
+///   draws. `Playing`/`Paused` require a chosen opening-hand action; at `Tick(1)` that action's
+///   cooldown must still be zero because no action phase has run yet.
+/// - `OpeningFirstPick` `LevelUp` is only reachable at `Tick(1)`, with `offer_tick == 1`, no
+///   chosen action and the canonical ordered hand `[Fire Bolt, Charged Bolt, Ice Bolt]` (level 1
+///   each, no duplicates/reorderings/wrong skills). This also preserves the exhausted-sequence
+///   softlock rejection for an empty pending queue at the opening pick.
+/// - `UnsupportedNonOpeningLevelUp` is explicit and only reachable at `Tick >= 2` after the
+///   opening action was chosen, with an empty hand and offer tick equal to the saved tick.
 fn validate_saved_state_shape(
     payload: &SimSavePayload,
     save_tick: Tick,
@@ -297,28 +346,58 @@ fn validate_saved_state_shape(
     let state = &payload.state;
     let hero = &payload.hero;
     let opening = payload.opening_pick_pending;
-    match state {
-        PlayState::Playing | PlayState::Paused if opening => {
-            if save_tick != Tick::ZERO {
-                return Err(SaveError::InvalidPayload {
-                    reason: "opening pick pending after tick zero",
-                });
-            }
-            if hero.action.is_some() {
-                return Err(SaveError::InvalidPayload {
-                    reason: "opening pick pending with a chosen action already set",
-                });
-            }
-        }
-        PlayState::LevelUp(_) if opening => {
+
+    if payload.rng != expected_rng_for_tick(payload.rng.run_seed(), save_tick) {
+        return Err(SaveError::InvalidPayload {
+            reason: "saved RNG state does not match opening lifecycle draws",
+        });
+    }
+
+    if save_tick == Tick::ZERO {
+        if !matches!(state, PlayState::Playing | PlayState::Paused) {
             return Err(SaveError::InvalidPayload {
-                reason: "opening pick pending while already in level-up state",
+                reason: "tick zero must be pre-offer playing or paused",
             });
         }
+        if !opening {
+            return Err(SaveError::InvalidPayload {
+                reason: "tick zero must have opening pick pending",
+            });
+        }
+        if hero.action.is_some() {
+            return Err(SaveError::InvalidPayload {
+                reason: "tick zero must not have a chosen action",
+            });
+        }
+        if hero.pending_level_ups != 0 {
+            return Err(SaveError::InvalidPayload {
+                reason: "tick zero must not have pending level-ups",
+            });
+        }
+        return Ok(());
+    }
+
+    if opening {
+        return Err(SaveError::InvalidPayload {
+            reason: if matches!(state, PlayState::LevelUp(_)) {
+                "opening pick pending while already in level-up state"
+            } else {
+                "opening pick pending after tick zero"
+            },
+        });
+    }
+
+    match state {
         PlayState::Playing | PlayState::Paused => {
-            if hero.action.is_none() {
+            let Some(action) = hero.action.as_ref() else {
                 return Err(SaveError::InvalidPayload {
                     reason: "playing or paused after opening without a chosen action",
+                });
+            };
+            validate_opening_action(action)?;
+            if save_tick == Tick::FIRST && action.cooldown != Cooldown::ZERO {
+                return Err(SaveError::InvalidPayload {
+                    reason: "first-tick chosen action cooldown must be zero",
                 });
             }
         }
@@ -330,6 +409,11 @@ fn validate_saved_state_shape(
             }
             match level.offer {
                 LevelUpOffer::OpeningFirstPick => {
+                    if save_tick != Tick::FIRST {
+                        return Err(SaveError::InvalidPayload {
+                            reason: "opening first-pick offer is only reachable at tick 1",
+                        });
+                    }
                     if hero.action.is_some() {
                         return Err(SaveError::InvalidPayload {
                             reason: "opening level-up has a chosen action already set",
@@ -345,6 +429,11 @@ fn validate_saved_state_shape(
                             reason: "opening level-up card level must be 1",
                         });
                     }
+                    if level.cards != SORCERESS_OPENING_HAND {
+                        return Err(SaveError::InvalidPayload {
+                            reason: "opening level-up cards must be the canonical ordered Sorceress hand",
+                        });
+                    }
                     if pending_is_empty && saved_next.is_none() {
                         return Err(SaveError::InvalidPayload {
                             reason: "exhausted sequence with no pending pick leaves opening level-up blocked",
@@ -352,16 +441,22 @@ fn validate_saved_state_shape(
                     }
                 }
                 LevelUpOffer::UnsupportedNonOpeningLevelUp => {
+                    if save_tick.get() < 2 {
+                        return Err(SaveError::InvalidPayload {
+                            reason: "non-opening level-up is only reachable at tick 2 or later",
+                        });
+                    }
                     if !level.cards.is_empty() {
                         return Err(SaveError::InvalidPayload {
                             reason: "unsupported non-opening level-up must have an empty hand",
                         });
                     }
-                    if hero.action.is_none() {
+                    let Some(action) = hero.action.as_ref() else {
                         return Err(SaveError::InvalidPayload {
                             reason: "non-opening level-up before opening action was chosen",
                         });
-                    }
+                    };
+                    validate_opening_action(action)?;
                 }
             }
         }
@@ -586,9 +681,10 @@ mod tests {
     use crate::game::{
         ActionState, GameInit, GameInitError, LevelUpOffer, LevelUpState, PlayState, TickOutcome,
     };
-    use crate::ids::{CommandId, GenerationId, RunSeed, SessionId, Tick};
-    use crate::opening::OpeningSkill;
+    use crate::ids::{CommandId, GenerationId, PickupId, RunSeed, SessionId, Tick};
+    use crate::opening::{Card, OpeningSkill, SORCERESS_OPENING_HAND};
     use crate::rng::RngStreams;
+    use crate::synthetic::{PickupEffect, SyntheticPickup, SyntheticScenario};
 
     fn session(raw: u64) -> SessionId {
         SessionId::new(raw).unwrap()
@@ -1217,6 +1313,352 @@ mod tests {
         assert!(matches!(
             Game::load_save(bad_light),
             Err(SaveError::Rng(RngError::SeedMismatch { .. }))
+        ));
+    }
+
+    #[test]
+    fn tick_zero_pre_offer_save_valid_and_prechosen_or_skipped_offer_rejected() {
+        let base = game();
+        let fresh = base.export_save().unwrap();
+        assert_eq!(fresh.tick(), Tick::ZERO);
+        assert!(fresh.payload.opening_pick_pending);
+        assert!(fresh.payload.hero.action.is_none());
+        assert_eq!(fresh.payload.hero.pending_level_ups, 0);
+        assert_eq!(fresh.payload.rng.gameplay_draws(), 0);
+
+        // The genuine tick-zero pre-offer save round-trips and ticks into the 3-draw opening
+        // LevelUp with the canonical hand.
+        let loaded = Game::load_save(fresh.clone()).unwrap();
+        assert_eq!(loaded.export_save().unwrap(), fresh);
+        let mut ticking = loaded;
+        let TickOutcome::Stepped(step) = ticking.step_tick().unwrap() else {
+            panic!();
+        };
+        assert_eq!(step.tick, tick(1));
+        assert_eq!(ticking.view().gameplay_draws(), 3);
+        let PlayState::LevelUp(level) = &step.post_state else {
+            panic!();
+        };
+        assert_eq!(level.offer, LevelUpOffer::OpeningFirstPick);
+        assert_eq!(level.cards, SORCERESS_OPENING_HAND.to_vec());
+        assert!(!ticking.export_save().unwrap().payload.opening_pick_pending);
+
+        // A paused tick-zero pre-offer save remains reachable/valid (pause/resume at tick zero
+        // only changes state and UI revision, never opening/RNG/action semantics).
+        let mut paused = Game::load_save(fresh.clone()).unwrap();
+        paused.pause().unwrap();
+        assert!(matches!(paused.view().state(), PlayState::Paused));
+        let paused_save = paused.export_save().unwrap();
+        assert_eq!(
+            Game::load_save(paused_save.clone())
+                .unwrap()
+                .export_save()
+                .unwrap(),
+            paused_save
+        );
+
+        // Skipped offer: tick-zero Playing with opening_pick_pending=false is unreachable.
+        let mut skipped = fresh.clone();
+        skipped.payload.opening_pick_pending = false;
+        assert!(matches!(
+            Game::load_save(skipped.clone()),
+            Err(SaveError::InvalidPayload {
+                reason: "tick zero must have opening pick pending"
+            })
+        ));
+
+        // Prechosen first card with the opening flag cleared (or still set) at tick zero is
+        // unreachable: no reachable transition chooses a card before tick 1's offer.
+        let mut prechosen = fresh.clone();
+        prechosen.payload.opening_pick_pending = false;
+        prechosen.payload.hero.action = Some(ActionState {
+            skill: OpeningSkill::FireBolt,
+            cooldown: Cooldown::ZERO,
+        });
+        assert!(matches!(
+            Game::load_save(prechosen.clone()),
+            Err(SaveError::InvalidPayload {
+                reason: "tick zero must have opening pick pending"
+            })
+        ));
+        let mut prechosen_with_flag = fresh.clone();
+        prechosen_with_flag.payload.hero.action = Some(ActionState {
+            skill: OpeningSkill::ChargedBolt,
+            cooldown: Cooldown::ZERO,
+        });
+        assert!(matches!(
+            Game::load_save(prechosen_with_flag),
+            Err(SaveError::InvalidPayload {
+                reason: "tick zero must not have a chosen action"
+            })
+        ));
+
+        // Tick zero cannot already be a LevelUp offer, pending level-ups or prefabricated RNG
+        // opening draws.
+        let mut tick_zero_levelup = fresh.clone();
+        tick_zero_levelup.payload.state = PlayState::LevelUp(LevelUpState {
+            offer_tick: Tick::ZERO,
+            offer: LevelUpOffer::OpeningFirstPick,
+            cards: SORCERESS_OPENING_HAND.to_vec(),
+        });
+        assert!(matches!(
+            Game::load_save(tick_zero_levelup),
+            Err(SaveError::InvalidPayload {
+                reason: "tick zero must be pre-offer playing or paused"
+            })
+        ));
+        let mut pending_levels = fresh.clone();
+        pending_levels.payload.hero.pending_level_ups = 1;
+        assert!(matches!(
+            Game::load_save(pending_levels),
+            Err(SaveError::InvalidPayload {
+                reason: "tick zero must not have pending level-ups"
+            })
+        ));
+        let mut prefabricated_rng = fresh.clone();
+        for _ in 0..3 {
+            let _ = prefabricated_rng.payload.rng.draw_gameplay();
+        }
+        assert!(matches!(
+            Game::load_save(prefabricated_rng),
+            Err(SaveError::InvalidPayload {
+                reason: "saved RNG state does not match opening lifecycle draws"
+            })
+        ));
+
+        // Compose the reachability proof: the unreachable prechosen controller (constructed only
+        // through crate-internal test field access) would tick without the opening offer and
+        // with zero gameplay draws, changing mechanics; its exported save must be rejected both
+        // before and after that illicit tick instead of silently continuing with skipped draws.
+        let mut malformed_game = game();
+        malformed_game.opening_pick_pending = false;
+        malformed_game.hero.action = Some(ActionState {
+            skill: OpeningSkill::FireBolt,
+            cooldown: Cooldown::ZERO,
+        });
+        let malformed_tick0_save = malformed_game.export_save().unwrap();
+        assert!(matches!(
+            Game::load_save(malformed_tick0_save),
+            Err(SaveError::InvalidPayload {
+                reason: "tick zero must have opening pick pending"
+            })
+        ));
+        let TickOutcome::Stepped(illicit) = malformed_game.step_tick().unwrap() else {
+            panic!();
+        };
+        assert_eq!(illicit.tick, tick(1));
+        assert!(matches!(illicit.post_state, PlayState::Playing));
+        assert_eq!(malformed_game.view().gameplay_draws(), 0);
+        let malformed_tick1_save = malformed_game.export_save().unwrap();
+        assert!(matches!(
+            Game::load_save(malformed_tick1_save),
+            Err(SaveError::InvalidPayload {
+                reason: "saved RNG state does not match opening lifecycle draws"
+            })
+        ));
+    }
+
+    #[test]
+    fn tick1_levelup_hand_is_canonical_ordered_and_other_hands_rejected() {
+        let base = levelup_game();
+        let save = base.export_save().unwrap();
+        assert_eq!(save.tick(), tick(1));
+        assert!(!save.payload.opening_pick_pending);
+        assert_eq!(save.payload.rng.gameplay_draws(), 3);
+        let PlayState::LevelUp(level) = &save.payload.state else {
+            panic!();
+        };
+        assert_eq!(level.offer, LevelUpOffer::OpeningFirstPick);
+        assert_eq!(level.offer_tick, tick(1));
+        assert_eq!(level.cards, SORCERESS_OPENING_HAND.to_vec());
+
+        // Legitimate tick-1 LevelUp load preserves the opening flag (false after the offer
+        // cleared it) and the exact canonical card data.
+        let loaded = Game::load_save(save.clone()).unwrap();
+        let loaded_save = loaded.export_save().unwrap();
+        assert_eq!(loaded_save, save);
+        assert!(!loaded_save.payload.opening_pick_pending);
+        let PlayState::LevelUp(loaded_level) = &loaded_save.payload.state else {
+            panic!();
+        };
+        assert_eq!(loaded_level.cards, SORCERESS_OPENING_HAND.to_vec());
+
+        // Every 3-tuple of opening-family skill cards is tried: only the canonical ordered
+        // [Fire Bolt, Charged Bolt, Ice Bolt] hand is accepted; duplicates, reorderings and
+        // wrong-skill mixtures of the three trees are rejected.
+        let skills = [
+            OpeningSkill::FireBolt,
+            OpeningSkill::ChargedBolt,
+            OpeningSkill::IceBolt,
+        ];
+        for (a, first) in skills.iter().enumerate() {
+            for (b, second) in skills.iter().enumerate() {
+                for (c, third) in skills.iter().enumerate() {
+                    let mut trial = save.clone();
+                    let PlayState::LevelUp(level) = &mut trial.payload.state else {
+                        panic!();
+                    };
+                    level.cards = vec![Card::new(*first), Card::new(*second), Card::new(*third)];
+                    let canonical = (a, b, c) == (0, 1, 2);
+                    if canonical {
+                        assert!(Game::load_save(trial).is_ok());
+                    } else {
+                        assert!(
+                            matches!(
+                                Game::load_save(trial),
+                                Err(SaveError::InvalidPayload {
+                                    reason: "opening level-up cards must be the canonical ordered Sorceress hand"
+                                })
+                            ),
+                            "non-canonical opening hand ({a},{b},{c}) must be rejected"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Wrong card level/count and an OpeningFirstPick at any other tick are also unreachable.
+        let mut wrong_level = save.clone();
+        if let PlayState::LevelUp(level) = &mut wrong_level.payload.state {
+            level.cards[1].level = 2;
+        }
+        assert!(matches!(
+            Game::load_save(wrong_level),
+            Err(SaveError::InvalidPayload {
+                reason: "opening level-up card level must be 1"
+            })
+        ));
+        let mut short_hand = save.clone();
+        if let PlayState::LevelUp(level) = &mut short_hand.payload.state {
+            level.cards.pop();
+        }
+        assert!(matches!(
+            Game::load_save(short_hand),
+            Err(SaveError::InvalidPayload {
+                reason: "opening level-up card count does not match Sorceress trees"
+            })
+        ));
+        let mut offer_at_tick2 = save.clone();
+        offer_at_tick2.tick = tick(2);
+        if let PlayState::LevelUp(level) = &mut offer_at_tick2.payload.state {
+            level.offer_tick = tick(2);
+        }
+        assert!(matches!(
+            Game::load_save(offer_at_tick2),
+            Err(SaveError::InvalidPayload {
+                reason: "opening first-pick offer is only reachable at tick 1"
+            })
+        ));
+
+        // Tick-1 Playing (post-pick) is reachable only with a chosen opening skill still at
+        // cooldown zero; no action phase has run before tick 2.
+        let mut picked = levelup_game();
+        picked
+            .apply_commands(vec![pick_env(&picked, 1, 0)])
+            .unwrap();
+        picked.apply_between_tick_commands().unwrap();
+        let picked_save = picked.export_save().unwrap();
+        assert!(matches!(picked_save.payload.state, PlayState::Playing));
+        assert!(Game::load_save(picked_save.clone()).is_ok());
+        let mut nonzero_cooldown = picked_save;
+        nonzero_cooldown
+            .payload
+            .hero
+            .action
+            .as_mut()
+            .expect("chosen action")
+            .cooldown = Cooldown::from_remaining_units(1_000);
+        assert!(matches!(
+            Game::load_save(nonzero_cooldown),
+            Err(SaveError::InvalidPayload {
+                reason: "first-tick chosen action cooldown must be zero"
+            })
+        ));
+    }
+
+    #[test]
+    fn unsupported_non_opening_levelup_is_explicit_and_validated() {
+        let scenario = SyntheticScenario {
+            pickups: vec![SyntheticPickup {
+                id: PickupId::new(5),
+                collect_tick: tick(1),
+                effect: PickupEffect::AddXp(10),
+            }],
+            ..SyntheticScenario::default()
+        };
+        let mut init = GameInit::synthetic(0x1234_5678, session(42));
+        init.generation = GenerationId::new(3);
+        init.scenario = scenario;
+        let mut game = Game::new(init).unwrap();
+        let _ = game.step_tick().unwrap(); // tick 1 opening LevelUp; pickup leaves pending level-up
+        game.apply_commands(vec![pick_env(&game, 1, 0)]).unwrap();
+        game.apply_between_tick_commands().unwrap();
+        let TickOutcome::Stepped(report) = game.step_tick().unwrap() else {
+            panic!();
+        };
+        assert_eq!(report.tick, tick(2));
+        assert!(matches!(
+            &report.post_state,
+            PlayState::LevelUp(level)
+                if level.offer == LevelUpOffer::UnsupportedNonOpeningLevelUp
+                    && level.cards.is_empty()
+        ));
+
+        // The explicit unsupported state is save/load stable, refuses direct stepping (NoAdvance)
+        // and rejects card picks rather than fabricating/approximating a later card roll.
+        let unsupported_save = game.export_save().unwrap();
+        let mut loaded = Game::load_save(unsupported_save.clone()).unwrap();
+        assert_eq!(loaded.export_save().unwrap(), unsupported_save);
+        assert!(matches!(
+            loaded.view().state(),
+            PlayState::LevelUp(level)
+                if level.offer == LevelUpOffer::UnsupportedNonOpeningLevelUp
+                    && level.cards.is_empty()
+                    && level.offer_tick == tick(2)
+        ));
+        assert!(matches!(
+            loaded.step_tick().unwrap(),
+            TickOutcome::NoAdvance(_)
+        ));
+        let rejected = loaded
+            .apply_commands(vec![pick_env(&loaded, 9, 0)])
+            .unwrap_err();
+        assert_eq!(rejected.reasons.len(), 1);
+        assert!(matches!(
+            rejected.reasons[0].kind,
+            CommandRejectKind::StateInconsistent { .. }
+        ));
+
+        // Unsupported non-opening offers cannot exist at tick 1, with cards, or without the
+        // opening action already chosen.
+        let mut at_tick1 = unsupported_save.clone();
+        at_tick1.tick = tick(1);
+        if let PlayState::LevelUp(level) = &mut at_tick1.payload.state {
+            level.offer_tick = tick(1);
+        }
+        assert!(matches!(
+            Game::load_save(at_tick1),
+            Err(SaveError::InvalidPayload {
+                reason: "non-opening level-up is only reachable at tick 2 or later"
+            })
+        ));
+        let mut with_cards = unsupported_save.clone();
+        if let PlayState::LevelUp(level) = &mut with_cards.payload.state {
+            level.cards = vec![Card::new(OpeningSkill::FireBolt)];
+        }
+        assert!(matches!(
+            Game::load_save(with_cards),
+            Err(SaveError::InvalidPayload {
+                reason: "unsupported non-opening level-up must have an empty hand"
+            })
+        ));
+        let mut no_action = unsupported_save;
+        no_action.payload.hero.action = None;
+        assert!(matches!(
+            Game::load_save(no_action),
+            Err(SaveError::InvalidPayload {
+                reason: "non-opening level-up before opening action was chosen"
+            })
         ));
     }
 }

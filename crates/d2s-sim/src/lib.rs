@@ -24,7 +24,10 @@
 //!   acknowledged and must be replaced by validated staging before large-state performance claims;
 //! - save/load of the synthetic prototype with preserved session/generation, pending commands,
 //!   exact sequence-suffix validation (`None` = exhausted after `u32::MAX`, never zero/default),
-//!   and explicit unsupported-resume handling.
+//!   reachable opening lifecycle/RNG/canonical-hand validation (no prechosen tick-zero or
+//!   skipped-offer saves), and explicit unsupported-resume handling;
+//! - atomic `pause`/`resume` revision checks, so a UI-revision overflow leaves state and
+//!   controller unchanged.
 //!
 //! This is **not** a full Sorceress or Act I implementation, and no value in the synthetic
 //! encounter is claimed as a D2/D2 Survivors damage, rate, mana or XP rule. Unsupported
@@ -67,7 +70,10 @@ pub use ids::{
     SessionId, TICK_DURATION, TICKS_PER_SECOND, TIME_UNITS_PER_SECOND, TIME_UNITS_PER_TICK, Tick,
     TickDuration, TickOverflow, TimerId,
 };
-pub use opening::{Card, OpeningSkill, SORCERESS_OPENING_CANDIDATES, SORCERESS_TREE_COUNT};
+pub use opening::{
+    Card, OpeningSkill, SORCERESS_OPENING_CANDIDATES, SORCERESS_OPENING_HAND, SORCERESS_TREE_COUNT,
+    is_sorceress_opening_skill,
+};
 pub use rng::{
     CosmeticRng, ITEM_ID_SALT, RngError, RngStreams, SHATTERED_LIGHT_SALT, SimRandom, StreamId,
     StreamSnapshot, roll_seed,

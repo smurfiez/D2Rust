@@ -741,6 +741,10 @@ impl Game {
     }
 
     /// Pause from `Playing`. Does not advance time, timers, RNG or consume queued commands.
+    ///
+    /// The fallible checked UI revision increment is computed before committing state; if it
+    /// overflows, returns `UiRevisionOverflow` and leaves the entire controller unchanged (state
+    /// remains `Playing`, revision unchanged, nothing else mutated).
     pub fn pause(&mut self) -> Result<StateTransition, SimError> {
         if !matches!(self.state, PlayState::Playing) {
             return Err(SimError::InvalidStateTransition {
@@ -748,8 +752,12 @@ impl Game {
                 action: "pause",
             });
         }
+        let next_ui_revision = self
+            .ui_revision
+            .checked_add(1)
+            .ok_or(SimError::UiRevisionOverflow)?;
         self.state = PlayState::Paused;
-        self.bump_ui_revision()?;
+        self.ui_revision = next_ui_revision;
         Ok(StateTransition {
             tick: self.tick,
             state: self.state.clone(),
@@ -759,6 +767,10 @@ impl Game {
 
     /// Resume from `Paused` to `Playing`. Does not advance time/timers/RNG; host accumulator resets
     /// interpolation metadata on the next playing frame.
+    ///
+    /// The fallible checked UI revision increment is computed before committing state; if it
+    /// overflows, returns `UiRevisionOverflow` and leaves the entire controller unchanged (state
+    /// remains `Paused`, revision unchanged, nothing else mutated).
     pub fn resume(&mut self) -> Result<StateTransition, SimError> {
         if !matches!(self.state, PlayState::Paused) {
             return Err(SimError::InvalidStateTransition {
@@ -766,8 +778,12 @@ impl Game {
                 action: "resume",
             });
         }
+        let next_ui_revision = self
+            .ui_revision
+            .checked_add(1)
+            .ok_or(SimError::UiRevisionOverflow)?;
         self.state = PlayState::Playing;
-        self.bump_ui_revision()?;
+        self.ui_revision = next_ui_revision;
         Ok(StateTransition {
             tick: self.tick,
             state: self.state.clone(),
@@ -2316,5 +2332,154 @@ mod tests {
         assert_eq!(game.view().pending_command_count(), 1);
         assert_eq!(game.view().tick(), tick(0));
         assert_eq!(game.view().gameplay_draws(), 0);
+    }
+
+    fn picked_at_tick1() -> Game {
+        let mut game = game_default(0);
+        let _ = game.step_tick().unwrap(); // tick 1 opening LevelUp
+        game.apply_commands(vec![pick_command(&game, 1, 0)])
+            .unwrap();
+        let _ = game.apply_between_tick_commands().unwrap();
+        assert!(matches!(game.view().state(), PlayState::Playing));
+        assert_eq!(game.view().tick(), tick(1));
+        game
+    }
+
+    #[test]
+    fn pause_revision_overflow_is_atomic_and_preserves_accumulator_epoch_and_carry() {
+        let mut game = picked_at_tick1();
+        let mut acc = HostFrameAccumulator::new();
+        // Establish active playing interpolation with a small carry; epoch 1.
+        let initial = acc.begin_frame(true, 0.01).unwrap();
+        assert_eq!(initial.ticks, 0);
+        assert_eq!(initial.interpolation_epoch, 1);
+        let carry_before = acc.carry_seconds();
+        let epoch_before = acc.interpolation().epoch;
+        let reset_before = acc.interpolation().reset_this_frame;
+        let alpha_before = acc.interpolation().alpha;
+        assert!(carry_before > 0.0);
+        assert!(acc.interpolation().active);
+
+        // Pause at UI revision u64::MAX fails in the checked increment. State/revision and every
+        // other controller field must remain exactly as before; interpolation epoch/carry do not
+        // drift or reset because playback never actually left Playing.
+        let valid_ui_revision = game.view().ui_revision();
+        game.ui_revision = u64::MAX;
+        let before = game.export_save().unwrap();
+        assert_eq!(game.pause().unwrap_err(), SimError::UiRevisionOverflow);
+        assert_eq!(game.export_save().unwrap(), before);
+        assert!(matches!(game.view().state(), PlayState::Playing));
+        assert_eq!(game.view().ui_revision(), u64::MAX);
+        assert_eq!(acc.interpolation().epoch, epoch_before);
+        assert_eq!(acc.interpolation().reset_this_frame, reset_before);
+        assert_eq!(acc.interpolation().alpha, alpha_before);
+        assert_eq!(acc.carry_seconds(), carry_before);
+        assert!(acc.interpolation().active);
+
+        // A subsequent playing host frame still sees the same epoch and carry (no extra reset or
+        // bit drift caused by the failed pause attempt).
+        let after_error_frame = acc.begin_frame(game.is_playing(), 0.0).unwrap();
+        assert!(game.is_playing());
+        assert_eq!(after_error_frame.interpolation_epoch, epoch_before);
+        assert!(!after_error_frame.resumed);
+        assert!(!after_error_frame.interpolation_reset);
+        assert_eq!(after_error_frame.carry_seconds, carry_before);
+        assert_eq!(after_error_frame.alpha, alpha_before);
+
+        // Restore a valid revision: conventional pause/resume still works, advances only UI
+        // revision/state (no time advance), and round-trips through save/load.
+        game.ui_revision = valid_ui_revision;
+        let paused = game.pause().unwrap();
+        assert!(matches!(paused.state, PlayState::Paused));
+        assert_eq!(paused.ui_revision, valid_ui_revision + 1);
+        assert_eq!(game.view().tick(), tick(1));
+        let paused_save = game.export_save().unwrap();
+        assert_eq!(
+            Game::load_save(paused_save.clone())
+                .unwrap()
+                .export_save()
+                .unwrap(),
+            paused_save
+        );
+        let nonplaying = acc.begin_frame(game.is_playing(), 0.2).unwrap();
+        assert!(!game.is_playing());
+        assert!(nonplaying.interpolation_reset);
+        assert_eq!(nonplaying.ticks, 0);
+        let epoch_paused = nonplaying.interpolation_epoch;
+        assert!(epoch_paused > epoch_before);
+        let still_paused = acc.begin_frame(game.is_playing(), 0.2).unwrap();
+        assert_eq!(still_paused.interpolation_epoch, epoch_paused);
+        assert!(!still_paused.interpolation_reset);
+        assert_eq!(acc.carry_seconds(), 0.0);
+        let resumed = game.resume().unwrap();
+        assert!(matches!(resumed.state, PlayState::Playing));
+        assert_eq!(resumed.ui_revision, valid_ui_revision + 2);
+        assert_eq!(game.view().tick(), tick(1));
+    }
+
+    #[test]
+    fn resume_revision_overflow_is_atomic_and_preserves_accumulator_epoch_and_carry() {
+        let mut game = picked_at_tick1();
+        let paused = game.pause().unwrap();
+        assert!(matches!(paused.state, PlayState::Paused));
+
+        // Host accumulator: play one active frame, then observe the non-playing frame once so its
+        // interpolation reset epoch is established before the failed resume.
+        let mut acc = HostFrameAccumulator::new();
+        let active = acc.begin_frame(true, 0.01).unwrap();
+        assert_eq!(active.interpolation_epoch, 1);
+        let nonplaying = acc.begin_frame(false, 0.2).unwrap();
+        assert!(nonplaying.interpolation_reset);
+        let paused_epoch = nonplaying.interpolation_epoch;
+        assert_eq!(paused_epoch, 2);
+        let stable_paused = acc.begin_frame(false, 0.2).unwrap();
+        assert_eq!(stable_paused.interpolation_epoch, paused_epoch);
+        assert!(!stable_paused.interpolation_reset);
+        assert_eq!(acc.carry_seconds(), 0.0);
+
+        // Resume at UI revision u64::MAX fails in the checked increment. State/revision and every
+        // field stay Paused/exact; the accumulator neither bumps epoch nor accumulates carry.
+        let valid_ui_revision = game.view().ui_revision();
+        game.ui_revision = u64::MAX;
+        let before = game.export_save().unwrap();
+        assert_eq!(game.resume().unwrap_err(), SimError::UiRevisionOverflow);
+        assert_eq!(game.export_save().unwrap(), before);
+        assert!(matches!(game.view().state(), PlayState::Paused));
+        assert_eq!(game.view().ui_revision(), u64::MAX);
+        assert_eq!(acc.interpolation().epoch, paused_epoch);
+        assert!(!acc.interpolation().active);
+        assert_eq!(acc.carry_seconds(), 0.0);
+        let after_error_frame = acc.begin_frame(game.is_playing(), 0.2).unwrap();
+        assert_eq!(after_error_frame.ticks, 0);
+        assert_eq!(after_error_frame.interpolation_epoch, paused_epoch);
+        assert!(!after_error_frame.interpolation_reset);
+        assert_eq!(after_error_frame.carry_seconds, 0.0);
+
+        // Restore a valid revision: conventional resume works, resets interpolation once, does
+        // not burst discarded paused time into carry/ticks, and only changes state/revision.
+        game.ui_revision = valid_ui_revision;
+        let resumed = game.resume().unwrap();
+        assert!(matches!(resumed.state, PlayState::Playing));
+        assert_eq!(resumed.ui_revision, valid_ui_revision + 1);
+        assert_eq!(game.view().tick(), tick(1));
+        let resume_plan = acc.begin_frame(game.is_playing(), 0.01).unwrap();
+        assert!(resume_plan.resumed);
+        assert!(resume_plan.interpolation_reset);
+        assert_eq!(resume_plan.interpolation_epoch, paused_epoch + 1);
+        assert_eq!(resume_plan.ticks, 0);
+        assert!(resume_plan.carry_seconds > 0.0 && resume_plan.carry_seconds < 0.011);
+        assert_eq!(after_error_frame.carry_seconds, 0.0);
+        // A pause after restoring valid state also works and round-trips.
+        let paused_again = game.pause().unwrap();
+        assert!(matches!(paused_again.state, PlayState::Paused));
+        assert_eq!(paused_again.ui_revision, valid_ui_revision + 2);
+        let save = game.export_save().unwrap();
+        assert_eq!(
+            Game::load_save(save.clone())
+                .unwrap()
+                .export_save()
+                .unwrap(),
+            save
+        );
     }
 }
