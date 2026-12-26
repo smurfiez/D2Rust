@@ -106,6 +106,31 @@
 //!   always 1, so the baseline `MonsterDefinition` from the verified Normal level-1 row is
 //!   exact and no scaling is applied here.
 //!
+//! # Fresh constructor precondition
+//!
+//! [`Director::start_normal_act_i`] models the source's fresh-run creation point: in
+//! `Game.reset` the `Director` constructor runs before `enterAct`'s `actBegan(5, None)` and
+//! before the first opening hand (three card-tree gameplay draws) or any other gameplay
+//! draw. It therefore **requires a fresh Normal Act I `RngStreams`**:
+//! - gameplay draw count is exactly `0` (no preexisting `simRandom()` draws),
+//! - the gameplay per-act begin map is empty (no act has begun yet),
+//! - gameplay seed equals `run_seed` and gameplay state equals that fresh seed.
+//!
+//! Failure is typed and checked before any staged clone, draw, `actBegan`, or director
+//! mutation: [`DirectorError::PreexistingGameplayDraws`] (with the found draw count),
+//! [`DirectorError::PreexistingActBegin`], [`DirectorError::RngGameplaySeedMismatch`] or
+//! [`DirectorError::NonFreshGameplayState`]. The complete `RngStreams` snapshot is left
+//! byte-for-byte unchanged (no draw consumed, `begun` unchanged, item-id/Shattered Light
+//! untouched). Already-advanced gameplay state cannot be reused by the constructor.
+//!
+//! The unused `item_id` and `shattered_light` streams may carry their own states/draw
+//! counts and are preserved bit-for-bit by construction; only the gameplay stream is drawn (20
+//! scenery draws) and then begun. Callers with preexisting gameplay draws (for example a
+//! late constructor call after the opening hand) must restore a saved world from
+//! [`DirectorCheckpoint`] with [`DirectorCheckpoint::into_parts_with_actors`] instead of
+//! reconstructing; the constructor deliberately rejects rather than persisting an offset
+//! that checkpoint verification cannot attribute to construction.
+//!
 //! # RNG draw sequence (exact evidence)
 //!
 //! Construction (`Director::new` in `Game.reset`, before `enterAct`):
@@ -162,8 +187,11 @@
 //! # Integrating with the parent controller
 //!
 //! - Construct once per fresh Normal Act I with [`Director::start_normal_act_i`] and the
-//!   same [`RngStreams`] the world owns: this performs the 20 pre-act scenery draws and
-//!   the `actBegan(5, None)` reset in source order. Do not call it on a resumed run.
+//!   same fresh, **zero-gameplay-draw** `RngStreams` the world owns: this performs the 20
+//!   pre-act scenery draws and the `actBegan(5, None)` reset in source order. It rejects
+//!   typed if gameplay already has draws/act-begins or a non-fresh state, leaving RNG
+//!   byte-identical. Call it before the first opening-hand draw. Do not call it on a
+//!   resumed/continued run.
 //! - Run [`Director::step`] at the source's director phase position (after hero movement,
 //!   before enemies/skills in `Game.stepWorld`), or, for a parent that connects after its
 //!   combat phases, pass the hero position and first call [`Director::remove_actor`] for
@@ -178,6 +206,10 @@
 //!   create [`DirectorCheckpoint::new`] / restore with [`DirectorCheckpoint::validate_against`].
 //!   Removing killed actors/scenery goes through [`Director::remove_actor`] /
 //!   [`Director::remove_scenery`]; `MonsterActor` itself is read-only to this module.
+//! - Resume/restore a saved world only with [`DirectorCheckpoint::into_parts_with_actors`]
+//!   (director + exact RNG + authoritative `MonsterActor` snapshot preserving health,
+//!   animation clocks, cooldowns and chill). There is deliberately no actor-dropping
+//!   `into_parts`; never rerun [`Director::start_normal_act_i`] on load.
 //! - Checkpoint and restore [`DirectorCheckpoint`] (director plus exact `RngStreams` and
 //!   authoritative `MonsterActor` snapshot) together; resuming must continue at the next
 //!   tick with the same RNG snapshot, actor positions and high-water ids, never calling
@@ -1204,6 +1236,12 @@ pub enum DirectorError {
     UnknownScenery(SceneryId),
     /// Checkpoint RNG streams snapshot differs from the supplied world RNG.
     RngStreamsMismatch,
+    /// Constructor requires a fresh gameplay stream with zero draws; found existing draws.
+    PreexistingGameplayDraws { found: u64 },
+    /// Constructor requires no recorded per-act begins on the fresh gameplay stream.
+    PreexistingActBegin,
+    /// Constructor requires the fresh gameplay state to equal its seed at zero draws.
+    NonFreshGameplayState { expected: u32, found: u32 },
 }
 
 impl fmt::Display for DirectorError {
@@ -1317,6 +1355,23 @@ impl fmt::Display for DirectorError {
             }
             Self::RngStreamsMismatch => {
                 f.write_str("checkpoint RNG streams differ from the supplied world RNG")
+            }
+            Self::PreexistingGameplayDraws { found } => {
+                write!(
+                    f,
+                    "PreexistingGameplayDraws: director constructor requires fresh Normal Act I RNG: gameplay stream already has {found} draws"
+                )
+            }
+            Self::PreexistingActBegin => {
+                f.write_str(
+                    "PreexistingActBegin: director constructor requires fresh Normal Act I RNG: gameplay stream already recorded act begins",
+                )
+            }
+            Self::NonFreshGameplayState { expected, found } => {
+                write!(
+                    f,
+                    "NonFreshGameplayState: director constructor requires fresh gameplay state {expected:#010x}, found {found:#010x}"
+                )
             }
         }
     }
@@ -1708,6 +1763,35 @@ fn advance_gameplay_state(mut state: u32, steps: u64) -> u32 {
     state
 }
 
+/// Fresh-constructor precondition for [`Director::start_normal_act_i`]: the supplied
+/// `RngStreams` must be a brand-new Normal Act I run (gameplay draws `0`, no act begins,
+/// gameplay seed and state equal the run seed). Read-only; any failure leaves the complete
+/// RNG snapshot unchanged and occurs before the 20 construction draws.
+fn verify_fresh_constructor_rng(rng: &RngStreams) -> Result<(), DirectorError> {
+    let gameplay = rng.gameplay();
+    if gameplay.draw_count() != 0 {
+        return Err(DirectorError::PreexistingGameplayDraws {
+            found: gameplay.draw_count(),
+        });
+    }
+    if !gameplay.act_begins().is_empty() {
+        return Err(DirectorError::PreexistingActBegin);
+    }
+    if gameplay.seed() != rng.run_seed() {
+        return Err(DirectorError::RngGameplaySeedMismatch {
+            expected: rng.run_seed(),
+            found: gameplay.seed(),
+        });
+    }
+    if gameplay.state() != gameplay.seed() {
+        return Err(DirectorError::NonFreshGameplayState {
+            expected: gameplay.seed(),
+            found: gameplay.state(),
+        });
+    }
+    Ok(())
+}
+
 /// Gameplay stream state immediately after `Director::start_normal_act_i`'s construction:
 /// a fresh run-seeded stream followed by `actBegan(5, None)` (0 gameplay draws after the
 /// begin; the 20 pre-act constructor draws remain counted in the draw counter).
@@ -1826,9 +1910,20 @@ impl<'de> Deserialize<'de> for Director {
 
 impl Director {
     /// Construct a fresh bounded Normal Act I Blood Moor director and replay the source
-    /// `Game.reset` constructor ordering on `rng`:
+    /// `Game.reset` constructor ordering on **fresh** `rng`:
     /// 1. five initial scenery placements (20 gameplay draws at the pre-act stream state);
     /// 2. `actBegan(5, None)` resetting the gameplay stream to the Act I stream.
+    ///
+    /// **Fresh precondition (checked before any mutation or draw):** the gameplay stream
+    /// must have `0` draws, an empty act-begin map, and fresh seed/state (`seed ==
+    /// run_seed == state`). Otherwise this returns
+    /// [`DirectorError::PreexistingGameplayDraws`] (or [`DirectorError::PreexistingActBegin`],
+    /// [`DirectorError::RngGameplaySeedMismatch`], [`DirectorError::NonFreshGameplayState`])
+    /// with the complete `RngStreams` snapshot byte-for-byte unchanged and no director
+    /// allocated. The unused `item_id` and `shattered_light` streams may carry their own
+    /// states and are preserved bit-for-bit. Call this before the first opening-hand draw;
+    /// restore saved runs through [`DirectorCheckpoint::into_parts_with_actors`], never by
+    /// reconstructing.
     ///
     /// The five initial placements are persisted in the returned director (ids `1..=5`,
     /// tick `0`, origin [`SceneryOrigin::Initial`]) as well as returned in
@@ -1846,6 +1941,8 @@ impl Director {
                 InvalidDirectorContent::MissingEncounterMonster(MONSTER_FALLEN1),
             ));
         }
+        // Fresh precondition: read-only, before cloning/staging/drawing/mutating anything.
+        verify_fresh_constructor_rng(rng)?;
         let mut staged_rng = rng.clone();
         let mut initial_scenery = Vec::with_capacity(INITIAL_PROPS as usize);
         for index in 0..INITIAL_PROPS {
@@ -3091,12 +3188,10 @@ impl DirectorCheckpoint {
         &self.actors
     }
 
-    /// Split into director and RNG ownership for resuming.
-    pub fn into_parts(self) -> (Director, RngStreams) {
-        (self.director, self.rng)
-    }
-
-    /// Split into director, RNG and authoritative actor snapshot ownership.
+    /// Split into director, RNG and authoritative actor snapshot ownership. This is the
+    /// only restore/destructuring form for saved worlds: it preserves the exact
+    /// `MonsterActor` snapshot (health, animation clocks, cooldowns, chill, positions,
+    /// facings). There is deliberately no actor-dropping `into_parts`.
     pub fn into_parts_with_actors(self) -> (Director, RngStreams, Vec<MonsterActor>) {
         (self.director, self.rng, self.actors)
     }

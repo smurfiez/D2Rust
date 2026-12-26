@@ -702,36 +702,203 @@ fn construction_consumes_20_pre_act_scenery_draws_then_act_began_5() {
 }
 
 #[test]
-fn construction_is_atomic_on_rng_draw_and_act_began_bounds() {
-    // Draw counter at the canonical safe-integer maximum: first draw fails typed, no
-    // director produced, and the original RNG (state/draws/begun/streams) is unchanged.
-    let base = RngStreams::new(0x1234_5678).unwrap();
-    let mut value = serde_json::to_value(&base).unwrap();
-    value["gameplay"]["draws"] = json!(MAX_SAFE_INTEGER);
-    let mut rng: RngStreams = serde_json::from_value(value).unwrap();
-    let before = rng.clone();
+fn constructor_rejects_preexisting_gameplay_draws_before_any_mutation() {
+    // Three prior gameplay draws plus non-default item-id/Shattered Light states:
+    // constructor rejects typed before the 20 property draws, actBegan(5), or any
+    // director/entity/pack allocation. The complete RNG snapshot stays byte-identical.
+    let seed = 0x1234_5678u32;
+    let mut rng = RngStreams::new(seed).unwrap();
+    let fresh_item = rng.snapshot(StreamId::ItemIds);
+    let fresh_light = rng.snapshot(StreamId::ShatteredLight);
+    for _ in 0..3 {
+        rng.draw_gameplay().unwrap();
+    }
+    for _ in 0..2 {
+        rng.draw_item_id().unwrap();
+    }
+    for _ in 0..2 {
+        rng.draw_shattered_light().unwrap();
+    }
+    assert_eq!(rng.snapshot(StreamId::Gameplay).draws, 3);
+    assert_eq!(rng.snapshot(StreamId::ItemIds).draws, fresh_item.draws + 2);
     assert_eq!(
-        Director::start_normal_act_i(&content(), &mut rng, zero()),
-        Err(DirectorError::Rng(RngError::CounterOutOfBounds {
-            stream: "gameplay"
-        }))
+        rng.snapshot(StreamId::ShatteredLight).draws,
+        fresh_light.draws + 2
     );
-    assert_eq!(rng, before);
+    let before = rng.clone();
+    let before_bytes = serde_json::to_string(&rng).unwrap();
+    let before_gameplay = rng.snapshot(StreamId::Gameplay);
+    let before_item = rng.snapshot(StreamId::ItemIds);
+    let before_light = rng.snapshot(StreamId::ShatteredLight);
+    assert!(rng.gameplay().act_begins().is_empty());
 
-    // actBegan begin counter at u32::MAX: the 20 scenery draws succeed on the staged
-    // clone, then actBegan fails; the whole construction commits nothing.
+    let err =
+        Director::start_normal_act_i(&content(), &mut rng, WorldPoint::from_units(4, -2).unwrap())
+            .unwrap_err();
+    assert_eq!(err, DirectorError::PreexistingGameplayDraws { found: 3 });
+    // Sanitized typed code (debug variant) and readable display with the found count.
+    let typed = format!("{err:?}");
+    assert!(typed.contains("PreexistingGameplayDraws"), "{typed}");
+    let display = err.to_string();
+    assert!(display.contains("fresh Normal Act I RNG"), "{display}");
+    assert!(display.contains('3'), "{display}");
+    assert!(
+        !display.contains('/'),
+        "display must not leak paths: {display}"
+    );
+
+    // Full RNG byte equality, every stream snapshot unchanged, no draw consumed, no begin.
+    assert_eq!(rng, before);
+    assert_eq!(serde_json::to_string(&rng).unwrap(), before_bytes);
+    assert_eq!(rng.snapshot(StreamId::Gameplay), before_gameplay);
+    assert_eq!(rng.snapshot(StreamId::ItemIds), before_item);
+    assert_eq!(rng.snapshot(StreamId::ShatteredLight), before_light);
+    assert_eq!(rng.snapshot(StreamId::Gameplay).draws, 3);
+    assert!(rng.gameplay().act_begins().is_empty());
+}
+
+#[test]
+fn constructor_rejects_begun_markers_and_nonfresh_gameplay_state_atomically() {
+    let seed = 0x1234_5678u32;
+    let base = RngStreams::new(seed).unwrap();
+
+    // Zero gameplay draws but an act-begin marker already present: must not be reused as
+    // a fresh constructor stream even though it would look draw-zero compatible.
+    for begun in [json!({"5": 1}), json!({"2": 1}), json!({"5": 1, "1": 2})] {
+        let mut value = serde_json::to_value(&base).unwrap();
+        value["gameplay"]["begun"] = begun;
+        let mut rng: RngStreams = serde_json::from_value(value).unwrap();
+        assert_eq!(rng.snapshot(StreamId::Gameplay).draws, 0);
+        let before = rng.clone();
+        let before_bytes = serde_json::to_string(&rng).unwrap();
+        let err = Director::start_normal_act_i(&content(), &mut rng, zero()).unwrap_err();
+        assert_eq!(err, DirectorError::PreexistingActBegin);
+        let display = err.to_string();
+        assert!(display.contains("PreexistingActBegin"), "{display}");
+        assert!(display.contains("fresh Normal Act I RNG"), "{display}");
+        assert_eq!(rng, before);
+        assert_eq!(serde_json::to_string(&rng).unwrap(), before_bytes);
+        assert!(!rng.gameplay().act_begins().is_empty());
+        assert_eq!(rng.snapshot(StreamId::Gameplay).draws, 0);
+    }
+
+    // Zero draws, empty begun map, but state not equal to fresh seed: reject typed before
+    // any property draw/begin. (Recorded as state/seed mismatch, not silently reset.)
     let mut value = serde_json::to_value(&base).unwrap();
-    value["gameplay"]["begun"] = json!({"5": u32::MAX});
+    value["gameplay"]["state"] = json!(0xdead_beefu32);
     let mut rng: RngStreams = serde_json::from_value(value).unwrap();
     let before = rng.clone();
+    let err = Director::start_normal_act_i(&content(), &mut rng, zero()).unwrap_err();
     assert_eq!(
-        Director::start_normal_act_i(&content(), &mut rng, zero()),
-        Err(DirectorError::Rng(RngError::ActBeganCounterOutOfBounds {
-            stream: "gameplay"
-        }))
+        err,
+        DirectorError::NonFreshGameplayState {
+            expected: seed,
+            found: 0xdead_beef,
+        }
+    );
+    assert!(format!("{err:?}").contains("NonFreshGameplayState"));
+    assert!(err.to_string().contains("NonFreshGameplayState"));
+    assert!(err.to_string().contains("fresh gameplay state"));
+    assert_eq!(rng, before);
+    assert_eq!(rng.snapshot(StreamId::Gameplay).draws, 0);
+    assert!(rng.gameplay().act_begins().is_empty());
+
+    // Zero draws/state matching that seed but gameplay seed diverges from run_seed.
+    let mut value = serde_json::to_value(&base).unwrap();
+    value["gameplay"]["seed"] = json!(seed ^ 1);
+    value["gameplay"]["state"] = json!(seed ^ 1);
+    let mut rng: RngStreams = serde_json::from_value(value).unwrap();
+    let before = rng.clone();
+    let err = Director::start_normal_act_i(&content(), &mut rng, zero()).unwrap_err();
+    assert_eq!(
+        err,
+        DirectorError::RngGameplaySeedMismatch {
+            expected: seed,
+            found: seed ^ 1,
+        }
     );
     assert_eq!(rng, before);
     assert_eq!(rng.snapshot(StreamId::Gameplay).draws, 0);
+    assert!(rng.gameplay().act_begins().is_empty());
+}
+
+#[test]
+fn fresh_constructor_preserves_unused_streams_and_tick_zero_checkpoint_is_valid() {
+    // Unused item-id and Shattered Light states may differ from zero; fresh gameplay is
+    // still accepted, tick-0 checkpoint stores cleanly, and unused streams stay bit-equal.
+    let seed = 0x1234_5678u32;
+    let hero = WorldPoint::from_units(3, -1).unwrap();
+    let mut rng = RngStreams::new(seed).unwrap();
+    rng.draw_item_id().unwrap();
+    rng.draw_item_id().unwrap();
+    rng.draw_shattered_light().unwrap();
+    let item_before = rng.snapshot(StreamId::ItemIds);
+    let light_before = rng.snapshot(StreamId::ShatteredLight);
+    let item_before_json = serde_json::to_string(rng.item_ids()).unwrap();
+    let light_before_json = serde_json::to_string(rng.shattered_light()).unwrap();
+    let light_plan_before = rng.shattered_light_plan_seed();
+    assert!(rng.gameplay().act_begins().is_empty());
+    assert_eq!(rng.snapshot(StreamId::Gameplay).draws, 0);
+
+    let init = Director::start_normal_act_i(&content(), &mut rng, hero).unwrap();
+    assert_eq!(init.initial_scenery.len(), 5);
+    assert_eq!(init.director.ticks(), 0);
+    assert_eq!(init.director.rng_draws(), INITIAL_CONSTRUCTION_DRAWS);
+    assert_eq!(init.director.rng_state(), ref_act_began_state(seed, 5, 0));
+    assert_eq!(rng.snapshot(StreamId::Gameplay).draws, 20);
+    assert_eq!(
+        rng.snapshot(StreamId::Gameplay).state,
+        ref_act_began_state(seed, 5, 0)
+    );
+    assert_eq!(rng.gameplay().act_begins().get(&5), Some(&1));
+    // Other streams bit-for-bit preserved (no reset or extra draws).
+    assert_eq!(rng.snapshot(StreamId::ItemIds), item_before);
+    assert_eq!(rng.snapshot(StreamId::ShatteredLight), light_before);
+    assert_eq!(
+        serde_json::to_string(rng.item_ids()).unwrap(),
+        item_before_json
+    );
+    assert_eq!(
+        serde_json::to_string(rng.shattered_light()).unwrap(),
+        light_before_json
+    );
+    assert_eq!(rng.shattered_light_plan_seed(), light_plan_before);
+
+    // Checkpoint at construction validates without any invalid draw offset.
+    let checkpoint = DirectorCheckpoint::new(init.director.clone(), rng.clone(), &[]).unwrap();
+    checkpoint.validate().unwrap();
+    let restored: DirectorCheckpoint =
+        serde_json::from_str(&serde_json::to_string(&checkpoint).unwrap()).unwrap();
+    assert_eq!(restored.validate(), Ok(()));
+    assert_eq!(restored.validate_against(&rng, &[]), Ok(()));
+}
+
+#[test]
+fn fresh_constructor_still_matches_all_golden_states_and_geometry_rollback() {
+    // Fresh gameplay is accepted for the golden seeds; construction draws/states unchanged.
+    let fresh_checks = [
+        (0x1234_5678u32, 0x4993_7c7fu32),
+        (0xdead_beef, 0xc4fd_3728),
+        (0, 0x6e46_241e),
+        (5, 0x5a80_f60e),
+    ];
+    for (seed, expected_state) in fresh_checks {
+        let mut rng = RngStreams::new(seed).unwrap();
+        assert_eq!(rng.snapshot(StreamId::Gameplay).draws, 0);
+        assert!(rng.gameplay().act_begins().is_empty());
+        let init = Director::start_normal_act_i(&content(), &mut rng, zero()).unwrap();
+        let snap = rng.snapshot(StreamId::Gameplay);
+        assert_eq!(snap.draws, 20, "seed {seed:#x}");
+        assert_eq!(snap.state, expected_state, "seed {seed:#x}");
+        assert_eq!(snap.state, ref_act_began_state(seed, 5, 0));
+        assert_eq!(rng.gameplay().act_begins().get(&5), Some(&1));
+        assert_eq!(init.director.run_seed(), seed);
+        // Saved without invalid offset even if other streams were already used.
+        DirectorCheckpoint::new(init.director.clone(), rng.clone(), &[])
+            .unwrap()
+            .validate()
+            .unwrap();
+    }
 
     // Geometry overflow during initial scenery placement also rolls back the staged RNG.
     let mut rng = RngStreams::new(0x1234_5678).unwrap();
@@ -740,6 +907,8 @@ fn construction_is_atomic_on_rng_draw_and_act_began_bounds() {
     let err = Director::start_normal_act_i(&content(), &mut rng, at_bound).unwrap_err();
     assert!(matches!(err, DirectorError::Geometry(_)), "got {err:?}");
     assert_eq!(rng, before);
+    assert_eq!(rng.snapshot(StreamId::Gameplay).draws, 0);
+    assert!(rng.gameplay().act_begins().is_empty());
 }
 
 // ---------------------------------------------------------------------------
@@ -1640,7 +1809,8 @@ fn tick_zero_checkpoint_preserves_initial_scenery_and_resume_does_not_respawn() 
     assert_eq!(restored, checkpoint);
     restored.validate().unwrap();
     restored.validate_against(&rng, &[]).unwrap();
-    let (mut director, mut rng) = restored.into_parts();
+    let (mut director, mut rng, empty_actors) = restored.into_parts_with_actors();
+    assert!(empty_actors.is_empty());
     // Initial scenery survived the roundtrip with identical ids/positions/metadata.
     assert_eq!(director.scenery(), init_scenery.as_slice());
     assert_eq!(director.scenery(), ref_init_scenery.as_slice());
@@ -2213,6 +2383,130 @@ fn authoritative_actor_context_mutations_are_rejected_and_legit_movement_is_acce
         Err(DirectorError::ActorKindMismatch {
             actor: actors[0].identity()
         })
+    );
+}
+
+#[test]
+fn saved_world_restores_via_into_parts_with_actors_preserving_status_and_no_reconstruction() {
+    let seed = 0x1234_5678u32;
+    let hero = zero();
+    let content = content();
+    let (mut director, mut rng, _) = fresh(seed, hero);
+    let outcome = director
+        .step(
+            DirectorInput {
+                hero_position: hero,
+            },
+            &mut rng,
+        )
+        .unwrap();
+    let mut actors = Vec::new();
+    actors_from_spawns(&mut actors, &outcome.spawns, &content);
+    assert_eq!(actors.len(), 5); // Fallen1 pack ids 1..4 + Zombie1 id 5
+    let zombie_index = 4;
+    assert_eq!(actors[zombie_index].content_id(), "zombie1");
+
+    // Give the authoritative actors non-trivial status: health below max, active chill,
+    // then real monster ticks next to the hero so the Zombie starts its attack animation
+    // (mode/action clock/cooldown) and consumes gameplay RNG through the monster phase.
+    let damage = actors[0].apply_ordinary_damage(3).unwrap();
+    assert!(!damage.killed);
+    assert_eq!(damage.applied_half, 3);
+    actors[0].apply_chill(36_000).unwrap();
+    actors[1].apply_chill(12_000).unwrap();
+    assert_eq!(actors[0].health().current(), actors[0].health().max() - 3);
+    assert_eq!(actors[0].chilled_for_units(), 36_000);
+
+    let zombie_spot = actors[zombie_index].position();
+    let target = HeroTarget::new(zombie_spot, HealthHalf::full_life_units(80).unwrap());
+    let draws_before_monsters = rng.snapshot(StreamId::Gameplay).draws;
+    for _ in 0..2 {
+        let tick =
+            tick_monsters(&mut actors, &target, &mut rng, MotionEligibility::Allowed).unwrap();
+        assert!(tick.advanced());
+    }
+    assert!(
+        actors[zombie_index].mode().attack().is_some(),
+        "Zombie must be in attack animation mode: {:?}",
+        actors[zombie_index].mode()
+    );
+    assert!(actors[zombie_index].action_clock_units() > 0);
+    assert!(rng.snapshot(StreamId::Gameplay).draws > draws_before_monsters);
+    assert!(actors[0].health().current() < actors[0].health().max());
+    assert!(actors[0].chilled_for_units() > 0);
+
+    // Quiescent general checkpoint: sync exact RNG + authoritative actors, save, reload.
+    director.sync_quiescent_context(&rng, &actors).unwrap();
+    let checkpoint = DirectorCheckpoint::new(director.clone(), rng.clone(), &actors).unwrap();
+    let restored: DirectorCheckpoint =
+        serde_json::from_str(&serde_json::to_string(&checkpoint).unwrap()).unwrap();
+    assert_eq!(restored.validate(), Ok(()));
+    restored.validate_against(&rng, &actors).unwrap();
+
+    // Restore the saved world by destructuring with into_parts_with_actors, never by
+    // calling Director::start_normal_act_i again (which would also reject nonfresh RNG).
+    let mut rng_clone = rng.clone();
+    assert!(matches!(
+        Director::start_normal_act_i(&content, &mut rng_clone, hero),
+        Err(DirectorError::PreexistingGameplayDraws { .. })
+    ));
+    let (mut resumed, mut resumed_rng, resumed_actors) = restored.into_parts_with_actors();
+    assert_eq!(resumed.ticks(), 1);
+    assert_eq!(resumed.run_seed(), seed);
+    assert_eq!(resumed.scenery().len(), 10);
+    assert_eq!(resumed_actors, actors);
+    // Health, animation clocks, cooldown and chill are all preserved exactly.
+    assert_eq!(resumed_actors[0].health(), actors[0].health());
+    assert_eq!(
+        resumed_actors[0].health().current(),
+        actors[0].health().max() - 3
+    );
+    assert_eq!(
+        resumed_actors[0].chilled_for_units(),
+        actors[0].chilled_for_units()
+    );
+    assert!(resumed_actors[0].chilled_for_units() > 0);
+    assert_eq!(
+        resumed_actors[zombie_index].mode(),
+        actors[zombie_index].mode()
+    );
+    assert!(resumed_actors[zombie_index].mode().attack().is_some());
+    assert_eq!(
+        resumed_actors[zombie_index].action_clock_units(),
+        actors[zombie_index].action_clock_units()
+    );
+    assert_eq!(
+        resumed_actors[zombie_index].cooldown_units(),
+        actors[zombie_index].cooldown_units()
+    );
+    assert_eq!(resumed_actors, actors);
+
+    // The continued director tick matches an uninterrupted control world with the same
+    // restored RNG and authoritative actors; no reconstruction/reroll occurs.
+    let mut control = director;
+    let mut control_rng = rng;
+    let resumed_outcome = resumed
+        .step(
+            DirectorInput {
+                hero_position: hero,
+            },
+            &mut resumed_rng,
+        )
+        .unwrap();
+    let control_outcome = control
+        .step(
+            DirectorInput {
+                hero_position: hero,
+            },
+            &mut control_rng,
+        )
+        .unwrap();
+    assert_eq!(resumed_outcome, control_outcome);
+    assert_eq!(resumed_outcome.tick, 2);
+    assert_eq!(resumed_rng, control_rng);
+    assert_eq!(
+        resumed_actors, actors,
+        "director phase leaves actor state to the world"
     );
 }
 
