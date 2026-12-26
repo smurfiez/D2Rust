@@ -1,0 +1,9 @@
+/target/
+/assets/
+/artifacts/
+/.local/
+**/*.rs.bk
+*.profraw
+.DS_Store
+node_modules/
+# Keep Cargo.lock deterministic. Do not ignore generated content manifests or semantic fixtures.

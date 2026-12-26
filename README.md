@@ -1,0 +1,42 @@
+# D2Rust
+
+A clean, ground-up Rust/Bevy implementation of D2 Survivors.
+
+## Current phase
+
+**Gate 0 — foundation and mechanic/content inventory.** The project is not yet a playable game.
+
+- Mechanics reference: D2 Survivors `20261224.1` (`b9cdbd537`), pinned for the first port.
+- Default and first complete presentation: Classic 2D.
+- Targets: Windows, macOS, Linux and web (`wasm32-unknown-unknown`).
+- Authoritative gameplay: deterministic Rust, with explicitly ordered systems and seeded named RNG streams.
+- No JavaScript-runtime bit parity, JS world-hash compatibility or legacy replay compatibility is required.
+- New replay verification will be derived later from the new stable Rust core.
+- D2R characters and D2R-style UI are optional later enhancements and never block Classic.
+
+## Workspace rules
+
+Read [AGENTS.md](AGENTS.md) and [docs/OWNERSHIP.md](docs/OWNERSHIP.md) before editing. Only write within your assigned scope. Do not modify the legacy `d2`, `d2-survivors-web`, `d2rs` or private-server repositories.
+
+No copyrighted game bundle, sprite, texture, audio, model, CASC/MPQ archive or OPFS pack may be committed. Local generated assets live under the ignored `assets/` directory. Committed fixtures describe permitted mechanics and expected behavior without embedding proprietary art bytes.
+
+## Build
+
+The workspace currently contains only foundation binaries; this is not a playable application.
+
+```bash
+cargo test --workspace
+cargo build -p d2s-desktop
+cargo build -p d2s-web --target wasm32-unknown-unknown
+node tools/asset-check/check-assets.mjs
+```
+
+## Documentation
+
+- [Build pin](docs/BUILD-PIN.md)
+- [Mechanics inventory](docs/MECHANICS.md)
+- [Determinism contract](docs/DETERMINISM.md)
+- [Ownership and dependency DAG](docs/OWNERSHIP.md)
+- [Swarm operating model](docs/SWARM.md)
+- [Coverage](docs/COVERAGE.md)
+- [Validation](docs/VALIDATION.md)
