@@ -11,8 +11,9 @@
 //!
 //! Important honesty boundaries:
 //! - The synthetic encounter has only a synthetic `distance` for foes and no authoritative
-//!   hero position or facing. Positions/facings are therefore reported as
-//!   [`ProjectionField::Unavailable`] rather than assuming `distance` equals screen coordinates.
+//!   hero position, facing or animation/frame state. Positions/facings/animations are therefore
+//!   reported as [`ProjectionField::Unavailable`] rather than assuming `distance` equals screen
+//!   coordinates or inferring animation from range, velocity or cooldown.
 //! - Presentation positions, if added later, are logical 800x600-style pixels (right/down).
 //! - Mana/max-mana is NOT derived from Energy: the current content documentation does not
 //!   establish an Energy -> max mana relation. [`ProjectionUnavailable::ManaRelationNotEvidenced`]
@@ -195,6 +196,18 @@ pub struct ScreenFacing {
     pub cardinal: u8,
 }
 
+/// Authoritative animation projection input.
+///
+/// The current model has no authoritative animation/frame timeline (no grounded semantic action,
+/// facing-dependent clip, sequence or duration state). Every hero/foe projection therefore
+/// reports `ProjectionField::Unavailable(ProjectionUnavailable::AnimationStateNotModelled)`.
+/// This type is intentionally uninhabited today so a host adapter cannot fabricate or receive an
+/// `Available` animation value until grounded authoritative animation state exists; future
+/// grounded fields must extend/replace this type rather than inferring animation from synthetic
+/// range, velocity or cooldown.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum AnimationProjection {}
+
 /// Read-only hero projection input.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HeroProjectionInput {
@@ -215,6 +228,8 @@ pub struct HeroProjectionInput {
     pub action: Option<ActionState>,
     pub position: ProjectionField<ScreenPointPx>,
     pub facing: ProjectionField<ScreenFacing>,
+    /// Always explicitly unavailable until authoritative animation/frame semantics exist.
+    pub animation: ProjectionField<AnimationProjection>,
 }
 
 /// Read-only foe projection input.
@@ -229,6 +244,8 @@ pub struct FoeProjectionInput {
     pub target_eligible: bool,
     pub position: ProjectionField<ScreenPointPx>,
     pub facing: ProjectionField<ScreenFacing>,
+    /// Always explicitly unavailable until authoritative animation/frame semantics exist.
+    pub animation: ProjectionField<AnimationProjection>,
 }
 
 /// One entity's projection input.
@@ -257,6 +274,13 @@ impl EntityProjectionInput {
         match self {
             Self::Hero(hero) => hero.facing,
             Self::Foe(foe) => foe.facing,
+        }
+    }
+
+    pub fn animation(&self) -> ProjectionField<AnimationProjection> {
+        match self {
+            Self::Hero(hero) => hero.animation,
+            Self::Foe(foe) => foe.animation,
         }
     }
 }
@@ -498,6 +522,14 @@ mod tests {
             hero.facing.unavailable_reason(),
             Some(ProjectionUnavailable::FacingNotModelled)
         );
+        assert_eq!(
+            hero.animation.unavailable_reason(),
+            Some(ProjectionUnavailable::AnimationStateNotModelled)
+        );
+        assert!(matches!(
+            hero.animation,
+            ProjectionField::Unavailable(ProjectionUnavailable::AnimationStateNotModelled)
+        ));
         let roar = {
             let view = game.view();
             view.foes().next().unwrap().clone()
@@ -512,6 +544,28 @@ mod tests {
             foe_projection.position.unavailable_reason(),
             Some(ProjectionUnavailable::PositionNotModelled)
         );
+        assert_eq!(
+            foe_projection.facing.unavailable_reason(),
+            Some(ProjectionUnavailable::FacingNotModelled)
+        );
+        assert_eq!(
+            foe_projection.animation.unavailable_reason(),
+            Some(ProjectionUnavailable::AnimationStateNotModelled)
+        );
+        // A foe is alive/within synthetic range with a small synthetic distance; animation must
+        // still be explicitly unavailable (never inferred from range/distance/eligibility).
+        assert!(foe_projection.target_eligible);
+        assert!(matches!(
+            foe_projection.animation,
+            ProjectionField::Unavailable(ProjectionUnavailable::AnimationStateNotModelled)
+        ));
+        // Both visited entity projections carry explicit animation unavailability.
+        for (_, entity) in &visited {
+            assert_eq!(
+                entity.animation().unavailable_reason(),
+                Some(ProjectionUnavailable::AnimationStateNotModelled)
+            );
+        }
 
         // HUD input: life/max life/elapsed ticks are authoritative; mana is never fabricated from
         // energy or synthetic currency; other unproven counters stay typed unavailable.
@@ -591,6 +645,20 @@ mod tests {
             hero.action.as_ref().unwrap().skill,
             crate::opening::OpeningSkill::ChargedBolt
         );
+        assert_eq!(
+            hero.animation.unavailable_reason(),
+            Some(ProjectionUnavailable::AnimationStateNotModelled)
+        );
+        // Casting/cooldown/action state must not invent animation either.
+        {
+            let view = game.view();
+            let foe = view.foes().next().unwrap().clone();
+            let foe_projection = view.foe_projection(&foe);
+            assert_eq!(
+                foe_projection.animation.unavailable_reason(),
+                Some(ProjectionUnavailable::AnimationStateNotModelled)
+            );
+        }
         let UiProjectionScreen::Hud(hud) = game.view().ui_projection().screen else {
             panic!("post-pick should project a HUD");
         };

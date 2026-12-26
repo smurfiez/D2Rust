@@ -89,10 +89,10 @@ pub use opening::{
     is_sorceress_opening_skill,
 };
 pub use projection::{
-    DomainEntityId, DomainEntityKey, EntityProjectionInput, FoeProjectionInput,
-    HeroProjectionInput, HudProjectionInput, LevelUpProjectionInput, OfferedCardProjection,
-    ProjectionField, ProjectionUnavailable, ScreenFacing, ScreenPointPx, UiProjectionInput,
-    UiProjectionScreen, UiRevision,
+    AnimationProjection, DomainEntityId, DomainEntityKey, EntityProjectionInput,
+    FoeProjectionInput, HeroProjectionInput, HudProjectionInput, LevelUpProjectionInput,
+    OfferedCardProjection, ProjectionField, ProjectionUnavailable, ScreenFacing, ScreenPointPx,
+    UiProjectionInput, UiProjectionScreen, UiRevision,
 };
 pub use rng::{
     CosmeticRng, ITEM_ID_SALT, RngError, RngStreams, SHATTERED_LIGHT_SALT, SimRandom, StreamId,

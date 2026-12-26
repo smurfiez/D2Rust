@@ -200,6 +200,7 @@ impl SyntheticRules {
 
 /// Typed synthetic pickups collected in the pickups phase before the end-of-tick offer phase.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum PickupEffect {
     AddCurrency(u32),
     AddXp(u32),
@@ -240,6 +241,7 @@ pub struct SyntheticPickup {
 
 /// Synthetic timer payload used by the Game timer phase.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum GameTimer {
     /// Record a deterministic trace tag when fired.
     Record(u32),

@@ -33,7 +33,7 @@
 //! verified slice only fixes initial Sorceress/Act I facts; it does not claim complete Act I or
 //! world-replay resumption from the synthetic fixture hero/enemy.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use d2s_content::{ContentError, ContentManifest};
@@ -293,6 +293,77 @@ fn validate_pending_suffix(pending: &[CommandEnvelope], saved_next: u32) -> Resu
         }
     }
     Ok(())
+}
+
+/// Validate saved pickup semantics against the same construction rules in `SyntheticScenario`
+/// (`collect_tick` at least the first gameplay tick, positive effect amount, unique ids).
+///
+/// This deliberately checks only construction-equivalent semantics: it does not invent an
+/// unreachable intermediate-state rule beyond what the controller's scenario validation proves.
+fn validate_saved_pickups(pickups: &[SyntheticPickup]) -> Result<(), SaveError> {
+    let mut pickup_ids = BTreeSet::new();
+    for pickup in pickups {
+        if !pickup_ids.insert(pickup.id) {
+            return Err(SaveError::InvalidPayload {
+                reason: "saved pickups contain a duplicate pickup id",
+            });
+        }
+        if pickup.collect_tick < Tick::FIRST {
+            return Err(SaveError::InvalidPayload {
+                reason: "saved pickup must be due at tick 1 or later",
+            });
+        }
+        let amount = match pickup.effect {
+            crate::synthetic::PickupEffect::AddCurrency(amount)
+            | crate::synthetic::PickupEffect::AddXp(amount) => amount,
+        };
+        if amount == 0 {
+            return Err(SaveError::InvalidPayload {
+                reason: "saved pickup amount must be positive",
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Validate saved foe ids/health against the construction rules (unique ids and positive bounded
+/// health). `Health` invariants are validated separately in `validate_saved_state_shape`.
+fn validate_saved_foes(foes: &[FoeState]) -> Result<(), SaveError> {
+    let mut foe_ids = BTreeSet::new();
+    for foe in foes {
+        if !foe_ids.insert(foe.id) {
+            return Err(SaveError::InvalidPayload {
+                reason: "saved foes contain a duplicate foe id",
+            });
+        }
+        foe.health
+            .validate_saved()
+            .map_err(|reason| SaveError::InvalidPayload { reason })?;
+    }
+    Ok(())
+}
+
+/// Validate a saved timer entry's semantic payload matching the construction rules in
+/// `SyntheticScenario::validate`: due tick at gameplay tick or later, no zero-amount silent
+/// effects, representable `due_tick + delay_ticks` for deferred scheduling.
+fn validate_saved_timer_entry(
+    entry: &crate::timers::TimerEntry<GameTimer>,
+) -> Result<(), &'static str> {
+    if entry.due < Tick::FIRST {
+        return Err("saved timer must be due at tick 1 or later");
+    }
+    match &entry.payload {
+        GameTimer::Record(_) => Ok(()),
+        GameTimer::AddCurrency { amount } if *amount == 0 => {
+            Err("saved timer amount must be positive")
+        }
+        GameTimer::AddCurrency { .. } => Ok(()),
+        GameTimer::ScheduleDeferred { delay_ticks, .. } => {
+            crate::ids::tick_checked_add(entry.due, u64::from(*delay_ticks))
+                .map_err(|_| "saved timer due tick + delay overflows")?;
+            Ok(())
+        }
+    }
 }
 
 /// Deterministic RNG state reachable at a post-step boundary under the prototype draw schedule:
@@ -618,28 +689,23 @@ fn restore_game(
         }
     }
 
-    // Validate payload rules/timers and rebuild deterministic ordered maps.
+    // Validate payload rules/timers/pickups/foes with construction-equivalent semantics and
+    // rebuild deterministic ordered maps.
     payload.rules.validate()?;
     payload
         .timers
-        .validate_saved()
+        .validate_saved_with(validate_saved_timer_entry)
         .map_err(|reason| SaveError::InvalidPayload { reason })?;
+    validate_saved_foes(&payload.foes)?;
+    validate_saved_pickups(&payload.pickups)?;
 
     let mut foes = BTreeMap::new();
     for foe in payload.foes {
-        if foes.insert(foe.id, foe).is_some() {
-            return Err(SaveError::InvalidPayload {
-                reason: "saved foes contain a duplicate foe id",
-            });
-        }
+        foes.insert(foe.id, foe);
     }
     let mut pickups = BTreeMap::new();
     for pickup in payload.pickups {
-        if pickups.insert(pickup.id, pickup).is_some() {
-            return Err(SaveError::InvalidPayload {
-                reason: "saved pickups contain a duplicate pickup id",
-            });
-        }
+        pickups.insert(pickup.id, pickup);
     }
     let content = match verified {
         Some(verified) => ContentIdentity::verified(verified.content_version().clone()),
@@ -689,6 +755,18 @@ impl Game {
             rng: self.rng.clone(),
             opening_pick_pending: self.opening_pick_pending,
         };
+        // Never return a save state that the load path would reject: keep export/load symmetric
+        // on payload serialization invariants (safe timer counters/ordering/effects, RNG
+        // derivation/counters, rules, foes and pickups). This is a validation guard only; it
+        // never clamps/wraps or rewrites values.
+        payload.rules.validate()?;
+        payload
+            .timers
+            .validate_saved_with(validate_saved_timer_entry)
+            .map_err(|reason| SaveError::InvalidPayload { reason })?;
+        payload.rng.validate_saved()?;
+        validate_saved_foes(&payload.foes)?;
+        validate_saved_pickups(&payload.pickups)?;
         Ok(SaveState::new(header, payload))
     }
 
@@ -741,26 +819,29 @@ mod tests {
     use super::*;
 
     use d2s_content::{
-        ClassId, ContentManifest, RecordData, RecordId, Source, SourceBuild, parse_content_input,
+        ContentError, ContentManifest, ImportOptions, MemoryInputProvider, import_content_text,
     };
     use d2s_model::{
         CommandId, CommandLedgerRestoreError, CommandLedgerSnapshot, GenerationId, NextSeqSnapshot,
         PresentationSlotAllocator, SaveStateHeader, SessionId, TickSequenceSnapshot,
     };
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     use crate::command::CommandRejectKind;
     use crate::cooldown::Cooldown;
     use crate::game::{
-        ActionState, GameInit, GameInitError, LevelUpOffer, LevelUpState, PlayState, TickOutcome,
+        ActionState, GameInit, GameInitError, LevelUpOffer, LevelUpState, PlayState, SimError,
+        TickOutcome,
     };
-    use crate::ids::{MAX_SAFE_INTEGER, PickupId, RunSeed, Tick};
+    use crate::ids::{FoeId, MAX_SAFE_INTEGER, PickupId, RunSeed, Tick};
     use crate::opening::{Card, OpeningSkill, SORCERESS_OPENING_HAND};
     use crate::projection::{ProjectionUnavailable, UiProjectionScreen};
     use crate::rng::RngStreams;
     use crate::synthetic::{
-        GameTimer, Health, PickupEffect, SyntheticPickup, SyntheticScenario, SyntheticTimer,
+        GameTimer, Health, PickupEffect, SyntheticFoe, SyntheticPickup, SyntheticScenario,
+        SyntheticTimer,
     };
+    use crate::timers::TimerError;
 
     const SORCERESS_INPUT: &str =
         include_str!("../../../fixtures/content/sorceress-fresh-start.input.json");
@@ -941,105 +1022,175 @@ mod tests {
         Ok(SaveState::new(header, payload))
     }
 
-    fn sorceress_manifest() -> ContentManifest {
-        real_manifest(SORCERESS_INPUT, true, 10, 25, 10, 35, 80, "sorceress", 3, 3)
-    }
-
-    fn barbarian_manifest() -> ContentManifest {
-        real_manifest(
-            BARBARIAN_INPUT,
-            true,
-            30,
-            20,
-            25,
-            10,
-            110,
-            "barbarian",
-            3,
-            3,
+    /// Pinned-layout synthetic wiki page footer accepted by d2s-content's importer
+    /// (`extract_build_pin`) exactly like the real pinned wiki pages.
+    fn wiki_build_footer(build: &str, commit: &str) -> String {
+        format!(
+            "<p class=\"wiki-build quiet\"><span data-in=\"en\">From the game’s code as of build</span> {build} ·{commit}.</p>"
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn real_manifest(
-        input_text: &str,
-        pinned_build: bool,
-        strength: u64,
-        dexterity: u64,
-        vitality: u64,
-        energy: u64,
+    /// Pinned-layout synthetic attributes page carrying one class row and one life row.
+    fn layout_attributes_page(
+        class_display: &str,
+        attributes: [u64; 4],
         max_life: u64,
-        class_id: &str,
-        hand_size: u64,
-        tree_count: u64,
-    ) -> ContentManifest {
-        let input = parse_content_input(input_text).unwrap();
-        let build = if pinned_build {
-            SourceBuild::from_game_build(
-                d2s_content::REFERENCE_BUILD,
-                d2s_content::REFERENCE_COMMIT,
-            )
-            .unwrap()
-        } else {
-            SourceBuild::from_game_build("20261217.1", d2s_content::REFERENCE_COMMIT).unwrap()
-        };
-        let sources: Vec<Source> = input
-            .sources()
-            .iter()
-            .map(|spec| {
-                Source::new(
-                    spec.id().clone(),
-                    spec.kind(),
-                    spec.uri().clone(),
-                    spec.sha256().clone(),
-                    spec.bytes(),
-                    build.clone(),
-                )
-                .unwrap()
-            })
-            .collect();
-        let class = ClassId::parse(class_id).unwrap();
-        let base = input
-            .record_spec(&RecordId::parse(&format!("{class_id}.base_attributes")).unwrap())
-            .unwrap()
-            .build_fact(RecordData::ClassBaseAttributes {
-                class_id: class.clone(),
-                strength,
-                dexterity,
-                vitality,
-                energy,
-            })
-            .unwrap();
-        let life = input
-            .record_spec(&RecordId::parse(&format!("{class_id}.starting_life")).unwrap())
-            .unwrap()
-            .build_fact(RecordData::ClassStartingLife {
-                class_id: class,
-                max_life,
-            })
-            .unwrap();
-        let hand = input
-            .record_spec(&RecordId::parse("run.first_hand").unwrap())
-            .unwrap()
-            .build_fact(RecordData::RunFirstHand {
-                hand_size,
-                one_per_tree: true,
-                tree_count,
-            })
-            .unwrap();
-        let initial = input
-            .record_spec(&RecordId::parse("run.initial_skills").unwrap())
-            .unwrap()
-            .build_fact(RecordData::RunInitialSkills {
-                learned_skill_count: 0,
-            })
-            .unwrap();
-        ContentManifest::assemble(
-            input.reference().clone(),
-            sources,
-            vec![base, life, hand, initial],
+        build: &str,
+        commit: &str,
+    ) -> String {
+        let [strength, dexterity, vitality, energy] = attributes;
+        format!(
+            r#"<!doctype html><html><body><article>
+<section id="classes">
+<div><table><thead><tr>
+<th><span data-in="en">Class</span></th>
+<th><span data-in="en">Strength</span></th>
+<th><span data-in="en">Dexterity</span></th>
+<th><span data-in="en">Vitality</span></th>
+<th><span data-in="en">Energy</span></th>
+</tr></thead><tbody>
+<tr><td><span data-in="en">{class_display}</span></td><td>{strength}</td><td>{dexterity}</td><td>{vitality}</td><td>{energy}</td></tr>
+</tbody></table></div>
+<div><table><thead><tr>
+<th><span data-in="en">Class</span></th>
+<th><span data-in="en">Life at level 1</span></th>
+</tr></thead><tbody>
+<tr><td><span data-in="en">{class_display}</span></td><td>{max_life}</td></tr>
+</tbody></table></div>
+</section>
+{}
+</article></body></html>"#,
+            wiki_build_footer(build, commit)
         )
-        .unwrap()
+    }
+
+    /// Pinned-layout synthetic skill-systems page with the first-card evidence sentence.
+    fn layout_skill_systems_page(tree_phrase: &str, build: &str, commit: &str) -> String {
+        format!(
+            r#"<!doctype html><html><body><article>
+<section id="first-card">
+<h2><span data-in="en">The first card</span></h2>
+<ul class="wiki-rules">
+<li><span data-in="en">A new run starts with no skill, as a Diablo II character starts with no skill point spent. Its first card comes at once: one card for each of your class’s {tree_phrase} trees.</span></li>
+</ul>
+</section>
+{}
+</article></body></html>"#,
+            wiki_build_footer(build, commit)
+        )
+    }
+
+    /// Pinned-layout synthetic a-run page with the initial-skill evidence sentence.
+    fn layout_a_run_page(build: &str, commit: &str) -> String {
+        format!(
+            r#"<!doctype html><html><body><article>
+<section id="level-ups">
+<h2><span data-in="en">Level-ups and cards</span></h2>
+<ul class="wiki-rules">
+<li><span data-in="en">A new hero’s first run starts at level 1 with no skill, only Diablo II’s Attack with your class’s starting weapon, which takes no slot. Your first card comes at once: one first skill of each tree.</span></li>
+</ul>
+</section>
+{}
+</article></body></html>"#,
+            wiki_build_footer(build, commit)
+        )
+    }
+
+    /// Feed pinned-layout wiki HTML pages through the real `d2s-content` importer algorithm
+    /// (`import_content_text` + `MemoryInputProvider`), mutating only the source hash/byte
+    /// descriptors in the committed fixture input spec to describe the generated pages. The
+    /// importer verifies bytes/hash/build footer and extracts the typed facts from the HTML; no
+    /// typed `RecordData` is hand-assembled here.
+    fn import_layout_fixture(
+        input_text: &str,
+        attributes_page: &str,
+        skill_systems_page: &str,
+        a_run_page: &str,
+    ) -> Result<ContentManifest, ContentError> {
+        let mut value: Value = serde_json::from_str(input_text).unwrap();
+        let pages = [
+            ("wiki.attributes", attributes_page),
+            ("wiki.skill-systems", skill_systems_page),
+            ("wiki.a-run", a_run_page),
+        ];
+        let mut provider = MemoryInputProvider::new();
+        for (source_id, html) in pages {
+            let bytes = html.as_bytes();
+            let sha256 = d2s_content::sha256_hex(bytes);
+            let byte_len = bytes.len() as u64;
+            let mut found = false;
+            for source in value["sources"].as_array_mut().unwrap() {
+                if source["id"] == source_id {
+                    source["sha256"] = json!(sha256);
+                    source["bytes"] = json!(byte_len);
+                    let uri = source["uri"].as_str().unwrap().to_owned();
+                    provider.insert_wiki_html(&uri, bytes.to_vec());
+                    found = true;
+                }
+            }
+            assert!(found, "fixture input must declare source {source_id}");
+        }
+        let input_text = value.to_string();
+        let imported = import_content_text(
+            &input_text,
+            &provider,
+            ImportOptions {
+                require_build_match: true,
+            },
+        )?;
+        Ok(imported
+            .content_manifest()
+            .expect("normalize import returns a content manifest")
+            .clone())
+    }
+
+    fn imported_manifest_with(
+        input_text: &str,
+        class_display: &str,
+        attributes: [u64; 4],
+        max_life: u64,
+        tree_phrase: &str,
+        build: &str,
+        commit: &str,
+    ) -> Result<ContentManifest, ContentError> {
+        let attributes_page =
+            layout_attributes_page(class_display, attributes, max_life, build, commit);
+        let skill_systems_page = layout_skill_systems_page(tree_phrase, build, commit);
+        let a_run_page = layout_a_run_page(build, commit);
+        import_layout_fixture(
+            input_text,
+            &attributes_page,
+            &skill_systems_page,
+            &a_run_page,
+        )
+    }
+
+    /// Source-backed Sorceress/Act I manifest: HTML -> d2s-content importer -> typed manifest.
+    fn sorceress_manifest() -> ContentManifest {
+        imported_manifest_with(
+            SORCERESS_INPUT,
+            "Sorceress",
+            [10, 25, 10, 35],
+            80,
+            "three",
+            d2s_content::REFERENCE_BUILD,
+            d2s_content::REFERENCE_COMMIT,
+        )
+        .expect("synthetic pinned-layout Sorceress fixture imports")
+    }
+
+    /// Source-backed Barbarian manifest for explicit unsupported-slice tests.
+    fn barbarian_manifest() -> ContentManifest {
+        imported_manifest_with(
+            BARBARIAN_INPUT,
+            "Barbarian",
+            [30, 20, 25, 10],
+            110,
+            "three",
+            d2s_content::REFERENCE_BUILD,
+            d2s_content::REFERENCE_COMMIT,
+        )
+        .expect("synthetic pinned-layout Barbarian fixture imports")
     }
 
     #[test]
@@ -2349,11 +2500,14 @@ mod tests {
 
     #[test]
     fn verified_content_initial_facts_and_invalid_provenance_are_explicit() {
+        // Source-backed manifest imported from pinned-layout HTML through the d2s-content
+        // importer algorithm (not hand-assembled typed records).
         let manifest = sorceress_manifest();
         assert_eq!(
-            manifest.content_hash().as_str(),
-            EXPECTED_SORCERESS_CONTENT_HASH
+            manifest.recompute_content_hash().unwrap(),
+            *manifest.content_hash()
         );
+        let imported_hash = manifest.content_hash().as_str().to_owned();
         let verified = VerifiedContent::sorceress_act_i(&manifest).unwrap();
         assert_eq!(
             verified.supported_class(),
@@ -2371,7 +2525,33 @@ mod tests {
         assert_eq!(verified.learned_skill_count(), 0);
         assert_eq!(
             verified.content_version().as_str(),
-            format!("d2rust.content/1:{EXPECTED_SORCERESS_CONTENT_HASH}")
+            format!("d2rust.content/1:{imported_hash}")
+        );
+        // Dynamic importer check: changing the pinned-layout source HTML numbers changes the
+        // imported typed facts and verified constructor values (they are parsed, not hardcoded).
+        let custom = imported_manifest_with(
+            SORCERESS_INPUT,
+            "Sorceress",
+            [11, 26, 11, 36],
+            81,
+            "three",
+            d2s_content::REFERENCE_BUILD,
+            d2s_content::REFERENCE_COMMIT,
+        )
+        .unwrap();
+        let custom_verified = VerifiedContent::sorceress_act_i(&custom).unwrap();
+        assert_eq!(
+            custom_verified.attributes(),
+            crate::content::HeroAttributes::new(11, 26, 11, 36)
+        );
+        assert_eq!(custom_verified.max_life(), 81);
+        let mut custom_init = GameInit::synthetic(0, session(1));
+        custom_init.scenario.hero_health = 81;
+        let custom_game = Game::new_verified(custom_init, &custom).unwrap();
+        assert_eq!(custom_game.view().hero().health.max(), 81);
+        assert_eq!(
+            custom_game.view().hero().attributes,
+            Some(crate::content::HeroAttributes::new(11, 26, 11, 36))
         );
 
         let (mut verified_run, manifest) = verified_game();
@@ -2450,9 +2630,18 @@ mod tests {
             Err(GameInitError::Content(ContentError::Unsupported { .. }))
         ));
 
-        // Content declaring a non-evidenced opening-hand shape is rejected at the verified
-        // constructor boundary (not silently accepted as the three-tree slice).
-        let wide_hand = real_manifest(SORCERESS_INPUT, true, 10, 25, 10, 35, 80, "sorceress", 4, 3);
+        // Content declaring a non-evidenced opening-hand shape (four trees in the source HTML)
+        // imports as typed facts but is rejected at the verified constructor boundary.
+        let wide_hand = imported_manifest_with(
+            SORCERESS_INPUT,
+            "Sorceress",
+            [10, 25, 10, 35],
+            80,
+            "four",
+            d2s_content::REFERENCE_BUILD,
+            d2s_content::REFERENCE_COMMIT,
+        )
+        .unwrap();
         assert!(matches!(
             VerifiedContent::sorceress_act_i(&wide_hand),
             Err(ContentError::Unsupported {
@@ -2460,34 +2649,97 @@ mod tests {
                 ..
             })
         ));
-        // A zero starting life is rejected while extracting the typed initial facts.
-        let zero_life = real_manifest(SORCERESS_INPUT, true, 10, 25, 10, 35, 0, "sorceress", 3, 3);
+        // A zero starting life parsed from source HTML is rejected while extracting the typed
+        // initial facts.
+        let zero_life = imported_manifest_with(
+            SORCERESS_INPUT,
+            "Sorceress",
+            [10, 25, 10, 35],
+            0,
+            "three",
+            d2s_content::REFERENCE_BUILD,
+            d2s_content::REFERENCE_COMMIT,
+        )
+        .unwrap();
         assert!(matches!(
             VerifiedContent::sorceress_act_i(&zero_life),
             Err(ContentError::FieldInvalid { .. })
         ));
 
-        // Stale-build (unverified) provenance is rejected by the canonical content source
-        // validator; a verified ContentManifest cannot be assembled from it, so no shortcut path
-        // can feed an unverified manifest into the verified constructor.
-        let input = parse_content_input(SORCERESS_INPUT).unwrap();
-        let spec = &input.sources()[0];
-        let stale_build =
-            SourceBuild::from_game_build("20261217.1", d2s_content::REFERENCE_COMMIT).unwrap();
-        assert!(!stale_build.matches_pinned());
-        let stale_source = Source::new(
-            spec.id().clone(),
-            spec.kind(),
-            spec.uri().clone(),
-            spec.sha256().clone(),
-            spec.bytes(),
-            stale_build,
+        // Stale-build source pages (20261217.1 footer) are rejected by the real importer before
+        // typed content is ever produced; no verified manifest can be built from them.
+        let stale = imported_manifest_with(
+            SORCERESS_INPUT,
+            "Sorceress",
+            [10, 25, 10, 35],
+            80,
+            "three",
+            "20261217.1",
+            d2s_content::REFERENCE_COMMIT,
+        );
+        assert!(matches!(
+            stale,
+            Err(ContentError::Unsupported {
+                code: "BUILD_MISMATCH",
+                ..
+            })
+        ));
+    }
+
+    /// Optional real-reference integration: run the real d2s-content importer over the pinned
+    /// sandbox wiki pages when D2S_REFERENCE_ROOT is set. Without the env var this skips
+    /// explicitly (matching d2s-content's own importer integration test); the source-backed
+    /// pinned-layout fixture above always exercises the importer algorithm.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn optional_real_reference_sorceress_import_matches_pinned_hash_and_constructor() {
+        let Some(root) = std::env::var_os("D2S_REFERENCE_ROOT") else {
+            eprintln!(
+                "D2S_REFERENCE_ROOT is not set; skipping optional real-reference Sorceress import"
+            );
+            return;
+        };
+        assert!(!root.is_empty(), "D2S_REFERENCE_ROOT must not be empty");
+        let root_path = std::path::PathBuf::from(&root);
+        assert!(
+            root_path.is_dir(),
+            "D2S_REFERENCE_ROOT must be an existing directory: {}",
+            root_path.display()
+        );
+        let provider = d2s_content::NativeFsProvider::new(Some(&root_path), None).unwrap();
+        let imported = import_content_text(
+            SORCERESS_INPUT,
+            &provider,
+            ImportOptions {
+                require_build_match: true,
+            },
         )
         .unwrap();
-        assert!(matches!(
-            stale_source.validate_for_content("sources[0]"),
-            Err(ContentError::UnverifiedContent { .. } | ContentError::ProvenanceMismatch { .. })
-        ));
+        let manifest = imported.content_manifest().unwrap();
+        assert_eq!(
+            manifest.content_hash().as_str(),
+            EXPECTED_SORCERESS_CONTENT_HASH
+        );
+        let verified = VerifiedContent::sorceress_act_i(manifest).unwrap();
+        assert_eq!(
+            verified.attributes(),
+            crate::content::HeroAttributes::new(10, 25, 10, 35)
+        );
+        assert_eq!(verified.max_life(), 80);
+        let mut init = GameInit::synthetic(0x1234_5678, session(42));
+        init.generation = generation(3);
+        init.scenario.hero_health = 80;
+        let game = Game::new_verified(init, manifest).unwrap();
+        assert!(game.view().content_verified());
+        assert_eq!(
+            game.view().content_version().as_str(),
+            format!("d2rust.content/1:{EXPECTED_SORCERESS_CONTENT_HASH}")
+        );
+        let save = game.export_save().unwrap();
+        let json = serde_json::to_string(&save).unwrap();
+        let decoded: SaveState<SimSavePayload> = serde_json::from_str(&json).unwrap();
+        let loaded = Game::load_verified_save(decoded, manifest).unwrap();
+        assert_eq!(loaded.export_save().unwrap(), save);
     }
 
     #[test]
@@ -2499,7 +2751,7 @@ mod tests {
         let save = verified_run.export_save().unwrap();
         assert_eq!(
             save.content_version().as_str(),
-            format!("d2rust.content/1:{EXPECTED_SORCERESS_CONTENT_HASH}")
+            format!("d2rust.content/1:{}", manifest.content_hash().as_str())
         );
         assert_eq!(save.session(), session(42));
         assert_eq!(save.generation(), generation(3));
@@ -2630,5 +2882,456 @@ mod tests {
         assert_eq!(a.post_state, b.post_state);
         assert_eq!(game.export_save().unwrap(), loaded.export_save().unwrap());
         let _ = MAX_SAFE_INTEGER;
+    }
+
+    #[test]
+    fn timer_counter_safe_bound_near_limit_roundtrip_and_atomic_boundary_failure() {
+        let scenario = SyntheticScenario {
+            timers: vec![
+                SyntheticTimer {
+                    due_tick: tick(1),
+                    effect: GameTimer::ScheduleDeferred {
+                        delay_ticks: 1,
+                        tag: 100,
+                    },
+                },
+                SyntheticTimer {
+                    due_tick: tick(2),
+                    effect: GameTimer::ScheduleDeferred {
+                        delay_ticks: 1,
+                        tag: 101,
+                    },
+                },
+            ],
+            ..SyntheticScenario::default()
+        };
+        let mut init = GameInit::synthetic(0x1234_5678, session(42));
+        init.generation = generation(3);
+        init.scenario = scenario;
+        let mut game = Game::new(init).unwrap();
+        assert_eq!(game.timers.next_counters_for_test(), (2, 2));
+
+        // Near-limit state: both counters share the canonical safe bound. Scheduling at
+        // MAX_SAFE_INTEGER - 1 succeeds and moves both to MAX_SAFE_INTEGER (still exportable).
+        game.timers.set_next_counters_for_test(MAX_SAFE_INTEGER - 1);
+        let TickOutcome::Stepped(report) = game.step_tick().unwrap() else {
+            panic!("near-limit timer scheduling should succeed at tick 1");
+        };
+        assert_eq!(report.tick, tick(1));
+        assert_eq!(
+            game.timers.next_counters_for_test(),
+            (MAX_SAFE_INTEGER, MAX_SAFE_INTEGER)
+        );
+        // The newly scheduled Record timer received the last safe id/sequence value.
+        let scheduled = report
+            .events
+            .iter()
+            .find_map(|event| match event {
+                crate::game::SimEvent::TimerScheduledDeferred { timer_id, .. } => Some(*timer_id),
+                _ => None,
+            })
+            .expect("deferred timer scheduled near the boundary");
+        assert_eq!(scheduled.get(), MAX_SAFE_INTEGER - 1);
+
+        // Export produces safe, loadable JSON at the boundary and round-trips exactly.
+        let after_success = game.export_save().unwrap();
+        let json = serde_json::to_string(&after_success).unwrap();
+        let decoded: SaveState<SimSavePayload> = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, after_success);
+        let mut loaded = Game::load_synthetic_save(decoded).unwrap();
+        assert_eq!(
+            loaded.timers.next_counters_for_test(),
+            (MAX_SAFE_INTEGER, MAX_SAFE_INTEGER)
+        );
+        assert_eq!(loaded.export_save().unwrap(), after_success);
+
+        // Resolve the opening pick between ticks on both copies; tick boundary 1 Playing.
+        game.apply_commands(vec![pick_env(&game, 1, 0)]).unwrap();
+        let between = game.apply_between_tick_commands().unwrap();
+        assert!(matches!(between.state, PlayState::Playing));
+        loaded
+            .apply_commands(vec![pick_env(&loaded, 1, 0)])
+            .unwrap();
+        let _ = loaded.apply_between_tick_commands().unwrap();
+        let before_error = game.export_save().unwrap();
+        assert_eq!(loaded.export_save().unwrap(), before_error);
+        assert_eq!(
+            Game::load_synthetic_save(before_error.clone())
+                .unwrap()
+                .export_save()
+                .unwrap(),
+            before_error
+        );
+
+        // Tick 2: the action phase would mutate cooldown/currency/foe health, then the second
+        // deferred timer tries to schedule with next counters already at MAX_SAFE_INTEGER. That
+        // crosses the safe bound and must be rejected atomically BEFORE any Game mutation:
+        // queue/timers/RNG/state/pending commands/ledger all roll back to the pre-tick export.
+        let rng_before = game.view().rng_snapshots();
+        let pending_before = game.view().pending_command_count();
+        let foe_before = game.view().foe(FoeId::new(1)).unwrap().health.current();
+        let err = game.step_tick().unwrap_err();
+        assert_eq!(err, SimError::Timer(TimerError::IdOverflow));
+        assert_eq!(game.export_save().unwrap(), before_error);
+        assert_eq!(game.view().rng_snapshots(), rng_before);
+        assert_eq!(game.view().tick(), tick(1));
+        assert_eq!(game.view().pending_command_count(), pending_before);
+        assert_eq!(
+            game.view().foe(FoeId::new(1)).unwrap().health.current(),
+            foe_before
+        );
+        assert_eq!(
+            game.timers.next_counters_for_test(),
+            (MAX_SAFE_INTEGER, MAX_SAFE_INTEGER)
+        );
+        // Reloaded copy behaves identically and remains export-equal.
+        assert_eq!(
+            loaded.step_tick().unwrap_err(),
+            SimError::Timer(TimerError::IdOverflow)
+        );
+        assert_eq!(loaded.export_save().unwrap(), before_error);
+
+        // Export must never return an unloadable state: an internally tampered counter above the
+        // safe bound fails explicitly instead of emitting unsafe JSON. A save JSON carrying such
+        // counters is likewise rejected on load (never clamped/wrapped/reset to zero).
+        let mut over_bound = Game::new(GameInit::synthetic(0, session(42))).unwrap();
+        over_bound
+            .timers
+            .set_next_counters_for_test(MAX_SAFE_INTEGER + 1);
+        assert_eq!(
+            over_bound.export_save().unwrap_err(),
+            SaveError::InvalidPayload {
+                reason: "saved timer queue counters exceed the exact safe-integer bound"
+            }
+        );
+        let mut tampered = serde_json::to_value(&after_success).unwrap();
+        tampered["state"]["timers"]["next_id"] = json!(MAX_SAFE_INTEGER + 1);
+        tampered["state"]["timers"]["next_seq"] = json!(MAX_SAFE_INTEGER + 1);
+        let tampered_save: SaveState<SimSavePayload> = serde_json::from_value(tampered).unwrap();
+        assert_eq!(
+            Game::load_synthetic_save(tampered_save).unwrap_err(),
+            SaveError::InvalidPayload {
+                reason: "saved timer queue counters exceed the exact safe-integer bound"
+            }
+        );
+    }
+
+    #[test]
+    fn saved_pickups_validate_semantics_and_legitimate_states_resume() {
+        let base = game();
+        let invalid = [
+            (
+                SyntheticPickup {
+                    id: PickupId::new(1),
+                    collect_tick: tick(0),
+                    effect: PickupEffect::AddXp(0),
+                },
+                "saved pickup must be due at tick 1 or later",
+            ),
+            (
+                SyntheticPickup {
+                    id: PickupId::new(1),
+                    collect_tick: tick(0),
+                    effect: PickupEffect::AddCurrency(5),
+                },
+                "saved pickup must be due at tick 1 or later",
+            ),
+            (
+                SyntheticPickup {
+                    id: PickupId::new(1),
+                    collect_tick: tick(1),
+                    effect: PickupEffect::AddXp(0),
+                },
+                "saved pickup amount must be positive",
+            ),
+            (
+                SyntheticPickup {
+                    id: PickupId::new(1),
+                    collect_tick: tick(1),
+                    effect: PickupEffect::AddCurrency(0),
+                },
+                "saved pickup amount must be positive",
+            ),
+        ];
+        for (pickup, reason) in invalid {
+            let bad = save_with_payload(&base, |payload| payload.pickups = vec![pickup]);
+            assert_eq!(
+                Game::load_synthetic_save(bad).unwrap_err(),
+                SaveError::InvalidPayload { reason }
+            );
+        }
+        let duplicate = save_with_payload(&base, |payload| {
+            payload.pickups = vec![
+                SyntheticPickup {
+                    id: PickupId::new(4),
+                    collect_tick: tick(2),
+                    effect: PickupEffect::AddXp(3),
+                },
+                SyntheticPickup {
+                    id: PickupId::new(4),
+                    collect_tick: tick(3),
+                    effect: PickupEffect::AddCurrency(2),
+                },
+            ];
+        });
+        assert_eq!(
+            Game::load_synthetic_save(duplicate).unwrap_err(),
+            SaveError::InvalidPayload {
+                reason: "saved pickups contain a duplicate pickup id"
+            }
+        );
+
+        // Pickup payload serde is strict: unknown fields/type coercion are rejected, never
+        // defaulted or coerced to zero.
+        let valid_save = base.export_save().unwrap();
+        let mut value = serde_json::to_value(&valid_save).unwrap();
+        value["state"]["pickups"] = json!([{
+            "id": 9,
+            "collect_tick": 2,
+            "effect": {"AddXp": 3},
+            "unrecognized": true
+        }]);
+        assert!(serde_json::from_value::<SaveState<SimSavePayload>>(value).is_err());
+        for bad_effect in [
+            json!({"AddXp": "3"}),
+            json!({"AddXp": {"amount": 3}}),
+            json!({"AddXp": 1.5}),
+            json!({"AddXp": null}),
+        ] {
+            let mut value = serde_json::to_value(&valid_save).unwrap();
+            value["state"]["pickups"] = json!([{
+                "id": 9,
+                "collect_tick": 2,
+                "effect": bad_effect
+            }]);
+            assert!(
+                serde_json::from_value::<SaveState<SimSavePayload>>(value).is_err(),
+                "pickup effect must reject malformed/coerced values"
+            );
+        }
+        let mut value = serde_json::to_value(&valid_save).unwrap();
+        value["state"]["pickups"] = json!([{
+            "id": 9,
+            "collect_tick": 2,
+            "effect": {"AddXp": 0}
+        }]);
+        let saved_zero: SaveState<SimSavePayload> = serde_json::from_value(value).unwrap();
+        assert_eq!(
+            Game::load_synthetic_save(saved_zero).unwrap_err(),
+            SaveError::InvalidPayload {
+                reason: "saved pickup amount must be positive"
+            }
+        );
+
+        // Deterministic property-style check: legitimate pickup/target states across several
+        // due ticks and effects survive save/load at every boundary and step identically.
+        let effects = [
+            PickupEffect::AddCurrency(2),
+            PickupEffect::AddXp(3),
+            PickupEffect::AddCurrency(1),
+        ];
+        for (index, effect) in effects.into_iter().enumerate() {
+            let due = 1 + index as u64;
+            let scenario = SyntheticScenario {
+                foes: vec![
+                    SyntheticFoe {
+                        id: FoeId::new(1),
+                        health: 30,
+                        distance: 10,
+                    },
+                    SyntheticFoe {
+                        id: FoeId::new(2),
+                        health: 30,
+                        distance: 61,
+                    },
+                ],
+                pickups: vec![
+                    SyntheticPickup {
+                        id: PickupId::new(7),
+                        collect_tick: tick(due),
+                        effect,
+                    },
+                    SyntheticPickup {
+                        id: PickupId::new(8),
+                        collect_tick: tick(due + 2),
+                        effect: PickupEffect::AddCurrency(1),
+                    },
+                ],
+                ..SyntheticScenario::default()
+            };
+            let mut init = GameInit::synthetic(0x1234_5678, session(42));
+            init.generation = generation(3);
+            init.scenario = scenario;
+            let mut game = Game::new(init).unwrap();
+
+            // Save at tick 0, JSON round-trip, resume; both step tick 1 identically.
+            let save0 = game.export_save().unwrap();
+            let decoded: SaveState<SimSavePayload> =
+                serde_json::from_str(&serde_json::to_string(&save0).unwrap()).unwrap();
+            let mut resumed0 = Game::load_synthetic_save(decoded).unwrap();
+            assert_eq!(resumed0.export_save().unwrap(), save0);
+            let TickOutcome::Stepped(original1) = game.step_tick().unwrap() else {
+                panic!();
+            };
+            let TickOutcome::Stepped(resumed1) = resumed0.step_tick().unwrap() else {
+                panic!();
+            };
+            assert_eq!(original1.tick, resumed1.tick);
+            assert_eq!(original1.events, resumed1.events);
+            assert_eq!(original1.post_state, resumed1.post_state);
+            assert_eq!(
+                game.view().hero().xp,
+                resumed0.view().hero().xp,
+                "effect {index} tick1 xp"
+            );
+            assert_eq!(
+                game.view().pending_pickups(),
+                resumed0.view().pending_pickups()
+            );
+
+            // Resolve the opening pick and verify multiple later save/load boundaries preserve
+            // pending pickups and produce identical step outcomes.
+            game.apply_commands(vec![pick_env(&game, 1, 0)]).unwrap();
+            let _ = game.apply_between_tick_commands().unwrap();
+            resumed0
+                .apply_commands(vec![pick_env(&resumed0, 1, 0)])
+                .unwrap();
+            let _ = resumed0.apply_between_tick_commands().unwrap();
+            assert_eq!(game.export_save().unwrap(), resumed0.export_save().unwrap());
+            for _ in 0..3 {
+                let save = game.export_save().unwrap();
+                let decoded: SaveState<SimSavePayload> =
+                    serde_json::from_str(&serde_json::to_string(&save).unwrap()).unwrap();
+                let mut reloaded = Game::load_synthetic_save(decoded).unwrap();
+                assert_eq!(reloaded.export_save().unwrap(), save);
+                assert_eq!(
+                    reloaded.view().pending_pickups(),
+                    game.view().pending_pickups()
+                );
+                let TickOutcome::Stepped(original) = game.step_tick().unwrap() else {
+                    panic!();
+                };
+                let TickOutcome::Stepped(restored) = reloaded.step_tick().unwrap() else {
+                    panic!();
+                };
+                assert_eq!(original.tick, restored.tick);
+                assert_eq!(original.events, restored.events);
+                assert_eq!(original.post_state, restored.post_state);
+                assert_eq!(game.view().hero().xp, reloaded.view().hero().xp);
+                assert_eq!(game.view().hero().currency, reloaded.view().hero().currency);
+                assert_eq!(
+                    game.view().pending_pickups(),
+                    reloaded.view().pending_pickups()
+                );
+                assert_eq!(
+                    game.view().foes().cloned().collect::<Vec<_>>(),
+                    reloaded.view().foes().cloned().collect::<Vec<_>>()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn saved_timers_validate_semantics_and_strict_serde_fields() {
+        let scenario = SyntheticScenario {
+            timers: vec![SyntheticTimer {
+                due_tick: tick(1),
+                effect: GameTimer::ScheduleDeferred {
+                    delay_ticks: 1,
+                    tag: 9,
+                },
+            }],
+            ..SyntheticScenario::default()
+        };
+        let mut init = GameInit::synthetic(0x1234_5678, session(42));
+        init.generation = generation(3);
+        init.scenario = scenario;
+        let game = Game::new(init).unwrap();
+        let save = game.export_save().unwrap();
+        let value = serde_json::to_value(&save).unwrap();
+        assert!(value["state"]["timers"]["active"][0]["payload"]["ScheduleDeferred"].is_object());
+        assert!(
+            serde_json::from_str::<GameTimer>(
+                r#"{"ScheduleDeferred":{"delay_ticks":1,"tag":9,"unrecognized":true}}"#
+            )
+            .is_err()
+        );
+        // Structurally invalid schedule-deferred JSON is rejected (unknown field, string/float
+        // coercion, missing field, null) including through the full SaveState import path.
+        for bad_payload in [
+            json!({"ScheduleDeferred": {"delay_ticks": 1, "tag": 9, "unrecognized": true}}),
+            json!({"ScheduleDeferred": {"delay_ticks": "1", "tag": 9}}),
+            json!({"ScheduleDeferred": {"delay_ticks": 1.5, "tag": 9}}),
+            json!({"ScheduleDeferred": {"delay_ticks": 1}}),
+            json!({"ScheduleDeferred": {"delay_ticks": null, "tag": 9}}),
+            json!({"AddCurrency": {"amount": 0, "unrecognized": true}}),
+            json!({"AddCurrency": "0"}),
+            json!({"Record": 0, "unrecognized": true}),
+        ] {
+            let mut mutated = value.clone();
+            mutated["state"]["timers"]["active"][0]["payload"] = bad_payload;
+            assert!(
+                serde_json::from_value::<SaveState<SimSavePayload>>(mutated).is_err(),
+                "strict timer payload import must reject unknown/missing/coerced fields"
+            );
+        }
+        // Unknown fields on the serialized timer entry (active and deferred) and timer queue
+        // itself are rejected; missing required queue fields are rejected too (no defaulting).
+        let mut mutated = value.clone();
+        mutated["state"]["timers"]["active"][0]["unrecognized"] = json!(true);
+        assert!(serde_json::from_value::<SaveState<SimSavePayload>>(mutated).is_err());
+        let mut mutated = value.clone();
+        mutated["state"]["timers"]["deferred"] = json!([{
+            "id": 3,
+            "due": 2,
+            "seq": 3,
+            "payload": {"Record": 1},
+            "unrecognized": true
+        }]);
+        assert!(serde_json::from_value::<SaveState<SimSavePayload>>(mutated).is_err());
+        let mut mutated = value.clone();
+        mutated["state"]["timers"]["unrecognized"] = json!(true);
+        assert!(serde_json::from_value::<SaveState<SimSavePayload>>(mutated).is_err());
+        let mut mutated = value.clone();
+        mutated["state"]["timers"]
+            .as_object_mut()
+            .unwrap()
+            .remove("deferred");
+        assert!(serde_json::from_value::<SaveState<SimSavePayload>>(mutated).is_err());
+
+        // Semantic construction-equivalent timer checks on saved entries: zero amounts and
+        // due tick 0 / unrepresentable deferred delay are rejected (never silent zero effects).
+        let mut zero_amount = value.clone();
+        zero_amount["state"]["timers"]["active"][0]["payload"] =
+            json!({"AddCurrency": {"amount": 0}});
+        let zero_save: SaveState<SimSavePayload> = serde_json::from_value(zero_amount).unwrap();
+        assert_eq!(
+            Game::load_synthetic_save(zero_save).unwrap_err(),
+            SaveError::InvalidPayload {
+                reason: "saved timer amount must be positive"
+            }
+        );
+        let mut tick_zero = value.clone();
+        tick_zero["state"]["timers"]["active"][0]["due"] = json!(0);
+        tick_zero["state"]["timers"]["min_active_due"] = json!(0);
+        let tick_zero_save: SaveState<SimSavePayload> = serde_json::from_value(tick_zero).unwrap();
+        assert_eq!(
+            Game::load_synthetic_save(tick_zero_save).unwrap_err(),
+            SaveError::InvalidPayload {
+                reason: "saved timer must be due at tick 1 or later"
+            }
+        );
+        let mut overflow = value.clone();
+        overflow["state"]["timers"]["active"][0]["due"] = json!(MAX_SAFE_INTEGER);
+        overflow["state"]["timers"]["min_active_due"] = json!(MAX_SAFE_INTEGER);
+        overflow["state"]["timers"]["active"][0]["payload"] =
+            json!({"ScheduleDeferred": {"delay_ticks": 1, "tag": 9}});
+        let overflow_save: SaveState<SimSavePayload> = serde_json::from_value(overflow).unwrap();
+        assert_eq!(
+            Game::load_synthetic_save(overflow_save).unwrap_err(),
+            SaveError::InvalidPayload {
+                reason: "saved timer due tick + delay overflows"
+            }
+        );
     }
 }

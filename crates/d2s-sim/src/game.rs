@@ -70,6 +70,7 @@ use crate::timers::{TimerEntry, TimerError, TimerQueue};
 
 /// Typed authoritative play state.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum PlayState {
     /// Normal gameplay: ticks advance.
     Playing,
@@ -532,6 +533,9 @@ impl GameView<'_> {
             action: self.game.hero.action.clone(),
             position: ProjectionField::Unavailable(ProjectionUnavailable::PositionNotModelled),
             facing: ProjectionField::Unavailable(ProjectionUnavailable::FacingNotModelled),
+            animation: ProjectionField::Unavailable(
+                ProjectionUnavailable::AnimationStateNotModelled,
+            ),
         }
     }
 
@@ -545,13 +549,16 @@ impl GameView<'_> {
             target_eligible: foe.is_target_eligible(self.game.rules.cast_range),
             position: ProjectionField::Unavailable(ProjectionUnavailable::PositionNotModelled),
             facing: ProjectionField::Unavailable(ProjectionUnavailable::FacingNotModelled),
+            animation: ProjectionField::Unavailable(
+                ProjectionUnavailable::AnimationStateNotModelled,
+            ),
         }
     }
 
     /// Visit all entity projection inputs in deterministic domain order (hero first, then foes
     /// ascending by `FoeId`). This is ready for a host-side `ReadOnlyProjectionView` adapter;
-    /// the adapter owns presentation slots/visuals/animations and must inspect typed
-    /// unavailable fields instead of fabricating positions, facings or mana.
+    /// the adapter owns presentation slots/visuals and must inspect typed unavailable fields
+    /// instead of fabricating positions, facings, animations or mana.
     pub fn visit_entity_projections(
         &self,
         visit: &mut dyn FnMut(DomainEntityKey, EntityProjectionInput),
