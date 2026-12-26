@@ -60,6 +60,7 @@ pub mod host;
 pub mod ids;
 pub mod monster;
 pub mod movement;
+pub mod normal_world;
 pub mod opening;
 pub mod pickups;
 pub mod projectiles;
