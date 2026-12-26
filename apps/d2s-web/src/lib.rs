@@ -62,11 +62,12 @@ pub fn status() -> &'static str {
 ///
 /// Every browser reachable `ClassicSceneError` display, promise rejection and
 /// status update routes through this export. It preserves the typed error
-/// text and only explicitly allowlisted MIME media values, and redacts long
-/// hex digests and path/URI-shaped untrusted tokens (quoted or unquoted
-/// absolute and relative asset paths, Windows drive/UNC and `file:`/network
-/// URIs, including paths containing spaces), replaces control characters and
-/// bounds the length so raw provenance values can never be echoed to the page.
+/// text and only explicitly allowlisted MIME media values, and redacts
+/// path/URI-shaped untrusted tokens first (quoted or unquoted absolute and
+/// relative asset paths, Windows drive/UNC and `file:`/network URIs, including
+/// paths containing spaces) and then long hex digests, replaces control
+/// characters and bounds the length so raw provenance values can never be
+/// echoed to the page.
 pub fn scene_error(error: &d2s_bevy::ClassicSceneError) -> String {
     protocol::scene_error_display(error)
 }
@@ -1311,9 +1312,9 @@ mod tests {
         assert!(INDEX_HTML.contains("textContent"));
         assert!(!INDEX_HTML.contains("innerHTML"));
         // JS error display routes every route's failure through the shared
-        // describeError helper: normalized, digest/path redacted, control-
-        // sanitized, bounded by Unicode scalar values with explicit "..."
-        // truncation, and never logs raw failure objects or stacks.
+        // describeError helper: normalized, path-then-digest redacted,
+        // control-sanitized, bounded by Unicode scalar values with explicit
+        // "..." truncation, and never logs raw failure objects or stacks.
         assert!(INDEX_HTML.contains("const MAX_ERROR_TEXT = 512;"));
         assert!(INDEX_HTML.contains("const MAX_ERROR_INPUT = 8192;"));
         assert!(INDEX_HTML.contains("function describeError(error)"));
