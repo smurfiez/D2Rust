@@ -61,8 +61,8 @@ Evidence for selection: `d2-survivors-web/work/deminified/web/assets/itemArt-B-9
 
 ## Open mechanic probes before Gate 1 writer wave
 
-- Establish exact tick/cadence and boundary ordering behavior from current-game evidence; do not assume 60 Hz or use renderer frame rate as the tick.
-- Measure current-game level/card reach by 0:00 and 2:00 checkpoints so Static Field, Inferno, Frost Nova/Ice Blast and subsequent skills/evolutions are included only when truly reachable.
+- **Resolved cadence:** `TICK = 1/30` in `/src/game/config.ts`, with host frame cap `MAX_FRAME = 1/5`. Preserve tick-indexed scheduling and host pause/catch-up boundaries; do not assume 60 Hz or use renderer frame rate as the tick.
+- **Still open:** validate the cooldown/timer phase fixtures and overshoot rules described in `docs/DETERMINISM.md`; measure current-game level/card reach by 0:00 and 2:00 checkpoints so Static Field, Inferno, Frost Nova/Ice Blast and subsequent skills/evolutions are included only when truly reachable.
 - Acquire a build-matched permitted content snapshot through fresh re-import into `.local/imports/`; do not silently use the default local `2026.1217.1` data as `20261224.1`.
 - Distinguish item content actually required for early potential drops/chests from explicitly deferred systems. Do not delete drops to avoid item code; that would alter gameplay.
 
