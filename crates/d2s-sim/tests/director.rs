@@ -16,15 +16,20 @@ use d2s_sim::director::{
     ACT_LENGTH_TICKS, ACT_ONE_EVENTS, ActOneEventKind, ActOnePhase, BLOOD_MOOR_POOL,
     BLOOD_MOOR_POOL_WEIGHT_TOTAL, DIRECTOR_CHECKPOINT_SCHEMA, DIRECTOR_SCHEMA_VERSION, Director,
     DirectorCheckpoint, DirectorContent, DirectorError, DirectorInput, EarlyMonsterKind,
-    FIELD_RADIUS_RAW, FIELD_SPAWN_RADIUS_RAW, FIRST_EVENT_TICK, INITIAL_DIRECTOR_GENERATION,
-    LAST_SUPPORTED_TICK, MAX_OWED, NORMAL_ACT_STREAM_ID, SceneryKind, UnsupportedEncounter,
-    act_one_phase_at_tick, blood_moor_pick, blood_moor_pick_slot, centered_offset_raw,
-    normal_field_minimum_at_minute, normal_opening_batch_at_tick, normal_opening_floor_at_tick,
-    normal_opening_ranged_cap_at_tick, normal_players_at_tick, roll_inclusive, scaled_fraction_raw,
-    turn_from_angle_draw,
+    FIELD_RADIUS_RAW, FIELD_SPAWN_RADIUS_RAW, FIRST_EVENT_TICK, INITIAL_CONSTRUCTION_DRAWS,
+    INITIAL_DIRECTOR_GENERATION, INITIAL_PROP_RADIUS_MAX_RAW, INITIAL_PROP_RADIUS_MIN_RAW,
+    LAST_SUPPORTED_TICK, MAX_BIND_DRAW_DELTA, MAX_OWED, MAX_TOTAL_BOUND_DRAWS,
+    NORMAL_ACT_STREAM_ID, PLACE_PROP_RADIUS_MAX_RAW, PLACE_PROP_RADIUS_MIN_RAW, SceneryId,
+    SceneryKind, SceneryOrigin, UnsupportedEncounter, act_one_phase_at_tick, blood_moor_pick,
+    blood_moor_pick_slot, centered_offset_raw, normal_field_minimum_at_minute,
+    normal_opening_batch_at_tick, normal_opening_floor_at_tick, normal_opening_ranged_cap_at_tick,
+    normal_players_at_tick, roll_inclusive, scaled_fraction_raw, turn_from_angle_draw,
 };
 use d2s_sim::ids::{MAX_SAFE_INTEGER, TICKS_PER_SECOND};
-use d2s_sim::monster::{MonsterActor, MonsterId, MonsterKind};
+use d2s_sim::monster::{
+    HealthHalf, HeroTarget, MonsterActor, MonsterId, MonsterKind, tick_monsters,
+};
+use d2s_sim::movement::MotionEligibility;
 use d2s_sim::rng::{RngError, RngStreams, StreamId};
 use serde_json::{Value, json};
 
@@ -624,7 +629,7 @@ fn construction_consumes_20_pre_act_scenery_draws_then_act_began_5() {
         // Initial scenery: 5 props * (angle, radius, randomProp, skillCooldown) = 20 draws.
         let mut pre = RefRng::new(seed);
         assert_eq!(init.initial_scenery.len(), 5);
-        for scenery in &init.initial_scenery {
+        for (index, scenery) in init.initial_scenery.iter().enumerate() {
             let angle_raw = pre.next_raw();
             let radius_draw = pre.next_raw();
             let kind_raw = pre.next_raw();
@@ -643,6 +648,12 @@ fn construction_consumes_20_pre_act_scenery_draws_then_act_began_5() {
                 }
             );
             assert_eq!(scenery.skill_cooldown_draw, skill_draw);
+            assert_eq!(scenery.scenery_id, SceneryId::new(index as u32 + 1));
+            assert_eq!(scenery.origin, SceneryOrigin::Initial);
+            assert_eq!(scenery.spawned_tick, 0);
+            assert!(
+                (INITIAL_PROP_RADIUS_MIN_RAW..=INITIAL_PROP_RADIUS_MAX_RAW).contains(&radius_raw)
+            );
         }
 
         // The gameplay stream was reset by actBegan(5, None) after the 20 pre-act draws.
@@ -671,8 +682,17 @@ fn construction_consumes_20_pre_act_scenery_draws_then_act_began_5() {
         assert_eq!(director.next_pack_id(), 1);
         assert_eq!(director.owed(), 0);
         assert_eq!(director.breakable_props_alive(), 5);
+        assert_eq!(director.scenery(), init.initial_scenery.as_slice());
+        assert_eq!(director.next_scenery_id(), 6);
+        assert_eq!(director.run_seed(), seed);
+        assert_eq!(director.rng_draws(), INITIAL_CONSTRUCTION_DRAWS);
+        assert_eq!(director.rng_state(), ref_act_began_state(seed, 5, 0));
+        assert_eq!(director.rng_binding().run_seed(), seed);
+        assert_eq!(director.rng_binding().gameplay_seed(), seed);
+        assert_eq!(director.rng_binding().act_began(), 1);
         assert!(!director.ranged_held());
         assert!(director.actors().is_empty());
+        assert!(director.packs().is_empty());
     }
 
     // Golden state after construction for the integration seed.
@@ -817,19 +837,30 @@ fn assert_zombie_pack(
 fn assert_scenery_list(
     rr: &mut RefRng,
     expected_count: usize,
+    expected_first_id: u32,
+    expected_tick: u64,
     hero: WorldPoint,
     scenery: &[d2s_sim::director::ScenerySpawnRequest],
-) {
+) -> Vec<i32> {
     assert_eq!(scenery.len(), expected_count);
-    for item in scenery {
+    let mut radii = Vec::with_capacity(expected_count);
+    for (index, item) in scenery.iter().enumerate() {
         // placeProps order: extra radius argument, default angle, randomProp, skill draw.
         let extra_raw = rr.next_raw();
         let angle_raw = rr.next_raw();
         let kind_raw = rr.next_raw();
         let skill_raw = rr.next_raw();
         let turn = expected_turn(angle_raw);
-        let radius_raw =
-            FIELD_SPAWN_RADIUS_RAW + 40 * 65_536 + expected_scaled_fraction_raw(extra_raw, 300);
+        // `40 + rand*300` is the whole offscreenPoint extra margin. FIELD_SPAWN_RADIUS_RAW
+        // already includes the default 40; only the 300-unit jitter is added.
+        let radius_raw = FIELD_SPAWN_RADIUS_RAW + expected_scaled_fraction_raw(extra_raw, 300);
+        assert!((PLACE_PROP_RADIUS_MIN_RAW..=PLACE_PROP_RADIUS_MAX_RAW).contains(&radius_raw));
+        assert_eq!(
+            item.scenery_id,
+            SceneryId::new(expected_first_id + index as u32)
+        );
+        assert_eq!(item.origin, SceneryOrigin::PlaceProps);
+        assert_eq!(item.spawned_tick, expected_tick);
         assert_eq!(item.angle_turn, turn);
         assert_eq!(item.radius_raw, radius_raw);
         assert_eq!(item.position, expected_point(hero, turn, radius_raw));
@@ -842,7 +873,9 @@ fn assert_scenery_list(
             }
         );
         assert_eq!(item.skill_cooldown_draw, skill_raw);
+        radii.push(radius_raw);
     }
+    radii
 }
 
 #[test]
@@ -877,7 +910,12 @@ fn tick_one_seed_12345678_exact_held_picks_packs_positions_and_scenery() {
     assert_held_pick(&mut rr, 2_312_396_419, EarlyMonsterKind::FallenShaman1);
     assert_held_pick(&mut rr, 2_292_599_177, EarlyMonsterKind::FallenShaman1);
     assert_held_pick(&mut rr, 2_043_873_319, EarlyMonsterKind::FallenShaman1);
-    assert_scenery_list(&mut rr, 5, hero, &outcome.scenery);
+    let radii = assert_scenery_list(&mut rr, 5, 6, 1, hero, &outcome.scenery);
+    // Independently expected corrected `placeProps` radii (no duplicated 40-unit margin).
+    assert_eq!(
+        radii,
+        vec![47_640_633, 52_390_437, 62_171_463, 42_885_291, 56_503_305]
+    );
 
     assert_eq!(outcome.spawns.len(), 5);
     assert_eq!(
@@ -924,6 +962,28 @@ fn tick_one_seed_12345678_exact_held_picks_packs_positions_and_scenery() {
     for actor in director.actors() {
         assert_eq!(actor.spawned_tick, 1);
     }
+    // Persisted pack frames (Fallen1 group 1 party 2-3 with anchor; Zombie1 group 1).
+    assert_eq!(director.packs().len(), 2);
+    assert_eq!(director.packs()[0].pack_id.get(), 1);
+    assert_eq!(director.packs()[0].pool_kind, EarlyMonsterKind::Fallen1);
+    assert_eq!(director.packs()[0].member_party_sizes, vec![3]);
+    assert_eq!(director.packs()[1].pack_id.get(), 2);
+    assert_eq!(director.packs()[1].pool_kind, EarlyMonsterKind::Zombie1);
+    assert_eq!(director.packs()[1].member_party_sizes, vec![0]);
+    // Persistent scenery: 5 initial (ids 1..=5) + 5 placeProps (ids 6..=10).
+    assert_eq!(director.scenery().len(), 10);
+    assert_eq!(director.next_scenery_id(), 11);
+    assert_eq!(
+        director
+            .scenery()
+            .iter()
+            .map(|record| record.scenery_id.get())
+            .collect::<Vec<_>>(),
+        (1..=10).collect::<Vec<_>>()
+    );
+    assert_eq!(director.scenery()[0].origin, SceneryOrigin::Initial);
+    assert_eq!(director.scenery()[5].origin, SceneryOrigin::PlaceProps);
+    assert_eq!(director.scenery()[5].spawned_tick, 1);
 
     // Each request can directly spawn a validated bounded MonsterActor.
     let content = content();
@@ -974,6 +1034,9 @@ fn tick_one_seed_12345678_exact_held_picks_packs_positions_and_scenery() {
     assert_eq!(director.owed(), 1);
     assert_eq!(director.next_monster_id(), 10);
     assert_eq!(director.next_pack_id(), 4);
+    assert_eq!(director.scenery().len(), 10);
+    assert_eq!(director.rng_draws(), 86);
+    assert_eq!(director.rng_state(), 0x6ec8_eda9);
 
     // Tick 3: field full (9 >= 8), no batch before 60 s, no draws, state unchanged.
     let outcome3 = director
@@ -1017,7 +1080,7 @@ fn tick_one_seed_deadbeef_exact_fill_and_zero_spawn_tail() {
     assert_eq!(second_pick, 1_191_505_658);
     assert_eq!(blood_moor_pick(second_pick), EarlyMonsterKind::Fallen1);
     assert_fallen_pack(&mut rr, 2, 5, hero, &outcome.spawns[4..8]);
-    assert_scenery_list(&mut rr, 5, hero, &outcome.scenery);
+    let _ = assert_scenery_list(&mut rr, 5, 6, 1, hero, &outcome.scenery);
 
     assert_eq!(outcome.spawns.len(), 8);
     assert_eq!(outcome.planned, 8);
@@ -1346,20 +1409,50 @@ fn actor_removal_is_compaction_only_and_ids_never_reuse() {
     assert_eq!(director, before);
 }
 
+fn actors_from_spawns(
+    existing: &mut Vec<MonsterActor>,
+    spawns: &[d2s_sim::director::SpawnRequest],
+    content: &DirectorContent,
+) {
+    for request in spawns {
+        let actor = MonsterActor::spawn(
+            request.monster_id,
+            content.definition(request.kind).clone(),
+            request.position,
+            request.facing,
+        )
+        .expect("valid bounded actor from director request");
+        // Requests are allocated in strictly increasing id order.
+        assert!(
+            existing
+                .last()
+                .is_none_or(|last| last.identity() < actor.identity())
+        );
+        existing.push(actor);
+    }
+}
+
+fn remove_all_context(director: &mut Director, actors: &mut Vec<MonsterActor>) {
+    let ids: Vec<MonsterId> = director.actors().iter().map(|a| a.monster_id).collect();
+    for id in ids {
+        director.remove_actor(id).unwrap();
+    }
+    actors.clear();
+}
+
 fn scripted_run(
     seed: u32,
     hero: WorldPoint,
     ticks: u64,
     remove_all_at: &[u64],
-) -> (Director, RngStreams, Vec<String>) {
+) -> (Director, RngStreams, Vec<MonsterActor>, Vec<String>) {
+    let content = content();
     let (mut director, mut rng, _) = fresh(seed, hero);
+    let mut actors: Vec<MonsterActor> = Vec::new();
     let mut trace = Vec::new();
     for tick in 1..=ticks {
         if remove_all_at.contains(&tick) {
-            let ids: Vec<MonsterId> = director.actors().iter().map(|a| a.monster_id).collect();
-            for id in ids {
-                director.remove_actor(id).unwrap();
-            }
+            remove_all_context(&mut director, &mut actors);
         }
         let outcome = director
             .step(
@@ -1369,8 +1462,9 @@ fn scripted_run(
                 &mut rng,
             )
             .unwrap();
+        actors_from_spawns(&mut actors, &outcome.spawns, &content);
         trace.push(format!(
-            "{}:{}:{}:{:?}:{}:{}",
+            "{}:{}:{}:{:?}:{}:{}:{}:{}",
             outcome.tick,
             outcome.spawns.len(),
             outcome.remaining_budget,
@@ -1380,12 +1474,15 @@ fn scripted_run(
                 .map(|r| (r.monster_id.get(), r.kind))
                 .collect::<Vec<_>>(),
             outcome.scenery.len(),
-            outcome.owed
+            outcome.owed,
+            director.scenery().len(),
+            director.alive_count()
         ));
-        let checkpoint = DirectorCheckpoint::new(director.clone(), rng.clone()).unwrap();
+        director.sync_quiescent_context(&rng, &actors).unwrap();
+        let checkpoint = DirectorCheckpoint::new(director.clone(), rng.clone(), &actors).unwrap();
         trace.push(serde_json::to_string(&checkpoint).unwrap());
     }
-    (director, rng, trace)
+    (director, rng, actors, trace)
 }
 
 #[test]
@@ -1395,18 +1492,18 @@ fn checkpoint_save_resume_continues_identically_without_reroll_or_id_reuse() {
     let removal_plan = [2u64, 4, 7];
 
     // Uninterrupted reference run.
-    let (final_director, final_rng, full_trace) = scripted_run(seed, hero, 10, &removal_plan);
+    let (final_director, final_rng, final_actors, full_trace) =
+        scripted_run(seed, hero, 10, &removal_plan);
 
     // Run to tick 2, pause, serialize strict checkpoint, restore, continue with identical
     // removal plan; every subsequent outcome and checkpoint byte string must match.
+    let content = content();
     let (mut director, mut rng, _) = fresh(seed, hero);
+    let mut actors: Vec<MonsterActor> = Vec::new();
     let mut resumed_trace = Vec::new();
     for tick in 1..=2u64 {
         if removal_plan.contains(&tick) {
-            let ids: Vec<MonsterId> = director.actors().iter().map(|a| a.monster_id).collect();
-            for id in ids {
-                director.remove_actor(id).unwrap();
-            }
+            remove_all_context(&mut director, &mut actors);
         }
         let outcome = director
             .step(
@@ -1416,8 +1513,9 @@ fn checkpoint_save_resume_continues_identically_without_reroll_or_id_reuse() {
                 &mut rng,
             )
             .unwrap();
+        actors_from_spawns(&mut actors, &outcome.spawns, &content);
         resumed_trace.push(format!(
-            "{}:{}:{}:{:?}:{}:{}",
+            "{}:{}:{}:{:?}:{}:{}:{}:{}",
             outcome.tick,
             outcome.spawns.len(),
             outcome.remaining_budget,
@@ -1427,29 +1525,45 @@ fn checkpoint_save_resume_continues_identically_without_reroll_or_id_reuse() {
                 .map(|r| (r.monster_id.get(), r.kind))
                 .collect::<Vec<_>>(),
             outcome.scenery.len(),
-            outcome.owed
+            outcome.owed,
+            director.scenery().len(),
+            director.alive_count()
         ));
-        let checkpoint = DirectorCheckpoint::new(director.clone(), rng.clone()).unwrap();
+        director.sync_quiescent_context(&rng, &actors).unwrap();
+        let checkpoint = DirectorCheckpoint::new(director.clone(), rng.clone(), &actors).unwrap();
         resumed_trace.push(serde_json::to_string(&checkpoint).unwrap());
     }
-    let checkpoint = DirectorCheckpoint::new(director.clone(), rng.clone()).unwrap();
+    let checkpoint = DirectorCheckpoint::new(director.clone(), rng.clone(), &actors).unwrap();
     let json = serde_json::to_string(&checkpoint).unwrap();
     // Byte equality across separate serializations (deterministic field order / integers).
     assert_eq!(json, serde_json::to_string(&checkpoint).unwrap());
     let restored: DirectorCheckpoint = serde_json::from_str(&json).unwrap();
     assert_eq!(restored, checkpoint);
     assert_eq!(restored.validate(), Ok(()));
-    let (mut director, mut rng) = restored.into_parts();
+    restored.validate_against(&rng, &actors).unwrap();
+    // Scenario-specific validation rejects an unrelated context even when internally valid.
+    let mut wrong_actors = actors.clone();
+    wrong_actors.pop();
+    assert_eq!(
+        restored.validate_against(&rng, &wrong_actors),
+        Err(DirectorError::MissingFieldActor(
+            director.actors().last().unwrap().monster_id
+        ))
+    );
+    let other_rng = RngStreams::new(seed ^ 1).unwrap();
+    assert_eq!(
+        restored.validate_against(&other_rng, &actors),
+        Err(DirectorError::RngStreamsMismatch)
+    );
+
+    let (mut director, mut rng, mut actors) = restored.into_parts_with_actors();
     assert_eq!(director.ticks(), 2);
     assert!(director.next_monster_id() > 1);
     // No reroll: resuming must not duplicate ids or roll back the high-water counter.
     let high_water = director.next_monster_id();
     for tick in 3..=10u64 {
         if removal_plan.contains(&tick) {
-            let ids: Vec<MonsterId> = director.actors().iter().map(|a| a.monster_id).collect();
-            for id in ids {
-                director.remove_actor(id).unwrap();
-            }
+            remove_all_context(&mut director, &mut actors);
         }
         let outcome = director
             .step(
@@ -1459,15 +1573,14 @@ fn checkpoint_save_resume_continues_identically_without_reroll_or_id_reuse() {
                 &mut rng,
             )
             .unwrap();
+        actors_from_spawns(&mut actors, &outcome.spawns, &content);
         if tick == 4 {
-            // tick 4 removes the field (from tick 1 spawns), so it re-spawns ids above the
-            // preserved high-water; never 1..N again.
             for request in &outcome.spawns {
                 assert!(u64::from(request.monster_id.get()) >= high_water);
             }
         }
         resumed_trace.push(format!(
-            "{}:{}:{}:{:?}:{}:{}",
+            "{}:{}:{}:{:?}:{}:{}:{}:{}",
             outcome.tick,
             outcome.spawns.len(),
             outcome.remaining_budget,
@@ -1477,43 +1590,828 @@ fn checkpoint_save_resume_continues_identically_without_reroll_or_id_reuse() {
                 .map(|r| (r.monster_id.get(), r.kind))
                 .collect::<Vec<_>>(),
             outcome.scenery.len(),
-            outcome.owed
+            outcome.owed,
+            director.scenery().len(),
+            director.alive_count()
         ));
-        let checkpoint = DirectorCheckpoint::new(director.clone(), rng.clone()).unwrap();
+        director.sync_quiescent_context(&rng, &actors).unwrap();
+        let checkpoint = DirectorCheckpoint::new(director.clone(), rng.clone(), &actors).unwrap();
         resumed_trace.push(serde_json::to_string(&checkpoint).unwrap());
     }
     assert_eq!(resumed_trace, full_trace);
     assert_eq!(director, final_director);
     assert_eq!(rng, final_rng);
+    assert_eq!(actors, final_actors);
 
     // Two fresh runs produce identical outcome and checkpoint bytes.
-    let (_, _, trace_a) = scripted_run(seed, hero, 10, &removal_plan);
-    let (_, _, trace_b) = scripted_run(seed, hero, 10, &removal_plan);
+    let (_, _, _, trace_a) = scripted_run(seed, hero, 10, &removal_plan);
+    let (_, _, _, trace_b) = scripted_run(seed, hero, 10, &removal_plan);
     assert_eq!(trace_a, trace_b);
 }
 
 // ---------------------------------------------------------------------------
-// Strict serde schema / tamper rejection (positive and negative)
+// Scenery persistence: tick-0 and post-props checkpoints preserve placements
 // ---------------------------------------------------------------------------
 
-fn tick_one_checkpoint_value() -> (Value, Director, RngStreams) {
-    let (mut director, mut rng, _) = fresh(0x1234_5678, zero());
-    director
+#[test]
+fn tick_zero_checkpoint_preserves_initial_scenery_and_resume_does_not_respawn() {
+    let seed = 0x1234_5678u32;
+    let hero = zero();
+    let content = content();
+
+    // Reference without checkpoint.
+    let (mut ref_director, mut ref_rng, ref_init_scenery) = fresh(seed, hero);
+    let ref_outcome = ref_director
         .step(
             DirectorInput {
-                hero_position: zero(),
+                hero_position: hero,
+            },
+            &mut ref_rng,
+        )
+        .unwrap();
+
+    // Checkpoint immediately after construction (no actors yet, RNG binding exact).
+    let (director, rng, init_scenery) = fresh(seed, hero);
+    assert_eq!(init_scenery.len(), 5);
+    assert_eq!(director.scenery(), init_scenery.as_slice());
+    let checkpoint = DirectorCheckpoint::new(director.clone(), rng.clone(), &[]).unwrap();
+    let json = serde_json::to_string(&checkpoint).unwrap();
+    let restored: DirectorCheckpoint = serde_json::from_str(&json).unwrap();
+    assert_eq!(restored, checkpoint);
+    restored.validate().unwrap();
+    restored.validate_against(&rng, &[]).unwrap();
+    let (mut director, mut rng) = restored.into_parts();
+    // Initial scenery survived the roundtrip with identical ids/positions/metadata.
+    assert_eq!(director.scenery(), init_scenery.as_slice());
+    assert_eq!(director.scenery(), ref_init_scenery.as_slice());
+    assert_eq!(director.breakable_props_alive(), 5);
+    assert_eq!(director.next_scenery_id(), 6);
+    assert_eq!(director.scenery()[0].origin, SceneryOrigin::Initial);
+    assert_eq!(director.scenery()[4].scenery_id, SceneryId::new(5));
+
+    // Resume tick 1: no regeneration/draw of the initial 5; draws and outcome match the
+    // uninterrupted run exactly (same total 68 draws / state 0xc1ba5a6f).
+    let outcome = director
+        .step(
+            DirectorInput {
+                hero_position: hero,
             },
             &mut rng,
         )
         .unwrap();
-    let checkpoint = DirectorCheckpoint::new(director.clone(), rng.clone()).unwrap();
-    let value = serde_json::to_value(&checkpoint).unwrap();
-    (value, director, rng)
+    assert_eq!(outcome, ref_outcome);
+    assert_eq!(director.scenery().len(), 10);
+    assert_eq!(director.scenery()[0..5], init_scenery[..]);
+    assert_eq!(director.scenery()[5..], outcome.scenery[..]);
+    assert_eq!(
+        outcome
+            .scenery
+            .iter()
+            .map(|s| s.scenery_id.get())
+            .collect::<Vec<_>>(),
+        vec![6, 7, 8, 9, 10]
+    );
+    assert_eq!(rng.snapshot(StreamId::Gameplay).draws, 68);
+    assert_eq!(rng.snapshot(StreamId::Gameplay).state, 0xc1ba_5a6f);
+    assert_eq!(rng, ref_rng);
+    let _ = content;
+
+    // Post-props checkpoint keeps all 10 records; save/resume adds none and draws none.
+    let mut actors = Vec::new();
+    actors_from_spawns(&mut actors, &outcome.spawns, &content);
+    director.sync_quiescent_context(&rng, &actors).unwrap();
+    let checkpoint = DirectorCheckpoint::new(director.clone(), rng.clone(), &actors).unwrap();
+    let restored: DirectorCheckpoint =
+        serde_json::from_str(&serde_json::to_string(&checkpoint).unwrap()).unwrap();
+    assert_eq!(restored.validate(), Ok(()));
+    let (mut director, mut rng, mut actors) = restored.into_parts_with_actors();
+    assert_eq!(director.scenery().len(), 10);
+    let mut post_tick2_draws = None;
+    for tick in 2..=30u64 {
+        let outcome = director
+            .step(
+                DirectorInput {
+                    hero_position: hero,
+                },
+                &mut rng,
+            )
+            .unwrap();
+        assert_eq!(outcome.tick, tick);
+        assert!(
+            outcome.scenery.is_empty(),
+            "all 10 persisted props remain; no placeProps draws"
+        );
+        if tick == 2 {
+            // Tick 2 tops the field up from 5 to 8 as usual; actor draws only.
+            actors_from_spawns(&mut actors, &outcome.spawns, &content);
+            post_tick2_draws = Some(rng.snapshot(StreamId::Gameplay).draws);
+        } else {
+            assert!(outcome.spawns.is_empty());
+            assert_eq!(
+                rng.snapshot(StreamId::Gameplay).draws,
+                post_tick2_draws.unwrap(),
+                "ticks 3..=30 consume no draws while props are at cap"
+            );
+        }
+    }
+    assert_eq!(director.ticks(), 30);
+    assert_eq!(director.scenery().len(), 10);
+    assert_ne!(post_tick2_draws, Some(68));
+}
+
+#[test]
+fn scenery_removal_frees_props_cap_and_replacement_uses_monotonic_ids() {
+    let seed = 0x12345678u32;
+    let hero = zero();
+    let content = content();
+    let (mut director, mut rng, _) = fresh(seed, hero);
+    let first = director
+        .step(
+            DirectorInput {
+                hero_position: hero,
+            },
+            &mut rng,
+        )
+        .unwrap();
+    let mut actors = Vec::new();
+    actors_from_spawns(&mut actors, &first.spawns, &content);
+    assert_eq!(director.scenery().len(), 10);
+
+    // Unknown/removed scenery is typed and atomic.
+    let before = director.clone();
+    assert_eq!(
+        director.remove_scenery(SceneryId::new(999)),
+        Err(DirectorError::UnknownScenery(SceneryId::new(999)))
+    );
+    assert_eq!(director, before);
+    assert_eq!(
+        director.remove_scenery(SceneryId::new(0)),
+        Err(DirectorError::UnknownScenery(SceneryId::new(0)))
+    );
+
+    // Remove one initial prop (id 2) and one placed prop (id 7): count becomes 8.
+    let removed_initial = director.remove_scenery(SceneryId::new(2)).unwrap();
+    assert_eq!(removed_initial.origin, SceneryOrigin::Initial);
+    let removed_placed = director.remove_scenery(SceneryId::new(7)).unwrap();
+    assert_eq!(removed_placed.origin, SceneryOrigin::PlaceProps);
+    assert_eq!(director.scenery().len(), 8);
+    // Removal does not reuse ids and does not disturb RNG.
+    assert_eq!(director.next_scenery_id(), 11);
+    assert_eq!(rng.snapshot(StreamId::Gameplay).draws, 68);
+    director.sync_quiescent_context(&rng, &actors).unwrap();
+    let checkpoint = DirectorCheckpoint::new(director.clone(), rng.clone(), &actors).unwrap();
+    let (mut director, mut rng, mut actors) = checkpoint.into_parts_with_actors();
+    assert_eq!(director.scenery().len(), 8);
+
+    // Tick 31 is the next `placeProps` second; it places exactly 2 replacements with ids
+    // 11 and 12, no duplicates; draws increase by 8 (2 props * 4).
+    let mut draws_before_tick31 = 0u64;
+    for tick in 2..=31u64 {
+        if tick == 31 {
+            draws_before_tick31 = rng.snapshot(StreamId::Gameplay).draws;
+        }
+        let outcome = director
+            .step(
+                DirectorInput {
+                    hero_position: hero,
+                },
+                &mut rng,
+            )
+            .unwrap();
+        actors_from_spawns(&mut actors, &outcome.spawns, &content);
+        if tick < 31 {
+            assert!(outcome.scenery.is_empty());
+        } else {
+            assert_eq!(outcome.scenery.len(), 2);
+            assert_eq!(
+                outcome
+                    .scenery
+                    .iter()
+                    .map(|s| s.scenery_id.get())
+                    .collect::<Vec<_>>(),
+                vec![11, 12]
+            );
+            assert!(
+                outcome
+                    .scenery
+                    .iter()
+                    .all(|s| s.origin == SceneryOrigin::PlaceProps && s.spawned_tick == 31)
+            );
+        }
+    }
+    assert_eq!(director.scenery().len(), 10);
+    // Props at cap for ticks 2..=30 consume zero prop draws; tick 2's field top-up and
+    // tick 31's two replacements account for the only draws after tick 1.
+    assert_eq!(rng.snapshot(StreamId::Gameplay).draws, 94);
+    assert_eq!(94 - draws_before_tick31, 8);
+    let ids: Vec<u32> = director
+        .scenery()
+        .iter()
+        .map(|s| s.scenery_id.get())
+        .collect();
+    assert_eq!(ids, vec![1, 3, 4, 5, 6, 8, 9, 10, 11, 12]);
+}
+
+// ---------------------------------------------------------------------------
+// Coherence: RNG binding, authoritative actors, pack structure
+// ---------------------------------------------------------------------------
+
+fn tick_one_parts(seed: u32) -> (Director, RngStreams, Vec<MonsterActor>) {
+    let hero = zero();
+    let content = content();
+    let (mut director, mut rng, _) = fresh(seed, hero);
+    let outcome = director
+        .step(
+            DirectorInput {
+                hero_position: hero,
+            },
+            &mut rng,
+        )
+        .unwrap();
+    let mut actors = Vec::new();
+    actors_from_spawns(&mut actors, &outcome.spawns, &content);
+    director.sync_quiescent_context(&rng, &actors).unwrap();
+    (director, rng, actors)
+}
+
+#[test]
+fn rng_counterpart_is_cross_bound_and_unrelated_streams_are_rejected_typed() {
+    let (director, rng, actors) = tick_one_parts(0x1234_5678);
+    assert_eq!(director.run_seed(), 0x1234_5678);
+    assert_eq!(director.rng_draws(), 68);
+    assert_eq!(director.rng_state(), 0xc1ba_5a6f);
+    // Positive control: exact context constructs and validates.
+    let checkpoint = DirectorCheckpoint::new(director.clone(), rng.clone(), &actors).unwrap();
+    checkpoint.validate().unwrap();
+    checkpoint.validate_against(&rng, &actors).unwrap();
+
+    // Malicious example 1: director built with seed 0x12345678 paired with an unrelated
+    // RNG built from seed 0xdeadbeef (even after the same Act I begin/draw shape).
+    let mut unrelated = RngStreams::new(0xdead_beef).unwrap();
+    unrelated.act_began(5, None).unwrap();
+    for _ in 0..68 {
+        unrelated.draw_gameplay().unwrap();
+    }
+    assert_eq!(
+        DirectorCheckpoint::new(director.clone(), unrelated.clone(), &actors),
+        Err(DirectorError::RngRunSeedMismatch {
+            expected: 0x1234_5678,
+            found: 0xdead_beef,
+        })
+    );
+    let mut sync_director = director.clone();
+    assert!(matches!(
+        sync_director.sync_quiescent_context(&unrelated, &actors),
+        Err(DirectorError::RngRunSeedMismatch { .. })
+    ));
+    assert_eq!(sync_director, director);
+
+    // Same run seed but never began Act I: rejected typed.
+    let unbegun = RngStreams::new(0x1234_5678).unwrap();
+    assert_eq!(
+        DirectorCheckpoint::new(director.clone(), unbegun, &actors),
+        Err(DirectorError::RngActBeganMismatch)
+    );
+
+    // Same seed and begin but wrong state with matching draws: unrelated state is rejected
+    // by both checkpoint exact check and the full fingerprint replay.
+    let mut tampered_value = serde_json::to_value(&rng).unwrap();
+    tampered_value["gameplay"]["state"] = json!(0x1111_2222u32);
+    let tampered_rng: RngStreams = serde_json::from_value(tampered_value).unwrap();
+    assert_eq!(
+        DirectorCheckpoint::new(director.clone(), tampered_rng.clone(), &actors),
+        Err(DirectorError::RngFingerprintMismatch {
+            expected: 0xc1ba_5a6f,
+            found: 0x1111_2222,
+        })
+    );
+    // A consistent-looking tamper (binding and rng state changed together) is still
+    // rejected by the independent replay from the pinned construction base.
+    let checkpoint_value = serde_json::to_value(&checkpoint).unwrap();
+    let mut consistent_tamper = checkpoint_value.clone();
+    consistent_tamper["rng"]["gameplay"]["state"] = json!(0x1111_2222u32);
+    consistent_tamper["director"]["rng_binding"]["state"] = json!(0x1111_2222u32);
+    assert!(serde_json::from_value::<DirectorCheckpoint>(consistent_tamper).is_err());
+
+    // Draws regressed / mismatch typed.
+    let mut regressed_value = serde_json::to_value(&rng).unwrap();
+    regressed_value["gameplay"]["draws"] = json!(67);
+    let regressed: RngStreams = serde_json::from_value(regressed_value).unwrap();
+    assert_eq!(
+        DirectorCheckpoint::new(director.clone(), regressed, &actors),
+        Err(DirectorError::RngDrawsMismatch {
+            bound: 68,
+            found: 67,
+        })
+    );
+
+    // Parent integration shape: after director start -> tick1 -> 3 opening-hand draws,
+    // the director bound snapshot is stale; checkpoint requires the controlled sync.
+    let mut world_rng = rng.clone();
+    for _ in 0..3 {
+        world_rng.draw_gameplay().unwrap();
+    }
+    assert!(DirectorCheckpoint::new(director.clone(), world_rng.clone(), &actors).is_err());
+    let mut synced = director.clone();
+    synced
+        .sync_quiescent_context(&world_rng, &actors)
+        .expect("valid 3-draw successor lineage is accepted");
+    assert_eq!(synced.rng_draws(), 71);
+    assert_eq!(
+        synced.rng_state(),
+        world_rng.snapshot(StreamId::Gameplay).state
+    );
+    let ckpt = DirectorCheckpoint::new(synced.clone(), world_rng.clone(), &actors).unwrap();
+    let restored: DirectorCheckpoint =
+        serde_json::from_value(serde_json::to_value(&ckpt).unwrap()).unwrap();
+    assert_eq!(restored.validate_against(&world_rng, &actors), Ok(()));
+    // Resuming continues identically with the same 3 opening draws.
+    let (mut resumed, mut resumed_rng, actors) = restored.into_parts_with_actors();
+    let mut control = synced;
+    let mut control_rng = world_rng;
+    let control_outcome = control
+        .step(
+            DirectorInput {
+                hero_position: zero(),
+            },
+            &mut control_rng,
+        )
+        .unwrap();
+    let resumed_outcome = resumed
+        .step(
+            DirectorInput {
+                hero_position: zero(),
+            },
+            &mut resumed_rng,
+        )
+        .unwrap();
+    assert_eq!(resumed_outcome, control_outcome);
+    assert_eq!(resumed_rng, control_rng);
+    let _ = actors;
+
+    // Fingerprint delta bound: advancing more than MAX_BIND_DRAW_DELTA draws without a
+    // sync is rejected typed before stepping.
+    let mut far_rng = RngStreams::new(0x1234_5678).unwrap();
+    far_rng.act_began(5, None).unwrap();
+    for _ in 0..(68 + MAX_BIND_DRAW_DELTA + 1) {
+        far_rng.draw_gameplay().unwrap();
+    }
+    let mut far_director = director.clone();
+    assert!(matches!(
+        far_director.step(DirectorInput { hero_position: zero() }, &mut far_rng),
+        Err(DirectorError::RngFingerprintDeltaTooLarge { delta }) if delta == MAX_BIND_DRAW_DELTA + 1
+    ));
+    assert_eq!(far_director, director);
+    // Step rejects an unrelated RNG without drawing or mutating either side.
+    let mut step_director = director.clone();
+    let mut wrong_step_rng = unrelated.clone();
+    let before = step_director.clone();
+    let wrong_before = wrong_step_rng.clone();
+    assert!(matches!(
+        step_director.step(
+            DirectorInput {
+                hero_position: zero()
+            },
+            &mut wrong_step_rng
+        ),
+        Err(DirectorError::RngRunSeedMismatch { .. })
+    ));
+    assert_eq!(step_director, before);
+    assert_eq!(wrong_step_rng, wrong_before);
+
+    // Total draw count beyond the bounded checkpoint replay is rejected typed.
+    let (fresh_director, fresh_rng, _) = fresh(0x1234_5678, zero());
+    let total = INITIAL_CONSTRUCTION_DRAWS + MAX_TOTAL_BOUND_DRAWS + 1;
+    let mut director_value = serde_json::to_value(&fresh_director).unwrap();
+    director_value["rng_binding"]["draws"] = json!(total);
+    director_value["rng_binding"]["state"] = json!(1u32);
+    let mut rng_value = serde_json::to_value(&fresh_rng).unwrap();
+    rng_value["gameplay"]["draws"] = json!(total);
+    rng_value["gameplay"]["state"] = json!(1u32);
+    let bounded_director: Director = serde_json::from_value(director_value).unwrap();
+    let bounded_rng: RngStreams = serde_json::from_value(rng_value).unwrap();
+    assert_eq!(
+        DirectorCheckpoint::new(bounded_director, bounded_rng, &[]),
+        Err(DirectorError::RngTotalDrawsTooLarge { total })
+    );
+}
+
+#[test]
+fn authoritative_actor_context_mutations_are_rejected_and_legit_movement_is_accepted() {
+    let (director, rng, actors) = tick_one_parts(0xdead_beef);
+    let content = content();
+    assert_eq!(actors.len(), 8);
+    let positions_before: Vec<WorldPoint> = actors.iter().map(|a| a.position()).collect();
+
+    // Malicious example 2a: mutate a live actor's synced position in the director only
+    // (via JSON tamper) — unmatched by the authoritative actor snapshot.
+    let checkpoint = DirectorCheckpoint::new(director.clone(), rng.clone(), &actors).unwrap();
+    let valid_value = serde_json::to_value(&checkpoint).unwrap();
+    let mut v = valid_value.clone();
+    v["director"]["actors"][0]["position"]["x"] = json!(
+        v["director"]["actors"][0]["position"]["x"]
+            .as_i64()
+            .unwrap()
+            + 1
+    );
+    assert!(serde_json::from_value::<DirectorCheckpoint>(v).is_err());
+    // 2b: mutate the authoritative actor position only — unmatched by the director.
+    let mut v = valid_value.clone();
+    v["actors"][0]["position"]["x"] = json!(v["actors"][0]["position"]["x"].as_i64().unwrap() + 1);
+    assert!(serde_json::from_value::<DirectorCheckpoint>(v).is_err());
+    // 2c: mutate facing in one side only.
+    let mut v = valid_value.clone();
+    let facing_x = v["director"]["actors"][0]["facing"]["x"].as_i64().unwrap();
+    v["director"]["actors"][0]["facing"]["x"] = json!(facing_x - 1);
+    assert!(serde_json::from_value::<DirectorCheckpoint>(v).is_err());
+
+    // Legit authoritative movement via the real monster tick (hero far away: no attacks,
+    // no RNG draws), then a quiescent sync + checkpoint must accept the new positions.
+    let far_hero = WorldPoint::from_units(5000, 0).unwrap();
+    let target = HeroTarget::new(far_hero, HealthHalf::full_life_units(80).unwrap());
+    let mut moved_actors = actors.clone();
+    let mut moved_rng = rng.clone();
+    for _ in 0..5 {
+        let tick = tick_monsters(
+            &mut moved_actors,
+            &target,
+            &mut moved_rng,
+            MotionEligibility::Allowed,
+        )
+        .unwrap();
+        assert!(tick.advanced());
+        assert!(tick.events().is_empty());
+    }
+    assert_eq!(moved_rng, rng, "far movement must consume no RNG draws");
+    let positions_after: Vec<WorldPoint> = moved_actors.iter().map(|a| a.position()).collect();
+    assert_ne!(
+        positions_after, positions_before,
+        "monsters must actually move"
+    );
+    assert!(
+        positions_after
+            .iter()
+            .zip(positions_before.iter())
+            .any(|(a, b)| a != b)
+    );
+
+    // Without the controlled sync, new rejects the unmoved director records.
+    let err =
+        DirectorCheckpoint::new(director.clone(), moved_rng.clone(), &moved_actors).unwrap_err();
+    assert_eq!(
+        err,
+        DirectorError::ActorPositionMismatch {
+            actor: actors[0].identity()
+        }
+    );
+
+    // Sync the authoritative view (controlled phase call), then checkpoint and roundtrip.
+    let mut synced = director.clone();
+    synced
+        .sync_quiescent_context(&moved_rng, &moved_actors)
+        .unwrap();
+    assert_eq!(
+        synced
+            .actors()
+            .iter()
+            .map(|r| r.position)
+            .collect::<Vec<_>>(),
+        positions_after
+    );
+    assert_eq!(
+        synced.actors()[0].facing,
+        moved_actors[0].facing(),
+        "moved facing is authoritative"
+    );
+    let moved_checkpoint =
+        DirectorCheckpoint::new(synced.clone(), moved_rng.clone(), &moved_actors).unwrap();
+    let restored: DirectorCheckpoint =
+        serde_json::from_str(&serde_json::to_string(&moved_checkpoint).unwrap()).unwrap();
+    assert_eq!(restored.validate(), Ok(()));
+    restored
+        .validate_against(&moved_rng, &moved_actors)
+        .unwrap();
+    // The checkpoint stores the moved positions, not spawn coordinates.
+    let stored_positions: Vec<WorldPoint> =
+        restored.actors().iter().map(|a| a.position()).collect();
+    assert_eq!(stored_positions, positions_after);
+    let (mut resumed, mut resumed_rng, restored_actors) = restored.into_parts_with_actors();
+    assert_eq!(restored_actors, moved_actors);
+    // Continued ticks replay identically against an identical synced control; actual
+    // positions remain part of the authoritative actor snapshot.
+    let mut control = synced;
+    let mut control_rng = moved_rng;
+    let resumed_outcome = resumed
+        .step(
+            DirectorInput {
+                hero_position: zero(),
+            },
+            &mut resumed_rng,
+        )
+        .unwrap();
+    let control_outcome = control
+        .step(
+            DirectorInput {
+                hero_position: zero(),
+            },
+            &mut control_rng,
+        )
+        .unwrap();
+    assert_eq!(resumed_outcome, control_outcome);
+    assert_eq!(resumed_rng, control_rng);
+    let mut resumed_actors = restored_actors;
+    actors_from_spawns(&mut resumed_actors, &resumed_outcome.spawns, &content);
+    assert_eq!(
+        resumed_actors[0].position(),
+        positions_after[0],
+        "existing moved actors keep their positions across resume"
+    );
+
+    // Dead actors must be removed before syncing/checkpointing; killing the pack leader
+    // leaves its party followers valid through the persisted pack frame.
+    let mut leader_dead = actors.clone();
+    let leader_id = leader_dead[0].identity();
+    let damage = leader_dead[0].health().max();
+    let outcome = leader_dead[0].apply_ordinary_damage(damage).unwrap();
+    assert!(outcome.killed);
+    let mut d = director.clone();
+    assert_eq!(
+        d.sync_actors(&leader_dead),
+        Err(DirectorError::DeadFieldActor(leader_id))
+    );
+    assert_eq!(
+        DirectorCheckpoint::new(director.clone(), rng.clone(), &leader_dead),
+        Err(DirectorError::DeadFieldActor(leader_id))
+    );
+    assert_eq!(d, director);
+    // Missing actor (director still lists it) is rejected typed.
+    let without_leader: Vec<MonsterActor> = leader_dead[1..].to_vec();
+    assert_eq!(
+        d.sync_actors(&without_leader),
+        Err(DirectorError::MissingFieldActor(leader_id))
+    );
+    // Controlled removal then sync and checkpoint succeed; pack frame persists for the
+    // surviving followers, and IDs are never reused.
+    let removed = d.remove_actor(leader_id).unwrap();
+    assert_eq!(removed.monster_id, leader_id);
+    assert!(d.packs().iter().any(|frame| frame.pack_id.get() == 1));
+    d.sync_quiescent_context(&rng, &without_leader).unwrap();
+    assert_eq!(d.alive_count(), 7);
+    let ckpt = DirectorCheckpoint::new(d.clone(), rng.clone(), &without_leader).unwrap();
+    let restored: DirectorCheckpoint =
+        serde_json::from_value(serde_json::to_value(&ckpt).unwrap()).unwrap();
+    assert_eq!(restored.validate_against(&rng, &without_leader), Ok(()));
+    // Next tick top-up sees 7 alive and plans 1; ids continue at high-water.
+    let mut d2 = d;
+    let mut rng2 = rng;
+    let before_high = d2.next_monster_id();
+    let next = d2
+        .step(
+            DirectorInput {
+                hero_position: zero(),
+            },
+            &mut rng2,
+        )
+        .unwrap();
+    assert_eq!(next.alive_before, 7);
+    assert_eq!(next.planned, 1);
+    assert_eq!(next.spawns.len(), 1);
+    assert_eq!(u64::from(next.spawns[0].monster_id.get()), before_high);
+
+    // Actor order, extra actor, and kind mismatch are rejected typed.
+    let mut reversed = actors.clone();
+    reversed.reverse();
+    let mut d = director.clone();
+    assert_eq!(
+        d.sync_actors(&reversed),
+        Err(DirectorError::ActorOrderMismatch)
+    );
+    let mut extra = actors.clone();
+    extra.push(
+        MonsterActor::spawn(
+            MonsterId::new(director.next_monster_id() as u32),
+            content.definition(MonsterKind::Fallen1).clone(),
+            WorldPoint::ZERO,
+            UnitVector::EAST,
+        )
+        .unwrap(),
+    );
+    assert!(matches!(
+        director.clone().sync_actors(&extra),
+        Err(DirectorError::ActorSetMismatch | DirectorError::MissingFieldActor(_))
+    ));
+    let mut kind_swapped = actors.clone();
+    kind_swapped[0] = MonsterActor::spawn(
+        kind_swapped[0].identity(),
+        content.definition(MonsterKind::Zombie1).clone(),
+        kind_swapped[0].position(),
+        kind_swapped[0].facing(),
+    )
+    .unwrap();
+    assert_eq!(
+        director.clone().sync_actors(&kind_swapped),
+        Err(DirectorError::ActorKindMismatch {
+            actor: actors[0].identity()
+        })
+    );
+}
+
+#[test]
+fn pack_structure_leader_follower_anchor_party_and_liveness_tampering_rejected() {
+    let (director, rng, actors) = tick_one_parts(0x1234_5678);
+    assert_eq!(actors.len(), 5); // Fallen1 pack: leader id1 + 3 followers ids2..4; Zombie id5
+    let checkpoint = DirectorCheckpoint::new(director.clone(), rng.clone(), &actors).unwrap();
+    let valid = serde_json::to_value(&checkpoint).unwrap();
+    // Structural shape: anchors live once per pack frame (member-0 leader), never on actors.
+    assert!(valid["director"]["packs"][0].get("anchor").is_some());
+    assert!(valid["director"]["actors"][0].get("anchor").is_none());
+    assert!(valid["director"]["actors"][0].get("pack_anchor").is_none());
+
+    let assert_rejected = |label: &str, value: Value| {
+        let result: Result<DirectorCheckpoint, _> = serde_json::from_value(value);
+        assert!(
+            result.is_err(),
+            "tampered checkpoint must be rejected: {label}"
+        );
+    };
+    let assert_rejected_director = |label: &str, value: Value| {
+        let result: Result<Director, _> = serde_json::from_value(value);
+        assert!(
+            result.is_err(),
+            "tampered director must be rejected: {label}"
+        );
+    };
+
+    // Malicious example 3: Fallen pack leader member_index=1 while followers reference
+    // nonexistent member 0 (Fallen1 group is 1, so index 1 is out of range too).
+    let mut v = valid.clone();
+    v["director"]["actors"][0]["member_index"] = json!(1);
+    assert_rejected("leader member_index 1 with followers at 0", v.clone());
+    assert_rejected_director("leader member_index 1", v["director"].clone());
+    // All Fallen records moved to member 1 still leaves no member-0 anchor/leader.
+    let mut v = valid.clone();
+    for index in 0..4 {
+        v["director"]["actors"][index]["member_index"] = json!(1);
+    }
+    assert_rejected("pack with only member_index 1", v);
+
+    // Leader anchor existence: pack frame missing anchor or with an invalid anchor is
+    // rejected; adding a per-actor pack_anchor field (only-member-0 style DTO drift) is
+    // rejected by strict unknown-field policy on both leader and followers.
+    let mut v = valid.clone();
+    v["director"]["packs"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("anchor");
+    assert_rejected("missing pack anchor", v);
+    let mut v = valid.clone();
+    v["director"]["packs"][0]["anchor"]["x"] = json!(0x7FFF_FFFF);
+    assert_rejected("pack anchor outside world bound", v);
+    let mut v = valid.clone();
+    v["director"]["actors"][0]["pack_anchor"] = json!({"x": 0, "y": 0});
+    assert_rejected("anchor field added to leader actor", v);
+    let mut v = valid.clone();
+    v["director"]["actors"][1]["pack_anchor"] = json!({"x": 0, "y": 0});
+    assert_rejected("anchor field added to follower actor", v);
+    // Removing the first (member-0) leader record and matching actor IS valid (leader
+    // died and was controlled-removed): pack frame survives with followers.
+    let mut v = valid.clone();
+    v["director"]["actors"].as_array_mut().unwrap().remove(0);
+    v["actors"].as_array_mut().unwrap().remove(0);
+    assert!(serde_json::from_value::<DirectorCheckpoint>(v.clone()).is_ok());
+    assert!(serde_json::from_value::<Director>(v["director"].clone()).is_ok());
+
+    // Party index/count bounds: follower party_index == party_size; duplicate follower
+    // index; party_size tamper below a follower index; non-Fallen follower forbidden.
+    let mut v = valid.clone();
+    v["director"]["actors"][1]["party_index"] = json!(3);
+    assert_rejected("follower party_index == party_size", v);
+    // Swapping leader/follower roles between ids 1 and 2 keeps unique memberships but
+    // violates the canonical creation order ((member 0 leader) before follower party 0).
+    let mut v = valid.clone();
+    v["director"]["actors"][0]["party_index"] = json!(0);
+    v["director"]["actors"][1]["party_index"] = Value::Null;
+    assert_rejected("leader/follower role swap order", v);
+    let mut v = valid.clone();
+    v["director"]["actors"][2]["party_index"] = json!(0);
+    assert_rejected("duplicate follower party_index", v);
+    let mut v = valid.clone();
+    v["director"]["packs"][0]["member_party_sizes"][0] = json!(2);
+    assert_rejected("party_size 2 with follower index 2", v);
+    let mut v = valid.clone();
+    v["director"]["packs"][0]["member_party_sizes"][0] = json!(1);
+    assert_rejected("party_size 1 violates source [2,3]", v);
+    let mut v = valid.clone();
+    v["director"]["packs"][0]["member_party_sizes"] = json!([3, 0]);
+    assert_rejected("Fallen1 group size 2 violates FIELD_LONE [1,1]", v);
+    let mut v = valid.clone();
+    v["director"]["packs"][1]["member_party_sizes"][0] = json!(2);
+    assert_rejected("Zombie1 party non-zero", v);
+    let mut v = valid.clone();
+    v["director"]["actors"][4]["member_index"] = json!(1);
+    assert_rejected("Zombie1 member_index 1 in group 1", v);
+    let mut v = valid.clone();
+    v["director"]["actors"][1]["pool_kind"] = json!("zombie1");
+    assert_rejected("follower wrong kind", v);
+    let mut v = valid.clone();
+    v["director"]["actors"][0]["source_leader"] = json!(1);
+    assert_rejected("source_leader must be null for field packs", v);
+    let mut v = valid.clone();
+    v["director"]["actors"][0]["spawned_tick"] = json!(2);
+    assert_rejected("actor spawn tick beyond director ticks", v);
+    // Pack frame spawned_tick must match actor tick.
+    let mut v = valid.clone();
+    v["director"]["packs"][0]["spawned_tick"] = json!(2);
+    assert_rejected("pack frame tick mismatch", v);
+
+    // Monotonic pack metadata: reordering pack frames/actors and duplicate pack ids.
+    let mut v = valid.clone();
+    v["director"]["packs"].as_array_mut().unwrap().swap(0, 1);
+    assert_rejected("pack frames unsorted", v);
+    let mut v = valid.clone();
+    v["director"]["packs"][1]["pack_id"] = json!(1);
+    assert_rejected("duplicate pack id", v);
+    let mut v = valid.clone();
+    v["director"]["packs"][0]["pack_id"] = json!(3);
+    assert_rejected("pack id at high-water", v);
+    let mut v = valid.clone();
+    v["director"]["actors"][4]["pack_id"] = json!(1);
+    // Zombie actor moved into Fallen pack: kind/tick/member structure mismatch.
+    assert_rejected("actor pack interleave/kind mismatch", v);
+    let mut v = valid.clone();
+    v["director"]["actors"].as_array_mut().unwrap().swap(1, 2);
+
+    // Liveness in serialized snapshots: a dead MonsterActor in the actor snapshot is
+    // rejected even if positions match.
+    let mut dead_actor = actors.clone();
+    let dmg = dead_actor[1].health().max();
+    dead_actor[1].apply_ordinary_damage(dmg).unwrap();
+    let mut v = valid.clone();
+    v["actors"] = serde_json::to_value(&dead_actor).unwrap();
+    assert_rejected("dead actor in checkpoint snapshot", v);
+    // MonsterActor snapshot unknown field rejected by strict actor deserialization.
+    let mut v = valid.clone();
+    v["actors"][0]["extra"] = json!(true);
+    assert_rejected("unknown field in actor snapshot", v);
+
+    // Scenery structural tampers (schema 2 persistent records).
+    let mut v = valid.clone();
+    v["director"]["scenery"][0]["scenery_id"] = json!(0);
+    assert_rejected("scenery id zero", v);
+    let mut v = valid.clone();
+    v["director"]["scenery"].as_array_mut().unwrap().swap(0, 1);
+    assert_rejected("scenery out of order", v);
+    let mut v = valid.clone();
+    let last_scenery = v["director"]["scenery"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()
+        .clone();
+    v["director"]["scenery"]
+        .as_array_mut()
+        .unwrap()
+        .push(last_scenery);
+    assert_rejected("scenery > PROPS cap", v);
+    let mut v = valid.clone();
+    v["director"]["scenery"][0]["origin"] = json!("place_props");
+    assert_rejected("initial id with place origin", v);
+    let mut v = valid.clone();
+    v["director"]["scenery"][0]["spawned_tick"] = json!(1);
+    assert_rejected("initial scenery tick", v);
+    let mut v = valid.clone();
+    v["director"]["scenery"][5]["origin"] = json!("initial");
+    assert_rejected("place id with initial origin", v);
+    let mut v = valid.clone();
+    v["director"]["scenery"][5]["spawned_tick"] = json!(0);
+    assert_rejected("place scenery tick zero", v);
+    let mut v = valid.clone();
+    v["director"]["scenery"][5]["radius_raw"] = json!(12_345);
+    assert_rejected("place scenery radius out of range", v);
+    let mut v = valid.clone();
+    v["director"]["scenery"][0]["radius_raw"] = json!(PLACE_PROP_RADIUS_MIN_RAW);
+    assert_rejected("initial scenery radius out of range", v);
+    let mut v = valid.clone();
+    v["director"]["next_scenery_id"] = json!(6);
+    assert_rejected("next_scenery_id below allocated ids", v);
+    let mut v = valid.clone();
+    v["director"]["next_scenery_id"] = json!(u64::from(u32::MAX) + 2);
+    assert_rejected("next_scenery_id past 2^32", v);
+    let mut v = valid.clone();
+    v["director"]["scenery"][0]["extra"] = json!(1);
+    assert_rejected("unknown scenery field", v);
+
+    // Removing valid first leader/actor and frame mismatch: prune requirement means a
+    // frame with no live actor must be absent.
+    let mut v = valid.clone();
+    v["director"]["actors"] = json!([]);
+    v["actors"] = json!([]);
+    assert_rejected("pack frames with no live actors", v);
 }
 
 #[test]
 fn checkpoint_serde_rejects_unknown_schema_fields_and_tampering() {
-    let (valid, _director, _rng) = tick_one_checkpoint_value();
+    let (valid, _director, _rng, _actors) = tick_one_checkpoint_value();
     assert_eq!(valid["schema_version"], json!(DIRECTOR_CHECKPOINT_SCHEMA));
     assert_eq!(valid["director"]["schema"], json!(DIRECTOR_SCHEMA_VERSION));
     let roundtrip: DirectorCheckpoint = serde_json::from_value(valid.clone()).unwrap();
@@ -1538,19 +2436,31 @@ fn checkpoint_serde_rejects_unknown_schema_fields_and_tampering() {
     v["director"]["actors"][0]["extra"] = json!(1);
     assert_rejected("unknown actor field", v);
     let mut v = valid.clone();
+    v["director"]["packs"][0]["extra"] = json!(1);
+    assert_rejected("unknown pack frame field", v);
+    let mut v = valid.clone();
     v.as_object_mut().unwrap().remove("rng");
     assert_rejected("missing rng field", v);
     let mut v = valid.clone();
-    v["director"].as_object_mut().unwrap().remove("actors");
-    assert_rejected("missing actors field", v);
+    v.as_object_mut().unwrap().remove("actors");
+    assert_rejected("missing authoritative actors field", v);
+    let mut v = valid.clone();
+    v["director"].as_object_mut().unwrap().remove("scenery");
+    assert_rejected("missing scenery field", v);
+    let mut v = valid.clone();
+    v["director"]["rng_binding"]
+        .as_object_mut()
+        .unwrap()
+        .remove("draws");
+    assert_rejected("missing rng binding field", v);
 
     // Schema, act, generation, tick/phase, event cursor, timers, counters and bounds.
     let mut v = valid.clone();
-    v["schema_version"] = json!(2);
-    assert_rejected("checkpoint schema 2", v);
+    v["schema_version"] = json!(1);
+    assert_rejected("checkpoint schema 1", v);
     let mut v = valid.clone();
-    v["director"]["schema"] = json!(2);
-    assert_rejected("director schema 2", v);
+    v["director"]["schema"] = json!(1);
+    assert_rejected("director schema 1", v);
     let mut v = valid.clone();
     v["director"]["act_index"] = json!(1);
     assert_rejected("act index", v);
@@ -1570,9 +2480,6 @@ fn checkpoint_serde_rejects_unknown_schema_fields_and_tampering() {
     v["director"]["next_event_index"] = json!(1);
     assert_rejected("event cursor advanced", v);
     let mut v = valid.clone();
-    v["director"]["next_event_index"] = json!(99);
-    assert_rejected("event cursor out of range", v);
-    let mut v = valid.clone();
     v["director"]["batch_timer_ticks"] = json!(31);
     assert_rejected("batch timer", v);
     let mut v = valid.clone();
@@ -1585,65 +2492,35 @@ fn checkpoint_serde_rejects_unknown_schema_fields_and_tampering() {
     v["director"]["next_monster_id"] = json!(u64::from(u32::MAX) + 2);
     assert_rejected("next_monster_id past 2^32", v);
     let mut v = valid.clone();
-    v["director"]["next_monster_id"] = json!(5); // actors include id 5
+    v["director"]["next_monster_id"] = json!(5);
     assert_rejected("next_monster_id at live actor", v);
     let mut v = valid.clone();
     v["director"]["next_pack_id"] = json!(0);
     assert_rejected("next_pack_id zero", v);
     let mut v = valid.clone();
-    v["director"]["next_pack_id"] = json!(2); // pack 2 live
+    v["director"]["next_pack_id"] = json!(2);
     assert_rejected("next_pack_id at live pack", v);
     let mut v = valid.clone();
     v["director"]["owed"] = json!(MAX_OWED + 1);
     assert_rejected("owed bound", v);
     let mut v = valid.clone();
-    v["director"]["breakable_props_alive"] = json!(11);
-    assert_rejected("props bound", v);
-    let mut v = valid.clone();
     v["director"]["ranged_held"] = json!("yes");
     assert_rejected("wrong primitive type", v);
-
-    // Actor identity/order/kind/membership invariants.
     let mut v = valid.clone();
-    v["director"]["actors"][0]["monster_id"] = json!(0);
-    assert_rejected("actor id zero", v);
+    v["director"]["rng_binding"]["gameplay_seed"] = json!(123);
+    assert_rejected("rng binding gameplay seed mismatch", v);
     let mut v = valid.clone();
-    v["director"]["actors"][1]["monster_id"] = json!(1);
-    assert_rejected("duplicate actor id", v);
+    v["director"]["rng_binding"]["act_began"] = json!(2);
+    assert_rejected("rng binding act_began", v);
     let mut v = valid.clone();
-    v["director"]["actors"].as_array_mut().unwrap().swap(0, 1);
-    assert_rejected("unsorted actor ids", v);
+    v["director"]["rng_binding"]["draws"] = json!(69);
+    assert_rejected("rng binding draws mismatch", v);
     let mut v = valid.clone();
-    v["director"]["actors"][0]["pool_kind"] = json!("quillrat1");
-    assert_rejected("unsupported actor kind", v);
-    let mut v = valid.clone();
-    v["director"]["actors"][0]["pack_id"] = json!(0);
-    assert_rejected("actor pack id zero", v);
-    let mut v = valid.clone();
-    v["director"]["actors"][0]["pack_id"] = json!(3); // == next_pack_id
-    assert_rejected("actor pack id at high-water", v);
-    let mut v = valid.clone();
-    v["director"]["actors"][0]["spawned_tick"] = json!(0);
-    assert_rejected("actor spawn tick zero", v);
-    let mut v = valid.clone();
-    v["director"]["actors"][0]["spawned_tick"] = json!(2); // > director ticks 1
-    assert_rejected("actor spawn tick beyond ticks", v);
-    let mut v = valid.clone();
-    v["director"]["actors"][0]["member_index"] = json!(16);
-    assert_rejected("member index bound", v);
-    let mut v = valid.clone();
-    v["director"]["actors"][1]["party_index"] = json!(16);
-    assert_rejected("party index bound", v);
-    // Duplicate (pack_id, member_index, party_index) triple with distinct ids.
-    let mut v = valid.clone();
-    v["director"]["actors"][1]["monster_id"] = json!(2);
-    v["director"]["actors"][1]["party_index"] = Value::Null;
-    assert_rejected("duplicate membership triple", v);
-
-    // RNG snapshot integrity is validated by the checkpoint envelope.
+    v["director"]["rng_binding"]["draws"] = json!(MAX_SAFE_INTEGER);
+    assert_rejected("rng binding draws past total bound", v);
     let mut v = valid.clone();
     v["rng"]["gameplay"]["seed"] = json!(0x1234_5679);
-    assert_rejected("rng seed mismatch", v);
+    assert_rejected("rng gameplay seed tamper", v);
     let mut v = valid.clone();
     v["rng"]["gameplay"]["draws"] = json!(MAX_SAFE_INTEGER + 1);
     assert_rejected("rng draws past safe integer", v);
@@ -1651,127 +2528,202 @@ fn checkpoint_serde_rejects_unknown_schema_fields_and_tampering() {
     v["rng"]["item_ids"]["seed"] = json!(1);
     assert_rejected("item stream seed tamper", v);
 
-    // A direct Director deserialize applies the same validation.
-    let direct = valid.clone();
-    let director_value = direct["director"].clone();
+    // Actor identity/order/kind/membership invariants.
+    let mut v = valid.clone();
+    v["director"]["actors"][0]["monster_id"] = json!(0);
+    assert_rejected("actor id zero", v);
+    let mut v = valid.clone();
+    v["director"]["actors"][0]["monster_id"] = json!(2);
+    assert_rejected("duplicate actor id", v);
+    let mut v = valid.clone();
+    v["director"]["actors"][0]["monster_id"] = json!(5);
+    assert_rejected("actor id at high-water", v);
+    let mut v = valid.clone();
+    v["director"]["actors"][0]["pool_kind"] = json!("quillrat1");
+    assert_rejected("unsupported actor kind", v);
+    let mut v = valid.clone();
+    v["director"]["actors"][0]["pack_id"] = json!(0);
+    assert_rejected("actor pack id zero", v);
+    let mut v = valid.clone();
+    v["director"]["actors"][0]["pack_id"] = json!(3);
+    assert_rejected("actor pack id at high-water", v);
+    let mut v = valid.clone();
+    v["director"]["actors"][0]["spawned_tick"] = json!(0);
+    assert_rejected("actor spawn tick zero", v);
+    let mut v = valid.clone();
+    v["director"]["actors"][0]["member_index"] = json!(16);
+    assert_rejected("member index bound", v);
+    let mut v = valid.clone();
+    v["director"]["actors"][1]["party_index"] = json!(16);
+    assert_rejected("party index bound", v);
+    // Actor record order: swapping records makes ids unsorted and cross-context fails.
+    let mut v = valid.clone();
+    v["director"]["actors"].as_array_mut().unwrap().swap(0, 1);
+    assert_rejected("actor records unsorted", v);
+
+    // A direct Director deserialize applies the same local validation.
+    let director_value = valid["director"].clone();
     assert!(serde_json::from_value::<Director>(director_value.clone()).is_ok());
     let mut tampered_director = director_value;
     tampered_director["next_monster_id"] = json!(0);
     assert!(serde_json::from_value::<Director>(tampered_director).is_err());
 }
 
+fn tick_one_checkpoint_value() -> (Value, Director, RngStreams, Vec<MonsterActor>) {
+    let (director, rng, actors) = tick_one_parts(0x1234_5678);
+    let checkpoint = DirectorCheckpoint::new(director.clone(), rng.clone(), &actors).unwrap();
+    let value = serde_json::to_value(&checkpoint).unwrap();
+    (value, director, rng, actors)
+}
+
 #[test]
 fn step_rollback_on_rng_boundary_identity_exhaustion_and_geometry() {
     let hero = zero();
-    // Tick 2 after clearing the field consumes draws: hold the gameplay stream at MAX-1
-    // so the first draw succeeds and a later draw fails; rollback must restore MAX-1.
-    let (mut director, mut rng, _) = fresh(0x1234_5678, hero);
-    director
-        .step(
-            DirectorInput {
-                hero_position: hero,
-            },
-            &mut rng,
-        )
-        .unwrap();
-    let ids: Vec<MonsterId> = director.actors().iter().map(|a| a.monster_id).collect();
-    for id in ids {
-        director.remove_actor(id).unwrap();
-    }
-    let checkpoint = DirectorCheckpoint::new(director.clone(), rng.clone()).unwrap();
+    let content = content();
+    // Tick 2 after clearing the field consumes draws: hold the gameplay stream at MAX
+    // draws so the next needed draw fails; rollback must restore director and RNG. Binding
+    // is synchronized first (unchanged state/draws is a valid exact context).
+    let (director, rng, mut actors) = tick_one_parts(0x1234_5678);
+    let mut director = director;
+    remove_all_context(&mut director, &mut actors);
+    director.sync_quiescent_context(&rng, &actors).unwrap();
+    let checkpoint = DirectorCheckpoint::new(director.clone(), rng.clone(), &actors).unwrap();
     let value = serde_json::to_value(&checkpoint).unwrap();
 
-    // At MAX draws the next needed draw is rejected; state and RNG unchanged.
     let mut v = value.clone();
     v["rng"]["gameplay"]["draws"] = json!(MAX_SAFE_INTEGER);
-    let restored: DirectorCheckpoint = serde_json::from_value(v).unwrap();
-    let (mut d, mut r) = restored.into_parts();
-    let d_before = d.clone();
-    let r_before = r.clone();
+    v["director"]["rng_binding"]["draws"] = json!(MAX_SAFE_INTEGER);
+    // Construction-base replay bound rejects this at checkpoint load (exported) — the
+    // in-memory step boundary is exercised directly below via a fresh synced director.
+    assert!(serde_json::from_value::<DirectorCheckpoint>(v).is_err());
+
+    // Direct stepped RNG cap boundary: a director bound at MAX-1 draws (constructed via
+    // direct Director serde, which does not require checkpoint replay) fits in memory; the
+    // first staged draw reaches MAX and a later draw fails typed, rolling back both.
+    let (fresh_director, fresh_rng, _) = fresh(0x1234_5678, hero);
+    let mut director_value = serde_json::to_value(&fresh_director).unwrap();
+    director_value["rng_binding"]["draws"] = json!(MAX_SAFE_INTEGER - 1);
+    director_value["rng_binding"]["state"] = json!(0x1234_5678u32);
+    let mut cap_director: Director = serde_json::from_value(director_value).unwrap();
+    let mut rng_value = serde_json::to_value(&fresh_rng).unwrap();
+    rng_value["gameplay"]["draws"] = json!(MAX_SAFE_INTEGER - 1);
+    rng_value["gameplay"]["state"] = json!(0x1234_5678u32);
+    let mut cap_rng: RngStreams = serde_json::from_value(rng_value).unwrap();
+    let d_before = cap_director.clone();
+    let r_before = cap_rng.clone();
     assert_eq!(
-        d.step(
+        cap_director.step(
             DirectorInput {
                 hero_position: hero
             },
-            &mut r
+            &mut cap_rng
         ),
         Err(DirectorError::Rng(RngError::CounterOutOfBounds {
             stream: "gameplay"
         }))
     );
-    assert_eq!(d, d_before);
-    assert_eq!(r, r_before);
-    assert_eq!(r.snapshot(StreamId::Gameplay).draws, MAX_SAFE_INTEGER);
+    assert_eq!(cap_director, d_before);
+    assert_eq!(cap_rng, r_before);
+    assert_eq!(
+        cap_rng.snapshot(StreamId::Gameplay).draws,
+        MAX_SAFE_INTEGER - 1
+    );
 
-    // One draw of headroom: first draw mutates the staged clone, second fails; rollback.
-    let mut v = value.clone();
-    v["rng"]["gameplay"]["draws"] = json!(MAX_SAFE_INTEGER - 1);
-    let restored: DirectorCheckpoint = serde_json::from_value(v).unwrap();
-    let (mut d, mut r) = restored.into_parts();
+    // Geometry overflow with an accepted pack anchor overflows and rolls back staged
+    // draws from a normal synced director.
+    let mut d = director.clone();
+    let mut r = rng.clone();
     let d_before = d.clone();
     let r_before = r.clone();
-    assert_eq!(
-        d.step(
-            DirectorInput {
-                hero_position: hero
-            },
-            &mut r
-        ),
-        Err(DirectorError::Rng(RngError::CounterOutOfBounds {
-            stream: "gameplay"
-        }))
-    );
-    assert_eq!(d, d_before);
-    assert_eq!(r, r_before);
-    assert_eq!(r.snapshot(StreamId::Gameplay).draws, MAX_SAFE_INTEGER - 1);
-
-    // A quiet tick (field full) needs no draw and succeeds even at MAX draws.
-    let (mut director, mut rng, _) = fresh(0xdead_beef, hero);
-    director
+    let at_bound = WorldPoint::from_raw(0x7FFE_0000, 0x7FFE_0000).unwrap();
+    let err = d
         .step(
             DirectorInput {
-                hero_position: hero,
+                hero_position: at_bound,
             },
-            &mut rng,
+            &mut r,
         )
-        .unwrap();
-    let checkpoint = DirectorCheckpoint::new(director, rng).unwrap();
-    let mut v = serde_json::to_value(&checkpoint).unwrap();
-    v["rng"]["gameplay"]["draws"] = json!(MAX_SAFE_INTEGER);
-    let restored: DirectorCheckpoint = serde_json::from_value(v).unwrap();
-    let (mut d, mut r) = restored.into_parts();
-    let outcome = d
-        .step(
+        .unwrap_err();
+    assert!(matches!(err, DirectorError::Geometry(_)), "got {err:?}");
+    assert_eq!(d, d_before);
+    assert_eq!(r, r_before);
+    assert_eq!(r.snapshot(StreamId::Gameplay).draws, 68);
+
+    // Unsupported ranged pick after 30 s rolls back completely (seed 0 clear at tick 900).
+    let (mut d, mut r, _) = fresh(0, hero);
+    for _ in 1..=899 {
+        d.step(
             DirectorInput {
                 hero_position: hero,
             },
             &mut r,
         )
         .unwrap();
-    assert_eq!(outcome.tick, 2);
-    assert!(outcome.spawns.is_empty());
-    assert_eq!(r.snapshot(StreamId::Gameplay).draws, MAX_SAFE_INTEGER);
+    }
+    remove_all_context(&mut d, &mut actors);
+    let d_before = d.clone();
+    let r_before = r.clone();
+    assert_eq!(
+        d.step(
+            DirectorInput {
+                hero_position: hero
+            },
+            &mut r
+        ),
+        Err(DirectorError::Unsupported(
+            UnsupportedEncounter::PoolMonster {
+                at_tick: 900,
+                kind: EarlyMonsterKind::QuillRat1,
+            }
+        ))
+    );
+    assert_eq!(d, d_before);
+    assert_eq!(r, r_before);
+
+    // Event boundary tick 1650 rolls back too (seed 0xdeadbeef stays quiet).
+    let (mut d, mut r, _) = fresh(0xdead_beef, hero);
+    let mut d_actors = Vec::new();
+    for _ in 1..=LAST_SUPPORTED_TICK {
+        let outcome = d
+            .step(
+                DirectorInput {
+                    hero_position: hero,
+                },
+                &mut r,
+            )
+            .unwrap();
+        actors_from_spawns(&mut d_actors, &outcome.spawns, &content);
+    }
+    let d_before = d.clone();
+    let r_before = r.clone();
+    assert_eq!(
+        d.step(
+            DirectorInput {
+                hero_position: hero
+            },
+            &mut r
+        ),
+        Err(DirectorError::Unsupported(
+            UnsupportedEncounter::ScheduledEvent {
+                at_tick: 1650,
+                event: ACT_ONE_EVENTS[0],
+            }
+        ))
+    );
+    assert_eq!(d, d_before);
+    assert_eq!(r, r_before);
 
     // MonsterId exhaustion: high-water at u32::MAX allows one final id then fails; the
-    // whole multi-pack step rolls back (no partial id/state/RNG commit).
-    let (mut director, mut rng, _) = fresh(0x1234_5678, hero);
-    director
-        .step(
-            DirectorInput {
-                hero_position: hero,
-            },
-            &mut rng,
-        )
-        .unwrap();
-    let ids: Vec<MonsterId> = director.actors().iter().map(|a| a.monster_id).collect();
-    for id in ids {
-        director.remove_actor(id).unwrap();
-    }
-    let checkpoint = DirectorCheckpoint::new(director, rng).unwrap();
-    let mut v = serde_json::to_value(&checkpoint).unwrap();
+    // whole multi-pack step rolls back (no partial id/state/RNG commit). Build via valid
+    // checkpoint load (total draws unaffected).
+    let (director, rng, actors) = tick_one_parts(0x1234_5678);
+    let ckpt = DirectorCheckpoint::new(director, rng, &actors).unwrap();
+    let mut v = serde_json::to_value(&ckpt).unwrap();
     v["director"]["next_monster_id"] = json!(u64::from(u32::MAX));
     let restored: DirectorCheckpoint = serde_json::from_value(v).unwrap();
-    let (mut d, mut r) = restored.into_parts();
+    let (mut d, mut r, mut actors) = restored.into_parts_with_actors();
+    remove_all_context(&mut d, &mut actors);
+    d.sync_quiescent_context(&r, &actors).unwrap();
     let d_before = d.clone();
     let r_before = r.clone();
     assert_eq!(
@@ -1787,10 +2739,12 @@ fn step_rollback_on_rng_boundary_identity_exhaustion_and_geometry() {
     assert_eq!(r, r_before);
 
     // PackId exhaustion at 2^32 fails before any monster allocation, rolled back.
-    let mut v = serde_json::to_value(&checkpoint).unwrap();
+    let mut v = serde_json::to_value(&ckpt).unwrap();
     v["director"]["next_pack_id"] = json!(u64::from(u32::MAX) + 1);
     let restored: DirectorCheckpoint = serde_json::from_value(v).unwrap();
-    let (mut d, mut r) = restored.into_parts();
+    let (mut d, mut r, mut actors) = restored.into_parts_with_actors();
+    remove_all_context(&mut d, &mut actors);
+    d.sync_quiescent_context(&r, &actors).unwrap();
     let d_before = d.clone();
     let r_before = r.clone();
     assert_eq!(
@@ -1805,21 +2759,38 @@ fn step_rollback_on_rng_boundary_identity_exhaustion_and_geometry() {
     assert_eq!(d, d_before);
     assert_eq!(r, r_before);
 
-    // Geometry overflow: hero at the positive world bound with an accepted pack angle
-    // overflows the anchor; draws were made on the staged clone and must roll back.
-    let (mut d, mut r, _) = fresh(0x1234_5678, zero());
+    // SceneryId exhaustion at 2^32 with a missing prop needed on tick 31 rolls back.
+    let mut v = serde_json::to_value(&ckpt).unwrap();
+    v["director"]["next_scenery_id"] = json!(u64::from(u32::MAX));
+    let restored: DirectorCheckpoint = serde_json::from_value(v).unwrap();
+    let (mut d, mut r, mut actors) = restored.into_parts_with_actors();
+    // Remove two placed props so tick 31 needs two allocations: the first succeeds with
+    // id u32::MAX (next becomes 2^32), the second fails typed and the whole tick rolls back.
+    d.remove_scenery(SceneryId::new(7)).unwrap();
+    d.remove_scenery(SceneryId::new(8)).unwrap();
+    // Advance quiet ticks 2..=30.
+    for _ in 2..=30 {
+        let outcome = d
+            .step(
+                DirectorInput {
+                    hero_position: hero,
+                },
+                &mut r,
+            )
+            .unwrap();
+        actors_from_spawns(&mut actors, &outcome.spawns, &content);
+    }
     let d_before = d.clone();
     let r_before = r.clone();
-    let at_bound = WorldPoint::from_raw(0x7FFE_0000, 0x7FFE_0000).unwrap();
-    let err = d
-        .step(
+    assert_eq!(
+        d.step(
             DirectorInput {
-                hero_position: at_bound,
+                hero_position: hero
             },
-            &mut r,
-        )
-        .unwrap_err();
-    assert!(matches!(err, DirectorError::Geometry(_)), "got {err:?}");
+            &mut r
+        ),
+        Err(DirectorError::SceneryIdentityExhausted)
+    );
     assert_eq!(d, d_before);
     assert_eq!(r, r_before);
 }

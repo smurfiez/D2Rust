@@ -10,8 +10,9 @@
 //!
 //! Evidence modules are pinned `replay-kit` modules at build `20261224.1`, commit
 //! `b9cdbd537` (`/Users/smurf/games/d2-survivors-web/extracted/desktop/dist/replay-kit/
-//! modules.json.gz`, raw SHA-256 `b317035255d16a886050fce964310a0ff930fe4efed8d4fea0e7f31f2c708d4f`,
-//! 473 modules). Numeric monster facts come from the ignored build-matched snapshot
+//! modules.json.gz`, compressed gzip file SHA-256
+//! `b317035255d16a886050fce964310a0ff930fe4efed8d4fea0e7f31f2c708d4f`; the digest covers
+//! the compressed gzip bytes, not the decompressed module JSON; 473 modules). Numeric monster facts come from the ignored build-matched snapshot
 //! `.local/imports/classic-sorceress-a1-0-2m/snapshot/monster-catalog.json`
 //! (SHA-256 `08115ef44c636c395b7b98c602afd1c23734cb6114ce6e1aa0516d3e51ae81ea`) and are bound
 //! to the two accepted rows through `d2s_content::encounter::MonsterOpeningRow`
@@ -85,14 +86,16 @@
 //!   profile can never change simulation positions or RNG. `FIELD_RADIUS` rounded to
 //!   Q16.16 is `FIELD_RADIUS_RAW = 40_102_701` (`611.918658... * 65536`,
 //!   source formula `sqrt(1600^2 + 900^2) / 3`), and `FIELD_SPAWN_RADIUS_RAW =
-//!   FIELD_RADIUS_RAW + 40 * 65536 = 42_725_141`. A wider/narrower live screen in the source
+//!   FIELD_RADIUS_RAW + 40 * 65536 = 42_724_141`. A wider/narrower live screen in the source
 //!   can differ; this is an explicit screen-independent engine rule.
 //! - Pack offsets: source `(rand - 0.5) * width`; new engine
 //!   `centered_offset_raw(raw, width) = round((2*raw - 2^32) * width / 2^17)` Q16.16 raw
 //!   units (nearest, ties away from zero). Widths are source `50x40` for a group member
 //!   and `70x50` for a party member.
 //! - Scenery radial jitter: source `120 + rand*160` (initial) and `40 + rand*300`
-//!   (placeProps `extra`); new engine converts `rand * units` to Q16.16 by nearest rounding.
+//!   (placeProps `extra`, which is the *entire* `offscreenPoint` third argument: radius is
+//!   `FIELD_RADIUS + 40 + rand*300 = FIELD_SPAWN_RADIUS_RAW + rand*300`; the default 40 is
+//!   never added twice). New engine converts `rand * units` to Q16.16 by nearest rounding.
 //! - Initial facing of an ordinary actor: source `spawnEnemy` has `direction: 0` and no
 //!   heading and only faces on its first chase tick; [`MonsterActor::spawn`] requires a
 //!   continuous unit facing, so this layer explicitly carries the outward radial spawn
@@ -170,9 +173,61 @@
 //!   [`DirectorContent::definition`] with the request's id, position and facing. Scenery
 //!   requests are explicit breakable placements, not ordinary actor requests, and allocate
 //!   no `MonsterId`.
-//! - Checkpoint and restore [`DirectorCheckpoint`] (director plus exact `RngStreams`)
-//!   together; resuming must continue at the next tick with the same RNG snapshot and
-//!   high-water ids, never calling construction again.
+//! - Before a quiescent checkpoint, call [`Director::sync_quiescent_context`] with the
+//!   current world `RngStreams` and the live authoritative `&[MonsterActor]` list; then
+//!   create [`DirectorCheckpoint::new`] / restore with [`DirectorCheckpoint::validate_against`].
+//!   Removing killed actors/scenery goes through [`Director::remove_actor`] /
+//!   [`Director::remove_scenery`]; `MonsterActor` itself is read-only to this module.
+//! - Checkpoint and restore [`DirectorCheckpoint`] (director plus exact `RngStreams` and
+//!   authoritative `MonsterActor` snapshot) together; resuming must continue at the next
+//!   tick with the same RNG snapshot, actor positions and high-water ids, never calling
+//!   construction again. `DirectorInit::initial_scenery` / `DirectorStepOutcome::scenery`
+//!   are spawn/placement requests; the persisted authoritative scenery list is
+//!   [`Director::scenery`] (reconcile live world props by `SceneryId`, never respawn the
+//!   whole list on load and never drop it to empty).
+//!
+//! # Scenery persistence and authoritative-world coherence
+//!
+//! `placeProps` uses the **entire** extra margin `40 + rand*300` in `offscreenPoint(world,
+//! undefined, 40 + rand*300)`: because [`FIELD_SPAWN_RADIUS_RAW`] already contains the
+//! default 40-unit margin, the placed radius is `FIELD_SPAWN_RADIUS_RAW + round(rand*300)`
+//! (no second 40). RNG draw order/count and resulting states are unchanged by this numeric
+//! correction.
+//!
+//! The director persists its own live breakable scenery records (with monotonic
+//! [`SceneryId`], origin, radius, turn, draw and tick metadata): constructor placements are
+//! ids `1..=5` at tick 0, `placeProps` placements start at id `6`. A tick-0 or later
+//! checkpoint therefore never loses initial scenery and never re-spawns or re-draws it.
+//! [`Director::remove_scenery`] is the controlled removal for a broken prop, and
+//! `PROPS = 10` spacing counts the persistent list.
+//!
+//! A [`DirectorCheckpoint`] also binds the director to its authoritative world context:
+//! - its [`DirectorRngBinding`] stores the run seed, gameplay stream seed, Act I begin
+//!   count and last observed gameplay `state`/`draws`; [`Director::start_normal_act_i`] and
+//!   every successful [`Director::step`] refresh it. `step` verifies a bounded monotonic
+//!   draw-delta fingerprint from the bound state before using the stream;
+//! - [`Director::sync_quiescent_context`] is the controlled quiescent-phase call: the
+//!   parent supplies the current [`RngStreams`] and the live authoritative `&[MonsterActor]`
+//!   list (read-only; no `MonsterActor` change is needed). It verifies RNG seed/begin/state
+//!   lineage and syncs the director's actor view (ids, kinds, current positions, facings)
+//!   without drawing or changing gameplay state;
+//! - [`DirectorCheckpoint::new`] then accepts only a director that is already synced to the
+//!   supplied RNG and authoritative actors (1:1 ids/kinds/live state/current
+//!   position/facing), stores a clone of the authoritative `MonsterActor` snapshot, and on
+//!   deserialization re-validates director <-> RNG <-> authoritative actors. The gameplay
+//!   state is also re-derived from the pinned construction point (`20` draws after
+//!   `actBegan(5)`) up to the checkpoint draw count (bounded by
+//!   [`MAX_TOTAL_BOUND_DRAWS`]), so an unrelated or edited counterpart is rejected typed.
+//!   [`DirectorCheckpoint::validate_against`] verifies a loaded checkpoint against the
+//!   caller's live RNG/actor context before installation.
+//!
+//! Legitimately moved actors are accepted (positions are authoritative and never compared
+//! with original spawn coordinates after sync); dead actors must be removed with
+//! [`Director::remove_actor`] before syncing/checkpointing. Pack structure is cross-bound:
+//! every pack has a member-0 leader anchor (and only member 0 carries the anchor), group
+//! members are contiguous `0..group`, every follower references an existing leader with
+//! `party_index < party_size`, follower counts equal `party_size`, and packs are contiguous
+//! and monotonically ordered in the canonical creation order.
 //!
 //! # Atomicity and checkpoints
 //!
@@ -199,13 +254,13 @@ use serde::de::Error as DeError;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::ids::TICKS_PER_SECOND;
-use crate::monster::{MonsterDefinition, MonsterId, MonsterKind};
+use crate::monster::{MonsterActor, MonsterDefinition, MonsterId, MonsterKind};
 use crate::rng::{RngError, RngStreams, StreamId};
 
 /// Director checkpoint schema version (independent of the RNG stream schema).
-pub const DIRECTOR_SCHEMA_VERSION: u32 = 1;
+pub const DIRECTOR_SCHEMA_VERSION: u32 = 2;
 /// Checkpoint envelope schema version.
-pub const DIRECTOR_CHECKPOINT_SCHEMA: u32 = 1;
+pub const DIRECTOR_CHECKPOINT_SCHEMA: u32 = 2;
 
 /// Normal Act I index (`act1` at `ACTS[0]`).
 pub const NORMAL_ACT_INDEX: u32 = 0;
@@ -270,7 +325,9 @@ pub const FIELD_SPAWN_RADIUS_RAW: i32 = FIELD_RADIUS_RAW + OFFSCREEN_EXTRA_UNITS
 pub const INITIAL_PROP_RADIUS_BASE_UNITS: i32 = 120;
 /// Source initial-scenery radius random span.
 pub const INITIAL_PROP_RADIUS_SPAN_UNITS: u32 = 160;
-/// Source `placeProps` extra base (`40 + rand * 300`).
+/// Source `placeProps` extra base (`40 + rand * 300`). This 40 is the default
+/// `offscreenPoint` margin already included in [`FIELD_SPAWN_RADIUS_RAW`]; placed radii add
+/// only the `rand * 300` jitter through [`PLACE_PROP_RADIUS_MIN_RAW`].
 pub const PLACE_PROP_EXTRA_BASE_UNITS: i32 = 40;
 /// Source `placeProps` extra random span.
 pub const PLACE_PROP_EXTRA_SPAN_UNITS: u32 = 300;
@@ -295,6 +352,23 @@ pub const MAX_TIMER_TICKS: u32 = TICKS_PER_SECOND;
 pub const MAX_PACK_MEMBERS: u16 = 16;
 /// Storage bound on a party's size field.
 pub const MAX_PARTY_SIZE: u16 = 16;
+/// Bounded maximum of gameplay stream draws since construction for fingerprint replay at
+/// checkpoint creation/load (`20` construction draws + up to this many world draws).
+pub const MAX_TOTAL_BOUND_DRAWS: u64 = 1_000_000;
+/// Maximum draw delta between two director-controlled RNG bindings (per tick/world phase).
+pub const MAX_BIND_DRAW_DELTA: u64 = 65_536;
+/// Draw count immediately after `Director::start_normal_act_i` (5 props * 4 draws).
+pub const INITIAL_CONSTRUCTION_DRAWS: u64 = 20;
+/// Initial scenery radius base in Q16.16 raw (`120 * 65536`).
+pub const INITIAL_PROP_RADIUS_MIN_RAW: i32 = INITIAL_PROP_RADIUS_BASE_UNITS * Q16_16_SCALE;
+/// Initial scenery radius maximum in Q16.16 raw (`(120 + 160) * 65536`).
+pub const INITIAL_PROP_RADIUS_MAX_RAW: i32 =
+    (INITIAL_PROP_RADIUS_BASE_UNITS + INITIAL_PROP_RADIUS_SPAN_UNITS as i32) * Q16_16_SCALE;
+/// `placeProps` radius minimum in Q16.16 raw (`FIELD_RADIUS + 40`, no extra 40).
+pub const PLACE_PROP_RADIUS_MIN_RAW: i32 = FIELD_SPAWN_RADIUS_RAW;
+/// `placeProps` radius maximum in Q16.16 raw (`FIELD_RADIUS + 40 + 300`, no extra 40).
+pub const PLACE_PROP_RADIUS_MAX_RAW: i32 =
+    FIELD_SPAWN_RADIUS_RAW + PLACE_PROP_EXTRA_SPAN_UNITS as i32 * Q16_16_SCALE;
 
 /// Exact-rational source weight scale: source weights `[1, 1, 0.5, 1, 1]` are stored as
 /// integer halves `[2, 2, 1, 2, 2]` with total `9` (`2 * 4.5`). No floating point is used.
@@ -567,6 +641,24 @@ impl PackId {
     }
 }
 
+/// Monotonic director-scoped scenery placement identity (`1..=u32::MAX`; never reused or
+/// wrapped; zero is invalid in checkpoints).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SceneryId(u32);
+
+impl SceneryId {
+    /// Raw id value constructor.
+    pub const fn new(raw: u32) -> Self {
+        Self(raw)
+    }
+
+    /// Raw id value.
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
+
 /// Scenery breakable kind spawned by `randomProp()` (`simRandom() < 0.5 ? "barrel" : "urn"`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -577,11 +669,27 @@ pub enum SceneryKind {
     Urn,
 }
 
-/// Explicit typed scenery placement request. Props/breakables are not ordinary bounded
-/// actors and are not simulated here; their placements are returned so they are never
-/// silently dropped, and their live count feeds the `PROPS` spacing rule.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Where a scenery placement came from.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SceneryOrigin {
+    /// The source `Director` constructor's 5 initial placements (`spawned_tick = 0`,
+    /// ids `1..=5`).
+    Initial,
+    /// A `placeProps` placement (`spawned_tick >= 1`, ids `> 5`).
+    PlaceProps,
+}
+
+/// Explicit typed scenery placement request and persistent director scenery record.
+///
+/// Props/breakables are not ordinary bounded actors and are not simulated here; their
+/// placements are emitted in [`DirectorInit`]/[`DirectorStepOutcome`] and persisted in the
+/// director's live scenery list (so checkpoints preserve them and never respawn/re-draw).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ScenerySpawnRequest {
+    /// Monotonic director-scoped id (never reused, including after removal).
+    pub scenery_id: SceneryId,
     /// Barrel or urn.
     pub kind: SceneryKind,
     /// Q16.16 world position.
@@ -592,6 +700,10 @@ pub struct ScenerySpawnRequest {
     pub radius_raw: i32,
     /// Source `spawnEnemy` `skillCooldown` draw consumed at spawn (1 gameplay draw).
     pub skill_cooldown_draw: u32,
+    /// Constructor placement or `placeProps` placement.
+    pub origin: SceneryOrigin,
+    /// `0` for constructor placements, else the placing tick.
+    pub spawned_tick: u64,
 }
 
 /// Explicit typed ordinary-actor spawn request from a field pack.
@@ -635,6 +747,10 @@ pub struct PackMembership {
 
 /// One live ordinary field actor recorded by the director for field counting and
 /// checkpoint/resume identity.
+///
+/// `position`/`facing` start as spawn values and are refreshed from the authoritative
+/// `MonsterActor` view by [`Director::sync_actors`]/[`Director::sync_quiescent_context`];
+/// legitimate movement is therefore accepted and never compared with spawn coordinates.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FieldActorRecord {
@@ -644,14 +760,57 @@ pub struct FieldActorRecord {
     pub pool_kind: EarlyMonsterKind,
     /// Pack frame it came from.
     pub pack_id: PackId,
-    /// Group-member index within the pack.
+    /// Group-member index within the pack (`0..group_size`, contiguous per pack frame).
     pub member_index: u16,
-    /// Party follower index, if any.
+    /// Party follower index, if any (`None` for the group member itself).
     pub party_index: Option<u16>,
+    /// Source `spawnEnemy` `options.leader`; always `None` for field packs.
+    pub source_leader: Option<MonsterId>,
     /// Tick that spawned it (`1..=director ticks`).
     pub spawned_tick: u64,
-    /// Q16.16 world position at spawn.
+    /// Current authoritative Q16.16 world position.
     pub position: WorldPoint,
+    /// Current authoritative continuous facing.
+    pub facing: UnitVector,
+}
+
+/// Director <-> RNG fingerprint binding persisted in director state and cross-checked
+/// against the exact `RngStreams` snapshot at checkpoint creation/load.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DirectorRngBinding {
+    run_seed: u32,
+    gameplay_seed: u32,
+    act_began: u32,
+    state: u32,
+    draws: u64,
+}
+
+impl DirectorRngBinding {
+    /// Run seed bound to this director.
+    pub const fn run_seed(&self) -> u32 {
+        self.run_seed
+    }
+
+    /// Gameplay stream seed (`== run_seed`).
+    pub const fn gameplay_seed(&self) -> u32 {
+        self.gameplay_seed
+    }
+
+    /// Act I `actBegan` count (always `1` for fresh bounded Normal Act I).
+    pub const fn act_began(&self) -> u32 {
+        self.act_began
+    }
+
+    /// Last bound gameplay state.
+    pub const fn state(&self) -> u32 {
+        self.state
+    }
+
+    /// Last bound gameplay draw count.
+    pub const fn draws(&self) -> u64 {
+        self.draws
+    }
 }
 
 /// Input to one fixed-tick director step.
@@ -840,10 +999,32 @@ pub enum InvalidDirectorState {
     ActorMembershipDuplicate,
     /// `owed` exceeds its storage bound.
     OwedOutOfRange(u64),
-    /// Breakable prop count exceeds `PROPS`.
+    /// Persistent scenery count exceeds `PROPS`.
     BreakablePropsOutOfRange(u32),
     /// Actor party fields outside bounds.
     PartyFieldsOutOfRange,
+    /// `next_scenery_id` outside `INITIAL_PROPS + 1 ..= 2^32`.
+    SceneryIdCounterOutOfRange(u64),
+    /// Scenery id zero or not below `next_scenery_id`.
+    SceneryIdInvalid(u32),
+    /// Scenery ids are not strictly increasing.
+    SceneryOrderInvalid,
+    /// Scenery origin/id/tick relation is invalid.
+    SceneryOriginInvalid,
+    /// Scenery tick is zero with non-Initial origin or beyond director ticks.
+    SceneryTickInvalid(u64),
+    /// Scenery radius outside the pinned source range for its origin.
+    SceneryRadiusOutOfRange(i32),
+    /// Pack anchor missing on member-0 leader or present on a non-anchor record.
+    PackAnchorInvalid,
+    /// Pack group/leader/follower structure invalid (missing member 0, gaps, wrong count).
+    PackStructureInvalid,
+    /// Follower party index/count does not match the leader's `party_size`.
+    PartySizeMismatch,
+    /// `source_leader` must be `None` for bounded field packs.
+    SourceLeaderInvalid,
+    /// RNG binding fields violate bounded internal invariants.
+    RngBindingInvalid(&'static str),
 }
 
 impl fmt::Display for InvalidDirectorState {
@@ -920,6 +1101,44 @@ impl fmt::Display for InvalidDirectorState {
             Self::PartyFieldsOutOfRange => {
                 f.write_str("director actor party fields exceed the bounded storage limits")
             }
+            Self::SceneryIdCounterOutOfRange(value) => {
+                write!(
+                    f,
+                    "director next_scenery_id {value} is outside {}..=2^32",
+                    INITIAL_PROPS + 1
+                )
+            }
+            Self::SceneryIdInvalid(id) => write!(f, "director scenery id {id} is invalid"),
+            Self::SceneryOrderInvalid => {
+                f.write_str("director scenery ids are not strictly increasing")
+            }
+            Self::SceneryOriginInvalid => {
+                f.write_str("director scenery origin does not match its id/tick")
+            }
+            Self::SceneryTickInvalid(tick) => {
+                write!(f, "director scenery spawn tick {tick} is invalid")
+            }
+            Self::SceneryRadiusOutOfRange(radius) => {
+                write!(
+                    f,
+                    "director scenery radius {radius} is outside its source range"
+                )
+            }
+            Self::PackAnchorInvalid => {
+                f.write_str("director pack anchor must be present only on member-0 leader")
+            }
+            Self::PackStructureInvalid => {
+                f.write_str("director pack group/leader/follower structure is invalid")
+            }
+            Self::PartySizeMismatch => {
+                f.write_str("director party index/count does not match leader party_size")
+            }
+            Self::SourceLeaderInvalid => {
+                f.write_str("director source_leader must be None for bounded field packs")
+            }
+            Self::RngBindingInvalid(reason) => {
+                write!(f, "director RNG binding is invalid: {reason}")
+            }
         }
     }
 }
@@ -949,6 +1168,42 @@ pub enum DirectorError {
     CounterOverflow(&'static str),
     /// Invalid stored director/checkpoint state (tamper or wrong schema).
     InvalidState(InvalidDirectorState),
+    /// Run seed of the supplied RNG does not match the director binding.
+    RngRunSeedMismatch { expected: u32, found: u32 },
+    /// Gameplay stream seed does not match the binding/run seed.
+    RngGameplaySeedMismatch { expected: u32, found: u32 },
+    /// Gameplay act-begin state is not exactly one begin for Normal Act I stream 5.
+    RngActBeganMismatch,
+    /// Supplied RNG draw count is below the bound draw count (lineage regressed).
+    RngDrawsRegressed { bound: u64, found: u64 },
+    /// Checkpoint RNG draw count does not equal the persisted bound draw count.
+    RngDrawsMismatch { bound: u64, found: u64 },
+    /// Draw delta since the last bound state exceeds the bounded fingerprint window.
+    RngFingerprintDeltaTooLarge { delta: u64 },
+    /// Gameplay stream state does not match the state derived from the bound state/draws.
+    RngFingerprintMismatch { expected: u32, found: u32 },
+    /// Checkpoint total draw count exceeds the bounded fingerprint replay limit.
+    RngTotalDrawsTooLarge { total: u64 },
+    /// Live authoritative actor list does not match the director live set (missing/extra).
+    ActorSetMismatch,
+    /// Live authoritative actor list is not strictly sorted by `MonsterId`.
+    ActorOrderMismatch,
+    /// Authoritative actor kind differs from the director record kind.
+    ActorKindMismatch { actor: MonsterId },
+    /// Authoritative actor position differs from the synced director record.
+    ActorPositionMismatch { actor: MonsterId },
+    /// Authoritative actor facing differs from the synced director record.
+    ActorFacingMismatch { actor: MonsterId },
+    /// A live field actor recorded by the director is missing from the authoritative list.
+    MissingFieldActor(MonsterId),
+    /// A dead actor is still listed in the authoritative live context.
+    DeadFieldActor(MonsterId),
+    /// Monotonic `SceneryId` space is exhausted; no wrap/reuse.
+    SceneryIdentityExhausted,
+    /// Unknown/removed scenery id.
+    UnknownScenery(SceneryId),
+    /// Checkpoint RNG streams snapshot differs from the supplied world RNG.
+    RngStreamsMismatch,
 }
 
 impl fmt::Display for DirectorError {
@@ -971,6 +1226,98 @@ impl fmt::Display for DirectorError {
             }
             Self::CounterOverflow(name) => write!(f, "director counter {name} overflowed"),
             Self::InvalidState(state) => write!(f, "invalid director state: {state}"),
+            Self::RngRunSeedMismatch { expected, found } => {
+                write!(
+                    f,
+                    "director RNG run seed {found} does not match bound {expected}"
+                )
+            }
+            Self::RngGameplaySeedMismatch { expected, found } => {
+                write!(
+                    f,
+                    "director gameplay seed {found} does not match expected {expected}"
+                )
+            }
+            Self::RngActBeganMismatch => {
+                f.write_str("director RNG gameplay stream is not a fresh Normal Act I begin")
+            }
+            Self::RngDrawsRegressed { bound, found } => {
+                write!(f, "director RNG draw count {found} is below bound {bound}")
+            }
+            Self::RngDrawsMismatch { bound, found } => {
+                write!(
+                    f,
+                    "director RNG draw count {found} does not match bound {bound}"
+                )
+            }
+            Self::RngFingerprintDeltaTooLarge { delta } => {
+                write!(
+                    f,
+                    "director RNG draw delta {delta} exceeds {MAX_BIND_DRAW_DELTA}"
+                )
+            }
+            Self::RngFingerprintMismatch { expected, found } => {
+                write!(
+                    f,
+                    "director RNG gameplay state {found:#010x} does not match derived {expected:#010x}"
+                )
+            }
+            Self::RngTotalDrawsTooLarge { total } => {
+                write!(
+                    f,
+                    "director RNG total draw count {total} exceeds bounded replay {MAX_TOTAL_BOUND_DRAWS}"
+                )
+            }
+            Self::ActorSetMismatch => {
+                f.write_str("director actor records do not match the authoritative actor list")
+            }
+            Self::ActorOrderMismatch => {
+                f.write_str("authoritative actor list is not strictly sorted by MonsterId")
+            }
+            Self::ActorKindMismatch { actor } => {
+                write!(
+                    f,
+                    "authoritative actor {} kind differs from director record",
+                    actor.get()
+                )
+            }
+            Self::ActorPositionMismatch { actor } => {
+                write!(
+                    f,
+                    "authoritative actor {} position differs from synced director record",
+                    actor.get()
+                )
+            }
+            Self::ActorFacingMismatch { actor } => {
+                write!(
+                    f,
+                    "authoritative actor {} facing differs from synced director record",
+                    actor.get()
+                )
+            }
+            Self::MissingFieldActor(id) => {
+                write!(
+                    f,
+                    "director field actor {} is missing from the live context",
+                    id.get()
+                )
+            }
+            Self::DeadFieldActor(id) => {
+                write!(
+                    f,
+                    "director field actor {} is dead and must be removed",
+                    id.get()
+                )
+            }
+            Self::SceneryIdentityExhausted => {
+                f.write_str("director SceneryId space is exhausted (no wrap or reuse)")
+            }
+            Self::UnknownScenery(id) => {
+                write!(f, "director scenery {} is not live", id.get())
+            }
+            Self::RngStreamsMismatch => {
+                f.write_str("checkpoint RNG streams differ from the supplied world RNG")
+            }
         }
     }
 }
@@ -1341,9 +1688,61 @@ fn prop_kind_from_draw(raw: u32) -> SceneryKind {
     }
 }
 
+/// One wrapping-32 mulberry32 step from `/src/game/simRandom.ts` (`next()`), returning the
+/// new state and raw 32-bit output. Used only for bounded RNG lineage/fingerprint checks;
+/// authoritative draws always go through `SimRandom::next_raw`.
+const fn mulberry32_step(state: u32) -> (u32, u32) {
+    let next_state = state.wrapping_add(1_831_565_813);
+    let mut t = next_state;
+    t = (t ^ (t >> 15)).wrapping_mul(t | 1);
+    t ^= t.wrapping_add((t ^ (t >> 7)).wrapping_mul(t | 61));
+    (next_state, t ^ (t >> 14))
+}
+
+/// Advance a gameplay stream state by `steps` source mulberry32 draws. The caller bounds
+/// `steps` (`MAX_BIND_DRAW_DELTA` or `MAX_TOTAL_BOUND_DRAWS`).
+fn advance_gameplay_state(mut state: u32, steps: u64) -> u32 {
+    for _ in 0..steps {
+        state = mulberry32_step(state).0;
+    }
+    state
+}
+
+/// Gameplay stream state immediately after `Director::start_normal_act_i`'s construction:
+/// a fresh run-seeded stream followed by `actBegan(5, None)` (0 gameplay draws after the
+/// begin; the 20 pre-act constructor draws remain counted in the draw counter).
+fn construction_base_state(run_seed: u32) -> Result<u32, DirectorError> {
+    let mut fresh = RngStreams::new(run_seed).map_err(DirectorError::Rng)?;
+    fresh
+        .act_began(NORMAL_ACT_STREAM_ID, None)
+        .map_err(DirectorError::Rng)?;
+    Ok(fresh.snapshot(StreamId::Gameplay).state)
+}
+
 // ---------------------------------------------------------------------------
 // Director state
 // ---------------------------------------------------------------------------
+
+/// Persistent pack-frame metadata allocated once per accepted `spawnPack` call.
+///
+/// The frame carries the pack anchor (the member-0 leader's `offscreenPoint`), group size
+/// and each member's party size. Live actors reference the frame; removing a dead leader
+/// keeps surviving party followers valid against the frame, while a pack with no live
+/// actor is pruned. `pack_id` allocation stays monotonic and is never reused.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PackFrameRecord {
+    /// Monotonic pack-frame id (`1..=u32::MAX`, never reused).
+    pub pack_id: PackId,
+    /// Member-0 leader pack anchor (`offscreenPoint(world, fieldAngle(world))`).
+    pub anchor: WorldPoint,
+    /// Source leader pool kind (`fallen1` or `zombie1`).
+    pub pool_kind: EarlyMonsterKind,
+    /// Tick the pack spawned (`1..=director ticks`).
+    pub spawned_tick: u64,
+    /// Party size (`0` when none) for each group member `0..len`.
+    pub member_party_sizes: Vec<u16>,
+}
 
 /// Bounded Normal Act I Blood Moor director state.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -1360,10 +1759,13 @@ pub struct Director {
     prop_timer_ticks: u32,
     next_monster_id: u64,
     next_pack_id: u64,
+    next_scenery_id: u64,
     owed: u64,
-    breakable_props_alive: u8,
     ranged_held: bool,
+    rng_binding: DirectorRngBinding,
+    packs: Vec<PackFrameRecord>,
     actors: Vec<FieldActorRecord>,
+    scenery: Vec<ScenerySpawnRequest>,
 }
 
 #[derive(Deserialize)]
@@ -1381,10 +1783,13 @@ struct RawDirector {
     prop_timer_ticks: u32,
     next_monster_id: u64,
     next_pack_id: u64,
+    next_scenery_id: u64,
     owed: u64,
-    breakable_props_alive: u8,
     ranged_held: bool,
+    rng_binding: DirectorRngBinding,
+    packs: Vec<PackFrameRecord>,
     actors: Vec<FieldActorRecord>,
+    scenery: Vec<ScenerySpawnRequest>,
 }
 
 impl<'de> Deserialize<'de> for Director {
@@ -1406,10 +1811,13 @@ impl<'de> Deserialize<'de> for Director {
             prop_timer_ticks: raw.prop_timer_ticks,
             next_monster_id: raw.next_monster_id,
             next_pack_id: raw.next_pack_id,
+            next_scenery_id: raw.next_scenery_id,
             owed: raw.owed,
-            breakable_props_alive: raw.breakable_props_alive,
             ranged_held: raw.ranged_held,
+            rng_binding: raw.rng_binding,
+            packs: raw.packs,
             actors: raw.actors,
+            scenery: raw.scenery,
         };
         director.validate().map_err(D::Error::custom)?;
         Ok(director)
@@ -1422,8 +1830,12 @@ impl Director {
     /// 1. five initial scenery placements (20 gameplay draws at the pre-act stream state);
     /// 2. `actBegan(5, None)` resetting the gameplay stream to the Act I stream.
     ///
-    /// The whole operation is staged on a cloned RNG: any draw/act-began failure leaves
-    /// `rng` unchanged. `content` must be validated from the accepted Normal rows.
+    /// The five initial placements are persisted in the returned director (ids `1..=5`,
+    /// tick `0`, origin [`SceneryOrigin::Initial`]) as well as returned in
+    /// [`DirectorInit::initial_scenery`], so a tick-0 checkpoint keeps them.
+    ///
+    /// The whole operation is staged on a cloned RNG: any draw/act-began/geometry failure
+    /// leaves `rng` unchanged. `content` must be validated from the accepted Normal rows.
     pub fn start_normal_act_i(
         content: &DirectorContent,
         rng: &mut RngStreams,
@@ -1436,7 +1848,7 @@ impl Director {
         }
         let mut staged_rng = rng.clone();
         let mut initial_scenery = Vec::with_capacity(INITIAL_PROPS as usize);
-        for _ in 0..INITIAL_PROPS {
+        for index in 0..INITIAL_PROPS {
             let angle_raw = draw_gameplay_raw(&mut staged_rng)?;
             let radius_draw = draw_gameplay_raw(&mut staged_rng)?;
             let kind_raw = draw_gameplay_raw(&mut staged_rng)?;
@@ -1446,16 +1858,20 @@ impl Director {
                 + scaled_fraction_raw(radius_draw, INITIAL_PROP_RADIUS_SPAN_UNITS)?;
             let position = point_on_ring(hero_position, turn, radius_raw)?;
             initial_scenery.push(ScenerySpawnRequest {
+                scenery_id: SceneryId::new(index + 1),
                 kind: prop_kind_from_draw(kind_raw),
                 position,
                 angle_turn: turn,
                 radius_raw,
                 skill_cooldown_draw,
+                origin: SceneryOrigin::Initial,
+                spawned_tick: 0,
             });
         }
         staged_rng
             .act_began(NORMAL_ACT_STREAM_ID, None)
             .map_err(DirectorError::Rng)?;
+        let rng_binding = DirectorRngBinding::from_rng(&staged_rng)?;
         let director = Director {
             schema: DIRECTOR_SCHEMA_VERSION,
             profile: DirectorProfileId::NormalAct1BloodMoor,
@@ -1469,10 +1885,13 @@ impl Director {
             prop_timer_ticks: 0,
             next_monster_id: 1,
             next_pack_id: 1,
+            next_scenery_id: u64::from(INITIAL_PROPS) + 1,
             owed: 0,
-            breakable_props_alive: INITIAL_PROPS as u8,
             ranged_held: false,
+            rng_binding,
+            packs: Vec::new(),
             actors: Vec::new(),
+            scenery: initial_scenery.clone(),
         };
         director.validate()?;
         *rng = staged_rng;
@@ -1482,7 +1901,11 @@ impl Director {
         })
     }
 
-    /// Validate every stored invariant (checkpoint tamper guard).
+    /// Validate every stored invariant (checkpoint tamper guard). This checks local
+    /// structure (schema, tick/phase, IDs, pack frames, actor membership, persistent
+    /// scenery tables, RNG binding bounds). Cross-context checks against an exact
+    /// `RngStreams` / `MonsterActor` snapshot happen in
+    /// [`DirectorCheckpoint::new`]/[`DirectorCheckpoint::validate`].
     pub fn validate(&self) -> Result<(), DirectorError> {
         if self.schema != DIRECTOR_SCHEMA_VERSION {
             return Err(InvalidDirectorState::UnsupportedSchema(self.schema).into());
@@ -1528,20 +1951,78 @@ impl Director {
         if self.next_pack_id == 0 || self.next_pack_id > u64::from(u32::MAX) + 1 {
             return Err(InvalidDirectorState::PackIdCounterOutOfRange(self.next_pack_id).into());
         }
+        if self.next_scenery_id < u64::from(INITIAL_PROPS) + 1
+            || self.next_scenery_id > u64::from(u32::MAX) + 1
+        {
+            return Err(
+                InvalidDirectorState::SceneryIdCounterOutOfRange(self.next_scenery_id).into(),
+            );
+        }
         if self.owed > MAX_OWED {
             return Err(InvalidDirectorState::OwedOutOfRange(self.owed).into());
         }
-        if u32::from(self.breakable_props_alive) > PROP_CAP {
-            return Err(InvalidDirectorState::BreakablePropsOutOfRange(u32::from(
-                self.breakable_props_alive,
-            ))
-            .into());
+        self.rng_binding.validate_internal()?;
+        self.validate_packs()?;
+        self.validate_actors()?;
+        self.validate_scenery()?;
+        Ok(())
+    }
+
+    fn validate_packs(&self) -> Result<(), DirectorError> {
+        let mut previous_pack_id = 0u32;
+        for frame in &self.packs {
+            let pack_id = frame.pack_id.get();
+            if pack_id == 0 || u64::from(pack_id) >= self.next_pack_id {
+                return Err(InvalidDirectorState::ActorPackIdInvalid(pack_id).into());
+            }
+            if pack_id <= previous_pack_id {
+                return Err(InvalidDirectorState::PackStructureInvalid.into());
+            }
+            previous_pack_id = pack_id;
+            if frame.spawned_tick == 0 || frame.spawned_tick > self.ticks {
+                return Err(InvalidDirectorState::ActorSpawnTickInvalid(frame.spawned_tick).into());
+            }
+            let group_size = frame.member_party_sizes.len();
+            if group_size == 0 || group_size > usize::from(MAX_PACK_MEMBERS) {
+                return Err(InvalidDirectorState::PackStructureInvalid.into());
+            }
+            for size in &frame.member_party_sizes {
+                if *size > MAX_PARTY_SIZE {
+                    return Err(InvalidDirectorState::PartyFieldsOutOfRange.into());
+                }
+            }
+            match frame.pool_kind {
+                EarlyMonsterKind::Fallen1 => {
+                    // Source FIELD_LONE: group [1,1], party [2,3], minions [fallen1].
+                    if group_size != 1 || !(2..=3).contains(&frame.member_party_sizes[0]) {
+                        return Err(InvalidDirectorState::PackStructureInvalid.into());
+                    }
+                }
+                EarlyMonsterKind::Zombie1 => {
+                    // Source group [1,2], no party.
+                    if !(1..=2).contains(&group_size)
+                        || frame.member_party_sizes.iter().any(|size| *size != 0)
+                    {
+                        return Err(InvalidDirectorState::PackStructureInvalid.into());
+                    }
+                }
+                EarlyMonsterKind::FallenShaman1 | EarlyMonsterKind::QuillRat1 => {
+                    return Err(InvalidDirectorState::ActorKindUnsupported.into());
+                }
+            }
         }
+        Ok(())
+    }
+
+    fn validate_actors(&self) -> Result<(), DirectorError> {
         if self.actors.len() > MAX_DIRECTOR_ACTORS {
             return Err(InvalidDirectorState::ActorCountOutOfRange(self.actors.len()).into());
         }
         let mut previous_id = 0u32;
+        let mut previous_pack_id = 0u32;
+        let mut previous_member_key: (u16, u16) = (0, 0);
         let mut memberships = std::collections::BTreeSet::new();
+        let mut referenced_packs = std::collections::BTreeSet::new();
         for actor in &self.actors {
             let id = actor.monster_id.get();
             if id == 0 || u64::from(id) >= self.next_monster_id {
@@ -1558,6 +2039,24 @@ impl Director {
             if pack_id == 0 || u64::from(pack_id) >= self.next_pack_id {
                 return Err(InvalidDirectorState::ActorPackIdInvalid(pack_id).into());
             }
+            if pack_id < previous_pack_id {
+                return Err(InvalidDirectorState::PackStructureInvalid.into());
+            }
+            // Canonical source creation order within a pack: by member index, then the
+            // member itself (party None) before its followers party 0..n, strictly
+            // increasing actor ids. A leader/follower role swap or reorder is rejected.
+            let member_key = (
+                actor.member_index,
+                match actor.party_index {
+                    None => 0,
+                    Some(party_index) => party_index.saturating_add(1),
+                },
+            );
+            if pack_id == previous_pack_id && member_key <= previous_member_key {
+                return Err(InvalidDirectorState::PackStructureInvalid.into());
+            }
+            previous_member_key = member_key;
+            previous_pack_id = pack_id;
             if actor.spawned_tick == 0 || actor.spawned_tick > self.ticks {
                 return Err(InvalidDirectorState::ActorSpawnTickInvalid(actor.spawned_tick).into());
             }
@@ -1569,8 +2068,90 @@ impl Director {
             {
                 return Err(InvalidDirectorState::PartyFieldsOutOfRange.into());
             }
+            if actor.source_leader.is_some() {
+                return Err(InvalidDirectorState::SourceLeaderInvalid.into());
+            }
+            let Some(frame) = self.packs.iter().find(|f| f.pack_id == actor.pack_id) else {
+                return Err(InvalidDirectorState::PackStructureInvalid.into());
+            };
+            referenced_packs.insert(frame.pack_id);
+            if frame.pool_kind != actor.pool_kind || frame.spawned_tick != actor.spawned_tick {
+                return Err(InvalidDirectorState::PackStructureInvalid.into());
+            }
+            let member_index = usize::from(actor.member_index);
+            if member_index >= frame.member_party_sizes.len() {
+                return Err(InvalidDirectorState::PackStructureInvalid.into());
+            }
+            let party_size = frame.member_party_sizes[member_index];
+            if let Some(party_index) = actor.party_index {
+                if party_index >= party_size {
+                    return Err(InvalidDirectorState::PartySizeMismatch.into());
+                }
+                if frame.pool_kind != EarlyMonsterKind::Fallen1 {
+                    return Err(InvalidDirectorState::PackStructureInvalid.into());
+                }
+            }
             if !memberships.insert((pack_id, actor.member_index, actor.party_index)) {
                 return Err(InvalidDirectorState::ActorMembershipDuplicate.into());
+            }
+        }
+        // Every persisted pack frame must be referenced by at least one live actor (the
+        // director prunes a frame when its last actor is removed).
+        if referenced_packs.len() != self.packs.len() {
+            return Err(InvalidDirectorState::PackStructureInvalid.into());
+        }
+        Ok(())
+    }
+
+    fn validate_scenery(&self) -> Result<(), DirectorError> {
+        if self.scenery.len() > PROP_CAP as usize {
+            return Err(
+                InvalidDirectorState::BreakablePropsOutOfRange(self.scenery.len() as u32).into(),
+            );
+        }
+        let mut previous_id = 0u32;
+        for record in &self.scenery {
+            let id = record.scenery_id.get();
+            if id == 0 || u64::from(id) >= self.next_scenery_id {
+                return Err(InvalidDirectorState::SceneryIdInvalid(id).into());
+            }
+            if id <= previous_id {
+                return Err(InvalidDirectorState::SceneryOrderInvalid.into());
+            }
+            previous_id = id;
+            let is_initial_id = id <= INITIAL_PROPS;
+            match (record.origin, is_initial_id) {
+                (SceneryOrigin::Initial, true) => {
+                    if record.spawned_tick != 0 {
+                        return Err(
+                            InvalidDirectorState::SceneryTickInvalid(record.spawned_tick).into(),
+                        );
+                    }
+                    if !(INITIAL_PROP_RADIUS_MIN_RAW..=INITIAL_PROP_RADIUS_MAX_RAW)
+                        .contains(&record.radius_raw)
+                    {
+                        return Err(InvalidDirectorState::SceneryRadiusOutOfRange(
+                            record.radius_raw,
+                        )
+                        .into());
+                    }
+                }
+                (SceneryOrigin::PlaceProps, false) => {
+                    if record.spawned_tick == 0 || record.spawned_tick > self.ticks {
+                        return Err(
+                            InvalidDirectorState::SceneryTickInvalid(record.spawned_tick).into(),
+                        );
+                    }
+                    if !(PLACE_PROP_RADIUS_MIN_RAW..=PLACE_PROP_RADIUS_MAX_RAW)
+                        .contains(&record.radius_raw)
+                    {
+                        return Err(InvalidDirectorState::SceneryRadiusOutOfRange(
+                            record.radius_raw,
+                        )
+                        .into());
+                    }
+                }
+                _ => return Err(InvalidDirectorState::SceneryOriginInvalid.into()),
             }
         }
         Ok(())
@@ -1606,14 +2187,20 @@ impl Director {
         self.next_pack_id
     }
 
+    /// Next monotonic `SceneryId` high-water value (`6..=2^32`; `2^32` means exhausted).
+    pub const fn next_scenery_id(&self) -> u64 {
+        self.next_scenery_id
+    }
+
     /// Persisted batch-debt counter.
     pub const fn owed(&self) -> u64 {
         self.owed
     }
 
-    /// Tracked live breakable scenery prop count (`5` after construction, `10` after tick 1).
-    pub const fn breakable_props_alive(&self) -> u32 {
-        self.breakable_props_alive as u32
+    /// Persisted live breakable scenery count (`5` after construction, `10` after tick 1
+    /// unless removed; this is `scenery().len()`).
+    pub fn breakable_props_alive(&self) -> u32 {
+        self.scenery.len() as u32
     }
 
     /// Whether any ranged pick has been held (`rangedFull`); source latches this flag.
@@ -1621,9 +2208,39 @@ impl Director {
         self.ranged_held
     }
 
+    /// Persisted RNG fingerprint binding.
+    pub const fn rng_binding(&self) -> &DirectorRngBinding {
+        &self.rng_binding
+    }
+
+    /// Bound run seed.
+    pub const fn run_seed(&self) -> u32 {
+        self.rng_binding.run_seed
+    }
+
+    /// Last bound gameplay state.
+    pub const fn rng_state(&self) -> u32 {
+        self.rng_binding.state
+    }
+
+    /// Last bound gameplay draw count.
+    pub const fn rng_draws(&self) -> u64 {
+        self.rng_binding.draws
+    }
+
     /// Live ordinary field actors in stable id order.
     pub fn actors(&self) -> &[FieldActorRecord] {
         &self.actors
+    }
+
+    /// Persisted pack frames in monotonic pack-id order.
+    pub fn packs(&self) -> &[PackFrameRecord] {
+        &self.packs
+    }
+
+    /// Persisted live scenery records in monotonic scenery-id order.
+    pub fn scenery(&self) -> &[ScenerySpawnRequest] {
+        &self.scenery
     }
 
     /// Count of live ordinary field actors.
@@ -1641,25 +2258,268 @@ impl Director {
     }
 
     /// Report a dead/despawned actor so the next tick's field count frees room for top-up.
-    /// Removal is compaction only: `MonsterId` allocation stays monotonic.
+    /// Removal is compaction only: `MonsterId` allocation stays monotonic. The pack frame
+    /// is pruned only when its last live actor is removed (surviving followers stay valid).
     pub fn remove_actor(&mut self, id: MonsterId) -> Result<FieldActorRecord, DirectorError> {
-        let index = self
+        let mut staged = self.clone();
+        let index = staged
             .actors
             .binary_search_by_key(&id, |actor| actor.monster_id)
             .map_err(|_| DirectorError::UnknownFieldActor(id))?;
-        Ok(self.actors.remove(index))
+        let removed = staged.actors.remove(index);
+        let pack_still_live = staged
+            .actors
+            .iter()
+            .any(|actor| actor.pack_id == removed.pack_id);
+        if !pack_still_live {
+            staged
+                .packs
+                .retain(|frame| frame.pack_id != removed.pack_id);
+        }
+        staged.validate()?;
+        *self = staged;
+        Ok(removed)
     }
 
-    /// Advance exactly one fixed 30 Hz director tick. Failure (unsupported encounter,
-    /// RNG cap, geometry/ID bounds) commits neither director nor RNG mutation.
+    /// Report a broken/despawned scenery prop so a later `placeProps` second can place a
+    /// replacement (monotonic `SceneryId` never reused).
+    pub fn remove_scenery(&mut self, id: SceneryId) -> Result<ScenerySpawnRequest, DirectorError> {
+        let mut staged = self.clone();
+        let index = staged
+            .scenery
+            .binary_search_by_key(&id, |record| record.scenery_id)
+            .map_err(|_| DirectorError::UnknownScenery(id))?;
+        let removed = staged.scenery.remove(index);
+        staged.validate()?;
+        *self = staged;
+        Ok(removed)
+    }
+
+    /// Controlled actor-view sync without drawing: verify the authoritative live actor list
+    /// is exactly the director's live set (ids/kinds, 1:1, sorted, all targetable), then
+    /// update every record's current `position`/`facing`. Legal movement is accepted; dead
+    /// actors must be removed with [`Director::remove_actor`] first. Staged/atomic.
+    pub fn sync_actors(&mut self, actors: &[MonsterActor]) -> Result<(), DirectorError> {
+        let mut staged = self.clone();
+        staged.sync_actors_inner(actors)?;
+        staged.validate()?;
+        *self = staged;
+        Ok(())
+    }
+
+    /// Controlled quiescent-phase context sync: verify RNG lineage, refresh the persisted
+    /// RNG fingerprint to the exact supplied snapshot, and sync the authoritative actor
+    /// view (positions/facings). Must be called before [`DirectorCheckpoint::new`] when
+    /// other world systems drew RNG or moved actors since the last director phase; never
+    /// draws or mutates `rng`/actors. Staged/atomic.
+    pub fn sync_quiescent_context(
+        &mut self,
+        rng: &RngStreams,
+        actors: &[MonsterActor],
+    ) -> Result<(), DirectorError> {
+        let mut staged = self.clone();
+        staged.verify_rng_lineage(rng)?;
+        staged.sync_actors_inner(actors)?;
+        staged.rng_binding = DirectorRngBinding::from_rng(rng)?;
+        staged.validate()?;
+        *self = staged;
+        Ok(())
+    }
+
+    fn sync_actors_inner(&mut self, actors: &[MonsterActor]) -> Result<(), DirectorError> {
+        let mut previous_id = 0u32;
+        for actor in actors {
+            let id = actor.identity();
+            if id.get() <= previous_id {
+                return Err(DirectorError::ActorOrderMismatch);
+            }
+            previous_id = id.get();
+            if !actor.is_targetable() {
+                return Err(DirectorError::DeadFieldActor(id));
+            }
+            actor.validate().map_err(DirectorError::Monster)?;
+        }
+        if actors.len() != self.actors.len() {
+            // Distinguish missing/extra for a clearer typed error.
+            for record in &self.actors {
+                if !actors.iter().any(|a| a.identity() == record.monster_id) {
+                    return Err(DirectorError::MissingFieldActor(record.monster_id));
+                }
+            }
+            return Err(DirectorError::ActorSetMismatch);
+        }
+        for (record, actor) in self.actors.iter_mut().zip(actors.iter()) {
+            if actor.identity() != record.monster_id {
+                // Exact ordered identity comparison; check both set directions.
+                if !actors.iter().any(|a| a.identity() == record.monster_id) {
+                    return Err(DirectorError::MissingFieldActor(record.monster_id));
+                }
+                return Err(DirectorError::ActorSetMismatch);
+            }
+            let Some(kind) = record.pool_kind.supported_monster_kind() else {
+                return Err(InvalidDirectorState::ActorKindUnsupported.into());
+            };
+            if actor.definition().kind() != kind {
+                return Err(DirectorError::ActorKindMismatch {
+                    actor: record.monster_id,
+                });
+            }
+            record.position = actor.position();
+            record.facing = actor.facing();
+        }
+        Ok(())
+    }
+
+    fn verify_actor_context(&self, actors: &[MonsterActor]) -> Result<(), DirectorError> {
+        if actors.len() != self.actors.len() {
+            for record in &self.actors {
+                if !actors.iter().any(|a| a.identity() == record.monster_id) {
+                    return Err(DirectorError::MissingFieldActor(record.monster_id));
+                }
+            }
+            return Err(DirectorError::ActorSetMismatch);
+        }
+        let mut previous_id = 0u32;
+        for (record, actor) in self.actors.iter().zip(actors.iter()) {
+            let id = actor.identity();
+            if id.get() <= previous_id {
+                return Err(DirectorError::ActorOrderMismatch);
+            }
+            previous_id = id.get();
+            if id != record.monster_id {
+                if !actors.iter().any(|a| a.identity() == record.monster_id) {
+                    return Err(DirectorError::MissingFieldActor(record.monster_id));
+                }
+                return Err(DirectorError::ActorSetMismatch);
+            }
+            actor.validate().map_err(DirectorError::Monster)?;
+            if !actor.is_targetable() {
+                return Err(DirectorError::DeadFieldActor(id));
+            }
+            let Some(kind) = record.pool_kind.supported_monster_kind() else {
+                return Err(InvalidDirectorState::ActorKindUnsupported.into());
+            };
+            if actor.definition().kind() != kind {
+                return Err(DirectorError::ActorKindMismatch { actor: id });
+            }
+            if actor.position() != record.position {
+                return Err(DirectorError::ActorPositionMismatch { actor: id });
+            }
+            if actor.facing() != record.facing {
+                return Err(DirectorError::ActorFacingMismatch { actor: id });
+            }
+        }
+        Ok(())
+    }
+
+    /// Verify that `rng` is a valid successor of the bound gameplay snapshot:
+    /// same run/gameplay seed, a single fresh Normal Act I begin, non-regressed draws,
+    /// bounded delta, and exact state derived from the bound state through `delta` draws.
+    fn verify_rng_lineage(&self, rng: &RngStreams) -> Result<(), DirectorError> {
+        rng.validate_saved().map_err(DirectorError::Rng)?;
+        self.verify_rng_identity(rng)?;
+        let snapshot = rng.snapshot(StreamId::Gameplay);
+        if snapshot.draws < self.rng_binding.draws {
+            return Err(DirectorError::RngDrawsRegressed {
+                bound: self.rng_binding.draws,
+                found: snapshot.draws,
+            });
+        }
+        let delta = snapshot.draws - self.rng_binding.draws;
+        if delta > MAX_BIND_DRAW_DELTA {
+            return Err(DirectorError::RngFingerprintDeltaTooLarge { delta });
+        }
+        let expected = advance_gameplay_state(self.rng_binding.state, delta);
+        if snapshot.state != expected {
+            return Err(DirectorError::RngFingerprintMismatch {
+                expected,
+                found: snapshot.state,
+            });
+        }
+        Ok(())
+    }
+
+    /// Verify the exact checkpoint binding: RNG stream snapshot equals the persisted
+    /// binding, and the gameplay state is reachable from the pinned construction base
+    /// (`run_seed`, `actBegan(5)` and `draws - 20` source draws, bounded by
+    /// [`MAX_TOTAL_BOUND_DRAWS`]).
+    fn verify_rng_checkpoint(&self, rng: &RngStreams) -> Result<(), DirectorError> {
+        rng.validate_saved().map_err(DirectorError::Rng)?;
+        self.verify_rng_identity(rng)?;
+        let snapshot = rng.snapshot(StreamId::Gameplay);
+        if snapshot.draws != self.rng_binding.draws {
+            return Err(DirectorError::RngDrawsMismatch {
+                bound: self.rng_binding.draws,
+                found: snapshot.draws,
+            });
+        }
+        if snapshot.state != self.rng_binding.state {
+            return Err(DirectorError::RngFingerprintMismatch {
+                expected: self.rng_binding.state,
+                found: snapshot.state,
+            });
+        }
+        let extra = snapshot
+            .draws
+            .checked_sub(INITIAL_CONSTRUCTION_DRAWS)
+            .ok_or(DirectorError::RngDrawsRegressed {
+                bound: INITIAL_CONSTRUCTION_DRAWS,
+                found: snapshot.draws,
+            })?;
+        if extra > MAX_TOTAL_BOUND_DRAWS {
+            return Err(DirectorError::RngTotalDrawsTooLarge {
+                total: snapshot.draws,
+            });
+        }
+        let base = construction_base_state(self.rng_binding.run_seed)?;
+        let expected = advance_gameplay_state(base, extra);
+        if snapshot.state != expected {
+            return Err(DirectorError::RngFingerprintMismatch {
+                expected,
+                found: snapshot.state,
+            });
+        }
+        Ok(())
+    }
+
+    fn verify_rng_identity(&self, rng: &RngStreams) -> Result<(), DirectorError> {
+        if rng.run_seed() != self.rng_binding.run_seed {
+            return Err(DirectorError::RngRunSeedMismatch {
+                expected: self.rng_binding.run_seed,
+                found: rng.run_seed(),
+            });
+        }
+        let gameplay_seed = rng.gameplay().seed();
+        if gameplay_seed != self.rng_binding.gameplay_seed
+            || gameplay_seed != self.rng_binding.run_seed
+        {
+            return Err(DirectorError::RngGameplaySeedMismatch {
+                expected: self.rng_binding.run_seed,
+                found: gameplay_seed,
+            });
+        }
+        let begun = rng.gameplay().act_begins();
+        if begun.len() != 1 || begun.get(&NORMAL_ACT_STREAM_ID) != Some(&1) {
+            return Err(DirectorError::RngActBeganMismatch);
+        }
+        Ok(())
+    }
+
+    /// Advance exactly one fixed 30 Hz director tick. The supplied RNG must be a valid
+    /// successor of the last bound snapshot (bounded draw/state lineage); it is not
+    /// mutated on failure. The caller may have drawn other gameplay RNG between steps;
+    /// the binding is refreshed to the post-step snapshot. Failure (unsupported encounter,
+    /// RNG cap/lineage, geometry/ID bounds) commits neither director nor RNG mutation.
     pub fn step(
         &mut self,
         input: DirectorInput,
         rng: &mut RngStreams,
     ) -> Result<DirectorStepOutcome, DirectorError> {
+        self.verify_rng_lineage(rng)?;
         let mut staged = self.clone();
         let mut staged_rng = rng.clone();
         let outcome = staged.step_inner(input, &mut staged_rng)?;
+        staged.rng_binding = DirectorRngBinding::from_rng(&staged_rng)?;
         staged.validate()?;
         *self = staged;
         *rng = staged_rng;
@@ -1779,17 +2639,26 @@ impl Director {
                 .ok_or(DirectorError::CounterOverflow("debt_total"))?;
 
             let pack_id = self.allocate_pack_id()?;
+            let member_party_sizes: Vec<u16> = pack
+                .iter()
+                .map(|party| {
+                    u16::try_from(party.len())
+                        .map_err(|_| DirectorError::CounterOverflow("party_size"))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            // Persist the pack frame before actor records.
+            self.packs.push(PackFrameRecord {
+                pack_id,
+                anchor,
+                pool_kind: kind,
+                spawned_tick: tick,
+                member_party_sizes: member_party_sizes.clone(),
+            });
             let mut came_count: i64 = 0;
             for (member_index, party) in pack.iter().enumerate() {
                 let member_index_u16 = u16::try_from(member_index)
                     .map_err(|_| DirectorError::CounterOverflow("member_index"))?;
-                let party_size = u16::try_from(party.len())
-                    .map_err(|_| DirectorError::CounterOverflow("party_size"))?;
-                // Group member.
-                let member_x = draw_gameplay_raw(rng)?;
-                let member_y = draw_gameplay_raw(rng)?;
-                let member_skill_draw = draw_gameplay_raw(rng)?;
-                let member_position = offset_point(anchor, member_x, member_y, false)?;
+                let party_size = member_party_sizes[member_index];
                 let member_monster_kind =
                     kind.supported_monster_kind()
                         .ok_or(DirectorError::Unsupported(
@@ -1798,6 +2667,11 @@ impl Director {
                                 kind,
                             },
                         ))?;
+                // Group member.
+                let member_x = draw_gameplay_raw(rng)?;
+                let member_y = draw_gameplay_raw(rng)?;
+                let member_skill_draw = draw_gameplay_raw(rng)?;
+                let member_position = offset_point(anchor, member_x, member_y, false)?;
                 let member_id = self.allocate_monster_id()?;
                 push_spawn_and_actor(
                     self,
@@ -1897,11 +2771,12 @@ impl Director {
         }
 
         // placeProps: source `propTimer -= dt; if (<= 0) { propTimer = 1; placeProps }`.
+        // The third argument `40 + simRandom()*300` is the entire `offscreenPoint` extra
+        // margin; `FIELD_SPAWN_RADIUS_RAW` already contains the default 40-unit margin.
         let mut scenery: Vec<ScenerySpawnRequest> = Vec::new();
         if self.prop_timer_ticks <= 1 {
             self.prop_timer_ticks = TICKS_PER_SECOND;
-            let mut props = self.breakable_props_alive;
-            while u32::from(props) < PROP_CAP {
+            while self.scenery.len() < PROP_CAP as usize {
                 // Argument evaluation order: `40 + simRandom()*300` first, then the default
                 // `angle = simRandom()*2π` parameter, then `randomProp()`, then `spawnEnemy`'s
                 // `skillCooldown` draw.
@@ -1911,19 +2786,22 @@ impl Director {
                 let skill_cooldown_draw = draw_gameplay_raw(rng)?;
                 let turn = turn_from_angle_draw(angle_raw);
                 let radius_raw = FIELD_SPAWN_RADIUS_RAW
-                    + PLACE_PROP_EXTRA_BASE_UNITS * Q16_16_SCALE
                     + scaled_fraction_raw(extra_raw, PLACE_PROP_EXTRA_SPAN_UNITS)?;
                 let position = point_on_ring(hero, turn, radius_raw)?;
-                scenery.push(ScenerySpawnRequest {
+                let scenery_id = self.allocate_scenery_id()?;
+                let record = ScenerySpawnRequest {
+                    scenery_id,
                     kind: prop_kind_from_draw(kind_raw),
                     position,
                     angle_turn: turn,
                     radius_raw,
                     skill_cooldown_draw,
-                });
-                props += 1;
+                    origin: SceneryOrigin::PlaceProps,
+                    spawned_tick: tick,
+                };
+                self.scenery.push(record.clone());
+                scenery.push(record);
             }
-            self.breakable_props_alive = props;
         } else {
             self.prop_timer_ticks -= 1;
         }
@@ -1963,6 +2841,61 @@ impl Director {
         self.next_pack_id += 1;
         Ok(id)
     }
+
+    fn allocate_scenery_id(&mut self) -> Result<SceneryId, DirectorError> {
+        if self.next_scenery_id > u64::from(u32::MAX) {
+            return Err(DirectorError::SceneryIdentityExhausted);
+        }
+        let id = SceneryId::new(self.next_scenery_id as u32);
+        self.next_scenery_id += 1;
+        Ok(id)
+    }
+}
+
+impl DirectorRngBinding {
+    fn from_rng(rng: &RngStreams) -> Result<Self, DirectorError> {
+        rng.validate_saved().map_err(DirectorError::Rng)?;
+        let snapshot = rng.snapshot(StreamId::Gameplay);
+        let begun = rng.gameplay().act_begins();
+        if begun.len() != 1 || begun.get(&NORMAL_ACT_STREAM_ID) != Some(&1) {
+            return Err(DirectorError::RngActBeganMismatch);
+        }
+        if rng.gameplay().seed() != rng.run_seed() {
+            return Err(DirectorError::RngGameplaySeedMismatch {
+                expected: rng.run_seed(),
+                found: rng.gameplay().seed(),
+            });
+        }
+        if snapshot.draws < INITIAL_CONSTRUCTION_DRAWS {
+            return Err(DirectorError::RngDrawsRegressed {
+                bound: INITIAL_CONSTRUCTION_DRAWS,
+                found: snapshot.draws,
+            });
+        }
+        Ok(Self {
+            run_seed: rng.run_seed(),
+            gameplay_seed: rng.gameplay().seed(),
+            act_began: 1,
+            state: snapshot.state,
+            draws: snapshot.draws,
+        })
+    }
+
+    fn validate_internal(&self) -> Result<(), DirectorError> {
+        if self.gameplay_seed != self.run_seed {
+            return Err(InvalidDirectorState::RngBindingInvalid("gameplay seed").into());
+        }
+        if self.act_began != 1 {
+            return Err(InvalidDirectorState::RngBindingInvalid("act_began").into());
+        }
+        if self.draws < INITIAL_CONSTRUCTION_DRAWS {
+            return Err(InvalidDirectorState::RngBindingInvalid("draws").into());
+        }
+        if self.draws > crate::ids::MAX_SAFE_INTEGER {
+            return Err(InvalidDirectorState::RngBindingInvalid("draws bound").into());
+        }
+        Ok(())
+    }
 }
 
 struct SpawnSpec {
@@ -1996,8 +2929,10 @@ fn push_spawn_and_actor(
         pack_id: spec.pack_id,
         member_index: spec.member_index,
         party_index: spec.party_index,
+        source_leader: spec.source_leader,
         spawned_tick: spec.spawned_tick,
         position: spec.position,
+        facing: spec.facing,
     });
     requests.push(SpawnRequest {
         monster_id: spec.monster_id,
@@ -2040,14 +2975,21 @@ fn offset_point(
         .map_err(DirectorError::Geometry)
 }
 
-/// Strict checkpoint envelope: director state plus the exact gameplay stream snapshot.
-/// The parent must preserve this `RngStreams` snapshot identically; the director never
-/// rerolls or reseeds on resume.
+/// Strict checkpoint envelope: director state, the exact `RngStreams` snapshot and the
+/// authoritative live `MonsterActor` snapshot.
+///
+/// The parent must sync the director with the world context
+/// ([`Director::sync_quiescent_context`]) before creating a checkpoint when other systems
+/// drew RNG or moved actors. `new` and deserialization require the director, RNG and
+/// authoritative actor snapshot to be mutually consistent (1:1 ids/kinds/live state/current
+/// positions/facings, exact fingerprint) and reject any mismatch typed. The director never
+/// rerolls, reseeds, regenerates scenery or reuses IDs on resume.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct DirectorCheckpoint {
     schema_version: u32,
     director: Director,
     rng: RngStreams,
+    actors: Vec<MonsterActor>,
 }
 
 #[derive(Deserialize)]
@@ -2056,6 +2998,7 @@ struct RawDirectorCheckpoint {
     schema_version: u32,
     director: Director,
     rng: RngStreams,
+    actors: Vec<MonsterActor>,
 }
 
 impl<'de> Deserialize<'de> for DirectorCheckpoint {
@@ -2070,35 +3013,67 @@ impl<'de> Deserialize<'de> for DirectorCheckpoint {
                 raw.schema_version
             )));
         }
-        raw.director.validate().map_err(D::Error::custom)?;
-        raw.rng.validate_saved().map_err(D::Error::custom)?;
-        Ok(Self {
+        let checkpoint = Self {
             schema_version: raw.schema_version,
             director: raw.director,
             rng: raw.rng,
-        })
+            actors: raw.actors,
+        };
+        checkpoint.validate().map_err(D::Error::custom)?;
+        Ok(checkpoint)
     }
 }
 
 impl DirectorCheckpoint {
-    /// Validate and create a checkpoint from matching director + RNG state.
-    pub fn new(director: Director, rng: RngStreams) -> Result<Self, DirectorError> {
-        director.validate()?;
-        rng.validate_saved().map_err(DirectorError::Rng)?;
-        Ok(Self {
+    /// Validate and create a checkpoint from a director already synced to the supplied
+    /// RNG and authoritative live actor context. Mismatched seeds/fingerprints, unsynced
+    /// or moved actor positions, dead actors, missing/extra actors and invalid pack
+    /// structure are rejected typed.
+    pub fn new(
+        director: Director,
+        rng: RngStreams,
+        actors: &[MonsterActor],
+    ) -> Result<Self, DirectorError> {
+        let checkpoint = Self {
             schema_version: DIRECTOR_CHECKPOINT_SCHEMA,
             director,
             rng,
-        })
+            actors: actors.to_vec(),
+        };
+        checkpoint.validate()?;
+        Ok(checkpoint)
     }
 
-    /// Validate both halves (schema, director invariants, named RNG stream integrity).
+    /// Validate schema, director invariants, RNG stream integrity/fingerprint and the
+    /// authoritative actor snapshot 1:1 against the director.
     pub fn validate(&self) -> Result<(), DirectorError> {
         if self.schema_version != DIRECTOR_CHECKPOINT_SCHEMA {
             return Err(InvalidDirectorState::UnsupportedSchema(self.schema_version).into());
         }
         self.director.validate()?;
-        self.rng.validate_saved().map_err(DirectorError::Rng)
+        self.rng.validate_saved().map_err(DirectorError::Rng)?;
+        self.director.verify_rng_checkpoint(&self.rng)?;
+        self.director.verify_actor_context(&self.actors)
+    }
+
+    /// Verify this checkpoint against the caller's live world RNG and authoritative actor
+    /// snapshot before installing/resuming. Both must equal the checkpoint's bound
+    /// context exactly.
+    pub fn validate_against(
+        &self,
+        rng: &RngStreams,
+        actors: &[MonsterActor],
+    ) -> Result<(), DirectorError> {
+        self.validate()?;
+        if self.rng != *rng {
+            return Err(DirectorError::RngStreamsMismatch);
+        }
+        self.director.verify_rng_checkpoint(rng)?;
+        self.director.verify_actor_context(actors)?;
+        if self.actors.as_slice() != actors {
+            return Err(DirectorError::ActorSetMismatch);
+        }
+        Ok(())
     }
 
     /// Borrow the director.
@@ -2111,8 +3086,18 @@ impl DirectorCheckpoint {
         &self.rng
     }
 
+    /// Borrow the authoritative actor snapshot bound to this checkpoint.
+    pub fn actors(&self) -> &[MonsterActor] {
+        &self.actors
+    }
+
     /// Split into director and RNG ownership for resuming.
     pub fn into_parts(self) -> (Director, RngStreams) {
         (self.director, self.rng)
+    }
+
+    /// Split into director, RNG and authoritative actor snapshot ownership.
+    pub fn into_parts_with_actors(self) -> (Director, RngStreams, Vec<MonsterActor>) {
+        (self.director, self.rng, self.actors)
     }
 }
