@@ -16,7 +16,7 @@ Canonical ownership:
 ```text
 content → model → sim/controller → client-api/projections
 client-api/projections + classic-assets → Bevy presentation
-apps/host adapters → sim/controller (own Game), never MutableGame → Bevy
+sim/controller → apps/host adapters (host adapter owns Game, but Bevy never consumes mutable Game)
 ```
 
 `A → B` means `A` is consumed by `B`. The required projection edge is `sim → client-api`; the forbidden reverse edge is client-api becoming a dependency of `sim`. Host applications may depend directly on `d2s-sim`/its restricted facade and own `Game`; presentation consumes only projections, never the controller.
@@ -46,7 +46,7 @@ struct CommandEnvelope {
 }
 ```
 
-- `target_tick = N` is processed immediately before step `N`. `N=1` is the first gameplay step. A frameObserved at N describes state after those commands and step have run.
+- `target_tick = N` is processed immediately before step `N`. `N=1` is the first gameplay step. A frame observed at N describes state after those commands and step have run.
 - `seq` is contiguous starting at zero per `(session, target_tick)`. Each admitted command stream has one sequencer; client-native sources are ordered by the host before admission. Duplicate `CommandId`s within the session scope are stable rejections or idempotent returns by contract, never silently duplicated actions.
 - `GenerationId` is controller-owned and increments only on authoritative simulation lifecycle transitions (new act/class/remount or world replacement). A renderer-local reset/context loss cannot increment generation or alter command acceptance. It only discards local caches and requests/uses a current-generation keyframe. Sequence overflow is a typed error, never wrapping or random reuse. Stale generation/session commands are rejected.
 - `apply_commands` validates and enqueues a batch; it does not immediately mutate. Each batch is **all-or-nothing**: if any envelope is invalid, nothing in the batch is queued and `CommandRejection { command_ids, reasons }` reports them. Valid input returns an admission receipt, not a claim the batch has executed.
