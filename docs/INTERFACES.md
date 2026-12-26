@@ -7,18 +7,19 @@ Status: contract candidate for Gate 1 review. It defines data contracts, not an 
 - `d2s-model`: typed entities/state, IDs, canonical command payloads and `SaveState`. It has no renderer dependency.
 - `d2s-content`: numeric/statistical content, content schemas, provenance and loaders. It is not a Survivors skill/card definitions database by itself.
 - `d2s-sim`: authoritative fixed-tick simulation and the mutable **host-owned controller** of `Game`. It consumes `d2s-model`/`d2s-content` primitives and owns validation and mutations. It never imports Bevy, `d2s-client-api`, web-host or replay I/O.
-- `d2s-client-api`: versioned presentation commands, **read-only** projections, keyframe/delta validators and UI snapshots. It may wrap or re-export model/sim types but does not own canonical gameplay mutations or provide `Game` to Bevy.
+- `d2s-client-api`: versioned presentation commands, **read-only** projections, keyframe/delta validators and UI snapshots. It may adapt read-only model/simulator views or wrap their data, but it never exposes mutable `Game`, controller mutators or authoritative simulation state to Bevy.
 - `d2s-classic-assets`: validated local classic media/metadata. It supplies appearance/sprite payloads, not gameplay stat values or archived JS fields.
 - `d2s-bevy`: consumes `d2s-client-api` projections plus `d2s-classic-assets` media/metadata adapters. It never sees the mutable `Game` controller or authoritative state.
 
 Canonical ownership:
 
 ```text
-content → model → sim/controller
+content → model → sim/controller → client-api/projections
 client-api/projections + classic-assets → Bevy presentation
+apps/host adapters → sim/controller (own Game), never MutableGame → Bevy
 ```
 
-`A → B` means `A` is consumed by `B`. `A → B` means `A` is consumed by `B`. The required consumption edge is `sim → client-api`; the forbidden reverse edge is `client-api → sim`. Host applications own the controller and route raw input into typed commands; projection adapters read the controller only through designated read-only views.
+`A → B` means `A` is consumed by `B`. The required projection edge is `sim → client-api`; the forbidden reverse edge is client-api becoming a dependency of `sim`. Host applications may depend directly on `d2s-sim`/its restricted facade and own `Game`; presentation consumes only projections, never the controller.
 
 New-game/load validation failures are typed controller-construction errors and are surfaced by the host, not swallowed by a rendering fallback.
 
@@ -29,9 +30,9 @@ The pinned `/src/game/config.ts` defines `TICK = 1/30` (30 Hz), with `MAX_FRAME 
 - `Tick(u64)` is a post-step boundary: successful step `N` ends at `N / 30` seconds. `N=0` is initial construction/keyframe state. The first `step_tick` starts at `N=1`.
 - Public simulation systems receive state and at most one tick of intent, never variable frame deltas. Hosts accumulate up to 0.2 s per host frame and emit complete ticks. Numeric time units/conversion are documented per mechanic rather than implicitly accumulating `f64`.
 - Hosts stop emitting catch-up ticks as soon as a tick leaves `Playing`. Paused/level-up/menu time does not advance; remaining carry and render interpolation reset on resume.
-- A direct-tick call when not `Playing` returns a typed `NoAdvance { state }` and does not advance time, timers or RNG.
+- A direct-tick call when not `Playing` returns a typed `NoAdvance { state }` and does not advance time, timers or RNG. Already admitted-but-not-yet-executed envelopes remain in stable enterable order without being executed as a side effect of a pause, menu or state dropout. Saving either includes this pending queue or is explicitly refused, excluding inputs currently under validation/rejection.
 
-`CommandEnvelope` owns an explicit deduplication identity:
+`CommandEnvelope` and its payload are owned by `d2s-model`; `d2s-client-api` only re-exports read-only command inspection and translates presentation actions into canonical model commands. `ClientCommand` is the canonical gameplay command payload, not a permission for the renderer to invent arbitrary stats/mutations:
 
 ```rust
 struct CommandEnvelope {
@@ -47,10 +48,10 @@ struct CommandEnvelope {
 
 - `target_tick = N` is processed immediately before step `N`. `N=1` is the first gameplay step. A frameObserved at N describes state after those commands and step have run.
 - `seq` is contiguous starting at zero per `(session, target_tick)`. Each admitted command stream has one sequencer; client-native sources are ordered by the host before admission. Duplicate `CommandId`s within the session scope are stable rejections or idempotent returns by contract, never silently duplicated actions.
-- `GenerationId` increments on each new act/class remount or presentation lifecycle reset. Sequence overflow is a typed error, never wrapping or random reuse. Stale generation/session commands are rejected.
+- `GenerationId` is controller-owned and increments only on authoritative simulation lifecycle transitions (new act/class/remount or world replacement). A renderer-local reset/context loss cannot increment generation or alter command acceptance. It only discards local caches and requests/uses a current-generation keyframe. Sequence overflow is a typed error, never wrapping or random reuse. Stale generation/session commands are rejected.
 - `apply_commands` validates and enqueues a batch; it does not immediately mutate. Each batch is **all-or-nothing**: if any envelope is invalid, nothing in the batch is queued and `CommandRejection { command_ids, reasons }` reports them. Valid input returns an admission receipt, not a claim the batch has executed.
 - Each target must be the next expected tick. Past, future/out-of-order or already-consumed targets return typed `CommandOrder` errors. Scheduled future events use a separately validated typed queue in simulation, not renderer-constructed deadline modifications.
-- Optional `expected_ui_revision` is checked by the projection wrapper against the current already-produced UI snapshot. A stale value rejects the command. Presentation widgets never produce hidden mutation paths or mutate authoritative state to make it match.
+- Optional `expected_ui_revision` is validated by the authoritative controller against its own model-level UI revision, which the projection also renders as an already-produced UI snapshot. The controller doesn't import client-api or inspect Bevy widgets. A host-side pre-admission guard may repeat the same comparison for latency, but cannot bypass controller validation or let renderer state become authoritative.
 - Unknown payload variants, state inconsistent with the command and unimplemented actions are explicit typed errors before state changes. `step_tick` applies admitted commands in `(target_tick, seq)` order and advances once.
 
 "Timestamped commands" always means **tick plus typed sequence**, never wall-clock timestamps or UI performance counters. CardGrace and similar UI millisecond guards never advance simulation or consume its RNG.
@@ -59,7 +60,7 @@ struct CommandEnvelope {
 
 Due timers are evaluated at the stated tick/phase with explicit inclusive expiry and insertion ordering. Same-tick due timers use stable FIFO. Timers scheduled from within the timer phase wait for the correct later phase. Skill cooldowns use explicit decrement/overshoot fixtures instead of accumulating floating time or running through `MAX_FRAME` while paused.
 
-Detailed sequencing research is `/src/game/config.ts`, `/src/game/Game.ts`, `/src/game/simRandom.ts`, `/src/game/effects.ts`, `/src/game/skills.ts`, `/src/game/attack.ts`, `/src/game/experience.ts` and `/src/game/upgrades.ts` in the local `modules.json.gz` kit, with `tools/replay/worker.mjs` confirming direct authoritative fixed-tick updates.
+Detailed sequencing research covers `/src/game/config.ts`, `/src/game/Game.ts`, `/src/game/simRandom.ts`, `/src/game/effects.ts`, `/src/game/skills.ts`, `/src/game/attack.ts`, `/src/game/experience.ts` and `/src/game/upgrades.ts` inside the local `modules.json.gz` kit, plus the separately located `replay-kit/tools/replay/worker.mjs`, whose direct `game.update(TICK)` confirms authoritative fixed-tick behavior.
 
 ## 3. Save and construction
 
@@ -72,7 +73,7 @@ Game::step_tick(&mut self) -> Result<TickOutcome, SimError>
 Game::export_save(&self) -> Result<SaveState, SaveError>
 ```
 
-A supported resumable save contains the tick and phase, authoritative state, content/save-schema versions, all named RNG stream states and any pending validated scheduled commands. A missing component is an explicit unsupported save result. Do not pretend initial Act I has a resumable checkpoint; the currently evidenced behavior there is no resumable run. Later act-start behavior gets a deliberate new D2Rust version and semantic fixture rather than silently extending Act I.
+A supported resumable save contains tick/phase, controller UI revision, authoritative state, content/save-schema versions, all named RNG stream states, scheduled simulation events **and admitted-but-not-yet-executed `CommandEnvelope`s**. Admitted pending commands stay queued through `NoAdvance` rather than being silently discarded. If resumption does not include every pending input and version, it is an explicit unsupported save result. Do not pretend initial Act I has a resumable checkpoint; the currently evidenced behavior there is no resumable run. Later act-start behavior gets a deliberate new D2Rust version and semantic fixture rather than silently extending Act I.
 
 `d2s-client-api` may re-export inspection of these results, but it never turns save construction/command mutation into a renderer-level operation.
 
@@ -130,8 +131,7 @@ struct Keyframe {
 
 struct Delta {
     spawns: Vec<PresentationEntity>,
-    motion: Vec<MotionUpdate>,
-    appearances: Vec<AppearanceUpdate>,
+    updates: Vec<EntityUpdate>,    // exactly one projection per entity ID; optional nested position/facing/anim/appearance
     retired: Vec<PresentationEntityId>,
     cosmetic_events: Vec<PresentationEvent>,
     ui: Option<UiSnapshot>,   // None means no change from last keyframe/full UI revision
@@ -145,17 +145,19 @@ For a valid delta the reader requires matching schema/session/generation/base pl
 Recovery:
 
 - Non-adjacent or expired base means discard pending deltas and request/mandatory await a self-contained keyframe. Do not fill gaps with guessed history.
-- A self-contained valid keyframe clears `needs_keyframe`, resets the accepted base and permits normal deltas afterward. Replaying an identical accepted frame (schema/session/generation/hash-match) is idempotent. A stale frame or an update to an unknown existing entity, duplicate spawn or retire is rejected.
-- Each entity appears at most once across all `spawns`, `motion`, `appearances` and `retired` in one delta. `spawns` cannot coexist with any later motion/appearance entry for that entity in the same delta; replacement instead allocates a fresh slot so there is no alias. An existing entity carries changed movement/state/appearance through **one canonical `EntityUpdate`**: `{ position: Option<...>, facing: Option<...>, animation: Option<...>, appearance: Option<...> }`. Optional facets are nested in this one frame entry; multiple updates for one entity in the same emission are invalid.
+- A self-contained valid keyframe clears `needs_keyframe`, resets the accepted base and permits normal deltas afterward. Replaying a frame with the same schema/SnapshotId **and matching whole payload digest** is idempotent; an older frame or unverified/mismatched identity, unknown-entity update, duplicate spawn or retire is rejected. Payload digest is a deterministic SHA-256 of the schema version plus structured snapshot fields, not a bare SnapshotId alone.
+- Each entity appears at most once across all `spawns`, `updates` and `retired` in one delta. `spawns` cannot coexist with any update for that entity in the same delta; replacement instead allocates a fresh slot so there is no alias. An existing entity has exactly one canonical `EntityUpdate` with optional nested position/facing/animation/appearance. Multiple member updates for that entity on the same tick are invalid.
 - Replacing an old slot always allocates a **fresh slot**. Retired-slot reuse is allowed only after generation reset, when stale session/generation checks make the new identity unambiguous.
-- Apply retire → spawn/updates → appearance → cosmetic events → UI only after full validation. Cosmetic events retain their explicit source order and are droppable presentation/audio hints, never game state transitions.
+- Apply retire → spawn → updates (including any nested appearance) → cosmetic events → UI only after full validation. Cosmetic events retain their explicit source order and are droppable presentation/audio hints, never game state transitions.
 - FPS-independent reader interpolation resets on session/generation changes and on animation sequence changes. UI revisions never interpolate.
 
 ## 7. Bounded immutable buffers
 
 Every assignment publishes a complete immutable buffer/owner handle. Writers cannot mutate a published allocation, and readers cannot observe partial history. Controller advance never waits for rendering, a reader acknowledgement or a GPU fence.
 
-Producer retains at most 256 historical frames by default. Consumer-visible cursor lag beyond that bound is lost history, so producer **must publish a complete fresh keyframe immediately** rather than emitting an indelible unrecoverable delta. Eviction discards the oldest committed frame only if it is not being read; readers with an expired base latch `needs_keyframe`. Sequence allocation still advances for every published frame to preserve strict-base verification.
+Producer retains at most 256 historical **producer-owned frame-owner handles**. Each handle is immutable reference ownership (`Arc`-equivalent). Producer-side eviction is allowed while a reader holds an allocation: discarding a producer's history handle does not modify the old frame, and that allocation remains independently valid until all readers release it. Old IDs cannot be reused; if the rejoin base has expired, the frame remains obsolete and inactive. History capping is therefore nonblocking—reader-held allocations need not block producer eviction. It is not a guarantee of globally bounded memory: track consumer-held allocations as a separate explicit measurement, never claim shared-buffer reuse is universally free.
+
+- Consumer-visible cursor lag beyond that retained-history bound is loss of the rejoin base, so publisher **must publish a fresh self-contained keyframe immediately** instead of an indelible unrecoverable delta. Readers with an expired base latch `needs_keyframe` and recover using that immediate keyframe or, absent such loss, a routine later checkpoint no more than 300 ticks apart. Publisher-managed ordinary counts can decrease via eviction; sequence allocation still increments on every published frame for strict-base checking. Producer still publishes/advances authoritative ticks without reader acknowledgment; there is no guarantee of bounded total memory if a reader pins old allocations, so measure consumer-held allocations instead of claiming unbounded shared-buffer reuse is free.
 
 These are reviewed starting limits, not a promise of performance or an instruction to uncap memory. Alternative frame-lag limits or reusable pool strategies require measured integration evidence plus review. Missing keyframes/overflow/resource exhaustion produce typed failure rather than leaked growth, unchecked aliasing or assumed renderer coordination.
 
