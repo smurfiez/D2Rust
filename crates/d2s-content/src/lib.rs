@@ -43,7 +43,10 @@
 //!   (`ContentError::MissingContent`, `ContentError::UnverifiedContent`,
 //!   `ContentError::ProvenanceMismatch`) with no fabricated fallback.
 
+extern crate self as d2s_content;
+
 pub mod canonical;
+pub mod encounter;
 pub mod error;
 pub mod importer;
 pub mod input;
