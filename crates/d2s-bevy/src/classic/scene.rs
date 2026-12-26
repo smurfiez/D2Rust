@@ -184,8 +184,11 @@ pub struct ClassicHostHooks {
 
 impl ClassicHostHooks {
     /// Wrap host callbacks. `on_ready` is invoked at most once, after the
-    /// readiness gate passes; `on_failure` at most once, with a short static
-    /// reason when Bevy reports an error exit before readiness.
+    /// readiness gate passes. `on_failure` is called with a short bounded
+    /// reason when Bevy reports an error exit before readiness, when a
+    /// post-ready invalidation occurs (renderer resources/device/scene
+    /// unavailable), or when the renderer reports a render error; it may be
+    /// called again for a distinct later failure.
     pub fn new(
         require_classic_scene: bool,
         on_ready: impl Fn() + Send + Sync + 'static,
@@ -297,20 +300,34 @@ pub fn classic_host_post_ready_invalidated(
         || (require_classic_scene && ready_scene_loaded && !classic_scene_loaded)
 }
 
-/// Renderer error handler installed by [`ClassicHostReadinessPlugin`]. Bevy's
-/// default handler writes an error `AppExit` during the render sub-app extract
-/// (after the main schedule ran), so the main-world `AppExit` observer cannot
-/// see it before the winit runner exits. This handler preserves the default
-/// quit-on-render-error policy and calls the host failure hook directly so a
-/// post-ready renderer error always updates the visible page state.
+/// Renderer error handler installed by [`ClassicHostReadinessPlugin`] when the
+/// app does not already have a host-provided handler. Bevy's default handler
+/// logs the error, writes an error `AppExit` during the render sub-app extract
+/// (after the main schedule ran) and stops rendering. This handler keeps the
+/// same default policy/logging and additionally calls the host failure hook
+/// directly so a post-ready renderer error always updates the visible page
+/// state.
 fn classic_render_error_handler(
     error: &RenderError,
     main_world: &mut World,
     _render_world: &mut World,
 ) -> RenderErrorPolicy {
-    if let Some(hooks) = main_world.get_resource::<ClassicHostHooks>() {
-        let reason = format!("renderer error {:?}", error.ty);
-        (hooks.on_failure)(&reason);
+    bevy::log::error!("Quitting the application due to {:?} RenderError", error.ty);
+    // Latch the direct notification on the shared host signal state so a
+    // handler re-polled while `RenderState::Errored` persists (for example
+    // under repeated manual stepping) does not call `on_failure` again. The
+    // same latch gates the `AppExit` path in `classic_host_signal_system`.
+    let already_failed = main_world
+        .get_resource::<ClassicHostSignalState>()
+        .is_some_and(|state| state.failed);
+    if !already_failed {
+        if let Some(mut state) = main_world.get_resource_mut::<ClassicHostSignalState>() {
+            state.failed = true;
+        }
+        if let Some(hooks) = main_world.get_resource::<ClassicHostHooks>() {
+            let reason = format!("renderer error {:?}", error.ty);
+            (hooks.on_failure)(&reason);
+        }
     }
     main_world.write_message(AppExit::error());
     RenderErrorPolicy::StopRendering
@@ -325,8 +342,10 @@ pub struct ClassicHostReadinessPlugin;
 impl Plugin for ClassicHostReadinessPlugin {
     fn build(&self, app: &mut App) {
         let gpu_startup = ClassicGpuStartupState::default();
-        app.insert_resource(RenderErrorHandler(classic_render_error_handler))
-            .insert_resource(gpu_startup.clone())
+        if !app.world().contains_resource::<RenderErrorHandler>() {
+            app.insert_resource(RenderErrorHandler(classic_render_error_handler));
+        }
+        app.insert_resource(gpu_startup.clone())
             .init_resource::<ClassicHostSignalState>()
             // Observe readiness in Update and also in Last so an error
             // AppExit written later in the same tick (for example in
@@ -397,8 +416,9 @@ fn classic_host_signal_system(
         }
         return;
     }
-    // Post-ready invalidation: the readiness report is tied to the render
-    // startup revision and loaded scene it was issued for. A new RenderStartup
+    // Post-ready invalidation (observed through `MessageReader<AppExit>`):
+    // the readiness report is tied to the render startup revision and loaded
+    // scene it was issued for. A new RenderStartup
     // (new device), missing renderer resources, or an unloaded scene means the
     // earlier ready state is stale and must be reported as a failure.
     let device_replaced = gpu_startup_revision != signal_state.ready_revision;
@@ -1226,12 +1246,48 @@ mod tests {
             assert_eq!(late_fail.load(Ordering::SeqCst), 1);
         }
 
-        // Without hooks the plugin is inert (no resource, no callbacks).
+        // Without hooks the plugin installs no failure callbacks and does not
+        // signal readiness (it only registers its inert readiness state and
+        // default render-error handler resource).
         let mut inert = App::new();
         inert.add_plugins(MinimalPlugins);
         inert.add_plugins(ClassicHostReadinessPlugin);
         inert.update();
         assert_eq!(ready_calls.load(Ordering::SeqCst), 0);
+
+        // Render-error hook: calls the host failure hook directly (the render
+        // sub-app extract writes AppExit after the main schedule) and keeps
+        // the default quit-on-render-error policy.
+        {
+            let mut world = World::new();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let c = calls.clone();
+            world.insert_resource(ClassicHostHooks::new(
+                true,
+                || {},
+                move |_reason| {
+                    c.fetch_add(1, Ordering::SeqCst);
+                },
+            ));
+            world.init_resource::<Messages<AppExit>>();
+            world.init_resource::<ClassicHostSignalState>();
+            let mut render_world = World::new();
+            let error = RenderError {
+                ty: bevy::render::error_handler::ErrorType::Validation,
+                description: "synthetic".to_string(),
+                source: None,
+            };
+            let policy = classic_render_error_handler(&error, &mut world, &mut render_world);
+            assert!(matches!(policy, RenderErrorPolicy::StopRendering));
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            let exits = world.resource::<Messages<AppExit>>();
+            assert_eq!(exits.len(), 1);
+            // Repeated polling of the errored render state must not call the
+            // host failure hook again.
+            let policy = classic_render_error_handler(&error, &mut world, &mut render_world);
+            assert!(matches!(policy, RenderErrorPolicy::StopRendering));
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+        }
     }
 
     #[test]

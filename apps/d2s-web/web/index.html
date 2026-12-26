@@ -112,20 +112,31 @@
         }
         return false;
       }
+      // Rust `str::trim` (Unicode White_Space) equivalent; JS `.trim()`
+      // strips U+FEFF and keeps U+0085, the opposite of Rust, so MIME
+      // parameter parsing must use this helper for Rust/JS parity.
+      function trimRustWhitespace(text) {
+        const scalars = Array.from(text);
+        let start = 0;
+        let end = scalars.length;
+        while (start < end && isRustWhitespace(scalars[start])) start += 1;
+        while (end > start && isRustWhitespace(scalars[end - 1])) end -= 1;
+        return scalars.slice(start, end).join("");
+      }
       function isMimeEssence(text) {
         const lower = text.toLowerCase();
         return KNOWN_MEDIA_TYPE_ESSENCES.includes(lower);
       }
       function isMimeLike(text) {
         const parts = text.split(";");
-        if (!isMimeEssence(parts[0].trim())) return false;
+        if (!isMimeEssence(trimRustWhitespace(parts[0]))) return false;
         for (const raw of parts.slice(1)) {
-          const parameter = raw.trim();
+          const parameter = trimRustWhitespace(raw);
           if (parameter === "") continue;
           const eq = parameter.indexOf("=");
           if (eq <= 0) return false;
-          const key = parameter.slice(0, eq).trim();
-          const value = parameter.slice(eq + 1).trim();
+          const key = trimRustWhitespace(parameter.slice(0, eq));
+          const value = trimRustWhitespace(parameter.slice(eq + 1));
           if (key === "" || value === "") return false;
           const token = /^[A-Za-z0-9._+-]+$/;
           if (!token.test(key) || !token.test(value)) return false;
@@ -331,12 +342,18 @@
         let count = 0;
         let head = "";
         const tail = [];
+        // Quote/path context evicted from the tail ring (the dropped middle)
+        // also makes tail retention unsafe.
+        let droppedMiddleUnsafe = false;
         for (const ch of text) {
           if (count < MAX_ERROR_HEAD) {
             head += ch;
           } else {
             tail.push(ch);
-            if (tail.length > MAX_ERROR_TAIL) tail.shift();
+            if (tail.length > MAX_ERROR_TAIL) {
+              const evicted = tail.shift();
+              if (/[\/\\"'~]/.test(evicted)) droppedMiddleUnsafe = true;
+            }
           }
           count += 1;
         }
@@ -371,6 +388,7 @@
         const tailSafe =
           !headHasQuoteContext &&
           !rawTailUnsafe &&
+          !droppedMiddleUnsafe &&
           tailAligned !== "" &&
           !/[\/\\"'~]/.test(tailAligned);
         const headClean = sanitizeDiagnosticPiece(head);

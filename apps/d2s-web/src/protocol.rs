@@ -409,12 +409,19 @@ pub(crate) fn browser_diagnostic_with_limit(raw: &str, max_chars: usize) -> Stri
     let mut head = String::new();
     let mut tail: std::collections::VecDeque<char> =
         std::collections::VecDeque::with_capacity(DIAGNOSTIC_TAIL_SCALARS + 1);
+    // Quote/path context evicted from the tail ring (the dropped middle) also
+    // makes tail retention unsafe: an opening quote or path prefix there could
+    // otherwise expose a filename-only suffix.
+    let mut dropped_middle_unsafe = false;
     for ch in raw.chars() {
         if count < DIAGNOSTIC_HEAD_SCALARS {
             head.push(ch);
         } else {
-            if tail.len() == DIAGNOSTIC_TAIL_SCALARS {
-                tail.pop_front();
+            if tail.len() == DIAGNOSTIC_TAIL_SCALARS
+                && let Some(evicted) = tail.pop_front()
+                && matches!(evicted, '/' | '\\' | '"' | '\'' | '~')
+            {
+                dropped_middle_unsafe = true;
             }
             tail.push_back(ch);
         }
@@ -452,6 +459,7 @@ pub(crate) fn browser_diagnostic_with_limit(raw: &str, max_chars: usize) -> Stri
         .any(|c| matches!(c, '/' | '\\' | '"' | '\'' | '~'));
     let tail_safe = !head_has_quote_context
         && !raw_tail_unsafe
+        && !dropped_middle_unsafe
         && !tail_aligned.is_empty()
         && !tail_aligned
             .chars()

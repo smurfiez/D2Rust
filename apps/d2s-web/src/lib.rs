@@ -908,6 +908,37 @@ mod tests {
             assert!(bounded.ends_with("..."), "marker: {bounded}");
             assert!(!bounded.contains("final failure detail"));
         }
+        // Over-window quote/path context inside the DROPPED MIDDLE (neither in
+        // the head nor in the retained tail ring) must also drop the tail.
+        for middle in [
+            "\"/Users/smurf/private".to_string(),
+            "C:\\Users\\smurf\\private".to_string(),
+        ] {
+            let input = format!(
+                "{}{}{} CONTROLLED-TAIL.json",
+                "x".repeat(7936),
+                middle,
+                "B".repeat(234)
+            );
+            let bounded = browser_diagnostic(&input);
+            assert!(!bounded.contains("CONTROLLED-TAIL"), "leaked: {bounded}");
+            assert!(!bounded.contains("smurf"), "leaked: {bounded}");
+            assert!(bounded.ends_with("..."), "marker: {bounded}");
+            assert!(bounded.chars().count() <= 512);
+        }
+        // MIME parsing whitelist parity unaffected by U+FEFF/U+0085 trim.
+        assert_eq!(
+            browser_diagnostic("application/json\u{feff}"),
+            "<redacted-path>"
+        );
+        assert_eq!(
+            browser_diagnostic("\"application/json\u{85}\""),
+            "\"application/json?\""
+        );
+        assert_eq!(
+            browser_diagnostic("\"text/html; charset=utf-8\u{feff}\""),
+            "\"<redacted-path>\""
+        );
 
         // An embedded delimiter before a slash is honored before the
         // safe-relative check, even for all-lowercase leftovers.
