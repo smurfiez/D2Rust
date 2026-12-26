@@ -22,16 +22,18 @@ use d2s_sim::game::{
     Game, GameInit, GameInitError, GameModeKind, NormalGameInit, NormalUnsupportedMechanism,
     PlayState, StepReport, TickOutcome,
 };
+use d2s_sim::host::HostFrameAccumulator;
+use d2s_sim::ids::FoeId;
 use d2s_sim::movement::{
-    HERO_SPEED_PER_TICK_RAW, HeroMovement, MotionStage, MovementError, MovementModifier,
-    UnsupportedMovement,
+    AnalogMagnitude, HERO_SPEED_PER_TICK_RAW, HeroMovement, MotionStage, MovementError,
+    MovementModifier, UnsupportedMovement,
 };
 use d2s_sim::projection::{
     AnimationProjection, ProjectionField, ProjectionUnavailable, UiProjectionScreen, WorldFacing,
     WorldPosition,
 };
-use d2s_sim::save::{ResumeSupport, SimSavePayload};
-use d2s_sim::synthetic::{Health, SyntheticRules};
+use d2s_sim::save::{ResumeSupport, SaveError, SimSavePayload};
+use d2s_sim::synthetic::{FoeState, Health, SyntheticRules};
 use serde_json::{Value, json};
 
 const BASE_ATTR_URI: &str = "test/wiki/attributes/index.html";
@@ -445,6 +447,67 @@ fn normal_position(game: &Game) -> WorldPoint {
         .position()
 }
 
+fn envelope_with_ui(
+    game: &Game,
+    id: u64,
+    seq: u32,
+    expected_ui_revision: Option<u64>,
+    payload: ClientCommand,
+) -> CommandEnvelope {
+    CommandEnvelope::new(
+        CommandId::new(id).unwrap(),
+        game.view().session_id(),
+        game.view().generation_id(),
+        game.view().next_tick().unwrap(),
+        seq,
+        expected_ui_revision,
+        payload,
+    )
+    .unwrap()
+}
+
+fn rebuild_header(
+    save: &SaveState<SimSavePayload>,
+    pending: Vec<CommandEnvelope>,
+    ledger: CommandLedger,
+    ui_revision: u64,
+) -> SaveState<SimSavePayload> {
+    let (header, payload) = save.clone().into_parts();
+    let identity = SaveIdentity::new(
+        header.session(),
+        header.generation(),
+        header.tick(),
+        ui_revision,
+    )
+    .unwrap();
+    let new_header = SaveStateHeader::new(
+        header.schema_version(),
+        header.content_version().clone(),
+        identity,
+        ResumeSupport::Resumable,
+        pending,
+        ledger,
+        header.presentation_slots().clone(),
+    )
+    .unwrap();
+    SaveState::new(new_header, payload)
+}
+
+fn dead_normal_game(base: &ContentManifest, opening: &ContentManifest, seed: u32) -> Game {
+    let game = Game::new_normal(
+        NormalGameInit::fresh_start(seed, session(42)),
+        base,
+        opening,
+    )
+    .unwrap();
+    let (header, mut payload) = game.export_save().unwrap().into_parts();
+    let mut dead = Health::full(80).unwrap();
+    dead.apply_damage(80);
+    assert_eq!(dead.current(), 0);
+    payload.hero.health = dead;
+    Game::load_normal_save(SaveState::new(header, payload), base, opening).unwrap()
+}
+
 fn assert_json_safe_integers(value: &Value) {
     match value {
         Value::Number(number) => {
@@ -486,6 +549,7 @@ fn new_normal_constructor_has_verified_starting_pose_health_profile_and_projecti
     assert_eq!(view.mode(), GameModeKind::Normal);
     assert!(view.is_normal());
     assert!(view.synthetic_rules().is_none());
+    assert!(view.rules().is_none());
     assert!(view.content_verified());
     assert_eq!(
         view.content_version(),
@@ -574,6 +638,15 @@ fn new_normal_constructor_has_verified_starting_pose_health_profile_and_projecti
     assert_eq!(synthetic.view().mode(), GameModeKind::Synthetic);
     assert!(synthetic.view().normal().is_none());
     assert!(synthetic.view().synthetic_rules().is_some());
+    assert!(synthetic.view().rules().is_some());
+    // Normal foe projection cannot read the synthetic rules placeholder even if a
+    // caller passes a synthetic FoeState; eligibility is explicitly false.
+    let fake_foe = FoeState {
+        id: FoeId::new(1),
+        health: Health::full(10).unwrap(),
+        distance: 10,
+    };
+    assert!(!game.view().foe_projection(&fake_foe).target_eligible);
     assert_eq!(
         synthetic
             .view()
@@ -1295,9 +1368,19 @@ fn world_bounds_and_post_hero_phase_errors_roll_back_the_whole_controller() {
     let (base, opening) = (base_manifest(), opening_manifest());
 
     // World-bounds error during the hero movement phase rolls back movement,
-    // queued command, ledger, RNG, tick and UI revision.
-    let base_game =
+    // queued command, ledger, RNG, tick and UI revision. Tick zero must stay
+    // the fresh INITIAL movement state, so build a reachable tick-1 Playing
+    // state first, then place the hero one raw unit before the bounded edge.
+    let mut base_game =
         Game::new_normal(NormalGameInit::fresh_start(0, session(42)), &base, &opening).unwrap();
+    admit(
+        &mut base_game,
+        9,
+        0,
+        ClientCommand::move_direction(65_536, 0).unwrap(),
+    );
+    step_ok(&mut base_game);
+    pick_first(&mut base_game, 0);
     let (header, mut payload) = base_game.export_save().unwrap().into_parts();
     let near_edge = WorldPoint::from_raw(MAX_WORLD_COORD_RAW - 1, 0).unwrap();
     let normal = payload.normal.as_mut().unwrap();
@@ -1305,12 +1388,14 @@ fn world_bounds_and_post_hero_phase_errors_roll_back_the_whole_controller() {
         HeroMovement::from_parts(near_edge, UnitVector::EAST, MotionStage::Idle).unwrap();
     let edge_save = SaveState::new(header, payload);
     let mut edge = Game::load_normal_save(edge_save, &base, &opening).unwrap();
-    admit(
-        &mut edge,
+    let seq = edge.view().next_expected_seq().unwrap();
+    edge.apply_commands(vec![envelope(
+        &edge,
         1,
-        0,
+        seq,
         ClientCommand::move_direction(65_536, 0).unwrap(),
-    );
+    )])
+    .unwrap();
     let baseline = edge.export_save().unwrap();
     let error = edge.step_tick().unwrap_err();
     assert_eq!(error, SimError::Movement(MovementError::Overflow));
@@ -1320,8 +1405,8 @@ fn world_bounds_and_post_hero_phase_errors_roll_back_the_whole_controller() {
         edge.view().normal().unwrap().movement.facing(),
         UnitVector::EAST
     );
-    assert_eq!(edge.view().tick(), Tick::INITIAL);
-    assert_eq!(edge.view().gameplay_draws(), 0);
+    assert_eq!(edge.view().tick(), tick(1));
+    assert_eq!(edge.view().gameplay_draws(), 3);
     assert_eq!(edge.view().pending_command_count(), 1);
     assert!(
         edge.view()
@@ -1691,4 +1776,533 @@ fn normal_save_roundtrip_preserves_pending_opening_pick_and_cursor() {
         WorldPoint::from_raw(HERO_SPEED_PER_TICK_RAW, 0).unwrap()
     );
     assert_eq!(loaded.view().gameplay_draws(), 3);
+}
+
+#[test]
+fn normal_pending_movement_ui_revision_survives_pause_resume_export_load() {
+    let (base, opening) = (base_manifest(), opening_manifest());
+    let mut game = Game::new_normal(
+        NormalGameInit::new(
+            session(42),
+            generation(7),
+            d2s_sim::ids::RunSeed::new(0x55AA),
+        ),
+        &base,
+        &opening,
+    )
+    .unwrap();
+    assert_eq!(game.view().ui_revision().get(), 1);
+    assert_eq!(game.view().next_expected_seq(), Some(0));
+    let env = envelope_with_ui(
+        &game,
+        1,
+        0,
+        Some(1),
+        ClientCommand::move_direction(65_536, 0).unwrap(),
+    );
+    game.apply_commands(vec![env.clone()]).unwrap();
+    assert_eq!(game.view().pending_command_count(), 1);
+    assert_eq!(game.view().pending_commands().next().unwrap(), &env);
+    assert_eq!(game.view().generation_id(), generation(7));
+    assert_eq!(game.view().next_expected_seq(), Some(1));
+    assert!(
+        game.view()
+            .command_ledger()
+            .contains_command_id(CommandId::new(1).unwrap())
+    );
+
+    let playing_save = game.export_save().unwrap();
+    assert_eq!(playing_save.ui_revision(), 1);
+    assert_eq!(playing_save.pending_commands(), std::slice::from_ref(&env));
+
+    // Pause bumps the UI revision but leaves the admitted movement envelope
+    // (including its admission-time expected_ui_revision) untouched.
+    let pause = game.pause().unwrap();
+    assert_eq!(pause.ui_revision.get(), 2);
+    assert_eq!(game.view().pending_command_count(), 1);
+    assert_eq!(game.view().pending_commands().next().unwrap(), &env);
+    let paused_save = game.export_save().unwrap();
+    assert_eq!(paused_save.ui_revision(), 2);
+    assert_eq!(paused_save.generation(), generation(7));
+    assert_eq!(paused_save.pending_commands(), std::slice::from_ref(&env));
+    assert_eq!(
+        paused_save.pending_commands()[0].expected_ui_revision(),
+        Some(1)
+    );
+
+    let paused_json = serde_json::to_string(&paused_save).unwrap();
+    let paused_decoded: SaveState<SimSavePayload> = serde_json::from_str(&paused_json).unwrap();
+    assert_eq!(paused_decoded, paused_save);
+    let mut paused_loaded = Game::load_normal_save(paused_decoded, &base, &opening).unwrap();
+    assert_eq!(paused_loaded.export_save().unwrap(), paused_save);
+    assert_eq!(paused_loaded.view().state(), &PlayState::Paused);
+    assert_eq!(paused_loaded.view().generation_id(), generation(7));
+    assert_eq!(paused_loaded.view().tick(), Tick::INITIAL);
+    assert_eq!(paused_loaded.view().pending_command_count(), 1);
+    assert_eq!(
+        paused_loaded.view().pending_commands().next().unwrap(),
+        &env
+    );
+    assert!(
+        paused_loaded
+            .view()
+            .command_ledger()
+            .contains_command_id(CommandId::new(1).unwrap())
+    );
+    assert_eq!(paused_loaded.view().next_expected_seq(), Some(1));
+    let TickOutcome::NoAdvance(paused_no_advance) = paused_loaded.step_tick().unwrap() else {
+        panic!("paused normal tick must not advance");
+    };
+    assert_eq!(paused_no_advance.state, PlayState::Paused);
+    assert_eq!(paused_loaded.export_save().unwrap(), paused_save);
+
+    // Resume bumps the UI revision again; the pending command export/load
+    // remains valid with its older admission-time guard.
+    let resumed_loaded = paused_loaded.resume().unwrap();
+    assert_eq!(resumed_loaded.ui_revision.get(), 3);
+    assert_eq!(paused_loaded.view().ui_revision().get(), 3);
+    assert_eq!(paused_loaded.view().state(), &PlayState::Playing);
+    let resumed_loaded_save = paused_loaded.export_save().unwrap();
+    assert_eq!(resumed_loaded_save.ui_revision(), 3);
+    assert_eq!(
+        resumed_loaded_save.pending_commands(),
+        std::slice::from_ref(&env)
+    );
+
+    game.resume().unwrap();
+    assert_eq!(game.view().ui_revision().get(), 3);
+    let resumed_save = game.export_save().unwrap();
+    assert_eq!(resumed_save, resumed_loaded_save);
+    let resumed_decoded: SaveState<SimSavePayload> =
+        serde_json::from_str(&serde_json::to_string(&resumed_save).unwrap()).unwrap();
+    let mut resumed = Game::load_normal_save(resumed_decoded, &base, &opening).unwrap();
+    assert_eq!(resumed.export_save().unwrap(), resumed_save);
+    assert_eq!(resumed.view().pending_command_count(), 1);
+    assert_eq!(resumed.view().pending_commands().next().unwrap(), &env);
+    assert_eq!(resumed.view().generation_id(), generation(7));
+    assert_eq!(resumed.view().next_expected_seq(), Some(1));
+    assert!(
+        resumed
+            .view()
+            .command_ledger()
+            .contains_command_id(CommandId::new(1).unwrap())
+    );
+
+    // The admission-time guard stays live for new commands: stale/future
+    // admission guards and duplicate command ids reject without mutation.
+    let before_reject = resumed.export_save().unwrap();
+    for (id, expected_ui, expected_kind) in [
+        (
+            2,
+            Some(1),
+            CommandRejectKind::StaleUiRevision {
+                expected: 3,
+                found: 1,
+            },
+        ),
+        (
+            3,
+            Some(99),
+            CommandRejectKind::StaleUiRevision {
+                expected: 3,
+                found: 99,
+            },
+        ),
+        (1, Some(3), CommandRejectKind::DuplicateCommandId),
+    ] {
+        let rejection = resumed
+            .apply_commands(vec![envelope_with_ui(
+                &resumed,
+                id,
+                1,
+                expected_ui,
+                ClientCommand::stop_movement(),
+            )])
+            .unwrap_err();
+        assert_eq!(rejection.reasons[0].kind, expected_kind);
+        assert_eq!(resumed.export_save().unwrap(), before_reject);
+        assert_eq!(resumed.view().pending_command_count(), 1);
+    }
+
+    // Next step executes the preserved pending intent exactly once: one
+    // 327_680-raw tick step, queue drained, no readmission/double application.
+    let report = step_ok(&mut resumed);
+    assert_eq!(report.tick, tick(1));
+    assert_eq!(resumed.view().pending_command_count(), 0);
+    assert_eq!(
+        normal_position(&resumed),
+        WorldPoint::from_raw(327_680, 0).unwrap()
+    );
+    assert_eq!(
+        resumed.view().normal().unwrap().movement.stage(),
+        MotionStage::Direction(UnitVector::EAST)
+    );
+    assert_eq!(resumed.view().gameplay_draws(), 3);
+    assert!(
+        resumed
+            .view()
+            .command_ledger()
+            .contains_command_id(CommandId::new(1).unwrap())
+    );
+    assert_eq!(resumed.view().next_expected_seq_for_tick(tick(1)), Some(1));
+    assert_eq!(resumed.view().next_expected_seq(), Some(0));
+    step_ok(&mut game);
+    assert_eq!(resumed.export_save().unwrap(), game.export_save().unwrap());
+
+    // Forged future guard (including a UI reset below the guard) is rejected
+    // on load, never silently accepted or rewritten.
+    let future_env = CommandEnvelope::new(
+        CommandId::new(1).unwrap(),
+        paused_save.session(),
+        paused_save.generation(),
+        tick(1),
+        0,
+        Some(3),
+        ClientCommand::move_direction(65_536, 0).unwrap(),
+    )
+    .unwrap();
+    let future_save = rebuild_header(
+        &paused_save,
+        vec![future_env],
+        paused_save.command_ledger().clone(),
+        2,
+    );
+    assert!(matches!(
+        Game::load_normal_save(future_save, &base, &opening),
+        Err(SaveError::InvalidPayload {
+            reason: "pending normal movement expected_ui_revision is newer than saved ui_revision"
+        })
+    ));
+    let reset_save = rebuild_header(
+        &paused_save,
+        paused_save.pending_commands().to_vec(),
+        paused_save.command_ledger().clone(),
+        0,
+    );
+    assert!(matches!(
+        Game::load_normal_save(reset_save, &base, &opening),
+        Err(SaveError::InvalidPayload {
+            reason: "pending normal movement expected_ui_revision is newer than saved ui_revision"
+        })
+    ));
+    let predate_env = CommandEnvelope::new(
+        CommandId::new(1).unwrap(),
+        playing_save.session(),
+        playing_save.generation(),
+        tick(1),
+        0,
+        Some(0),
+        ClientCommand::move_direction(65_536, 0).unwrap(),
+    )
+    .unwrap();
+    let predate_save = rebuild_header(
+        &playing_save,
+        vec![predate_env],
+        playing_save.command_ledger().clone(),
+        1,
+    );
+    assert!(matches!(
+        Game::load_normal_save(predate_save, &base, &opening),
+        Err(SaveError::InvalidPayload {
+            reason: "pending normal movement expected_ui_revision predates the initial ui revision"
+        })
+    ));
+}
+
+#[test]
+fn normal_tick0_requires_fresh_initial_movement_and_allows_paused_initial() {
+    let (base, opening) = (base_manifest(), opening_manifest());
+    let fresh = normal_game(0);
+    let fresh_save = fresh.export_save().unwrap();
+    let fresh_loaded = Game::load_normal_save(fresh_save.clone(), &base, &opening).unwrap();
+    assert_eq!(fresh_loaded.view().tick(), Tick::INITIAL);
+    assert_eq!(fresh_loaded.view().state(), &PlayState::Playing);
+    assert_eq!(
+        fresh_loaded.view().normal().unwrap().movement,
+        HeroMovement::INITIAL
+    );
+
+    // A legally paused tick-0 initial state is accepted and remains paused.
+    let mut paused = normal_game(0);
+    paused.pause().unwrap();
+    assert_eq!(paused.view().ui_revision().get(), 2);
+    let paused_save = paused.export_save().unwrap();
+    let mut paused_loaded = Game::load_normal_save(paused_save.clone(), &base, &opening).unwrap();
+    assert_eq!(paused_loaded.view().tick(), Tick::INITIAL);
+    assert_eq!(paused_loaded.view().state(), &PlayState::Paused);
+    assert_eq!(
+        paused_loaded.view().normal().unwrap().movement,
+        HeroMovement::INITIAL
+    );
+    let TickOutcome::NoAdvance(_) = paused_loaded.step_tick().unwrap() else {
+        panic!("paused tick zero must not advance");
+    };
+    assert_eq!(paused_loaded.export_save().unwrap(), paused_save);
+
+    // Tick-0 tampering with any non-INITIAL pose/facing/stage is rejected for
+    // both Playing and Paused saves.
+    let cases = [
+        (
+            "nonzero position",
+            HeroMovement::from_parts(
+                WorldPoint::from_raw(1, 0).unwrap(),
+                UnitVector::EAST,
+                MotionStage::Idle,
+            )
+            .unwrap(),
+        ),
+        (
+            "non-east facing",
+            HeroMovement::from_parts(WorldPoint::ZERO, UnitVector::NORTH, MotionStage::Idle)
+                .unwrap(),
+        ),
+        (
+            "active Direction stage",
+            HeroMovement::from_parts(
+                WorldPoint::ZERO,
+                UnitVector::EAST,
+                MotionStage::Direction(UnitVector::EAST),
+            )
+            .unwrap(),
+        ),
+        (
+            "active Analog stage",
+            HeroMovement::from_parts(
+                WorldPoint::ZERO,
+                UnitVector::EAST,
+                MotionStage::Analog {
+                    direction: UnitVector::EAST,
+                    magnitude: AnalogMagnitude::from_raw(32_768).unwrap(),
+                },
+            )
+            .unwrap(),
+        ),
+        (
+            "far WalkTo target",
+            HeroMovement::from_parts(
+                WorldPoint::ZERO,
+                UnitVector::EAST,
+                MotionStage::WalkTo(WorldPoint::from_raw(100 * 65_536, 0).unwrap()),
+            )
+            .unwrap(),
+        ),
+    ];
+    for (label, movement) in cases {
+        for source_save in [&fresh_save, &paused_save] {
+            let (header, mut payload) = source_save.clone().into_parts();
+            payload.normal.as_mut().unwrap().movement = movement;
+            let tampered = SaveState::new(header, payload);
+            assert!(
+                matches!(
+                    Game::load_normal_save(tampered, &base, &opening),
+                    Err(SaveError::InvalidPayload {
+                        reason: "normal tick zero movement must be the fresh INITIAL pose, east facing and idle stage"
+                    })
+                ),
+                "{label} must be rejected at tick zero"
+            );
+        }
+    }
+}
+
+#[test]
+fn normal_dead_hero_pending_movement_rejected_while_valid_tick0_and_healthy_pending_load() {
+    let (base, opening) = (base_manifest(), opening_manifest());
+    let mut dead = dead_normal_game(&base, &opening, 0);
+    assert_eq!(dead.view().hero().health.current(), 0);
+    assert_eq!(dead.view().state(), &PlayState::Playing);
+    assert_eq!(
+        dead.view().normal().unwrap().movement,
+        HeroMovement::INITIAL
+    );
+    let dead_save = dead.export_save().unwrap();
+    assert_eq!(
+        Game::load_normal_save(dead_save.clone(), &base, &opening)
+            .unwrap()
+            .export_save()
+            .unwrap(),
+        dead_save
+    );
+
+    // A forbidden pending movement on a dead Playing hero must fail load with
+    // a typed SaveError before any command replay.
+    let pending_env = CommandEnvelope::new(
+        CommandId::new(1).unwrap(),
+        dead_save.session(),
+        dead_save.generation(),
+        tick(1),
+        0,
+        Some(dead_save.ui_revision()),
+        ClientCommand::move_direction(65_536, 0).unwrap(),
+    )
+    .unwrap();
+    let mut ledger = CommandLedger::new(dead_save.session());
+    ledger
+        .record_batch(std::slice::from_ref(&pending_env))
+        .unwrap();
+    let dead_pending = rebuild_header(
+        &dead_save,
+        vec![pending_env],
+        ledger,
+        dead_save.ui_revision(),
+    );
+    assert!(matches!(
+        Game::load_normal_save(dead_pending, &base, &opening),
+        Err(SaveError::InvalidPayload {
+            reason: "pending movement command on dead normal hero"
+        })
+    ));
+    // Dead state with no pending commands remains export/load valid, and a
+    // direct step still reports NoAdvance.
+    let dead_baseline = dead.export_save().unwrap();
+    let TickOutcome::NoAdvance(no_advance) = dead.step_tick().unwrap() else {
+        panic!("dead normal tick must not advance");
+    };
+    assert_eq!(no_advance.state, PlayState::Playing);
+    assert_eq!(dead.export_save().unwrap(), dead_baseline);
+
+    // Fresh tick-0 saves and healthy Playing pending movement saves still load.
+    let fresh = normal_game(0);
+    let fresh_save = fresh.export_save().unwrap();
+    let fresh_loaded = Game::load_normal_save(fresh_save, &base, &opening).unwrap();
+    assert_eq!(fresh_loaded.view().tick(), Tick::INITIAL);
+    assert_eq!(fresh_loaded.view().pending_command_count(), 0);
+
+    let mut healthy = normal_game(0);
+    let healthy_env = envelope_with_ui(
+        &healthy,
+        1,
+        0,
+        Some(1),
+        ClientCommand::move_direction(65_536, 0).unwrap(),
+    );
+    healthy.apply_commands(vec![healthy_env.clone()]).unwrap();
+    let healthy_save = healthy.export_save().unwrap();
+    assert_eq!(
+        healthy_save.pending_commands(),
+        std::slice::from_ref(&healthy_env)
+    );
+    let healthy_loaded = Game::load_normal_save(healthy_save, &base, &opening).unwrap();
+    assert_eq!(healthy_loaded.view().hero().health.current(), 80);
+    assert_eq!(healthy_loaded.view().state(), &PlayState::Playing);
+    assert_eq!(healthy_loaded.view().pending_command_count(), 1);
+    assert_eq!(
+        healthy_loaded.view().pending_commands().next().unwrap(),
+        &healthy_env
+    );
+}
+
+#[test]
+fn normal_dead_host_frame_and_direct_step_agree_with_stopped_paused_and_running_states() {
+    let (base, opening) = (base_manifest(), opening_manifest());
+
+    // Dead Normal saves load as a stopped Playing world (no resurrection/health rewrite).
+    let mut dead = dead_normal_game(&base, &opening, 0);
+    assert_eq!(dead.view().hero().health.current(), 0);
+    assert_eq!(dead.view().hero().health.max(), 80);
+    assert_eq!(dead.view().state(), &PlayState::Playing);
+    assert_eq!(dead.view().tick(), Tick::INITIAL);
+    let dead_baseline = dead.export_save().unwrap();
+    let TickOutcome::NoAdvance(no_advance) = dead.step_tick().unwrap() else {
+        panic!("dead normal direct tick must be NoAdvance");
+    };
+    assert_eq!(no_advance.state, PlayState::Playing);
+    assert_eq!(dead.export_save().unwrap(), dead_baseline);
+    assert_eq!(dead.view().hero().health.current(), 0);
+
+    let mut accumulator = HostFrameAccumulator::new();
+    let frame = dead.advance_host_frame(&mut accumulator, 0.2).unwrap();
+    assert_eq!(frame.planned_ticks, 0);
+    assert_eq!(frame.ticks_executed, 0);
+    assert_eq!(frame.tick, Tick::INITIAL);
+    assert_eq!(frame.state, PlayState::Playing);
+    assert_eq!(frame.alpha, 1.0);
+    assert!(!frame.interrupted);
+    assert!(!frame.interpolation.active);
+    assert_eq!(frame.interpolation.alpha, 1.0);
+    assert_eq!(dead.export_save().unwrap(), dead_baseline);
+    assert_eq!(dead.view().hero().health.current(), 0);
+
+    let second = dead.advance_host_frame(&mut accumulator, 0.2).unwrap();
+    assert_eq!(second.planned_ticks, 0);
+    assert_eq!(second.ticks_executed, 0);
+    assert_eq!(dead.export_save().unwrap(), dead_baseline);
+
+    // Entering dead from an active/carrying accumulator stops catch-up and
+    // resets interpolation exactly like pause/level-up.
+    let mut active = HostFrameAccumulator::new();
+    let begin = active.begin_frame(true, 0.01).unwrap();
+    assert_eq!(begin.ticks, 0);
+    assert!(active.interpolation().active);
+    assert!(active.carry_seconds() > 0.0);
+    let epoch = active.interpolation().epoch;
+    let reset = dead.advance_host_frame(&mut active, 0.2).unwrap();
+    assert_eq!(reset.planned_ticks, 0);
+    assert_eq!(reset.ticks_executed, 0);
+    assert_eq!(reset.alpha, 1.0);
+    assert!(!reset.interpolation.active);
+    assert_eq!(reset.interpolation.alpha, 1.0);
+    assert!(reset.interpolation.reset_this_frame);
+    assert_eq!(reset.interpolation.epoch, epoch.wrapping_add(1));
+    assert_eq!(active.carry_seconds(), 0.0);
+    assert!(!active.interpolation().active);
+    assert_eq!(dead.export_save().unwrap(), dead_baseline);
+
+    // Paused Normal is stopped with no tick advance or state mutation.
+    let mut paused = normal_game(0);
+    paused.pause().unwrap();
+    let paused_baseline = paused.export_save().unwrap();
+    let mut accumulator = HostFrameAccumulator::new();
+    let frame = paused.advance_host_frame(&mut accumulator, 0.2).unwrap();
+    assert_eq!(frame.planned_ticks, 0);
+    assert_eq!(frame.ticks_executed, 0);
+    assert_eq!(frame.tick, Tick::INITIAL);
+    assert_eq!(frame.state, PlayState::Paused);
+    assert_eq!(frame.alpha, 1.0);
+    assert_eq!(paused.export_save().unwrap(), paused_baseline);
+
+    // LevelUp Normal is stopped with no tick advance or state mutation.
+    let mut levelup = normal_game(0);
+    step_ok(&mut levelup);
+    assert!(matches!(levelup.view().state(), PlayState::LevelUp(_)));
+    let levelup_baseline = levelup.export_save().unwrap();
+    let mut accumulator = HostFrameAccumulator::new();
+    let frame = levelup.advance_host_frame(&mut accumulator, 0.2).unwrap();
+    assert_eq!(frame.planned_ticks, 0);
+    assert_eq!(frame.ticks_executed, 0);
+    assert_eq!(frame.tick, tick(1));
+    assert!(matches!(frame.state, PlayState::LevelUp(_)));
+    assert_eq!(frame.alpha, 1.0);
+    assert_eq!(levelup.export_save().unwrap(), levelup_baseline);
+
+    // Healthy running Normal remains unchanged: a host frame tick matches a
+    // direct step exactly.
+    let mut healthy = normal_game(0);
+    admit(
+        &mut healthy,
+        1,
+        0,
+        ClientCommand::move_direction(65_536, 0).unwrap(),
+    );
+    step_ok(&mut healthy);
+    pick_first(&mut healthy, 0);
+    assert_eq!(healthy.view().tick(), tick(1));
+    assert_eq!(healthy.view().state(), &PlayState::Playing);
+    let mut direct = healthy.clone();
+    step_ok(&mut direct);
+    let mut hosted = healthy.clone();
+    let mut accumulator = HostFrameAccumulator::new();
+    let frame = hosted.advance_host_frame(&mut accumulator, 0.04).unwrap();
+    assert_eq!(frame.planned_ticks, 1);
+    assert_eq!(frame.ticks_executed, 1);
+    assert!(!frame.interrupted);
+    assert_eq!(frame.tick, tick(2));
+    assert_eq!(frame.state, PlayState::Playing);
+    assert_eq!(hosted.export_save().unwrap(), direct.export_save().unwrap());
+    assert_eq!(hosted.view().hero().health.current(), 80);
+    assert_eq!(
+        normal_position(&hosted),
+        WorldPoint::from_raw(2 * HERO_SPEED_PER_TICK_RAW, 0).unwrap()
+    );
+    assert_eq!(hosted.view().gameplay_draws(), 3);
 }

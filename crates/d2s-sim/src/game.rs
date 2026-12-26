@@ -774,15 +774,21 @@ impl GameView<'_> {
         self.game.foes.get(&id)
     }
 
-    /// Synthetic prototype rules. Retained for the existing synthetic API; normal
-    /// controllers use `mode()`/`normal()` and never consult these synthetic values
-    /// for gameplay. New code should prefer [`GameView::synthetic_rules`].
-    pub fn rules(&self) -> &SyntheticRules {
-        &self.game.rules
+    /// Synthetic prototype rules when this controller is the synthetic prototype;
+    /// `None` for Normal mode.
+    ///
+    /// Normal mode has no synthetic combat/cooldown/XP rules: returning a fabricated
+    /// [`SyntheticRules`] default here would let a Normal host consume invented
+    /// mechanics (cast range 60/damage 7/etc.). Normal hosts must use `mode()`/`normal()`
+    /// and the typed [`NormalUnsupportedMechanism`] boundary instead. The internal
+    /// `Game::rules` storage remains only as an unexposed placeholder for the shared
+    /// controller layout and is never read on any Normal path.
+    pub fn rules(&self) -> Option<&SyntheticRules> {
+        self.synthetic_rules()
     }
 
-    /// Synthetic rules when this controller is the synthetic prototype; `None` for
-    /// Normal mode (no synthetic combat/cooldown/xp defaults are fabricated there).
+    /// Explicit alias of [`GameView::rules`]: synthetic rules for the synthetic
+    /// prototype, `None` in Normal mode.
     pub fn synthetic_rules(&self) -> Option<&SyntheticRules> {
         match &self.game.mode {
             GameMode::Synthetic => Some(&self.game.rules),
@@ -915,14 +921,21 @@ impl GameView<'_> {
         }
     }
 
-    /// Read-only projection input for one foe (already-present foe id).
+    /// Read-only projection input for one synthetic foe (already-present foe id).
+    ///
+    /// Normal mode has no actor/combat rules; target eligibility is explicitly false
+    /// there instead of reading the unexposed synthetic rules placeholder.
     pub fn foe_projection(&self, foe: &FoeState) -> FoeProjectionInput {
+        let target_eligible = match &self.game.mode {
+            GameMode::Synthetic => foe.is_target_eligible(self.game.rules.cast_range()),
+            GameMode::Normal(_) => false,
+        };
         FoeProjectionInput {
             key: self.foe_key(foe.id),
             id: foe.id,
             health: foe.health,
             distance: foe.distance,
-            target_eligible: foe.is_target_eligible(self.game.rules.cast_range()),
+            target_eligible,
             position: ProjectionField::Unavailable(ProjectionUnavailable::PositionNotModelled),
             facing: ProjectionField::Unavailable(ProjectionUnavailable::FacingNotModelled),
             animation: ProjectionField::Unavailable(
@@ -983,6 +996,7 @@ pub struct Game {
     pub(crate) generation_id: GenerationId,
     pub(crate) tick: Tick,
     pub(crate) state: PlayState,
+    /// Synthetic prototype rules (unexposed placeholder in Normal mode; no Normal path reads it).
     pub(crate) rules: SyntheticRules,
     pub(crate) hero: HeroState,
     pub(crate) foes: BTreeMap<FoeId, FoeState>,
@@ -1220,6 +1234,14 @@ impl Game {
     /// admitted yet), while earlier ticks' cursors and the complete seen-id history remain in
     /// the ledger and are preserved in saves. Pending envelopes are recorded here at admission
     /// and are never re-recorded on resume.
+    ///
+    /// `expected_ui_revision` is an admission-time guard: when present it must equal the
+    /// current authoritative `ui_revision` at admission (stale or future guards are typed
+    /// `StaleUiRevision`). A pending Normal movement command keeps that guard as immutable
+    /// admission history while pause/resume may legitimately bump the UI revision before
+    /// its target tick; save/load validate `1 <= expected <= saved ui_revision` rather than
+    /// equality, never rewriting or dropping the envelope. Execution does not recheck the
+    /// admission-time guard.
     pub fn apply_commands(
         &mut self,
         batch: Vec<CommandEnvelope>,
@@ -1560,15 +1582,7 @@ impl Game {
         &mut self,
         modifiers: &[MovementModifier],
     ) -> Result<TickOutcome, SimError> {
-        if !matches!(self.state, PlayState::Playing) {
-            return Ok(TickOutcome::NoAdvance(NoAdvance {
-                state: self.state.clone(),
-                tick: self.tick,
-                ui_revision: self.ui_revision,
-                pending_commands: self.commands.len(),
-            }));
-        }
-        if matches!(self.mode, GameMode::Normal(_)) && !self.hero.health.is_alive() {
+        if !self.advances_ticks() {
             return Ok(TickOutcome::NoAdvance(NoAdvance {
                 state: self.state.clone(),
                 tick: self.tick,
@@ -1580,6 +1594,21 @@ impl Game {
         let report = staged.step_tick_in_place(modifiers)?;
         *self = staged;
         Ok(TickOutcome::Stepped(report))
+    }
+
+    /// Whether a direct step (and therefore a host-frame tick) can advance from the current
+    /// authoritative state. `Playing` is the only advancing play state; a dead Normal hero is
+    /// also a stopped world (`NoAdvance`), matching the source death stop without mutating
+    /// `PlayState` or health. Synthetic hero death is not modelled and keeps its prior
+    /// behavior.
+    fn advances_ticks(&self) -> bool {
+        match self.state {
+            PlayState::Playing => match &self.mode {
+                GameMode::Normal(_) => self.hero.health.is_alive(),
+                GameMode::Synthetic => true,
+            },
+            PlayState::Paused | PlayState::LevelUp(_) => false,
+        }
     }
 
     /// Execute one tick on a controller already cloned/staged by `step_tick` or
@@ -1893,16 +1922,25 @@ impl Game {
         frame_seconds: f64,
     ) -> Result<HostFrameOutcome, SimError> {
         let frame_start = self.clone();
-        let planned: FrameTicks = accumulator.begin_frame(self.is_playing(), frame_seconds)?;
+        // A dead Normal world is still `PlayState::Playing` (no resurrection/state rewrite),
+        // but it is stopped like pause/level-up: the accumulator sees a non-playing frame,
+        // emits no ticks, discards carry and resets interpolation instead of repeatedly
+        // failing `MotionBlocked(Dead)`.
+        let planned: FrameTicks = accumulator.begin_frame(self.advances_ticks(), frame_seconds)?;
         let mut ticks_executed = 0u32;
         let mut events = Vec::new();
         let mut interrupted = false;
         for _ in 0..planned.ticks {
+            if !self.advances_ticks() {
+                accumulator.interrupt_catch_up();
+                interrupted = true;
+                break;
+            }
             match self.step_tick_in_place(&[]) {
                 Ok(report) => {
                     ticks_executed += 1;
                     events.extend(report.events);
-                    if !self.is_playing() {
+                    if !self.advances_ticks() {
                         accumulator.interrupt_catch_up();
                         interrupted = true;
                         break;
@@ -2152,9 +2190,15 @@ mod tests {
         let cmd = pick_command(&game, 1, 0); // Fire Bolt
         game.apply_commands(vec![cmd]).unwrap();
         let _ = game.apply_between_tick_commands().unwrap();
-        let base_cooldown = game.view().rules().base_cooldown_units();
-        let cost = game.view().rules().cast_currency_cost();
-        let damage = game.view().rules().cast_damage();
+        let (base_cooldown, cost, damage) = {
+            let view = game.view();
+            let rules = view.rules().expect("synthetic rules");
+            (
+                rules.base_cooldown_units(),
+                rules.cast_currency_cost(),
+                rules.cast_damage(),
+            )
+        };
         let currency_before = game.view().hero().currency;
         let foe_before = game.view().foe(FoeId::new(1)).unwrap().health.current();
 
@@ -2295,7 +2339,11 @@ mod tests {
             cast,
             Some((
                 FoeId::new(2),
-                game.view().rules().base_cooldown_units() - TIME_UNITS_PER_TICK
+                game.view()
+                    .rules()
+                    .expect("synthetic rules")
+                    .base_cooldown_units()
+                    - TIME_UNITS_PER_TICK
             ))
         );
         assert_eq!(game.view().foe(FoeId::new(2)).unwrap().health.current(), 23);
