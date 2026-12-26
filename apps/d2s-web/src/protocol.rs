@@ -439,9 +439,14 @@ pub(crate) fn browser_diagnostic_with_limit(raw: &str, max_chars: usize) -> Stri
         count += 1;
     }
     if count <= MAX_DIAGNOSTIC_INPUT_CHARS {
-        let digest_redacted = redact_hex_digests(raw);
-        let path_redacted = redact_path_like_tokens(&digest_redacted);
-        return sanitize_for_message(&path_redacted, max_chars);
+        // Path detection runs BEFORE digest redaction: digest redaction
+        // replaces a long hex run with `<digest>`, which would otherwise
+        // erase the drive-letter context of an embedded slash-less prefix
+        // (for example 31 `a` characters followed by `C:Users...` becomes
+        // `<digest>:Users...`, where `:` no longer follows an ASCII letter).
+        let path_redacted = redact_path_like_tokens(raw);
+        let digest_redacted = redact_hex_digests(&path_redacted);
+        return sanitize_for_message(&digest_redacted, max_chars);
     }
     // Over-window input: redact the head and a whitespace-aligned tail
     // independently (tokens split at the cut boundary are never joined), then
@@ -483,9 +488,9 @@ pub(crate) fn browser_diagnostic_with_limit(raw: &str, max_chars: usize) -> Stri
             })
             .collect()
     };
-    let head_clean = map_ascii(&redact_path_like_tokens(&redact_hex_digests(&head)));
+    let head_clean = map_ascii(&redact_hex_digests(&redact_path_like_tokens(&head)));
     let tail_clean = if tail_safe {
-        map_ascii(&redact_path_like_tokens(&redact_hex_digests(tail_aligned)))
+        map_ascii(&redact_hex_digests(&redact_path_like_tokens(tail_aligned)))
     } else {
         String::new()
     };
@@ -573,8 +578,6 @@ fn has_windows_drive_prefix(value: &str) -> bool {
     bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
 }
 
-/// Whether an already-delimited token (quoted content or unquoted word core)
-/// is path/URI-shaped untrusted text that must not be echoed.
 /// Marker for a slash-less Windows-drive or URI-scheme prefix embedded in a
 /// token (for example `C:relative`, `file:relative`, or an attacker-prefixed
 /// run such as `xxxC:Users.smurf.private`): an ASCII alphabetic character
@@ -615,6 +618,8 @@ fn embedded_path_start(token: &str) -> Option<usize> {
     None
 }
 
+/// Whether an already-delimited token (quoted content or unquoted word core)
+/// is path/URI-shaped untrusted text that must not be echoed.
 fn is_path_like_token(value: &str) -> bool {
     if value.is_empty() || value == "/" {
         return false;

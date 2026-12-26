@@ -957,8 +957,9 @@ mod tests {
                 assert!(bounded.chars().count() <= 512);
             }
         }
-        // Same shape through the public scene-error boundary (35-char typed
-        // prefix shifts the offsets).
+        // Same shape through the public scene-error boundary
+        // (`prepared classic scene is invalid: ` is 35 chars, shifting the
+        // offsets).
         {
             let message = format!(
                 "{}{}{} CONTROLLED-TAIL.json",
@@ -976,11 +977,12 @@ mod tests {
             );
         }
         // Slash-less drive/URI-scheme prefix through the public scene-error
-        // boundary (UnsupportedAsset has a 35-char typed prefix).
+        // boundary (`classic asset probe is unsupported: ` is 36 chars, so
+        // 7884 leading x's put the prefix at scalar 7920).
         {
             let message = format!(
                 "{}{}{} CONTROLLED-TAIL.json",
-                "x".repeat(7885),
+                "x".repeat(7884),
                 "C:Users.smurf.private",
                 "B".repeat(234)
             );
@@ -1012,7 +1014,8 @@ mod tests {
             assert!(!bounded.contains("private"), "head leak: {bounded}");
             assert!(!bounded.contains("CONTROLLED-TAIL"), "tail leak: {bounded}");
             assert!(bounded.ends_with("..."), "marker: {bounded}");
-            // Public scene_error boundaries (35/37-char typed prefixes).
+            // Public scene_error boundaries (35-char InvalidPreparedScene and
+            // 36-char UnsupportedAsset typed prefixes).
             for error in [
                 d2s_bevy::ClassicSceneError::UnsupportedAsset {
                     subject: "probe".to_string(),
@@ -1052,6 +1055,72 @@ mod tests {
                 "under-window leak: {bounded}"
             );
         }
+        // Digest redaction must not erase the drive-letter context: 31 `a`
+        // characters + `C:` would otherwise become `<digest>:Users...`, where
+        // `:` no longer follows an ASCII letter.
+        for prefix in ["C:Users.smurf.private", "file:Users.smurf.private"] {
+            let input = format!(
+                "{}{}{} CONTROLLED-TAIL.json",
+                "a".repeat(31),
+                prefix,
+                "Q".repeat(234)
+            );
+            let bounded = browser_diagnostic(&input);
+            assert!(!bounded.contains("smurf"), "digest-context leak: {bounded}");
+            assert!(
+                !bounded.contains("private"),
+                "digest-context leak: {bounded}"
+            );
+            assert!(
+                !bounded.contains("CONTROLLED-TAIL"),
+                "digest-context leak: {bounded}"
+            );
+            // Over-window: lands in displayed head.
+            let over = format!(
+                "{}{}{} CONTROLLED-TAIL.json",
+                "a".repeat(362),
+                prefix,
+                "Q".repeat(7800)
+            );
+            let bounded = browser_diagnostic(&over);
+            assert!(!bounded.contains("smurf"), "digest head leak: {bounded}");
+            assert!(!bounded.contains("private"), "digest head leak: {bounded}");
+            assert!(
+                !bounded.contains("CONTROLLED-TAIL"),
+                "digest head leak: {bounded}"
+            );
+            for error in [
+                d2s_bevy::ClassicSceneError::UnsupportedAsset {
+                    subject: "probe".to_string(),
+                    reason: format!(
+                        "{}{}{} CONTROLLED-TAIL.json",
+                        "a".repeat(350),
+                        prefix,
+                        "Q".repeat(7800)
+                    ),
+                },
+                d2s_bevy::ClassicSceneError::InvalidPreparedScene {
+                    reason: format!(
+                        "{}{}{} CONTROLLED-TAIL.json",
+                        "a".repeat(350),
+                        prefix,
+                        "Q".repeat(7800)
+                    ),
+                },
+            ] {
+                let out = scene_error(&error);
+                assert!(!out.contains("smurf"), "scene digest leak: {out}");
+                assert!(!out.contains("private"), "scene digest leak: {out}");
+                assert!(!out.contains("CONTROLLED-TAIL"), "scene digest leak: {out}");
+            }
+        }
+        // Digest redaction still applies to benign hashes after path redaction.
+        assert_eq!(
+            browser_diagnostic(
+                "expected efa4981362548191726d26cf79f8561510c55d284b2528c6f47bad7edb553ead, got 44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+            ),
+            "expected <digest>, got <digest>"
+        );
         // Companion filename redaction only applies directly after a redacted
         // path token; nominal typed filenames elsewhere survive.
         assert_eq!(

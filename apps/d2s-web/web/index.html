@@ -367,7 +367,10 @@
       const MAX_ERROR_TAIL_BUDGET = 96;
 
       function sanitizeDiagnosticPiece(piece) {
-        const redacted = redactPathLikeTokens(redactHexDigests(piece));
+        // Path detection runs BEFORE digest redaction: digest redaction
+        // replaces a long hex run with "<digest>", which would otherwise
+        // erase the drive-letter context of an embedded slash-less prefix.
+        const redacted = redactHexDigests(redactPathLikeTokens(piece));
         let clean = "";
         for (const ch of redacted) {
           const cp = ch.codePointAt(0);
