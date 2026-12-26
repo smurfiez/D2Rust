@@ -122,30 +122,90 @@ pub(crate) mod safe_u64 {
     }
 }
 
-/// Serde module for an optional safe `u64` field.
-pub(crate) mod safe_option_u64 {
-    use super::*;
+/// Implementation detail: a `u64` that is validated through the exact
+/// safe-integer visitor when deserializing.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SafeU64(pub(crate) u64);
 
-    pub(crate) fn serialize<S>(value: &Option<u64>, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        match value {
-            Some(revision) => {
-                check_u64(*revision).map_err(S::Error::custom)?;
-                serializer.serialize_some(revision)
-            }
-            None => serializer.serialize_none(),
-        }
-    }
-
-    pub(crate) fn deserialize<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+impl<'de> serde::Deserialize<'de> for SafeU64 {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: Deserializer<'de>,
     {
-        Option::<BoundedU64>::deserialize(deserializer).map(|value| value.map(|inner| inner.0))
+        safe_u64::deserialize(deserializer).map(Self)
     }
 }
+
+/// Implementation detail: an optional `u64` validated through the exact
+/// safe-integer visitor when deserializing.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SafeOptionU64(pub(crate) Option<u64>);
+
+impl<'de> serde::Deserialize<'de> for SafeOptionU64 {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        Option::<BoundedU64>::deserialize(deserializer)
+            .map(|value| Self(value.map(|inner| inner.0)))
+    }
+}
+
+/// Deserialize a concrete struct only from a JSON object (map), rejecting
+/// non-canonical array/sequence representations, duplicate fields, unknown
+/// fields and missing fields with typed serde errors.
+macro_rules! deserialize_map_object {
+    ($deserializer:expr, $raw:ident, {
+        $($key:literal => $field:ident : $ty:ty),+ $(,)?
+    }) => {{
+        struct MapObjectVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for MapObjectVisitor {
+            type Value = $raw;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(concat!(
+                    "a JSON object containing exactly the fields ",
+                    $($key, " "),+
+                ))
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                $(let mut $field: Option<$ty> = None;)+
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        $($key => {
+                            if $field.is_some() {
+                                return Err(<A::Error as serde::de::Error>::duplicate_field($key));
+                            }
+                            $field = Some(map.next_value::<$ty>()?);
+                        })+,
+                        other => return Err(
+                            <A::Error as serde::de::Error>::unknown_field(other, &[$($key),+])
+                        ),
+                    }
+                }
+                Ok($raw {
+                    $(
+                        $field: match $field {
+                            Some(value) => value,
+                            None => return Err(
+                                <A::Error as serde::de::Error>::missing_field($key)
+                            ),
+                        }
+                    ),+
+                })
+            }
+        }
+
+        $deserializer.deserialize_map(MapObjectVisitor)?
+    }};
+}
+
+pub(crate) use deserialize_map_object;
 
 /// Serde module for a mandatory safe `u32` field.
 ///

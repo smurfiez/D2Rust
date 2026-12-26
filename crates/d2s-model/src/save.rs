@@ -6,22 +6,29 @@
 //! stream; it does not allocate a new session (only a genuinely new game or
 //! an abandoned prior stream receives a fresh `SessionId`).
 //!
+//! The header also owns the canonical command-ledger snapshot (accepted
+//! `CommandId` history and per-tick sequence cursors) and the presentation
+//! slot-allocator snapshot (generation, high-water limit and tombstones). Both
+//! are mandatory on serialization/restore so a preserved `SessionId` and
+//! `GenerationId` cannot silently recreate duplicate command admission or
+//! ABA slot identities on load. Missing/mismatched snapshots fail explicitly.
+//!
 //! The authoritative simulation payload is generic because its detailed
 //! state (phase, hero/world state, named RNG stream states, scheduled events)
 //! is owned by `d2s-sim`/`d2s-content`; this model preserves the versioned
-//! header and pending command queue around it and does not pretend to
-//! validate gameplay semantics.
+//! header, dedup/sequence ledger, slot allocator and pending command queue
+//! around it and does not pretend to validate gameplay semantics.
 
 use std::collections::BTreeSet;
 use std::fmt;
 
-use serde::de::{Deserializer, Error as DeError};
+use serde::de::{self, Deserializer, Error as DeError, MapAccess, Visitor};
 use serde::ser::SerializeStruct;
 use serde::{Deserialize, Serialize, Serializer};
 
-use crate::command::CommandEnvelope;
-use crate::ids::{CommandId, GenerationId, SessionId};
-use crate::numeric::{NumericError, check_u64, safe_u64};
+use crate::command::{CommandEnvelope, CommandLedger};
+use crate::ids::{CommandId, GenerationId, PresentationSlotAllocator, SessionId};
+use crate::numeric::{NumericError, SafeU64, check_u64, deserialize_map_object};
 use crate::time::Tick;
 
 /// Version of the canonical save format.
@@ -258,18 +265,25 @@ impl<'de> Deserialize<'de> for SaveIdentity {
     where
         D: Deserializer<'de>,
     {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
         struct RawSaveIdentity {
             session: SessionId,
             generation: GenerationId,
             tick: Tick,
-            #[serde(with = "safe_u64")]
-            ui_revision: u64,
+            ui_revision: SafeU64,
         }
 
-        let raw = RawSaveIdentity::deserialize(deserializer)?;
-        Self::new(raw.session, raw.generation, raw.tick, raw.ui_revision).map_err(D::Error::custom)
+        let raw: RawSaveIdentity = deserialize_map_object!(
+            deserializer,
+            RawSaveIdentity,
+            {
+                "session" => session: SessionId,
+                "generation" => generation: GenerationId,
+                "tick" => tick: Tick,
+                "ui_revision" => ui_revision: SafeU64,
+            }
+        );
+        Self::new(raw.session, raw.generation, raw.tick, raw.ui_revision.0)
+            .map_err(D::Error::custom)
     }
 }
 
@@ -282,6 +296,17 @@ pub enum SaveStateError {
     PendingGenerationMismatch { command_id: CommandId },
     /// A pending command id is duplicated in the saved queue.
     DuplicatePendingCommandId { id: CommandId },
+    /// The saved command ledger belongs to a different session than the save.
+    LedgerSessionMismatch {
+        expected: SessionId,
+        found: SessionId,
+    },
+    /// The saved presentation slot allocator belongs to a different generation
+    /// than the save identity.
+    SlotAllocatorGenerationMismatch {
+        expected: GenerationId,
+        found: GenerationId,
+    },
 }
 
 impl fmt::Display for SaveStateError {
@@ -300,6 +325,18 @@ impl fmt::Display for SaveStateError {
             Self::DuplicatePendingCommandId { id } => {
                 write!(f, "pending command id {} appears more than once", id.get())
             }
+            Self::LedgerSessionMismatch { expected, found } => write!(
+                f,
+                "saved command ledger session {} does not match save session {}",
+                found.get(),
+                expected.get()
+            ),
+            Self::SlotAllocatorGenerationMismatch { expected, found } => write!(
+                f,
+                "saved presentation slot allocator generation {} does not match save generation {}",
+                found.get(),
+                expected.get()
+            ),
         }
     }
 }
@@ -307,12 +344,16 @@ impl fmt::Display for SaveStateError {
 impl std::error::Error for SaveStateError {}
 
 /// Canonical save header, including preserved identity, pending admitted
-/// envelopes and content/save-schema versions.
+/// envelopes, the validated command ledger, the validated presentation slot
+/// allocator and content/save-schema versions.
 ///
-/// Construction and deserialization enforce that every pending command
-/// belongs to the preserved session/generation and has a unique command id.
-/// This is structural integrity only; command legality and target-tick
-/// admission remain controller-owned.
+/// Construction and deserialization enforce that pending commands and the
+/// command ledger belong to the preserved session, that the pending commands
+/// have unique command ids and match the preserved generation, and that the
+/// slot allocator belongs to the preserved generation. Restoring a save does
+/// not fall back to an empty ledger or a zeroed allocator if those snapshots
+/// are absent or malformed. This is structural integrity only; command
+/// legality and target-tick admission remain controller-owned.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SaveStateHeader {
     schema_version: SaveSchemaVersion,
@@ -320,17 +361,34 @@ pub struct SaveStateHeader {
     identity: SaveIdentity,
     resume_support: ResumeSupport,
     pending_commands: Vec<CommandEnvelope>,
+    command_ledger: CommandLedger,
+    presentation_slots: PresentationSlotAllocator,
 }
 
 impl SaveStateHeader {
     /// Construct a validated save header.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         schema_version: SaveSchemaVersion,
         content_version: ContentVersion,
         identity: SaveIdentity,
         resume_support: ResumeSupport,
         pending_commands: Vec<CommandEnvelope>,
+        command_ledger: CommandLedger,
+        presentation_slots: PresentationSlotAllocator,
     ) -> Result<Self, SaveStateError> {
+        if command_ledger.session() != identity.session() {
+            return Err(SaveStateError::LedgerSessionMismatch {
+                expected: identity.session(),
+                found: command_ledger.session(),
+            });
+        }
+        if presentation_slots.generation() != identity.generation() {
+            return Err(SaveStateError::SlotAllocatorGenerationMismatch {
+                expected: identity.generation(),
+                found: presentation_slots.generation(),
+            });
+        }
         let mut ids = BTreeSet::new();
         for envelope in &pending_commands {
             if envelope.session() != identity.session() {
@@ -353,6 +411,8 @@ impl SaveStateHeader {
             identity,
             resume_support,
             pending_commands,
+            command_ledger,
+            presentation_slots,
         })
     }
 
@@ -417,6 +477,31 @@ impl SaveStateHeader {
     pub fn pending_commands(&self) -> &[CommandEnvelope] {
         &self.pending_commands
     }
+
+    /// Validated session-scoped command ledger snapshot restored from the save.
+    ///
+    /// Continuing admission must use this ledger (or clone it) so already-seen
+    /// `CommandId`s and per-tick sequence cursors are preserved.
+    pub fn command_ledger(&self) -> &CommandLedger {
+        &self.command_ledger
+    }
+
+    /// Validated presentation slot allocator restored from the save. Its
+    /// generation matches [`Self::generation`] and its high-water limit and
+    /// tombstones prevent ABA slot reuse across reload.
+    pub fn presentation_slots(&self) -> &PresentationSlotAllocator {
+        &self.presentation_slots
+    }
+
+    /// Consume the header and take ownership of its restored command ledger.
+    pub fn into_command_ledger(self) -> CommandLedger {
+        self.command_ledger
+    }
+
+    /// Consume the header and take ownership of its restored slot allocator.
+    pub fn into_presentation_slots(self) -> PresentationSlotAllocator {
+        self.presentation_slots
+    }
 }
 
 impl Serialize for SaveStateHeader {
@@ -424,12 +509,14 @@ impl Serialize for SaveStateHeader {
     where
         S: Serializer,
     {
-        let mut state = serializer.serialize_struct("SaveStateHeader", 5)?;
+        let mut state = serializer.serialize_struct("SaveStateHeader", 7)?;
         state.serialize_field("schema_version", &self.schema_version)?;
         state.serialize_field("content_version", &self.content_version)?;
         state.serialize_field("identity", &self.identity)?;
         state.serialize_field("resume_support", &self.resume_support)?;
         state.serialize_field("pending_commands", &self.pending_commands)?;
+        state.serialize_field("command_ledger", &self.command_ledger)?;
+        state.serialize_field("presentation_slots", &self.presentation_slots)?;
         state.end()
     }
 }
@@ -439,23 +526,37 @@ impl<'de> Deserialize<'de> for SaveStateHeader {
     where
         D: Deserializer<'de>,
     {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
         struct RawSaveStateHeader {
             schema_version: SaveSchemaVersion,
             content_version: ContentVersion,
             identity: SaveIdentity,
             resume_support: ResumeSupport,
             pending_commands: Vec<CommandEnvelope>,
+            command_ledger: CommandLedger,
+            presentation_slots: PresentationSlotAllocator,
         }
 
-        let raw = RawSaveStateHeader::deserialize(deserializer)?;
+        let raw: RawSaveStateHeader = deserialize_map_object!(
+            deserializer,
+            RawSaveStateHeader,
+            {
+                "schema_version" => schema_version: SaveSchemaVersion,
+                "content_version" => content_version: ContentVersion,
+                "identity" => identity: SaveIdentity,
+                "resume_support" => resume_support: ResumeSupport,
+                "pending_commands" => pending_commands: Vec<CommandEnvelope>,
+                "command_ledger" => command_ledger: CommandLedger,
+                "presentation_slots" => presentation_slots: PresentationSlotAllocator,
+            }
+        );
         Self::new(
             raw.schema_version,
             raw.content_version,
             raw.identity,
             raw.resume_support,
             raw.pending_commands,
+            raw.command_ledger,
+            raw.presentation_slots,
         )
         .map_err(D::Error::custom)
     }
@@ -533,6 +634,16 @@ impl<State> SaveState<State> {
         self.header.pending_commands()
     }
 
+    /// Validated command ledger restored from this save.
+    pub fn command_ledger(&self) -> &CommandLedger {
+        self.header.command_ledger()
+    }
+
+    /// Validated presentation slot allocator restored from this save.
+    pub fn presentation_slots(&self) -> &PresentationSlotAllocator {
+        self.header.presentation_slots()
+    }
+
     /// Authoritative simulation payload.
     pub const fn state(&self) -> &State {
         &self.state
@@ -554,6 +665,71 @@ impl<State> SaveState<State> {
     }
 }
 
+struct RawSaveState<State> {
+    header: SaveStateHeader,
+    state: State,
+}
+
+impl<'de, State> Deserialize<'de> for RawSaveState<State>
+where
+    State: Deserialize<'de>,
+{
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct RawSaveStateVisitor<State>(std::marker::PhantomData<State>);
+
+        impl<'de, State> Visitor<'de> for RawSaveStateVisitor<State>
+        where
+            State: Deserialize<'de>,
+        {
+            type Value = RawSaveState<State>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON object containing exactly `header` and `state`")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut header: Option<SaveStateHeader> = None;
+                let mut state: Option<State> = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "header" => {
+                            if header.is_some() {
+                                return Err(<A::Error as de::Error>::duplicate_field("header"));
+                            }
+                            header = Some(map.next_value()?);
+                        }
+                        "state" => {
+                            if state.is_some() {
+                                return Err(<A::Error as de::Error>::duplicate_field("state"));
+                            }
+                            state = Some(map.next_value()?);
+                        }
+                        other => {
+                            return Err(<A::Error as de::Error>::unknown_field(
+                                other,
+                                &["header", "state"],
+                            ));
+                        }
+                    }
+                }
+                Ok(RawSaveState {
+                    header: header
+                        .ok_or_else(|| <A::Error as de::Error>::missing_field("header"))?,
+                    state: state.ok_or_else(|| <A::Error as de::Error>::missing_field("state"))?,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(RawSaveStateVisitor(std::marker::PhantomData))
+    }
+}
+
 impl<'de, State> Deserialize<'de> for SaveState<State>
 where
     State: Deserialize<'de>,
@@ -562,13 +738,6 @@ where
     where
         D: Deserializer<'de>,
     {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct RawSaveState<State> {
-            header: SaveStateHeader,
-            state: State,
-        }
-
         let raw = RawSaveState::<State>::deserialize(deserializer)?;
         Ok(Self::new(raw.header, raw.state))
     }
@@ -577,7 +746,11 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::command::ClientCommand;
+    use crate::command::{
+        ClientCommand, CommandLedgerSnapshot, CommandSequenceError, NextSeqSnapshot,
+        TickSequenceSnapshot,
+    };
+    use crate::ids::{PresentationEntityId, SlotAllocationError};
     use crate::numeric::MAX_SAFE_INTEGER;
     use crate::time::Tick;
 
@@ -612,6 +785,14 @@ mod tests {
 
     fn content() -> ContentVersion {
         ContentVersion::new("d2rust.content/1:test-only").unwrap()
+    }
+
+    fn empty_ledger(session_id: SessionId) -> CommandLedger {
+        CommandLedger::new(session_id)
+    }
+
+    fn empty_slots(generation_id: GenerationId) -> PresentationSlotAllocator {
+        PresentationSlotAllocator::new(generation_id)
     }
 
     fn identity(
@@ -661,6 +842,8 @@ mod tests {
             identity(session(1), generation(0), tick(3)),
             ResumeSupport::Resumable,
             vec![],
+            empty_ledger(session(1)),
+            empty_slots(generation(0)),
         )
         .unwrap();
         let save = SaveState::new(header, test_state("playing"));
@@ -688,6 +871,8 @@ mod tests {
             identity(session(1), generation(0), tick(0)),
             ResumeSupport::NoResumableActOne,
             vec![],
+            empty_ledger(session(1)),
+            empty_slots(generation(0)),
         )
         .unwrap();
         assert_eq!(
@@ -707,18 +892,28 @@ mod tests {
     }
 
     #[test]
-    fn resumable_save_preserves_identity_and_pending_commands() {
+    fn resumable_save_preserves_identity_pending_commands_ledger_and_slots() {
         let s = session(7);
         let g = generation(2);
+        let pending = vec![
+            pending_env(1, s, g, tick(12), 0),
+            pending_env(2, s, g, tick(12), 1),
+        ];
+        let mut ledger = CommandLedger::new(s);
+        ledger.record_batch(&pending).unwrap();
+        let mut slots = PresentationSlotAllocator::new(g);
+        let retired = slots.allocate().unwrap();
+        let live = slots.allocate().unwrap();
+        slots.retire(retired).unwrap();
+
         let header = SaveStateHeader::new(
             SaveSchemaVersion::CURRENT,
             content(),
             identity(s, g, tick(11)),
             ResumeSupport::Resumable,
-            vec![
-                pending_env(1, s, g, tick(12), 0),
-                pending_env(2, s, g, tick(12), 1),
-            ],
+            pending,
+            ledger.clone(),
+            slots.clone(),
         )
         .unwrap();
         let save = SaveState::new(header, test_state("level_up"));
@@ -732,6 +927,8 @@ mod tests {
         assert_eq!(save.pending_commands().len(), 2);
         assert_eq!(save.pending_commands()[0].id(), command_id(1));
         assert_eq!(save.pending_commands()[1].seq(), 1);
+        assert_eq!(save.command_ledger(), &ledger);
+        assert_eq!(save.presentation_slots(), &slots);
         assert_eq!(
             save.content_version().as_str(),
             "d2rust.content/1:test-only"
@@ -742,7 +939,19 @@ mod tests {
         assert_eq!(loaded_header.session(), s);
         assert_eq!(loaded_header.generation(), g);
         assert_eq!(loaded_header.pending_commands().len(), 2);
+        assert_eq!(loaded_header.command_ledger(), &ledger);
+        assert_eq!(
+            loaded_header.command_ledger().next_expected_seq(tick(12)),
+            Ok(2)
+        );
+        let restored_slots = loaded_header.presentation_slots();
+        assert_eq!(restored_slots, &slots);
+        assert!(restored_slots.is_retired(retired));
+        assert!(!restored_slots.is_retired(live));
         assert_eq!(state.phase, "level_up");
+
+        let owned_ledger = loaded_header.into_command_ledger();
+        assert_eq!(owned_ledger, ledger);
     }
 
     #[test]
@@ -758,6 +967,8 @@ mod tests {
                 id,
                 ResumeSupport::Resumable,
                 vec![pending_env(1, session(2), g, tick(2), 0)],
+                empty_ledger(s),
+                empty_slots(g),
             ),
             Err(SaveStateError::PendingSessionMismatch {
                 command_id: command_id(1)
@@ -770,6 +981,8 @@ mod tests {
                 id,
                 ResumeSupport::Resumable,
                 vec![pending_env(1, s, generation(1), tick(2), 0)],
+                empty_ledger(s),
+                empty_slots(g),
             ),
             Err(SaveStateError::PendingGenerationMismatch {
                 command_id: command_id(1)
@@ -785,6 +998,8 @@ mod tests {
                     pending_env(9, s, g, tick(2), 0),
                     pending_env(9, s, g, tick(2), 1),
                 ],
+                empty_ledger(s),
+                empty_slots(g),
             ),
             Err(SaveStateError::DuplicatePendingCommandId { id: command_id(9) })
         );
@@ -823,12 +1038,20 @@ mod tests {
     fn save_state_serialization_is_deterministic_and_round_trips() {
         let s = session(7);
         let g = generation(2);
+        let pending = vec![pending_env(1, s, g, tick(12), 0)];
+        let mut ledger = CommandLedger::new(s);
+        ledger.record_batch(&pending).unwrap();
+        let mut slots = PresentationSlotAllocator::new(g);
+        let slot = slots.allocate().unwrap();
+        assert_eq!(slot, PresentationEntityId::new(0, g));
         let header = SaveStateHeader::new(
             SaveSchemaVersion::CURRENT,
             content(),
             identity(s, g, tick(11)),
             ResumeSupport::Resumable,
-            vec![pending_env(1, s, g, tick(12), 0)],
+            pending,
+            ledger,
+            slots,
         )
         .unwrap();
         let save = SaveState::new(header, test_state("level_up"));
@@ -836,7 +1059,7 @@ mod tests {
         let encoded = serde_json::to_string(&save).unwrap();
         assert_eq!(
             encoded,
-            r#"{"header":{"schema_version":1,"content_version":"d2rust.content/1:test-only","identity":{"session":7,"generation":2,"tick":11,"ui_revision":4},"resume_support":"resumable","pending_commands":[{"id":1,"session":7,"generation":2,"target_tick":12,"seq":0,"expected_ui_revision":4,"payload":{"kind":"pick_card","index":0}}]},"state":{"phase":"level_up","tick_note":"synthetic test payload"}}"#
+            r#"{"header":{"schema_version":1,"content_version":"d2rust.content/1:test-only","identity":{"session":7,"generation":2,"tick":11,"ui_revision":4},"resume_support":"resumable","pending_commands":[{"id":1,"session":7,"generation":2,"target_tick":12,"seq":0,"expected_ui_revision":4,"payload":{"kind":"pick_card","index":0}}],"command_ledger":{"session":7,"seen_ids":[1],"seq_state":[{"target_tick":12,"next_seq":{"available":1}}]},"presentation_slots":{"generation":2,"allocated_limit":1,"retired":[]}},"state":{"phase":"level_up","tick_note":"synthetic test payload"}}"#
         );
         assert_eq!(serde_json::to_string(&save).unwrap(), encoded);
 
@@ -844,20 +1067,250 @@ mod tests {
         assert_eq!(decoded, save);
 
         // Reordered JSON keys still parse, but serialization stays canonical.
-        let reordered = r#"{"state":{"tick_note":"synthetic test payload","phase":"level_up"},"header":{"pending_commands":[{"payload":{"index":0,"kind":"pick_card"},"expected_ui_revision":4,"seq":0,"target_tick":12,"generation":2,"session":7,"id":1}],"resume_support":"resumable","identity":{"ui_revision":4,"tick":11,"generation":2,"session":7},"content_version":"d2rust.content/1:test-only","schema_version":1}}"#;
+        let reordered = r#"{"state":{"tick_note":"synthetic test payload","phase":"level_up"},"header":{"presentation_slots":{"retired":[],"allocated_limit":1,"generation":2},"command_ledger":{"seq_state":[{"next_seq":{"available":1},"target_tick":12}],"seen_ids":[1],"session":7},"pending_commands":[{"payload":{"index":0,"kind":"pick_card"},"expected_ui_revision":4,"seq":0,"target_tick":12,"generation":2,"session":7,"id":1}],"resume_support":"resumable","identity":{"ui_revision":4,"tick":11,"generation":2,"session":7},"content_version":"d2rust.content/1:test-only","schema_version":1}}"#;
         let decoded_reordered: SaveState<TestSimState> = serde_json::from_str(reordered).unwrap();
         assert_eq!(decoded_reordered, save);
 
-        // Tampered saves with mismatched pending identity or duplicate ids
-        // fail during deserialization rather than loading silently.
-        let wrong_session = encoded.replace(
+        // Tampered saves with mismatched pending identity, mismatched ledger
+        // session/slot generation, missing mandatory snapshots or malformed
+        // ledger data fail during deserialization rather than loading.
+        let wrong_pending_session = encoded.replace(
             "\"session\":7,\"generation\":2,\"target_tick\"",
             "\"session\":8,\"generation\":2,\"target_tick\"",
         );
-        assert!(serde_json::from_str::<SaveState<TestSimState>>(&wrong_session).is_err());
-        assert!(serde_json::from_str::<SaveState<TestSimState>>(
-            r#"{"header":{"schema_version":1,"content_version":"c","identity":{"session":1,"generation":0,"tick":0,"ui_revision":0},"resume_support":"resumable","pending_commands":[]},"state":{"phase":"x","tick_note":"y"},"extra":1}"#
+        assert_ne!(wrong_pending_session, encoded);
+        assert!(serde_json::from_str::<SaveState<TestSimState>>(&wrong_pending_session).is_err());
+
+        let wrong_ledger_session = encoded.replace(
+            "\"command_ledger\":{\"session\":7",
+            "\"command_ledger\":{\"session\":8",
+        );
+        assert_ne!(wrong_ledger_session, encoded);
+        assert!(serde_json::from_str::<SaveState<TestSimState>>(&wrong_ledger_session).is_err());
+
+        let wrong_slot_generation = encoded.replace(
+            "\"presentation_slots\":{\"generation\":2",
+            "\"presentation_slots\":{\"generation\":3",
+        );
+        assert_ne!(wrong_slot_generation, encoded);
+        assert!(serde_json::from_str::<SaveState<TestSimState>>(&wrong_slot_generation).is_err());
+
+        let missing_ledger = encoded.replace(
+            ",\"command_ledger\":{\"session\":7,\"seen_ids\":[1],\"seq_state\":[{\"target_tick\":12,\"next_seq\":{\"available\":1}}]}",
+            "",
+        );
+        assert_ne!(missing_ledger, encoded);
+        assert!(serde_json::from_str::<SaveState<TestSimState>>(&missing_ledger).is_err());
+
+        let missing_slots = encoded.replace(
+            ",\"presentation_slots\":{\"generation\":2,\"allocated_limit\":1,\"retired\":[]}",
+            "",
+        );
+        assert_ne!(missing_slots, encoded);
+        assert!(serde_json::from_str::<SaveState<TestSimState>>(&missing_slots).is_err());
+
+        for bad_ledger in [
+            ("\"seen_ids\":[1]", "\"seen_ids\":[1,1]"),
+            ("{\"available\":1}", "{\"available\":0}"),
+            ("{\"available\":1}", "{\"available\":2}"),
+            ("{\"available\":1}", "{\"available\":9007199254740992}"),
+            ("{\"available\":1}", "\"available\""),
+            ("{\"available\":1}", "{\"available\":4294967296}"),
+        ] {
+            let tampered = encoded.replace(bad_ledger.0, bad_ledger.1);
+            assert_ne!(tampered, encoded, "tamper must change JSON");
+            assert!(
+                serde_json::from_str::<SaveState<TestSimState>>(&tampered).is_err(),
+                "tampered save must fail: {tampered}"
+            );
+        }
+
+        assert!(
+            serde_json::from_str::<SaveState<TestSimState>>(
+                r#"{"header":{"schema_version":1,"content_version":"c","identity":{"session":1,"generation":0,"tick":0,"ui_revision":0},"resume_support":"resumable","pending_commands":[]},"state":{"phase":"x","tick_note":"y"},"extra":1}"#
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn save_rejects_ledger_session_and_slot_generation_mismatches() {
+        let s = session(1);
+        let g = generation(0);
+        let id = identity(s, g, tick(1));
+
+        assert_eq!(
+            SaveStateHeader::new(
+                SaveSchemaVersion::CURRENT,
+                content(),
+                id,
+                ResumeSupport::Resumable,
+                vec![],
+                CommandLedger::new(session(2)),
+                empty_slots(g),
+            ),
+            Err(SaveStateError::LedgerSessionMismatch {
+                expected: s,
+                found: session(2),
+            })
+        );
+        assert_eq!(
+            SaveStateHeader::new(
+                SaveSchemaVersion::CURRENT,
+                content(),
+                id,
+                ResumeSupport::Resumable,
+                vec![],
+                empty_ledger(s),
+                PresentationSlotAllocator::new(generation(1)),
+            ),
+            Err(SaveStateError::SlotAllocatorGenerationMismatch {
+                expected: g,
+                found: generation(1),
+            })
+        );
+    }
+
+    #[test]
+    fn save_reload_continues_command_dedup_and_sequence() {
+        let s = session(7);
+        let g = generation(2);
+        let mut ledger = CommandLedger::new(s);
+        ledger
+            .record_batch(std::slice::from_ref(&pending_env(10, s, g, tick(12), 0)))
+            .unwrap();
+        let header = SaveStateHeader::new(
+            SaveSchemaVersion::CURRENT,
+            content(),
+            identity(s, g, tick(11)),
+            ResumeSupport::Resumable,
+            vec![],
+            ledger.clone(),
+            empty_slots(g),
         )
-        .is_err());
+        .unwrap();
+        let save = SaveState::new(header, test_state("playing"));
+        let encoded = serde_json::to_string(&save).unwrap();
+        let loaded: SaveState<TestSimState> = serde_json::from_str(&encoded).unwrap();
+
+        let mut restored_ledger = loaded.command_ledger().clone();
+        assert_eq!(restored_ledger, ledger);
+        assert_eq!(loaded.session(), s);
+        assert_eq!(loaded.generation(), g);
+        assert!(restored_ledger.contains_command_id(command_id(10)));
+        assert_eq!(restored_ledger.next_expected_seq(tick(12)), Ok(1));
+
+        // Replaying the accepted id is rejected even with the next valid seq.
+        let duplicate = pending_env(10, s, g, tick(12), 1);
+        assert_eq!(
+            restored_ledger.check_batch(std::slice::from_ref(&duplicate)),
+            Err(CommandSequenceError::DuplicateCommandId { id: command_id(10) })
+        );
+        // A new id at the consumed sequence is an explicit sequence error.
+        let old_seq = pending_env(11, s, g, tick(12), 0);
+        assert_eq!(
+            restored_ledger.check_batch(std::slice::from_ref(&old_seq)),
+            Err(CommandSequenceError::UnexpectedSeq {
+                target_tick: tick(12),
+                expected: 1,
+                actual: 0,
+            })
+        );
+        // The next contiguous sequence with a fresh id is admitted, and a
+        // future tick still starts its own zero-based sequencer.
+        let next = pending_env(11, s, g, tick(12), 1);
+        restored_ledger
+            .record_batch(std::slice::from_ref(&next))
+            .unwrap();
+        assert_eq!(restored_ledger.next_expected_seq(tick(12)), Ok(2));
+        let later_tick = pending_env(12, s, g, tick(13), 0);
+        assert_eq!(restored_ledger.next_expected_seq(tick(13)), Ok(0));
+        assert!(
+            restored_ledger
+                .check_batch(std::slice::from_ref(&later_tick))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn save_reload_preserves_slot_allocator_no_aba() {
+        let s = session(7);
+        let g = generation(2);
+        let mut slots = PresentationSlotAllocator::new(g);
+        let retired = slots.allocate().unwrap();
+        let live = slots.allocate().unwrap();
+        slots.retire(retired).unwrap();
+        let header = SaveStateHeader::new(
+            SaveSchemaVersion::CURRENT,
+            content(),
+            identity(s, g, tick(11)),
+            ResumeSupport::Resumable,
+            vec![],
+            empty_ledger(s),
+            slots.clone(),
+        )
+        .unwrap();
+        let save = SaveState::new(header, test_state("playing"));
+        let encoded = serde_json::to_string(&save).unwrap();
+        let loaded: SaveState<TestSimState> = serde_json::from_str(&encoded).unwrap();
+
+        let mut restored_slots = loaded.presentation_slots().clone();
+        assert_eq!(restored_slots, slots);
+        assert!(restored_slots.is_retired(retired));
+        assert!(!restored_slots.is_retired(live));
+        assert_eq!(
+            restored_slots.retire(retired),
+            Err(SlotAllocationError::AlreadyRetired)
+        );
+        let next = restored_slots.allocate().unwrap();
+        assert_eq!(next, PresentationEntityId::new(2, g));
+        assert_ne!(next, retired);
+        assert_ne!(next, live);
+        assert_eq!(loaded.generation(), g);
+    }
+
+    #[test]
+    fn save_reload_preserves_exhausted_ledger_cursor() {
+        let s = session(7);
+        let g = generation(2);
+        let snapshot = CommandLedgerSnapshot::new(
+            s,
+            vec![command_id(1)],
+            vec![TickSequenceSnapshot::new(
+                tick(12),
+                NextSeqSnapshot::Exhausted,
+            )],
+        )
+        .unwrap();
+        let ledger = CommandLedger::restore(snapshot).unwrap();
+        let header = SaveStateHeader::new(
+            SaveSchemaVersion::CURRENT,
+            content(),
+            identity(s, g, tick(11)),
+            ResumeSupport::Resumable,
+            vec![],
+            ledger,
+            empty_slots(g),
+        )
+        .unwrap();
+        let save = SaveState::new(header, test_state("playing"));
+        let encoded = serde_json::to_string(&save).unwrap();
+        assert!(encoded.contains(r#""seq_state":[{"target_tick":12,"next_seq":"exhausted"}]"#));
+        let loaded: SaveState<TestSimState> = serde_json::from_str(&encoded).unwrap();
+        let restored = loaded.command_ledger();
+        assert!(restored.contains_command_id(command_id(1)));
+        assert_eq!(
+            restored.next_expected_seq(tick(12)),
+            Err(CommandSequenceError::SequenceOverflow {
+                target_tick: tick(12)
+            })
+        );
+        let extra = pending_env(2, s, g, tick(12), u32::MAX);
+        assert_eq!(
+            restored.check_batch(std::slice::from_ref(&extra)),
+            Err(CommandSequenceError::SequenceOverflow {
+                target_tick: tick(12)
+            })
+        );
     }
 }

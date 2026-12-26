@@ -9,11 +9,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use serde::de::{self, MapAccess, Visitor};
-use serde::{Deserialize, Serialize};
+use serde::de::{self, Deserializer, Error as DeError, MapAccess, Visitor};
+use serde::ser::SerializeMap;
+use serde::{Deserialize, Serialize, Serializer};
 
 use crate::ids::{CommandId, GenerationId, SessionId};
-use crate::numeric::{NumericError, check_u64, safe_option_u64, safe_u32};
+use crate::numeric::{NumericError, SafeOptionU64, check_u64, deserialize_map_object};
 use crate::time::Tick;
 
 /// Typed canonical gameplay command payload accepted from a host/projection.
@@ -122,18 +123,55 @@ fn reject_index<E: de::Error>(index: &Option<u8>, kind: &str) -> Result<(), E> {
 /// at zero per `(session, target_tick)`; the controller owns admission and
 /// semantic validation. `expected_ui_revision` is optional and bounded to the
 /// JSON-safe integer range.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CommandEnvelope {
     id: CommandId,
     session: SessionId,
     generation: GenerationId,
     target_tick: Tick,
-    #[serde(with = "safe_u32")]
     seq: u32,
-    #[serde(with = "safe_option_u64")]
     expected_ui_revision: Option<u64>,
     payload: ClientCommand,
+}
+
+impl<'de> Deserialize<'de> for CommandEnvelope {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct RawCommandEnvelope {
+            id: CommandId,
+            session: SessionId,
+            generation: GenerationId,
+            target_tick: Tick,
+            seq: u32,
+            expected_ui_revision: SafeOptionU64,
+            payload: ClientCommand,
+        }
+
+        let raw: RawCommandEnvelope = deserialize_map_object!(
+            deserializer,
+            RawCommandEnvelope,
+            {
+                "id" => id: CommandId,
+                "session" => session: SessionId,
+                "generation" => generation: GenerationId,
+                "target_tick" => target_tick: Tick,
+                "seq" => seq: u32,
+                "expected_ui_revision" => expected_ui_revision: SafeOptionU64,
+                "payload" => payload: ClientCommand,
+            }
+        );
+        Ok(Self {
+            id: raw.id,
+            session: raw.session,
+            generation: raw.generation,
+            target_tick: raw.target_tick,
+            seq: raw.seq,
+            expected_ui_revision: raw.expected_ui_revision.0,
+            payload: raw.payload,
+        })
+    }
 }
 
 impl CommandEnvelope {
@@ -276,6 +314,11 @@ impl NextSeq {
 /// atomic (a rejected batch leaves the ledger unchanged). Duplicate
 /// `CommandId`s within the session scope and non-contiguous `seq` values are
 /// stable typed errors rather than silently de-duplicated actions.
+///
+/// The ledger serializes canonically as its [`CommandLedgerSnapshot`], which
+/// preserves seen command ids and per-tick sequence cursors (including an
+/// exhausted cursor). Restoring via [`CommandLedger::restore`] / serde
+/// validates the snapshot; deserializing a ledger never starts empty.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandLedger {
     session: SessionId,
@@ -377,6 +420,466 @@ impl CommandLedger {
                 .insert(envelope.target_tick(), NextSeq::after(envelope.seq()));
         }
         Ok(())
+    }
+
+    /// Canonical snapshot of this session-scoped deduplication/sequence state.
+    ///
+    /// It preserves the session, every already-accepted `CommandId` and the
+    /// per-target-tick sequence cursor, including the explicit exhausted bound.
+    pub fn snapshot(&self) -> CommandLedgerSnapshot {
+        CommandLedgerSnapshot {
+            session: self.session,
+            seen_ids: self.seen_ids.iter().copied().collect(),
+            seq_state: self
+                .next_seq
+                .iter()
+                .map(|(&target_tick, next)| {
+                    TickSequenceSnapshot::new(
+                        target_tick,
+                        match next {
+                            NextSeq::Available(next) => NextSeqSnapshot::Available(*next),
+                            NextSeq::Exhausted => NextSeqSnapshot::Exhausted,
+                        },
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    /// Validate and restore a ledger snapshot. Subsequent atomic admission
+    /// continues from the preserved ids/sequence cursors; it never starts empty.
+    pub fn restore(snapshot: CommandLedgerSnapshot) -> Result<Self, CommandLedgerRestoreError> {
+        snapshot.validate()?;
+        let CommandLedgerSnapshot {
+            session,
+            seen_ids,
+            seq_state,
+        } = snapshot;
+        let seen_ids = seen_ids.into_iter().collect();
+        let next_seq = seq_state
+            .into_iter()
+            .map(|entry| {
+                let next = match entry.next_seq {
+                    NextSeqSnapshot::Available(next) => NextSeq::Available(next),
+                    NextSeqSnapshot::Exhausted => NextSeq::Exhausted,
+                };
+                (entry.target_tick, next)
+            })
+            .collect();
+        Ok(Self {
+            session,
+            seen_ids,
+            next_seq,
+        })
+    }
+
+    /// Restore a snapshot that must belong to the expected session (for
+    /// example, the preserved save `SessionId`). A snapshot from another
+    /// session/stream is rejected instead of being adopted as new state.
+    pub fn restore_for_session(
+        snapshot: CommandLedgerSnapshot,
+        expected: SessionId,
+    ) -> Result<Self, CommandLedgerRestoreError> {
+        if snapshot.session != expected {
+            return Err(CommandLedgerRestoreError::SessionMismatch {
+                expected,
+                found: snapshot.session,
+            });
+        }
+        Self::restore(snapshot)
+    }
+}
+
+/// Failure to validate or restore a canonical [`CommandLedgerSnapshot`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandLedgerRestoreError {
+    /// The snapshot belongs to a different session/stream than expected.
+    SessionMismatch {
+        expected: SessionId,
+        found: SessionId,
+    },
+    /// The same `CommandId` appears more than once in the seen-id history.
+    DuplicateCommandId { id: CommandId },
+    /// Seen command ids are not in canonical ascending order.
+    CommandIdsOutOfOrder {
+        previous: CommandId,
+        found: CommandId,
+    },
+    /// Two sequence entries target the same tick.
+    DuplicateSequenceTick { target_tick: Tick },
+    /// Sequence entries are not in canonical ascending tick order.
+    SequenceEntriesOutOfOrder { previous: Tick, found: Tick },
+    /// An available sequence cursor is zero; recorded ticks always have at
+    /// least one accepted command and therefore next >= 1.
+    InvalidNextSeq { target_tick: Tick, next_seq: u32 },
+    /// Seen command ids do not account for the implied accepted sequence
+    /// count (or, with an exhausted cursor, are fewer than the available
+    /// cursors imply).
+    SequenceCountMismatch {
+        seen_ids: usize,
+        implied_commands: u64,
+    },
+    /// An exhausted cursor requires at least one retained command id.
+    ExhaustedWithoutCommandIds,
+}
+
+impl fmt::Display for CommandLedgerRestoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SessionMismatch { expected, found } => write!(
+                f,
+                "command ledger session {} does not match expected session {}",
+                found.get(),
+                expected.get()
+            ),
+            Self::DuplicateCommandId { id } => {
+                write!(f, "command id {} appears more than once", id.get())
+            }
+            Self::CommandIdsOutOfOrder { previous, found } => write!(
+                f,
+                "command id {} is out of order after {}",
+                found.get(),
+                previous.get()
+            ),
+            Self::DuplicateSequenceTick { target_tick } => {
+                write!(f, "duplicate sequence entry for tick {}", target_tick.get())
+            }
+            Self::SequenceEntriesOutOfOrder { previous, found } => write!(
+                f,
+                "sequence entry tick {} is out of order after {}",
+                found.get(),
+                previous.get()
+            ),
+            Self::InvalidNextSeq {
+                target_tick,
+                next_seq,
+            } => write!(
+                f,
+                "invalid next_seq {next_seq} for tick {}",
+                target_tick.get()
+            ),
+            Self::SequenceCountMismatch {
+                seen_ids,
+                implied_commands,
+            } => write!(
+                f,
+                "seen command ids ({seen_ids}) do not account for sequence state ({implied_commands} implied commands)"
+            ),
+            Self::ExhaustedWithoutCommandIds => {
+                write!(f, "exhausted sequence state has no retained command ids")
+            }
+        }
+    }
+}
+
+impl std::error::Error for CommandLedgerRestoreError {}
+
+/// Canonical serializable next-sequence cursor for one target tick.
+///
+/// JSON form: `{"available":<1..=u32::MAX>}` or `"exhausted"`. The exhausted
+/// marker records that `u32::MAX` was admitted and the next admission must
+/// return [`CommandSequenceError::SequenceOverflow`] rather than wrap to 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NextSeqSnapshot {
+    /// Next contiguous sequence number to admit.
+    Available(u32),
+    /// The per-tick `u32` sequence space is exhausted.
+    Exhausted,
+}
+
+impl NextSeqSnapshot {
+    /// Whether this cursor has exhausted its sequence bound.
+    pub const fn is_exhausted(self) -> bool {
+        matches!(self, Self::Exhausted)
+    }
+
+    /// Return the next available sequence, or `None` when exhausted.
+    pub const fn available(self) -> Option<u32> {
+        match self {
+            Self::Available(next) => Some(next),
+            Self::Exhausted => None,
+        }
+    }
+}
+
+impl Serialize for NextSeqSnapshot {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match self {
+            Self::Available(next) => {
+                let mut map = serializer.serialize_map(Some(1))?;
+                map.serialize_entry("available", next)?;
+                map.end()
+            }
+            Self::Exhausted => serializer.serialize_str("exhausted"),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for NextSeqSnapshot {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct NextSeqVisitor;
+
+        impl<'de> Visitor<'de> for NextSeqVisitor {
+            type Value = NextSeqSnapshot;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("`\"exhausted\"` or `{\"available\": <next_seq>}`")
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                if value == "exhausted" {
+                    Ok(NextSeqSnapshot::Exhausted)
+                } else {
+                    Err(E::unknown_variant(value, &["exhausted"]))
+                }
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let key = match map.next_key::<String>()? {
+                    Some(key) => key,
+                    None => return Err(de::Error::invalid_length(0, &self)),
+                };
+                if key != "available" {
+                    return Err(de::Error::unknown_field(&key, &["available"]));
+                }
+                let raw = map.next_value::<u64>()?;
+                check_u64(raw).map_err(de::Error::custom)?;
+                let next = u32::try_from(raw)
+                    .map_err(|_| de::Error::custom("next_seq overflows u32; use `exhausted`"))?;
+                if map.next_key::<String>()?.is_some() {
+                    return Err(de::Error::custom(
+                        "next_seq object must contain only the `available` field",
+                    ));
+                }
+                Ok(NextSeqSnapshot::Available(next))
+            }
+        }
+
+        deserializer.deserialize_any(NextSeqVisitor)
+    }
+}
+
+/// Canonical serializable sequence cursor for one target tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct TickSequenceSnapshot {
+    target_tick: Tick,
+    next_seq: NextSeqSnapshot,
+}
+
+impl TickSequenceSnapshot {
+    /// Construct a per-tick sequence cursor value (validated by
+    /// [`CommandLedgerSnapshot::new`] when part of a ledger snapshot).
+    pub const fn new(target_tick: Tick, next_seq: NextSeqSnapshot) -> Self {
+        Self {
+            target_tick,
+            next_seq,
+        }
+    }
+
+    /// Target tick boundary this cursor belongs to.
+    pub const fn target_tick(self) -> Tick {
+        self.target_tick
+    }
+
+    /// Next-sequence cursor for the target tick.
+    pub const fn next_seq(self) -> NextSeqSnapshot {
+        self.next_seq
+    }
+}
+
+impl<'de> Deserialize<'de> for TickSequenceSnapshot {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct RawTickSequenceSnapshot {
+            target_tick: Tick,
+            next_seq: NextSeqSnapshot,
+        }
+
+        let raw: RawTickSequenceSnapshot = deserialize_map_object!(
+            deserializer,
+            RawTickSequenceSnapshot,
+            {
+                "target_tick" => target_tick: Tick,
+                "next_seq" => next_seq: NextSeqSnapshot,
+            }
+        );
+        Ok(Self::new(raw.target_tick, raw.next_seq))
+    }
+}
+
+/// Canonical serializable snapshot of a [`CommandLedger`].
+///
+/// JSON form: `{"session":N,"seen_ids":[id,...],"seq_state":[{"target_tick":N,"next_seq":...},...]}`.
+/// `seen_ids` are ascending unique ids; `seq_state` is ascending by target
+/// tick. Restoring validates ordering, sequence bounds and history accounting,
+/// then reconstructs the ledger so later atomic dedup/sequence admission
+/// continues instead of silently starting empty.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CommandLedgerSnapshot {
+    session: SessionId,
+    seen_ids: Vec<CommandId>,
+    seq_state: Vec<TickSequenceSnapshot>,
+}
+
+impl CommandLedgerSnapshot {
+    /// Validate raw snapshot parts and produce a canonical snapshot.
+    pub fn new(
+        session: SessionId,
+        seen_ids: Vec<CommandId>,
+        seq_state: Vec<TickSequenceSnapshot>,
+    ) -> Result<Self, CommandLedgerRestoreError> {
+        let snapshot = Self {
+            session,
+            seen_ids,
+            seq_state,
+        };
+        snapshot.validate()?;
+        Ok(snapshot)
+    }
+
+    /// Session scope preserved by this snapshot.
+    pub const fn session(&self) -> SessionId {
+        self.session
+    }
+
+    /// Accepted command ids in canonical ascending order.
+    pub fn seen_ids(&self) -> &[CommandId] {
+        &self.seen_ids
+    }
+
+    /// Per-target-tick sequence cursors in canonical ascending tick order.
+    pub fn seq_state(&self) -> &[TickSequenceSnapshot] {
+        &self.seq_state
+    }
+
+    fn validate(&self) -> Result<(), CommandLedgerRestoreError> {
+        let mut previous_id: Option<CommandId> = None;
+        for &id in &self.seen_ids {
+            if let Some(previous) = previous_id {
+                if id == previous {
+                    return Err(CommandLedgerRestoreError::DuplicateCommandId { id });
+                }
+                if id < previous {
+                    return Err(CommandLedgerRestoreError::CommandIdsOutOfOrder {
+                        previous,
+                        found: id,
+                    });
+                }
+            }
+            previous_id = Some(id);
+        }
+
+        let mut previous_tick: Option<Tick> = None;
+        let mut available_sum: u64 = 0;
+        let mut has_exhausted = false;
+        for entry in &self.seq_state {
+            if let Some(previous) = previous_tick {
+                if entry.target_tick == previous {
+                    return Err(CommandLedgerRestoreError::DuplicateSequenceTick {
+                        target_tick: entry.target_tick,
+                    });
+                }
+                if entry.target_tick < previous {
+                    return Err(CommandLedgerRestoreError::SequenceEntriesOutOfOrder {
+                        previous,
+                        found: entry.target_tick,
+                    });
+                }
+            }
+            previous_tick = Some(entry.target_tick);
+            match entry.next_seq {
+                NextSeqSnapshot::Available(next) => {
+                    if next == 0 {
+                        return Err(CommandLedgerRestoreError::InvalidNextSeq {
+                            target_tick: entry.target_tick,
+                            next_seq: next,
+                        });
+                    }
+                    available_sum = available_sum.saturating_add(u64::from(next));
+                }
+                NextSeqSnapshot::Exhausted => has_exhausted = true,
+            }
+        }
+
+        let seen_len = self.seen_ids.len() as u64;
+        if has_exhausted {
+            // A fully exhausted tick implies 2^32 admissions, which cannot be
+            // materialized in a snapshot; it is therefore not counted against
+            // the retained id list. Available cursors still must not imply
+            // more ids than are present.
+            if self.seen_ids.is_empty() {
+                return Err(CommandLedgerRestoreError::ExhaustedWithoutCommandIds);
+            }
+            if available_sum > seen_len {
+                return Err(CommandLedgerRestoreError::SequenceCountMismatch {
+                    seen_ids: self.seen_ids.len(),
+                    implied_commands: available_sum,
+                });
+            }
+        } else if available_sum != seen_len {
+            return Err(CommandLedgerRestoreError::SequenceCountMismatch {
+                seen_ids: self.seen_ids.len(),
+                implied_commands: available_sum,
+            });
+        }
+        Ok(())
+    }
+}
+
+impl<'de> Deserialize<'de> for CommandLedgerSnapshot {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct RawCommandLedgerSnapshot {
+            session: SessionId,
+            seen_ids: Vec<CommandId>,
+            seq_state: Vec<TickSequenceSnapshot>,
+        }
+
+        let raw: RawCommandLedgerSnapshot = deserialize_map_object!(
+            deserializer,
+            RawCommandLedgerSnapshot,
+            {
+                "session" => session: SessionId,
+                "seen_ids" => seen_ids: Vec<CommandId>,
+                "seq_state" => seq_state: Vec<TickSequenceSnapshot>,
+            }
+        );
+        Self::new(raw.session, raw.seen_ids, raw.seq_state).map_err(D::Error::custom)
+    }
+}
+
+impl Serialize for CommandLedger {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        self.snapshot().serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for CommandLedger {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let snapshot = CommandLedgerSnapshot::deserialize(deserializer)?;
+        Self::restore(snapshot).map_err(D::Error::custom)
     }
 }
 
@@ -650,5 +1153,301 @@ mod tests {
         assert_eq!(ledger, before);
         // Another tick still has a fresh sequencer.
         assert_eq!(ledger.next_expected_seq(tick(2)), Ok(0));
+    }
+
+    #[test]
+    fn command_ledger_snapshot_roundtrip_preserves_dedup_and_sequence() {
+        let s = session(1);
+        let g = generation(0);
+        let t1 = tick(1);
+        let t2 = tick(2);
+        let mut ledger = CommandLedger::new(s);
+        ledger
+            .record_batch(&[
+                envelope(10, s, g, t1, 0, ClientCommand::PickCard { index: 0 }),
+                envelope(11, s, g, t1, 1, ClientCommand::SkipCards),
+            ])
+            .unwrap();
+        ledger
+            .record_batch(&[envelope(12, s, g, t2, 0, ClientCommand::RerollCards)])
+            .unwrap();
+
+        let expected_json = r#"{"session":1,"seen_ids":[10,11,12],"seq_state":[{"target_tick":1,"next_seq":{"available":2}},{"target_tick":2,"next_seq":{"available":1}}]}"#;
+        assert_eq!(
+            serde_json::to_string(&ledger.snapshot()).unwrap(),
+            expected_json
+        );
+        assert_eq!(serde_json::to_string(&ledger).unwrap(), expected_json);
+
+        // A saved snapshot/ledger parses and restores without losing history.
+        let snapshot: CommandLedgerSnapshot = serde_json::from_str(expected_json).unwrap();
+        assert_eq!(snapshot.session(), s);
+        assert_eq!(snapshot.seen_ids().len(), 3);
+        assert_eq!(snapshot.seq_state().len(), 2);
+        let mut restored = CommandLedger::restore(snapshot.clone()).unwrap();
+        assert_eq!(restored, ledger);
+        let decoded: CommandLedger = serde_json::from_str(expected_json).unwrap();
+        assert_eq!(decoded, ledger);
+
+        // Already-seen CommandIds remain stable rejections after resume, even
+        // when presented with an otherwise-valid next sequence.
+        let replay_id_10 = envelope(10, s, g, t1, 2, ClientCommand::PickCard { index: 0 });
+        assert_eq!(
+            restored.check_batch(std::slice::from_ref(&replay_id_10)),
+            Err(CommandSequenceError::DuplicateCommandId { id: command_id(10) })
+        );
+        let replay_id_12 = envelope(12, s, g, t2, 1, ClientCommand::RerollCards);
+        assert_eq!(
+            restored.record_batch(std::slice::from_ref(&replay_id_12)),
+            Err(CommandSequenceError::DuplicateCommandId { id: command_id(12) })
+        );
+
+        // Sequence state continues where the save left it, and future ticks
+        // still start from zero.
+        assert_eq!(restored.next_expected_seq(t1), Ok(2));
+        assert_eq!(restored.next_expected_seq(t2), Ok(1));
+        assert_eq!(restored.next_expected_seq(tick(3)), Ok(0));
+        let old_seq = envelope(15, s, g, t1, 1, ClientCommand::SkipCards);
+        assert_eq!(
+            restored.check_batch(std::slice::from_ref(&old_seq)),
+            Err(CommandSequenceError::UnexpectedSeq {
+                target_tick: t1,
+                expected: 2,
+                actual: 1,
+            })
+        );
+        let next_t1 = envelope(13, s, g, t1, 2, ClientCommand::PickCard { index: 1 });
+        let future_t3 = envelope(14, s, g, tick(3), 0, ClientCommand::RerollCards);
+        restored.record_batch(&[next_t1, future_t3]).unwrap();
+        assert_eq!(restored.next_expected_seq(t1), Ok(3));
+        assert_eq!(restored.next_expected_seq(tick(3)), Ok(1));
+
+        // Restoring a snapshot for a different expected session is a typed
+        // mismatch, not a silent reset into a new stream.
+        assert_eq!(
+            CommandLedger::restore_for_session(snapshot, session(2)),
+            Err(CommandLedgerRestoreError::SessionMismatch {
+                expected: session(2),
+                found: s,
+            })
+        );
+    }
+
+    #[test]
+    fn command_ledger_exhausted_cursor_roundtrip_stays_overflow() {
+        let s = session(1);
+        let g = generation(0);
+        let t1 = tick(1);
+        let mut ledger = CommandLedger {
+            session: s,
+            seen_ids: BTreeSet::new(),
+            next_seq: BTreeMap::from([(t1, NextSeq::Available(u32::MAX))]),
+        };
+        let last = envelope(1, s, g, t1, u32::MAX, ClientCommand::PickCard { index: 0 });
+        ledger.record_batch(std::slice::from_ref(&last)).unwrap();
+        assert_eq!(
+            ledger.next_expected_seq(t1),
+            Err(CommandSequenceError::SequenceOverflow { target_tick: t1 })
+        );
+
+        let encoded = serde_json::to_string(&ledger).unwrap();
+        assert_eq!(
+            encoded,
+            r#"{"session":1,"seen_ids":[1],"seq_state":[{"target_tick":1,"next_seq":"exhausted"}]}"#
+        );
+        let snapshot: CommandLedgerSnapshot = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(
+            snapshot.seq_state()[0].next_seq(),
+            NextSeqSnapshot::Exhausted
+        );
+        assert!(snapshot.seq_state()[0].next_seq().is_exhausted());
+        assert_eq!(snapshot.seq_state()[0].next_seq().available(), None);
+
+        let mut restored: CommandLedger = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(restored, ledger);
+        assert!(restored.contains_command_id(command_id(1)));
+        assert_eq!(
+            restored.next_expected_seq(t1),
+            Err(CommandSequenceError::SequenceOverflow { target_tick: t1 })
+        );
+        let extra = envelope(2, s, g, t1, u32::MAX, ClientCommand::PickCard { index: 0 });
+        assert_eq!(
+            restored.check_batch(std::slice::from_ref(&extra)),
+            Err(CommandSequenceError::SequenceOverflow { target_tick: t1 })
+        );
+        let before = restored.clone();
+        assert_eq!(
+            restored.record_batch(std::slice::from_ref(&extra)),
+            Err(CommandSequenceError::SequenceOverflow { target_tick: t1 })
+        );
+        assert_eq!(restored, before);
+        // Replaying the exhausted tick's seen id is still a duplicate error.
+        let replay = envelope(1, s, g, t1, 0, ClientCommand::PickCard { index: 0 });
+        assert_eq!(
+            restored.check_batch(std::slice::from_ref(&replay)),
+            Err(CommandSequenceError::DuplicateCommandId { id: command_id(1) })
+        );
+        // Other ticks remain usable after restore.
+        let other = envelope(3, s, g, tick(2), 0, ClientCommand::RerollCards);
+        restored.record_batch(std::slice::from_ref(&other)).unwrap();
+        assert_eq!(restored.next_expected_seq(tick(2)), Ok(1));
+
+        // Exhausted without any command-id history is malformed.
+        assert_eq!(
+            CommandLedgerSnapshot::new(
+                s,
+                vec![],
+                vec![TickSequenceSnapshot::new(t1, NextSeqSnapshot::Exhausted)]
+            ),
+            Err(CommandLedgerRestoreError::ExhaustedWithoutCommandIds)
+        );
+    }
+
+    #[test]
+    fn command_ledger_snapshot_validation_rejects_malformed_state() {
+        let s = session(1);
+        let t1 = tick(1);
+        let t2 = tick(2);
+        let avail = |n: u32| TickSequenceSnapshot::new(t1, NextSeqSnapshot::Available(n));
+
+        assert_eq!(
+            CommandLedgerSnapshot::new(
+                s,
+                vec![command_id(2), command_id(1)],
+                vec![TickSequenceSnapshot::new(t1, NextSeqSnapshot::Available(2))]
+            ),
+            Err(CommandLedgerRestoreError::CommandIdsOutOfOrder {
+                previous: command_id(2),
+                found: command_id(1),
+            })
+        );
+        assert_eq!(
+            CommandLedgerSnapshot::new(
+                s,
+                vec![command_id(1), command_id(1)],
+                vec![TickSequenceSnapshot::new(t1, NextSeqSnapshot::Available(2))]
+            ),
+            Err(CommandLedgerRestoreError::DuplicateCommandId { id: command_id(1) })
+        );
+        assert_eq!(
+            CommandLedgerSnapshot::new(
+                s,
+                vec![command_id(1), command_id(2)],
+                vec![
+                    TickSequenceSnapshot::new(t1, NextSeqSnapshot::Available(1)),
+                    TickSequenceSnapshot::new(t1, NextSeqSnapshot::Available(1)),
+                ]
+            ),
+            Err(CommandLedgerRestoreError::DuplicateSequenceTick { target_tick: t1 })
+        );
+        assert_eq!(
+            CommandLedgerSnapshot::new(
+                s,
+                vec![command_id(1), command_id(2)],
+                vec![
+                    TickSequenceSnapshot::new(t2, NextSeqSnapshot::Available(1)),
+                    TickSequenceSnapshot::new(t1, NextSeqSnapshot::Available(1)),
+                ]
+            ),
+            Err(CommandLedgerRestoreError::SequenceEntriesOutOfOrder {
+                previous: t2,
+                found: t1,
+            })
+        );
+        assert_eq!(
+            CommandLedgerSnapshot::new(
+                s,
+                vec![command_id(1)],
+                vec![TickSequenceSnapshot::new(t1, NextSeqSnapshot::Available(0))]
+            ),
+            Err(CommandLedgerRestoreError::InvalidNextSeq {
+                target_tick: t1,
+                next_seq: 0,
+            })
+        );
+        assert_eq!(
+            CommandLedgerSnapshot::new(s, vec![command_id(1)], vec![avail(2)]),
+            Err(CommandLedgerRestoreError::SequenceCountMismatch {
+                seen_ids: 1,
+                implied_commands: 2,
+            })
+        );
+        assert_eq!(
+            CommandLedgerSnapshot::new(
+                s,
+                vec![command_id(1)],
+                vec![
+                    avail(1),
+                    TickSequenceSnapshot::new(t2, NextSeqSnapshot::Available(1))
+                ]
+            ),
+            Err(CommandLedgerRestoreError::SequenceCountMismatch {
+                seen_ids: 1,
+                implied_commands: 2,
+            })
+        );
+        assert_eq!(
+            CommandLedgerSnapshot::new(s, vec![command_id(1), command_id(2)], vec![avail(1)]),
+            Err(CommandLedgerRestoreError::SequenceCountMismatch {
+                seen_ids: 2,
+                implied_commands: 1,
+            })
+        );
+        assert_eq!(
+            CommandLedgerSnapshot::new(s, vec![command_id(1)], vec![]),
+            Err(CommandLedgerRestoreError::SequenceCountMismatch {
+                seen_ids: 1,
+                implied_commands: 0,
+            })
+        );
+        assert_eq!(
+            CommandLedgerSnapshot::new(s, vec![], vec![avail(1)]),
+            Err(CommandLedgerRestoreError::SequenceCountMismatch {
+                seen_ids: 0,
+                implied_commands: 1,
+            })
+        );
+
+        // Empty history is the valid initial state; future ticks and ids work.
+        let empty = CommandLedgerSnapshot::new(s, vec![], vec![]).unwrap();
+        let restored = CommandLedger::restore(empty).unwrap();
+        assert_eq!(restored.next_expected_seq(t1), Ok(0));
+        assert!(!restored.contains_command_id(command_id(1)));
+
+        // Parser tampering: unsafe/out-of-sequence entries, invalid/overflow
+        // next_seq bounds, unknown fields/variants and wrong shapes.
+        for bad in [
+            r#"{"session":1,"seen_ids":[9007199254740992],"seq_state":[]}"#,
+            r#"{"session":1,"seen_ids":[-1],"seq_state":[]}"#,
+            r#"{"session":9007199254740992,"seen_ids":[],"seq_state":[]}"#,
+            r#"{"session":1,"seen_ids":[2,1],"seq_state":[{"target_tick":1,"next_seq":{"available":2}}]}"#,
+            r#"{"session":1,"seen_ids":[1,1],"seq_state":[{"target_tick":1,"next_seq":{"available":2}}]}"#,
+            r#"{"session":1,"seen_ids":[1],"seq_state":[{"target_tick":1,"next_seq":{"available":0}}]}"#,
+            r#"{"session":1,"seen_ids":[1],"seq_state":[{"target_tick":1,"next_seq":{"available":2}}]}"#,
+            r#"{"session":1,"seen_ids":[1],"seq_state":[{"target_tick":1,"next_seq":{"available":4294967296}}]}"#,
+            r#"{"session":1,"seen_ids":[1],"seq_state":[{"target_tick":1,"next_seq":{"available":9007199254740992}}]}"#,
+            r#"{"session":1,"seen_ids":[1],"seq_state":[{"target_tick":1,"next_seq":{"available":-1}}]}"#,
+            r#"{"session":1,"seen_ids":[1],"seq_state":[{"target_tick":1,"next_seq":{"available":1.5}}]}"#,
+            r#"{"session":1,"seen_ids":[1],"seq_state":[{"target_tick":1,"next_seq":{"available":2,"extra":1}}]}"#,
+            r#"{"session":1,"seen_ids":[1],"seq_state":[{"target_tick":1,"next_seq":{"exhausted":null}}]}"#,
+            r#"{"session":1,"seen_ids":[1],"seq_state":[{"target_tick":1,"next_seq":"available"}]}"#,
+            r#"{"session":1,"seen_ids":[1],"seq_state":[{"target_tick":1,"next_seq":2}]}"#,
+            r#"{"session":1,"seen_ids":[1],"seq_state":[{"target_tick":2,"next_seq":{"available":1}},{"target_tick":1,"next_seq":{"available":1}}]}"#,
+            r#"{"session":1,"seen_ids":[1],"seq_state":[{"target_tick":9007199254740992,"next_seq":{"available":1}}]}"#,
+            r#"{"session":1,"seen_ids":[1],"seq_state":[{"target_tick":1,"next_seq":{"available":1},"extra":1}]}"#,
+            r#"{"session":1,"seen_ids":[1],"seq_state":[{"target_tick":1,"next_seq":"exhausted"}],"extra":1}"#,
+            r#"{"session":1,"seen_ids":[1]}"#,
+            r#"{"session":1,"seq_state":[]}"#,
+            r#"[1,[],[]]"#,
+        ] {
+            assert!(
+                serde_json::from_str::<CommandLedgerSnapshot>(bad).is_err(),
+                "snapshot must reject {bad}"
+            );
+            assert!(
+                serde_json::from_str::<CommandLedger>(bad).is_err(),
+                "ledger must reject {bad}"
+            );
+        }
     }
 }

@@ -6,7 +6,10 @@ use std::fmt;
 use serde::de::Error as DeError;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::numeric::{NumericError, check_u64, next_u32, next_u64, safe_u32, safe_u64};
+use crate::numeric::{
+    NumericError, SafeU64, check_u64, deserialize_map_object, next_u32, next_u64, safe_u32,
+    safe_u64,
+};
 
 /// Identity of a game/session lifetime.
 ///
@@ -226,6 +229,163 @@ impl fmt::Display for SlotAllocationError {
 
 impl std::error::Error for SlotAllocationError {}
 
+/// Failure to validate or restore a canonical [`PresentationSlotAllocatorSnapshot`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlotAllocatorRestoreError {
+    /// The high-water allocation limit exceeds the representable slot space
+    /// (`u32::MAX + 1` allocated slots).
+    AllocatedLimitOutOfRange { allocated_limit: u64 },
+    /// A tombstone slot appears more than once.
+    DuplicateTombstone { slot: u32 },
+    /// Tombstones are not in canonical ascending slot order.
+    UnsortedTombstones { previous: u32, found: u32 },
+    /// A tombstone names a slot that was never allocated in this generation.
+    TombstoneOutOfRange { slot: u32, allocated_limit: u64 },
+    /// The snapshot generation does not match the expected generation.
+    GenerationMismatch {
+        expected: GenerationId,
+        found: GenerationId,
+    },
+}
+
+impl fmt::Display for SlotAllocatorRestoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AllocatedLimitOutOfRange { allocated_limit } => write!(
+                f,
+                "allocated_limit {allocated_limit} exceeds the u32 slot space bound {}",
+                u64::from(u32::MAX) + 1
+            ),
+            Self::DuplicateTombstone { slot } => {
+                write!(f, "duplicate presentation slot tombstone {slot}")
+            }
+            Self::UnsortedTombstones { previous, found } => {
+                write!(f, "tombstone slot {found} is out of order after {previous}")
+            }
+            Self::TombstoneOutOfRange {
+                slot,
+                allocated_limit,
+            } => write!(
+                f,
+                "tombstone slot {slot} is outside allocated capacity {allocated_limit}"
+            ),
+            Self::GenerationMismatch { expected, found } => write!(
+                f,
+                "slot allocator generation {} does not match expected generation {}",
+                found.get(),
+                expected.get()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for SlotAllocatorRestoreError {}
+
+/// Canonical serializable snapshot of a [`PresentationSlotAllocator`].
+///
+/// It records the generation, the exclusive high-water allocation limit
+/// (`0..allocated_limit` are the allocated slots) and the sorted retained
+/// tombstones. Restoring it preserves monotonic slot allocation across a save
+/// load, so a preserved `GenerationId` cannot recreate a previously allocated
+/// `{slot, generation}` identity (ABA).
+///
+/// JSON form: `{"generation":N,"allocated_limit":N,"retired":[slot,...]}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PresentationSlotAllocatorSnapshot {
+    generation: GenerationId,
+    #[serde(with = "safe_u64")]
+    allocated_limit: u64,
+    retired: Vec<u32>,
+}
+
+impl PresentationSlotAllocatorSnapshot {
+    /// Validate raw snapshot parts and produce a canonical snapshot.
+    pub fn new(
+        generation: GenerationId,
+        allocated_limit: u64,
+        retired: Vec<u32>,
+    ) -> Result<Self, SlotAllocatorRestoreError> {
+        Self::validate_parts(generation, allocated_limit, &retired)?;
+        Ok(Self {
+            generation,
+            allocated_limit,
+            retired,
+        })
+    }
+
+    /// Allocator generation this snapshot belongs to.
+    pub const fn generation(&self) -> GenerationId {
+        self.generation
+    }
+
+    /// Exclusive high-water allocation limit: valid allocated slots are
+    /// `0..allocated_limit`.
+    pub const fn allocated_limit(&self) -> u64 {
+        self.allocated_limit
+    }
+
+    /// Retained tombstone slots in canonical ascending order.
+    pub fn retired(&self) -> &[u32] {
+        &self.retired
+    }
+
+    fn validate_parts(
+        _generation: GenerationId,
+        allocated_limit: u64,
+        retired: &[u32],
+    ) -> Result<(), SlotAllocatorRestoreError> {
+        if allocated_limit > u64::from(u32::MAX) + 1 {
+            return Err(SlotAllocatorRestoreError::AllocatedLimitOutOfRange { allocated_limit });
+        }
+        let mut previous: Option<u32> = None;
+        for &slot in retired {
+            if let Some(prev) = previous {
+                if slot == prev {
+                    return Err(SlotAllocatorRestoreError::DuplicateTombstone { slot });
+                }
+                if slot < prev {
+                    return Err(SlotAllocatorRestoreError::UnsortedTombstones {
+                        previous: prev,
+                        found: slot,
+                    });
+                }
+            }
+            if u64::from(slot) >= allocated_limit {
+                return Err(SlotAllocatorRestoreError::TombstoneOutOfRange {
+                    slot,
+                    allocated_limit,
+                });
+            }
+            previous = Some(slot);
+        }
+        Ok(())
+    }
+}
+
+impl<'de> Deserialize<'de> for PresentationSlotAllocatorSnapshot {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct RawSlotAllocatorSnapshot {
+            generation: GenerationId,
+            allocated_limit: SafeU64,
+            retired: Vec<u32>,
+        }
+
+        let raw: RawSlotAllocatorSnapshot = deserialize_map_object!(
+            deserializer,
+            RawSlotAllocatorSnapshot,
+            {
+                "generation" => generation: GenerationId,
+                "allocated_limit" => allocated_limit: SafeU64,
+                "retired" => retired: Vec<u32>,
+            }
+        );
+        Self::new(raw.generation, raw.allocated_limit.0, raw.retired).map_err(D::Error::custom)
+    }
+}
+
 /// Monotonic, generation-scoped allocator for [`PresentationEntityId`]s.
 ///
 /// Slots are allocated monotonically starting at 0 and are never reused
@@ -233,6 +393,11 @@ impl std::error::Error for SlotAllocationError {}
 /// controller performs an authoritative generation reset; only then may a
 /// slot value be allocated again, and the new `GenerationId` keeps old and new
 /// identities unambiguous. Overflow is a typed allocation error.
+///
+/// The allocator serializes as its validated [`PresentationSlotAllocatorSnapshot`],
+/// preserving generation, high-water allocation limit and tombstones across
+/// save/load. Deserializing or restoring an invalid/missing snapshot fails
+/// explicitly; it never defaults the allocation counter to zero.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PresentationSlotAllocator {
     generation: GenerationId,
@@ -319,6 +484,48 @@ impl PresentationSlotAllocator {
         Ok(next)
     }
 
+    /// Canonical snapshot preserving generation, high-water allocation limit
+    /// and retained tombstones.
+    pub fn snapshot(&self) -> PresentationSlotAllocatorSnapshot {
+        PresentationSlotAllocatorSnapshot {
+            generation: self.generation,
+            allocated_limit: self.allocated_limit,
+            retired: self.retired.iter().copied().collect(),
+        }
+    }
+
+    /// Validate and restore an allocator snapshot, continuing monotonic slot
+    /// allocation and tombstone protection in the snapshot's generation.
+    pub fn restore(
+        snapshot: PresentationSlotAllocatorSnapshot,
+    ) -> Result<Self, SlotAllocatorRestoreError> {
+        PresentationSlotAllocatorSnapshot::validate_parts(
+            snapshot.generation,
+            snapshot.allocated_limit,
+            &snapshot.retired,
+        )?;
+        Ok(Self {
+            generation: snapshot.generation,
+            allocated_limit: snapshot.allocated_limit,
+            retired: snapshot.retired.into_iter().collect(),
+        })
+    }
+
+    /// Restore a snapshot that must belong to an expected generation (for
+    /// example, the preserved save `GenerationId`).
+    pub fn restore_for_generation(
+        snapshot: PresentationSlotAllocatorSnapshot,
+        expected: GenerationId,
+    ) -> Result<Self, SlotAllocatorRestoreError> {
+        if snapshot.generation != expected {
+            return Err(SlotAllocatorRestoreError::GenerationMismatch {
+                expected,
+                found: snapshot.generation,
+            });
+        }
+        Self::restore(snapshot)
+    }
+
     #[cfg(test)]
     fn with_allocated_limit_for_test(
         generation: GenerationId,
@@ -330,6 +537,25 @@ impl PresentationSlotAllocator {
             allocated_limit,
             retired: retired.into_iter().collect(),
         }
+    }
+}
+
+impl Serialize for PresentationSlotAllocator {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        self.snapshot().serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for PresentationSlotAllocator {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let snapshot = PresentationSlotAllocatorSnapshot::deserialize(deserializer)?;
+        Self::restore(snapshot).map_err(D::Error::custom)
     }
 }
 
@@ -515,5 +741,157 @@ mod tests {
             serde_json::from_str::<PresentationEntityId>(r#"{"slot":7,"generation":2,"extra":1}"#)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn slot_allocator_snapshot_roundtrip_prevents_aba_and_keeps_tombstones() {
+        let gen_id = GenerationId::new(4);
+        let mut allocator = PresentationSlotAllocator::new(gen_id);
+        let retired = allocator.allocate().unwrap(); // slot 0
+        let live = allocator.allocate().unwrap(); // slot 1
+        allocator.retire(retired).unwrap();
+
+        let encoded = serde_json::to_string(&allocator).unwrap();
+        assert_eq!(
+            encoded,
+            r#"{"generation":4,"allocated_limit":2,"retired":[0]}"#
+        );
+        let mut restored: PresentationSlotAllocator = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(restored, allocator);
+        assert!(restored.is_retired(retired));
+        assert!(!restored.is_retired(live));
+        assert_eq!(restored.retired_count(), 1);
+        assert_eq!(restored.allocated_count(), 2);
+
+        // Retired identity stays rejected after reload.
+        assert_eq!(
+            restored.retire(retired),
+            Err(SlotAllocationError::AlreadyRetired)
+        );
+        // Next allocation continues from the high-water limit, never from 0
+        // and never reusing the retired slot with the same generation.
+        let next = restored.allocate().unwrap();
+        assert_eq!(next, PresentationEntityId::new(2, gen_id));
+        assert_ne!(next.slot, retired.slot);
+        assert_ne!(next.slot, live.slot);
+        assert_eq!(restored.allocated_count(), 3);
+        assert_eq!(
+            restored.retire(retired),
+            Err(SlotAllocationError::AlreadyRetired)
+        );
+
+        // Generation reset remains strict after restore.
+        assert_eq!(
+            restored.reset_generation(GenerationId::new(6)),
+            Err(SlotAllocationError::GenerationNotNext {
+                expected: GenerationId::new(5),
+                found: GenerationId::new(6),
+            })
+        );
+        assert_eq!(restored.generation(), gen_id);
+        assert_eq!(
+            restored.reset_generation(GenerationId::new(5)),
+            Ok(GenerationId::new(5))
+        );
+        let fresh = restored.allocate().unwrap();
+        assert_eq!(fresh, PresentationEntityId::new(0, GenerationId::new(5)));
+        assert_ne!(fresh, retired, "new generation identity is distinct");
+    }
+
+    #[test]
+    fn slot_allocator_snapshot_validation_rejects_tampering_and_bounds() {
+        let gen_id = GenerationId::new(2);
+        let max_limit = u64::from(u32::MAX) + 1;
+
+        // Typed validation errors for raw malformed snapshot parts.
+        assert_eq!(
+            PresentationSlotAllocatorSnapshot::new(gen_id, max_limit + 1, vec![]),
+            Err(SlotAllocatorRestoreError::AllocatedLimitOutOfRange {
+                allocated_limit: max_limit + 1,
+            })
+        );
+        assert_eq!(
+            PresentationSlotAllocatorSnapshot::new(gen_id, 1, vec![0, 0]),
+            Err(SlotAllocatorRestoreError::DuplicateTombstone { slot: 0 })
+        );
+        assert_eq!(
+            PresentationSlotAllocatorSnapshot::new(gen_id, 2, vec![1, 0]),
+            Err(SlotAllocatorRestoreError::UnsortedTombstones {
+                previous: 1,
+                found: 0,
+            })
+        );
+        assert_eq!(
+            PresentationSlotAllocatorSnapshot::new(gen_id, 1, vec![1]),
+            Err(SlotAllocatorRestoreError::TombstoneOutOfRange {
+                slot: 1,
+                allocated_limit: 1,
+            })
+        );
+        assert_eq!(
+            PresentationSlotAllocatorSnapshot::new(gen_id, 0, vec![0]),
+            Err(SlotAllocatorRestoreError::TombstoneOutOfRange {
+                slot: 0,
+                allocated_limit: 0,
+            })
+        );
+
+        // Maximum valid limit and final slot tombstone restore intact; the
+        // next allocation is a typed exhaustion error, never a wrap.
+        let boundary = PresentationSlotAllocatorSnapshot::new(gen_id, max_limit, vec![u32::MAX])
+            .expect("maximum bound is valid");
+        let mut restored = PresentationSlotAllocator::restore(boundary).unwrap();
+        assert_eq!(restored.allocated_count(), max_limit);
+        assert!(restored.is_retired(PresentationEntityId::new(u32::MAX, gen_id)));
+        assert_eq!(restored.allocate(), Err(SlotAllocationError::SlotExhausted));
+
+        // Expected-generation check on restore.
+        let other =
+            PresentationSlotAllocatorSnapshot::new(GenerationId::new(3), 1, vec![]).unwrap();
+        assert_eq!(
+            PresentationSlotAllocator::restore_for_generation(other, gen_id),
+            Err(SlotAllocatorRestoreError::GenerationMismatch {
+                expected: gen_id,
+                found: GenerationId::new(3),
+            })
+        );
+
+        // Generation overflow after restoring the maximum generation.
+        let max_gen = GenerationId::new(u32::MAX);
+        let max_snapshot = PresentationSlotAllocatorSnapshot::new(max_gen, 0, vec![]).unwrap();
+        let mut max_alloc = PresentationSlotAllocator::restore(max_snapshot).unwrap();
+        assert_eq!(
+            max_alloc.reset_generation(GenerationId::new(0)),
+            Err(SlotAllocationError::GenerationOverflow)
+        );
+
+        // Parser tampering: unsafe limits, duplicate/out-of-range/unsorted
+        // tombstones, unsafe/fractional/negative values and missing fields.
+        for bad in [
+            r#"{"generation":2,"allocated_limit":1,"retired":[0,0]}"#,
+            r#"{"generation":2,"allocated_limit":2,"retired":[1,0]}"#,
+            r#"{"generation":2,"allocated_limit":1,"retired":[1]}"#,
+            r#"{"generation":2,"allocated_limit":4294967297,"retired":[]}"#,
+            r#"{"generation":2,"allocated_limit":9007199254740992,"retired":[]}"#,
+            r#"{"generation":2,"allocated_limit":-1,"retired":[]}"#,
+            r#"{"generation":2,"allocated_limit":1.5,"retired":[]}"#,
+            r#"{"generation":2,"allocated_limit":"1","retired":[]}"#,
+            r#"{"generation":4294967296,"allocated_limit":1,"retired":[]}"#,
+            r#"{"generation":2,"allocated_limit":1,"retired":[-1]}"#,
+            r#"{"generation":2,"allocated_limit":1,"retired":[1.5]}"#,
+            r#"{"generation":2,"allocated_limit":1,"retired":"0"}"#,
+            r#"{"generation":2,"allocated_limit":1}"#,
+            r#"{"generation":2,"allocated_limit":1,"retired":[],"extra":1}"#,
+            r#"[2,1,[]]"#,
+        ] {
+            assert!(
+                serde_json::from_str::<PresentationSlotAllocator>(bad).is_err(),
+                "allocator must reject {bad}"
+            );
+            assert!(
+                serde_json::from_str::<PresentationSlotAllocatorSnapshot>(bad).is_err(),
+                "snapshot must reject {bad}"
+            );
+        }
     }
 }
