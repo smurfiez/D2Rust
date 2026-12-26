@@ -261,8 +261,13 @@
 //!   scenery, missing placed records, copied/forged placed ids (for example copies
 //!   `11..=20`) or in-range field/position forgeries fail typed
 //!   (`InitialSceneryIncomplete`, `TickOneSceneryIncomplete`,
-//!   `SceneryProvenanceMismatch`). From tick 2 onward removals and replacements at the next
-//!   `placeProps` second (tick `1, 31, 61, ...`) are supported with monotonic ids.
+//!   `SceneryProvenanceMismatch`). Tick 1 always fills the live props to `PROP_CAP`
+//!   (ten), and since removal is rejected at ticks 0 and 1, tick 2's recorded
+//!   `scenery_live_before` must be exactly `10`; a history claiming fewer (implying an
+//!   illegal pre-tick-2 removal) fails typed even when later removals are legal and the
+//!   final live set is consistent. From tick 2 onward removals and replacements at the
+//!   next `placeProps` second (tick `1, 31, 61, ...`) are supported with monotonic ids,
+//!   and later ticks may start with fewer live props after those legal removals.
 //! - Every committed tick is recorded in [`Director::step_history`] (`StepRecord`: tick,
 //!   hero position, start/end gameplay draws, alive/ranged/scenery-live before, cumulative
 //!   counters, owed and held flag). Validation replays **every** tick from the RNG state at
@@ -2721,7 +2726,9 @@ pub struct StepRecord {
     pub alive_before: u32,
     /// Ranged (`fromAfar`) live actors before spawning (always 0 for the supported roster).
     pub ranged_before: u32,
-    /// Live breakable scenery records before this step's `placeProps`.
+    /// Live breakable scenery records at this step's start (`5` at tick 1, exactly `10`
+    /// at tick 2 because no tick-0/tick-1 removal is legal; later ticks may be lower after
+    /// legal removals).
     pub scenery_live_before: u32,
     /// Gameplay draw count immediately after the director step finished.
     pub end_draws: u64,
@@ -3288,6 +3295,18 @@ impl Director {
             {
                 return Err(InvalidDirectorState::StepHistoryInvalid(
                     "tick 1 must start from the fresh field and five initial props",
+                )
+                .into());
+            }
+            // Tick 1 deterministically fills the live props to `PROP_CAP` (ten: five
+            // initial plus five tick-1 `placeProps`), and `remove_scenery` is rejected at
+            // ticks 0 and 1, so every reachable history starts the tick-2 director phase
+            // with exactly ten live props. Later ticks (>= 3) may start with fewer after
+            // legal removals (bounded by the survivor/final-live checks above), but tick 2
+            // itself can never start below ten.
+            if expected_tick == 2 && record.scenery_live_before != PROP_CAP {
+                return Err(InvalidDirectorState::StepHistoryInvalid(
+                    "tick 2 must start with the deterministic ten live props (no pre-tick-2 removal)",
                 )
                 .into());
             }

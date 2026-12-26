@@ -5001,3 +5001,263 @@ fn alternate_world_draw_history_is_legitimate_and_accepted() {
     actors_from_spawns(&mut resumed_actors, &tick3.spawns, &content);
     assert_eq!(resumed_actors.len(), 8);
 }
+
+#[test]
+fn repro_tick2_scenery_live_before_must_be_ten_even_with_legal_post_tick2_removal() {
+    // Deep review request ff95f172 remaining blocker: seed 0x12345678, fresh director,
+    // step ticks 1+2, remove prop id 7 after tick 2 (legal public API), sync the full actor
+    // set, checkpoint; editing only step_history[1].scenery_live_before to 9 previously
+    // deserialized, validated and validate_against-accepted. But tick-0/tick-1 removals
+    // are forbidden and tick 1 always fills to PROP_CAP=10, so tick 2 must start at ten.
+    let seed = 0x1234_5678u32;
+    let hero = zero();
+    let content = content();
+    let (mut director, mut rng, init_scenery) = fresh(seed, hero);
+    let tick1 = director
+        .step(
+            DirectorInput {
+                hero_position: hero,
+            },
+            &mut rng,
+        )
+        .unwrap();
+    let mut actors = Vec::new();
+    actors_from_spawns(&mut actors, &tick1.spawns, &content);
+    // Public API rejects removing prop 7 during the tick-1 (pre-tick-2) window.
+    let before = director.clone();
+    assert!(matches!(
+        director.remove_scenery(SceneryId::new(7)),
+        Err(DirectorError::InvalidState(_))
+    ));
+    assert_eq!(director, before);
+    assert_eq!(director.scenery().len(), 10);
+
+    let tick2 = director
+        .step(
+            DirectorInput {
+                hero_position: hero,
+            },
+            &mut rng,
+        )
+        .unwrap();
+    actors_from_spawns(&mut actors, &tick2.spawns, &content);
+    assert_eq!(director.ticks(), 2);
+    assert_eq!(actors.len(), 9);
+    assert_eq!(rng.snapshot(StreamId::Gameplay).draws, 86);
+    assert_eq!(rng.snapshot(StreamId::Gameplay).state, 0x6ec8_eda9);
+    assert_eq!(director.step_history()[1].scenery_live_before, 10);
+    assert_eq!(director.scenery().len(), 10);
+
+    // Legal post-tick-2 removal of prop id 7 via the public API: tombstones 7..=7, live
+    // count 9, cumulative totals unchanged (10 allocated / next 11).
+    let removed = director.remove_scenery(SceneryId::new(7)).unwrap();
+    assert_eq!(removed.scenery_id, SceneryId::new(7));
+    assert_eq!(removed.origin, SceneryOrigin::PlaceProps);
+    assert!(director.scenery().iter().all(|s| s.scenery_id.get() != 7));
+    assert_eq!(director.scenery().len(), 9);
+    assert_eq!(director.scenery_allocated(), 10);
+    assert_eq!(director.next_scenery_id(), 11);
+    assert_eq!(
+        director.removed_scenery_ranges(),
+        &[d2s_sim::director::RemovedRange { start: 7, end: 7 }]
+    );
+    assert_eq!(director.step_history()[1].scenery_live_before, 10);
+    assert_eq!(rng.snapshot(StreamId::Gameplay).draws, 86);
+
+    // Baseline checkpoint validates and stores tick-2 scenery_live_before = 10.
+    director.sync_quiescent_context(&rng, &actors).unwrap();
+    let checkpoint = DirectorCheckpoint::new(director.clone(), rng.clone(), &actors).unwrap();
+    checkpoint.validate().unwrap();
+    checkpoint.validate_against(&rng, &actors).unwrap();
+    let valid = serde_json::to_value(&checkpoint).unwrap();
+    assert_eq!(
+        valid["director"]["step_history"][1]["scenery_live_before"],
+        json!(10)
+    );
+    assert_eq!(
+        valid["director"]["scenery_removed"],
+        json!([{"start": 7, "end": 7}])
+    );
+    assert_eq!(valid["director"]["scenery_allocated"], json!(10));
+
+    // Repro: edit ONLY step_history[1].scenery_live_before to 9. The encoded history claims
+    // prop 7 was already gone when tick 2 began (destroyed during the forbidden tick-0/1
+    // window), even though the later removal and final live set are consistent.
+    let mut tampered = valid.clone();
+    tampered["director"]["step_history"][1]["scenery_live_before"] = json!(9);
+    let checkpoint_error =
+        serde_json::from_value::<DirectorCheckpoint>(tampered.clone()).unwrap_err();
+    let text = checkpoint_error.to_string();
+    assert!(
+        text.contains("StepHistoryInvalid"),
+        "expected typed history rejection, got {text}"
+    );
+    assert!(
+        text.contains("tick 2 must start with the deterministic ten live props"),
+        "expected tick-2 ten-prop rejection, got {text}"
+    );
+    let director_error =
+        serde_json::from_value::<Director>(tampered["director"].clone()).unwrap_err();
+    let director_text = director_error.to_string();
+    assert!(
+        director_text.contains("StepHistoryInvalid"),
+        "{director_text}"
+    );
+    assert!(
+        director_text.contains("tick 2 must start with the deterministic ten live props"),
+        "{director_text}"
+    );
+    // A typed rejection also applies to a longer history where tick 2 is followed by many
+    // later ticks and legal removals: the tick-2 record is still exact.
+    let mut longer = valid.clone();
+    longer["director"]["step_history"][1]["scenery_live_before"] = json!(9);
+    assert!(serde_json::from_value::<DirectorCheckpoint>(longer).is_err());
+
+    // Malformed/truncated histories do not panic and fail with normal typed errors.
+    for history in [
+        json!([]),
+        json!([valid["director"]["step_history"][0]]),
+        json!([valid["director"]["step_history"][1]]),
+    ] {
+        let mut v = valid.clone();
+        v["director"]["step_history"] = history;
+        let err = serde_json::from_value::<DirectorCheckpoint>(v).unwrap_err();
+        let text = err.to_string();
+        assert!(
+            text.contains("StepHistoryInvalid") || text.contains("missing field"),
+            "malformed history must fail typed without panicking: {text}"
+        );
+    }
+    // Tick 2 record with the wrong tick number but scenery_live_before=9: still typed.
+    let mut wrong_tick = valid.clone();
+    wrong_tick["director"]["step_history"][1]["scenery_live_before"] = json!(9);
+    wrong_tick["director"]["step_history"][1]["tick"] = json!(3);
+    assert!(serde_json::from_value::<DirectorCheckpoint>(wrong_tick).is_err());
+    // A scenery_live_before above ten at tick 2 is likewise rejected.
+    let mut above = valid.clone();
+    above["director"]["step_history"][1]["scenery_live_before"] = json!(11);
+    assert!(serde_json::from_value::<DirectorCheckpoint>(above).is_err());
+
+    // Positive control: original checkpoint is untouched, validates against the exact RNG
+    // and actor context, restores through into_parts_with_actors, and continues identically
+    // to the uninterrupted control (same draws, spawns and scenery outcome). The legal
+    // post-tick-2 removal persists in later history (tick 3.. starts at 9 live props) and
+    // tick 31 places exactly one replacement id 11, all still validating.
+    assert_eq!(checkpoint.validate(), Ok(()));
+    assert_eq!(checkpoint.validate_against(&rng, &actors), Ok(()));
+    let restored: DirectorCheckpoint =
+        serde_json::from_str(&serde_json::to_string(&checkpoint).unwrap()).unwrap();
+    let (mut resumed, mut resumed_rng, mut resumed_actors) = restored.into_parts_with_actors();
+    assert_eq!(resumed_actors, actors);
+    let mut control = director;
+    let mut control_rng = rng.clone();
+
+    let control_tick3 = control
+        .step(
+            DirectorInput {
+                hero_position: hero,
+            },
+            &mut control_rng,
+        )
+        .unwrap();
+    let resumed_tick3 = resumed
+        .step(
+            DirectorInput {
+                hero_position: hero,
+            },
+            &mut resumed_rng,
+        )
+        .unwrap();
+    assert_eq!(resumed_tick3, control_tick3);
+    assert_eq!(resumed_rng, control_rng);
+    // Nine live actors fill the opening floor: tick 3 spawns nothing and consumes no draws.
+    assert_eq!(resumed_tick3.alive_before, 9);
+    assert!(resumed_tick3.spawns.is_empty());
+    assert!(resumed_tick3.scenery.is_empty());
+    assert_eq!(resumed_rng.snapshot(StreamId::Gameplay).draws, 86);
+    assert_eq!(resumed_rng.snapshot(StreamId::Gameplay).state, 0x6ec8_eda9);
+    assert_eq!(resumed.step_history()[2].scenery_live_before, 9);
+    assert_eq!(resumed.step_history()[1].scenery_live_before, 10);
+
+    // Continue both to tick 31: the legal missing prop is replaced once (id 11, 4 draws),
+    // with tick 2 still recorded as starting at ten and later ticks starting at nine.
+    let mut tick31_scenery = None;
+    for tick in 4..=31u64 {
+        let c = control
+            .step(
+                DirectorInput {
+                    hero_position: hero,
+                },
+                &mut control_rng,
+            )
+            .unwrap();
+        let r = resumed
+            .step(
+                DirectorInput {
+                    hero_position: hero,
+                },
+                &mut resumed_rng,
+            )
+            .unwrap();
+        assert_eq!(r, c);
+        actors_from_spawns(&mut resumed_actors, &r.spawns, &content);
+        if tick == 31 {
+            assert_eq!(r.scenery.len(), 1);
+            assert_eq!(r.scenery[0].scenery_id, SceneryId::new(11));
+            tick31_scenery = Some(r.scenery[0].clone());
+        } else {
+            assert!(c.spawns.is_empty());
+            assert!(r.scenery.is_empty());
+        }
+    }
+    assert!(tick31_scenery.is_some());
+    assert_eq!(resumed_rng, control_rng);
+    assert_eq!(resumed_rng.snapshot(StreamId::Gameplay).draws, 90);
+    assert_eq!(resumed_rng.snapshot(StreamId::Gameplay).state, 0x2376_d57d);
+    // The single replacement keeps the exact source-derived placement fields from the
+    // 31st-tick four draws (extra 2431789077, angle 1186788400 -> turn 18108,
+    // randomProp 141273106 -> Barrel, skill draw 3883681085).
+    let placed = tick31_scenery.unwrap();
+    assert_eq!(placed.kind, SceneryKind::Barrel);
+    assert_eq!(placed.angle_turn, Turn::from_raw(18_108));
+    assert_eq!(placed.radius_raw, 53_855_988);
+    assert_eq!(placed.skill_cooldown_draw, 3_883_681_085);
+    assert_eq!(placed.origin, SceneryOrigin::PlaceProps);
+    assert_eq!(placed.spawned_tick, 31);
+    assert_eq!(resumed.ticks(), 31);
+    assert_eq!(resumed.step_history()[1].scenery_live_before, 10);
+    assert_eq!(resumed.step_history()[30].scenery_live_before, 9);
+    assert_eq!(resumed.scenery().len(), 10);
+    assert_eq!(
+        resumed
+            .scenery()
+            .iter()
+            .map(|s| s.scenery_id.get())
+            .collect::<Vec<_>>(),
+        vec![1, 2, 3, 4, 5, 6, 8, 9, 10, 11]
+    );
+    assert_eq!(resumed.scenery_allocated(), 11);
+    assert_eq!(resumed.next_scenery_id(), 12);
+    assert_eq!(&resumed.scenery()[..5], &init_scenery[..]);
+    resumed
+        .sync_quiescent_context(&resumed_rng, &resumed_actors)
+        .unwrap();
+    let end_checkpoint =
+        DirectorCheckpoint::new(resumed.clone(), resumed_rng.clone(), &resumed_actors).unwrap();
+    end_checkpoint.validate().unwrap();
+    end_checkpoint
+        .validate_against(&resumed_rng, &resumed_actors)
+        .unwrap();
+    let end_value = serde_json::to_value(&end_checkpoint).unwrap();
+    assert_eq!(
+        end_value["director"]["step_history"][1]["scenery_live_before"],
+        json!(10)
+    );
+    assert_eq!(
+        end_value["director"]["step_history"][30]["scenery_live_before"],
+        json!(9)
+    );
+    let mut end_tampered = end_value;
+    end_tampered["director"]["step_history"][1]["scenery_live_before"] = json!(9);
+    assert!(serde_json::from_value::<DirectorCheckpoint>(end_tampered).is_err());
+}
