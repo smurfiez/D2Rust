@@ -4,8 +4,11 @@
 //!
 //! * **Logical world space** is the Classic right/down screen convention in
 //!   logical pixels (for example `800x600` viewport, tile centers
-//!   `(80 * (tx - ty - 1), 40 * (tx + ty - 1))`, actor foot points, source
-//!   frame origins). Direction/facing vectors also use this right/down space.
+//!   `(80 * (tx - ty), 40 * (tx + ty))`, actor foot points, source frame
+//!   origins). Source `ground.ts` positions a default top-left anchored 160x80
+//!   tile sprite at `(80*(tx-ty-1), 40*(tx+ty-1))`; its rendered center is
+//!   that plus `(80,40)`, matching this formula. Direction/facing vectors also
+//!   use this right/down space.
 //! * **Bevy presentation space** is Y-up; [`logical_to_bevy_translation`] is
 //!   the single inversion boundary (`bevy_x = logical_x`, `bevy_y = -logical_y`).
 //!   An explicit [`ClassicCameraConfig`] eye selects the logical point mapped
@@ -226,8 +229,11 @@ pub fn sprite_bevy_translation(
     logical_to_bevy_translation(center, z)
 }
 
-/// Logical tile center `(80 * (tx - ty - 1), 40 * (tx + ty - 1))` shared with
-/// the terrain manifest module's checked integer formula.
+/// Logical tile center `(80 * (tx - ty), 40 * (tx + ty))` shared with the
+/// terrain manifest module's checked integer formula. The source `ground.ts`
+/// places a default top-left anchored 160x80 sprite at
+/// `(80*(tx-ty-1), 40*(tx+ty-1))`; adding half the texture gives this rendered
+/// center, which is the Bevy default-centered anchor translation directly.
 pub fn tile_center_logical(tx: i32, ty: i32) -> Result<LogicalPoint, PlacementError> {
     let (x, y) = tile_center(tx, ty).map_err(|_| PlacementError::TileCenterOverflow { tx, ty })?;
     Ok(LogicalPoint::new(x as f32, y as f32))
@@ -425,21 +431,40 @@ mod tests {
 
     #[test]
     fn tile_centers_follow_evidenced_formula() {
+        // Unshifted rendered center: reference top-left position plus (80,40).
         assert_eq!(
-            tile_center_logical(1, 0).unwrap(),
+            tile_center_logical(0, 0).unwrap(),
             LogicalPoint::new(0.0, 0.0)
         );
         assert_eq!(
-            tile_center_logical(0, 0).unwrap(),
+            tile_center_logical(1, 0).unwrap(),
+            LogicalPoint::new(80.0, 40.0)
+        );
+        assert_eq!(
+            tile_center_logical(0, 1).unwrap(),
+            LogicalPoint::new(-80.0, 40.0)
+        );
+        assert_eq!(
+            tile_center_logical(1, 1).unwrap(),
+            LogicalPoint::new(0.0, 80.0)
+        );
+        assert_eq!(
+            tile_center_logical(-1, 0).unwrap(),
             LogicalPoint::new(-80.0, -40.0)
         );
         assert_eq!(
             tile_center_logical(2, -1).unwrap(),
-            LogicalPoint::new(160.0, 0.0)
+            LogicalPoint::new(240.0, 40.0)
         );
         assert_eq!(
             tile_center_logical(-2, 3).unwrap(),
-            LogicalPoint::new(-480.0, 0.0)
+            LogicalPoint::new(-400.0, 40.0)
+        );
+        // Centered Bevy translation for tile (0,0) sits at the camera eye.
+        let origin = tile_center_logical(0, 0).unwrap();
+        assert_eq!(
+            logical_to_bevy_translation(origin, FLOOR_Z).unwrap(),
+            [0.0, 0.0, FLOOR_Z]
         );
         assert!(tile_center_logical(i32::MAX, i32::MIN).is_err());
     }

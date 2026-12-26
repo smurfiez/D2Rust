@@ -15,8 +15,11 @@
 //!   data and bounded LRU cache (compiles on native and WASM).
 //! * [`prepared`] — validated renderer-local prepared scene data (compiles on
 //!   native and WASM).
+//! * [`capture`] — strongly typed workspace-confined capture artifact paths,
+//!   guarded same-directory temp files and atomic finalize (no arbitrary paths).
 //! * [`scene`] — Bevy `Image`/`TextureAtlasLayout` construction, camera and
-//!   sprite spawning, optional native bounded capture driver.
+//!   sprite spawning, optional native bounded capture driver that writes only
+//!   through a guard-created capture artifact/temp.
 //! * `pack` (native only) — explicit `LocalClassicPack` loader/resolver with
 //!   lazy bounded caches. WASM hosts have no asset transport in this bounded
 //!   stage; pure placement/visual/prepared/scene types still compile.
@@ -29,6 +32,7 @@
 //! browser lifecycle. No tight-gear golden value is clamped or replaced by a
 //! colored rectangle.
 
+pub mod capture;
 pub mod placement;
 pub mod prepared;
 pub mod scene;
@@ -37,6 +41,10 @@ pub mod visual;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod pack;
 
+pub use capture::{
+    CaptureArtifact, CaptureArtifactRoot, CapturePathError, CaptureTemp,
+    DEFAULT_CAPTURE_ARTIFACT_ROOT,
+};
 pub use placement::{
     ACTOR_Z_BASE, BevyPoint, ClassicCameraConfig, ClassicDepthKey, ClassicFacing,
     DEPTH_Z_PER_WORLD_Y, FLOOR_Z, LOGICAL_VIEWPORT_HEIGHT, LOGICAL_VIEWPORT_HEIGHT_F32,

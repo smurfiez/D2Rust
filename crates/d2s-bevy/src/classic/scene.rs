@@ -33,6 +33,9 @@ use bevy::app::AppExit;
 #[cfg(not(target_arch = "wasm32"))]
 use bevy::render::view::window::screenshot::{Screenshot, ScreenshotCaptured, save_to_disk};
 
+use super::capture::CaptureArtifact;
+#[cfg(not(target_arch = "wasm32"))]
+use super::capture::CaptureTemp;
 use super::placement::{
     ClassicCameraConfig, ClassicDepthKey, LOGICAL_VIEWPORT_HEIGHT_F32, LOGICAL_VIEWPORT_WIDTH_F32,
     LogicalPoint, logical_to_bevy_translation, sprite_bevy_translation,
@@ -80,15 +83,18 @@ struct ClassicRenderHandles {
     atlases: BTreeMap<ClassicImageKey, Handle<TextureAtlasLayout>>,
 }
 
-/// Optional bounded native screenshot capture configuration. Capture is only
-/// enabled when a host explicitly supplies this config.
+/// Optional bounded native screenshot capture configuration.
+///
+/// Construction requires a guard-created [`CaptureArtifact`] from
+/// [`super::capture::CaptureArtifactRoot`]; there is no path-only constructor,
+/// so library callers cannot bypass capture confinement. Capture is only
+/// enabled when a host explicitly supplies this config; without it the plugin
+/// performs no filesystem writes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClassicCaptureConfig {
-    pub path: std::path::PathBuf,
-    /// Number of `Update` steps to let the visible scene upload/draw before
-    /// requesting one screenshot. Bounded to 1..=120.
-    pub after_frames: u32,
-    pub exit_on_capture: bool,
+    artifact: CaptureArtifact,
+    after_frames: u32,
+    exit_on_capture: bool,
 }
 
 impl ClassicCaptureConfig {
@@ -97,104 +103,50 @@ impl ClassicCaptureConfig {
     /// Maximum bounded wait before capture is requested.
     pub const MAX_AFTER_FRAMES: u32 = 120;
 
-    pub fn new(path: impl Into<std::path::PathBuf>) -> Self {
+    /// Wrap a validated artifact destination. The artifact can only be
+    /// obtained from `CaptureArtifactRoot::artifact`.
+    pub fn new(artifact: CaptureArtifact) -> Self {
         Self {
-            path: path.into(),
+            artifact,
             after_frames: Self::DEFAULT_AFTER_FRAMES,
             exit_on_capture: true,
         }
     }
 
-    pub fn with_after_frames(mut self, after_frames: u32) -> Self {
-        self.after_frames = after_frames;
-        self
-    }
-
-    /// Validate the capture path shape without touching the filesystem.
-    pub fn validate_shape(&self) -> Result<(), ClassicSceneError> {
-        if self.path.as_os_str().is_empty() {
-            return Err(ClassicSceneError::InvalidCapturePath {
-                reason: "capture path must not be empty".to_string(),
-            });
-        }
-        if self.path.file_name().is_none() {
-            return Err(ClassicSceneError::InvalidCapturePath {
-                reason: format!("capture path {} has no file name", self.path.display()),
-            });
-        }
-        let is_png = self
-            .path
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("png"));
-        if !is_png {
+    pub fn with_after_frames(mut self, after_frames: u32) -> Result<Self, ClassicSceneError> {
+        if after_frames == 0 || after_frames > Self::MAX_AFTER_FRAMES {
             return Err(ClassicSceneError::InvalidCapturePath {
                 reason: format!(
-                    "capture path {} must use the .png extension",
-                    self.path.display()
+                    "capture after_frames {after_frames} is outside 1..={}",
+                    Self::MAX_AFTER_FRAMES
                 ),
             });
         }
+        self.after_frames = after_frames;
+        Ok(self)
+    }
+
+    pub fn artifact(&self) -> &CaptureArtifact {
+        &self.artifact
+    }
+
+    pub fn after_frames(&self) -> u32 {
+        self.after_frames
+    }
+
+    pub fn exit_on_capture(&self) -> bool {
+        self.exit_on_capture
+    }
+
+    /// Validate capture configuration bounds (the artifact is already
+    /// validated by construction).
+    pub fn validate(&self) -> Result<(), ClassicSceneError> {
         if self.after_frames == 0 || self.after_frames > Self::MAX_AFTER_FRAMES {
             return Err(ClassicSceneError::InvalidCapturePath {
                 reason: format!(
                     "capture after_frames {} is outside 1..={}",
                     self.after_frames,
                     Self::MAX_AFTER_FRAMES
-                ),
-            });
-        }
-        Ok(())
-    }
-
-    /// Refuse a capture artifact inside the read-only Classic pack root: the
-    /// debug scene must never write runtime files under the pack. The output
-    /// parent directory must already exist.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn ensure_outside_pack_root(
-        &self,
-        pack_root: &std::path::Path,
-    ) -> Result<(), ClassicSceneError> {
-        self.validate_shape()?;
-        let root = std::fs::canonicalize(pack_root).map_err(|error| {
-            ClassicSceneError::InvalidCapturePath {
-                reason: format!(
-                    "pack root {} could not be canonicalized: {error}",
-                    pack_root.display()
-                ),
-            }
-        })?;
-        let parent = self
-            .path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or_else(|| std::path::Path::new("."));
-        let parent = std::fs::canonicalize(parent).map_err(|error| {
-            ClassicSceneError::InvalidCapturePath {
-                reason: format!(
-                    "capture parent {} could not be canonicalized: {error}",
-                    parent.display()
-                ),
-            }
-        })?;
-        let metadata =
-            std::fs::metadata(&parent).map_err(|error| ClassicSceneError::InvalidCapturePath {
-                reason: format!(
-                    "capture parent {} metadata failed: {error}",
-                    parent.display()
-                ),
-            })?;
-        if !metadata.is_dir() {
-            return Err(ClassicSceneError::InvalidCapturePath {
-                reason: format!("capture parent {} is not a directory", parent.display()),
-            });
-        }
-        if parent.starts_with(&root) {
-            return Err(ClassicSceneError::InvalidCapturePath {
-                reason: format!(
-                    "capture path {} is inside the read-only pack root {}",
-                    self.path.display(),
-                    root.display()
                 ),
             });
         }
@@ -218,7 +170,7 @@ impl ClassicScenePlugin {
     ) -> Result<Self, ClassicSceneError> {
         prepared.validate()?;
         if let Some(config) = &capture {
-            config.validate_shape()?;
+            config.validate()?;
         }
         Ok(Self { prepared, capture })
     }
@@ -471,18 +423,22 @@ pub fn actor_role(role: ClassicSpriteRole) -> Option<ClassicActorRole> {
 // --- Native-only bounded screenshot capture driver -------------------------
 
 #[cfg(not(target_arch = "wasm32"))]
+const MAX_CAPTURE_WAIT_UPDATES: u32 = 600;
+
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Resource)]
 struct ClassicCaptureRuntime {
     config: ClassicCaptureConfig,
     updates_seen: u32,
     requested: bool,
     captured: bool,
+    temp: Option<CaptureTemp>,
     captured_width: u32,
     captured_height: u32,
     captured_bytes: usize,
     captured_sha256: String,
     captured_format: String,
-    finish_checks: u32,
+    wait_updates: u32,
     finished: bool,
 }
 
@@ -494,12 +450,13 @@ impl ClassicCaptureRuntime {
             updates_seen: 0,
             requested: false,
             captured: false,
+            temp: None,
             captured_width: 0,
             captured_height: 0,
             captured_bytes: 0,
             captured_sha256: String::new(),
             captured_format: String::new(),
-            finish_checks: 0,
+            wait_updates: 0,
             finished: false,
         }
     }
@@ -510,8 +467,9 @@ fn drive_classic_capture(
     mut commands: Commands,
     mut runtime: ResMut<ClassicCaptureRuntime>,
     state: Res<ClassicSceneState>,
+    mut exit: MessageWriter<AppExit>,
 ) {
-    if runtime.requested || !state.loaded {
+    if runtime.requested || runtime.finished || !state.loaded {
         return;
     }
     runtime.updates_seen = runtime.updates_seen.saturating_add(1);
@@ -519,19 +477,36 @@ fn drive_classic_capture(
         return;
     }
     runtime.requested = true;
-    let path = runtime.config.path.clone();
-    info!(
-        "[classic-capture] request path={} after_updates={} images={} atlases={} sprites={}",
-        path.display(),
-        runtime.updates_seen,
-        state.image_count,
-        state.atlas_count,
-        state.sprite_count
-    );
-    commands
-        .spawn(Screenshot::primary_window())
-        .observe(save_to_disk(path))
-        .observe(on_classic_capture_captured);
+    let artifact = runtime.config.artifact().clone();
+    match artifact.prepare() {
+        Ok(temp) => {
+            let temp_path = temp.path().to_path_buf();
+            runtime.temp = Some(temp);
+            info!(
+                "[classic-capture] request temp={} destination={} after_updates={} images={} atlases={} sprites={}",
+                temp_path.display(),
+                artifact.path().display(),
+                runtime.updates_seen,
+                state.image_count,
+                state.atlas_count,
+                state.sprite_count
+            );
+            commands
+                .spawn(Screenshot::primary_window())
+                .observe(save_to_disk(temp_path))
+                .observe(on_classic_capture_captured);
+        }
+        Err(error) => {
+            runtime.finished = true;
+            error!(
+                "[classic-capture] FAILED guard destination={} error={error}",
+                artifact.path().display()
+            );
+            if runtime.config.exit_on_capture {
+                exit.write(AppExit::error());
+            }
+        }
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -551,8 +526,13 @@ fn on_classic_capture_captured(
     runtime.captured_sha256 = hash.clone();
     runtime.captured_format = format.clone();
     info!(
-        "[classic-capture] captured path={} width={} height={} raw_bytes={} format={} raw_rgba_sha256={}",
-        runtime.config.path.display(),
+        "[classic-capture] captured temp={} destination={} width={} height={} raw_bytes={} format={} raw_bytes_sha256={}",
+        runtime
+            .temp
+            .as_ref()
+            .map(|temp| temp.path().display().to_string())
+            .unwrap_or_default(),
+        runtime.config.artifact().path().display(),
         size.x,
         size.y,
         data.len(),
@@ -566,42 +546,76 @@ fn finish_classic_capture(
     mut runtime: ResMut<ClassicCaptureRuntime>,
     mut exit: MessageWriter<AppExit>,
 ) {
-    if runtime.finished || !runtime.captured {
+    if runtime.finished {
         return;
     }
-    runtime.finish_checks = runtime.finish_checks.saturating_add(1);
-    let path = runtime.config.path.clone();
-    let metadata = std::fs::metadata(&path);
-    let file_ok = metadata
-        .as_ref()
-        .is_ok_and(|meta| meta.is_file() && meta.len() > 0);
-    if file_ok || runtime.finish_checks >= 30 {
+    if runtime.captured {
         runtime.finished = true;
-        match metadata {
-            Ok(meta) if meta.is_file() && meta.len() > 0 => {
-                info!(
-                    "[classic-capture] complete path={} file_bytes={} width={} height={} raw_bytes={} format={} raw_rgba_sha256={}",
-                    path.display(),
-                    meta.len(),
-                    runtime.captured_width,
-                    runtime.captured_height,
-                    runtime.captured_bytes,
-                    runtime.captured_format,
-                    runtime.captured_sha256
-                );
-                if runtime.config.exit_on_capture {
-                    exit.write(AppExit::Success);
-                }
+        let destination = runtime.config.artifact().path().to_path_buf();
+        let Some(temp) = runtime.temp.take() else {
+            error!(
+                "[classic-capture] FAILED missing guarded temp for destination={}",
+                destination.display()
+            );
+            if runtime.config.exit_on_capture {
+                exit.write(AppExit::error());
             }
-            _ => {
+            return;
+        };
+        match temp.finalize() {
+            Ok(()) => match std::fs::read(&destination) {
+                Ok(bytes) if !bytes.is_empty() => {
+                    let file_sha256 =
+                        d2s_classic_assets::to_hex(&d2s_classic_assets::sha256_bytes(&bytes));
+                    info!(
+                        "[classic-capture] complete path={} file_bytes={} file_sha256={} width={} height={} raw_bytes={} format={} raw_bytes_sha256={}",
+                        destination.display(),
+                        bytes.len(),
+                        file_sha256,
+                        runtime.captured_width,
+                        runtime.captured_height,
+                        runtime.captured_bytes,
+                        runtime.captured_format,
+                        runtime.captured_sha256
+                    );
+                    if runtime.config.exit_on_capture {
+                        exit.write(AppExit::Success);
+                    }
+                }
+                _ => {
+                    error!(
+                        "[classic-capture] FAILED destination missing or empty after rename path={}",
+                        destination.display()
+                    );
+                    if runtime.config.exit_on_capture {
+                        exit.write(AppExit::error());
+                    }
+                }
+            },
+            Err(error) => {
                 error!(
-                    "[classic-capture] FAILED path={} file_missing_or_empty_after_checks={}",
-                    path.display(),
-                    runtime.finish_checks
+                    "[classic-capture] FAILED finalize destination={} error={error}",
+                    destination.display()
                 );
                 if runtime.config.exit_on_capture {
                     exit.write(AppExit::error());
                 }
+            }
+        }
+        return;
+    }
+    if runtime.requested {
+        runtime.wait_updates = runtime.wait_updates.saturating_add(1);
+        if runtime.wait_updates >= MAX_CAPTURE_WAIT_UPDATES {
+            runtime.finished = true;
+            // Drop any self-created guarded temp; never touch destinations.
+            runtime.temp = None;
+            error!(
+                "[classic-capture] FAILED timeout waiting for ScreenshotCaptured destination={}",
+                runtime.config.artifact().path().display()
+            );
+            if runtime.config.exit_on_capture {
+                exit.write(AppExit::error());
             }
         }
     }
@@ -958,53 +972,46 @@ mod tests {
     }
 
     #[test]
-    fn capture_config_rejects_bad_shape_and_paths_inside_pack_root() {
-        let good = ClassicCaptureConfig::new("artifact.png");
-        good.validate_shape().unwrap();
-        assert!(ClassicCaptureConfig::new("").validate_shape().is_err());
-        assert!(
-            ClassicCaptureConfig::new("artifact.jpg")
-                .validate_shape()
-                .is_err()
+    fn capture_config_requires_guard_artifact_and_bounded_frames() {
+        use crate::classic::capture::CaptureArtifactRoot;
+        let base = std::env::temp_dir().join(format!(
+            "d2s-bevy-scene-capture-config-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let workspace = base.join("workspace");
+        std::fs::create_dir_all(workspace.join(".git")).unwrap();
+        std::fs::write(workspace.join("Cargo.toml"), "[workspace]\n").unwrap();
+        std::fs::write(workspace.join(".gitignore"), "**/.local/\n").unwrap();
+        let root = CaptureArtifactRoot::from_workspace_root(&workspace).unwrap();
+        let artifact = root
+            .artifact(std::path::Path::new(".local/artifacts/scene-shot.png"))
+            .unwrap();
+        assert!(!workspace.join(".local").exists());
+        let config = ClassicCaptureConfig::new(artifact);
+        assert_eq!(
+            config.after_frames(),
+            ClassicCaptureConfig::DEFAULT_AFTER_FRAMES
         );
-        assert!(
-            ClassicCaptureConfig::new("artifact.png")
-                .with_after_frames(0)
-                .validate_shape()
-                .is_err()
-        );
-        assert!(
-            ClassicCaptureConfig::new("artifact.png")
-                .with_after_frames(ClassicCaptureConfig::MAX_AFTER_FRAMES + 1)
-                .validate_shape()
-                .is_err()
-        );
-
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let base = std::env::temp_dir().join(format!(
-                "d2s-bevy-capture-guard-{}-{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos())
-                    .unwrap_or(0)
-            ));
-            let pack = base.join("pack");
-            let out = base.join("out");
-            std::fs::create_dir_all(pack.join("inside")).unwrap();
-            std::fs::create_dir_all(&out).unwrap();
-            let inside = pack.join("inside/shot.png");
-            assert!(matches!(
-                ClassicCaptureConfig::new(&inside).ensure_outside_pack_root(&pack),
-                Err(ClassicSceneError::InvalidCapturePath { .. })
-            ));
-            let outside = out.join("shot.png");
-            ClassicCaptureConfig::new(&outside)
-                .ensure_outside_pack_root(&pack)
-                .unwrap();
-            let _ = std::fs::remove_dir_all(&base);
-        }
+        assert!(config.exit_on_capture());
+        assert!(matches!(
+            config.clone().with_after_frames(0),
+            Err(ClassicSceneError::InvalidCapturePath { .. })
+        ));
+        assert!(matches!(
+            config
+                .clone()
+                .with_after_frames(ClassicCaptureConfig::MAX_AFTER_FRAMES + 1),
+            Err(ClassicSceneError::InvalidCapturePath { .. })
+        ));
+        let valid_config = config.with_after_frames(8).unwrap();
+        assert_eq!(valid_config.after_frames(), 8);
+        ClassicScenePlugin::new(test_scene(), Some(valid_config)).unwrap();
+        assert!(!workspace.join(".local").exists());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

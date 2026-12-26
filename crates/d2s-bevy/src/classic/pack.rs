@@ -282,12 +282,13 @@ impl ClassicFrameResolver {
         let timings = TimingsDocument::from_json_bytes(&timings_bytes)?;
         let fallen_rel = AssetRelPath::parse(FALLEN1_MANIFEST_PATH)?;
         let fallen_bytes = self.read_retained(&fallen_rel)?;
-        let fallen_value: serde_json::Value =
-            serde_json::from_slice(&fallen_bytes).map_err(|error| {
-                ClassicAssetError::Manifest(d2s_classic_assets::ManifestError::Json(format!(
-                    "{FALLEN1_MANIFEST_PATH}: {error}"
-                )))
-            })?;
+        // Strict duplicate-key JSON parse: a raw monster look manifest is not
+        // protected by the top-level monsters.json/timings.json hashes and
+        // `serde_json::Value` would silently overwrite duplicate mode keys.
+        let fallen_value = d2s_classic_assets::terrain::parse_strict_json_bytes(
+            &fallen_bytes,
+            FALLEN1_MANIFEST_PATH,
+        )?;
         let modes =
             fallen_value
                 .as_object()
@@ -885,6 +886,42 @@ mod tests {
         .into_bytes()
     }
 
+    fn provenance_bytes_multi(manifests: &[(&str, &[u8])], media: &[(&str, u64)]) -> Vec<u8> {
+        let manifest_json = manifests
+            .iter()
+            .map(|(path, bytes)| {
+                format!(
+                    r#"{{"path": "{path}", "bytes": {}, "sha256": "{}"}}"#,
+                    bytes.len(),
+                    to_hex(&sha256_bytes(bytes))
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let media_json = media
+            .iter()
+            .map(|(path, files)| format!(r#"{{"path": "{path}", "files": {files}}}"#))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            r#"{{
+                "probe": "Matching player-owned CLASSIC-install bounded test fixture",
+                "build_pin": {{"build": "test-build"}},
+                "run_status": {{"exitCode": 0, "error": null}},
+                "checks": {{
+                    "all_selected_manifests_present_and_valid_json": true,
+                    "all_selected_pinned_manifest_names_match": true
+                }},
+                "parts": [{{
+                    "part": "Monsters",
+                    "manifests": [{manifest_json}],
+                    "media": [{media_json}]
+                }}]
+            }}"#
+        )
+        .into_bytes()
+    }
+
     fn write(path: &std::path::Path, bytes: &[u8]) {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).unwrap();
@@ -951,6 +988,52 @@ mod tests {
             }
             other => panic!("expected typed missing content, got {other:?}"),
         }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn hash_correct_duplicate_fallen1_manifest_is_rejected_strictly() {
+        let base = temp_dir("fallen-dup");
+        let root = base.join("root");
+        let monsters = br#"{"fallen1":{"NU":4}}"#;
+        let timings =
+            br#"{"version":1,"looks":{"fallen1":{"NU":{"framesPerDirection":1,"fps":25,"events":{}}}}}"#;
+        // Valid JSON that a loose serde_json::Value parse would collapse
+        // (last NU wins); the strict guard must reject the duplicate key.
+        let fallen = br#"{"NU":0,"NU":0}"#;
+        write(&root.join("monsters.json"), monsters);
+        write(&root.join("timings.json"), timings);
+        write(&root.join("sprites/monsters/fallen1.json"), fallen);
+        let prov = provenance_bytes_multi(
+            &[("monsters.json", monsters), ("timings.json", timings)],
+            &[("sprites/monsters", 1)],
+        );
+        let prov_path = base.join("provenance.json");
+        write(&prov_path, &prov);
+        // The pack guard accepts the hash-correct fixture before parsing.
+        let pack = LocalClassicPack::open(&root, &prov_path).expect("open hash-correct fixture");
+        let verified = pack
+            .read_verified_manifest(
+                &AssetRelPath::parse("monsters.json").unwrap(),
+                SLICE_MAX_FILE_BYTES,
+            )
+            .unwrap();
+        assert_eq!(verified, monsters);
+        let mut resolver = ClassicFrameResolver::open(&root, &prov_path).unwrap();
+        let error = resolver.resolve_frame(2, 0, 4, 0).unwrap_err();
+        match error {
+            ClassicSceneError::Terrain(d2s_classic_assets::TerrainError::DuplicateJsonKey {
+                subject,
+                key,
+            }) => {
+                assert_eq!(subject, "sprites/monsters/fallen1.json");
+                assert_eq!(key, "NU");
+            }
+            other => panic!("expected typed duplicate-key terrain error, got {other:?}"),
+        }
+        // Loose serde_json parsing would have silently overwritten the key.
+        let loose: serde_json::Value = serde_json::from_slice(fallen).unwrap();
+        assert_eq!(loose["NU"], serde_json::json!(0));
         let _ = std::fs::remove_dir_all(&base);
     }
 }

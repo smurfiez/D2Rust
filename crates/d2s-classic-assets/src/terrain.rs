@@ -11,20 +11,30 @@
 //! `{x, y, corners, kind}` cut pieces).
 //!
 //! The original TypeScript sources were read from the pinned read-only
-//! reference kit `d2-survivors-web/work/build/web/kit/modules.json.gz`
-//! (embedded source maps): `/src/game/ground.ts` (`cumulativeWeights`,
-//! `pathTiles`, `Ground.tileOn`, `Ground.layout`, `pick`) and
-//! `/src/game/borderEdge.ts` (`hash(tx, ty)`, `borderDistance`, `edgeOffset`,
-//! `tileCorners`, `wholeTileInNext`). The matching compiled behavior is also
-//! visible in the deminified bundle `report-DaUouwmX.js`. The exact rules
-//! implemented here are:
+//! reference kit `d2-survivors-web/extracted/desktop/dist/replay-kit`
+//! (`kit.json`: build `20261224.1`, commit `b9cdbd537`, matching this
+//! repository's behavior pin; `modules.json.gz` SHA-256
+//! `b317035255d16a886050fce964310a0ff930fe4efed8d4fea0e7f31f2c708d4f`;
+//! the same pinned contents are present at `work/build/test-new/kit`).
+//! Embedded source maps were decoded for `/src/game/ground.ts` (SHA-256
+//! `90b533c851151f06f40886c8034c7daa2a0fd8d985264469ad32798d08be5007`;
+//! `cumulativeWeights`, `pathTiles`, `Ground.tileOn`, `Ground.layout`, `pick`)
+//! and `/src/game/borderEdge.ts` (SHA-256
+//! `3cd0e46c116c77d5378f1bb3ea247a57017ce1800e21a5a2539ce7c5d7ac896c`;
+//! `hash(tx, ty)`, `borderDistance`, `edgeOffset`, `tileCorners`,
+//! `wholeTileInNext`). The older `work/build/web/kit` directory is build
+//! `20261222.1`/commit `64d7f79a4`, not this pin, and is not used as
+//! provenance even though these two module contents are byte-identical there.
+//! The exact rules implemented here are:
 //!
 //! * Tile cells are `160x80` pixels inside an atlas with stride `162x82`
 //!   (`TILE_CELL_WIDTH`/`TILE_CELL_HEIGHT`/`TILE_STRIDE_X`/`TILE_STRIDE_Y`).
-//! * `Ground.layout` lays lattice cell `(tx, ty)` at
+//! * `Ground.layout` places a default-anchored (top-left) `160x80` sprite at
 //!   `sprite.position = (col*80 - 80, row*40 - 40)` with `col = tx - ty`,
-//!   `row = tx + ty`, i.e. the tile center is
-//!   `(80 * (tx - ty - 1), 40 * (tx + ty - 1))` in right/down pixels.
+//!   `row = tx + ty`. That is the sprite's top-left; the rendered tile
+//!   **center** is `top-left + (80, 40) = (80 * (tx - ty), 40 * (tx + ty))`
+//!   in right/down pixels. Bevy sprites are center-anchored, so placement
+//!   uses this unshifted center directly (no extra offset).
 //! * Slot-weighted cumulative rarity (`cumulativeWeights`): each tile's weight
 //!   is `slots[tile.slot].share * (rarity / slotRaritySum)` when its slot's
 //!   rarity sum is positive, else `share / slotTileCount`. Weights are summed
@@ -36,8 +46,11 @@
 //!   `ground.ts`): wrapping 32-bit `Math.imul` mixer with constants
 //!   `0x27d4eb2d` (tx), `0x165667b1` (ty), `0x85ebca6b` (shift 15) and
 //!   `0xc2b2ae35` (shift 13), returning `((h ^ (h >>> 16)) >>> 0) / 2^32`.
-//! * `paths` override (`Ground.tileOn`): when a runtime path-network slot is
-//!   supplied and maps to tiles, the path tile is chosen with
+//! * `paths` override (`Ground.tileOn`): the source test is
+//!   `const variants = sub ? floor.paths?.[sub] : undefined;` — a runtime sub
+//!   index of `0` is falsy and must fall back to the weighted cumulative table,
+//!   even if a manifest maps key `0`. When a nonzero runtime path-network slot
+//!   is supplied and maps to tiles, the path tile is chosen with
 //!   `floor(hash(ty + 41, tx - 13) * pathTileCount)` instead of the weighted
 //!   cumulative table. Deriving the runtime walkable path network is outside
 //!   this manifest module; the probe passes `None`, which is exactly the
@@ -58,6 +71,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+use serde::de::{self, Deserialize, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 
 use crate::geometry::{PixelSize, URect};
@@ -93,6 +107,10 @@ pub const MAX_TERRAIN_PATH_ENTRIES: usize = 1024;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TerrainError {
     Json(String),
+    DuplicateJsonKey {
+        subject: String,
+        key: String,
+    },
     NotAnObject {
         subject: &'static str,
     },
@@ -139,6 +157,9 @@ impl fmt::Display for TerrainError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Json(reason) => write!(f, "terrain JSON error: {reason}"),
+            Self::DuplicateJsonKey { subject, key } => {
+                write!(f, "terrain {subject} contains duplicate JSON key {key:?}")
+            }
             Self::NotAnObject { subject } => write!(f, "terrain {subject} must be a JSON object"),
             Self::MissingField { subject, field } => {
                 write!(f, "terrain {subject} is missing required field {field}")
@@ -269,8 +290,7 @@ pub struct TerrainManifest {
 impl TerrainManifest {
     /// Parse and strictly validate a `tiles.json` document.
     pub fn from_json_bytes(bytes: &[u8]) -> Result<Self, TerrainError> {
-        let value: Value = serde_json::from_slice(bytes)
-            .map_err(|error| TerrainError::Json(format!("tiles.json: {error}")))?;
+        let value = parse_strict_json_bytes(bytes, "tiles.json")?;
         Self::from_value(&value)
     }
 
@@ -322,6 +342,121 @@ impl TerrainManifest {
             .ok_or_else(|| TerrainError::MissingArea {
                 area: area_id.to_string(),
             })
+    }
+}
+
+/// Parse JSON preserving strict schema shape by rejecting duplicate object
+/// keys at every nesting level (including keys that alias only after UTF
+/// escape decoding, since `serde_json` decodes keys before `visit_map` sees
+/// them). `serde_json::Value` alone would silently overwrite earlier entries.
+/// Values are validated later by the callers' bounded parsers.
+pub fn parse_strict_json_bytes(bytes: &[u8], subject: &str) -> Result<Value, TerrainError> {
+    struct Strict(Value);
+    impl<'de> Deserialize<'de> for Strict {
+        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            struct StrictVisitor;
+            impl<'de> Visitor<'de> for StrictVisitor {
+                type Value = Strict;
+
+                fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    formatter.write_str("a JSON value")
+                }
+
+                fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E> {
+                    Ok(Strict(Value::Bool(value)))
+                }
+
+                fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E> {
+                    Ok(Strict(Value::Number(value.into())))
+                }
+
+                fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
+                    Ok(Strict(Value::Number(value.into())))
+                }
+
+                fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E>
+                where
+                    E: de::Error,
+                {
+                    serde_json::Number::from_f64(value)
+                        .map(|number| Strict(Value::Number(number)))
+                        .ok_or_else(|| E::custom("non-finite JSON number"))
+                }
+
+                fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+                    Ok(Strict(Value::String(value.to_string())))
+                }
+
+                fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
+                    Ok(Strict(Value::String(value)))
+                }
+
+                fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                    Ok(Strict(Value::Null))
+                }
+
+                fn visit_none<E>(self) -> Result<Self::Value, E> {
+                    Ok(Strict(Value::Null))
+                }
+
+                fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+                where
+                    D: serde::Deserializer<'de>,
+                {
+                    Strict::deserialize(deserializer)
+                }
+
+                fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+                where
+                    A: SeqAccess<'de>,
+                {
+                    let mut out = Vec::new();
+                    while let Some(Strict(value)) = seq.next_element()? {
+                        out.push(value);
+                    }
+                    Ok(Strict(Value::Array(out)))
+                }
+
+                fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+                where
+                    A: MapAccess<'de>,
+                {
+                    let mut out = Map::new();
+                    while let Some(key) = map.next_key::<String>()? {
+                        if out.contains_key(&key) {
+                            return Err(de::Error::custom(format!("duplicate JSON key \"{key}\"")));
+                        }
+                        let Strict(value) = map.next_value()?;
+                        out.insert(key, value);
+                    }
+                    Ok(Strict(Value::Object(out)))
+                }
+            }
+            deserializer.deserialize_any(StrictVisitor)
+        }
+    }
+    match serde_json::from_slice::<Strict>(bytes) {
+        Ok(Strict(value)) => Ok(value),
+        Err(error) => {
+            let message = error.to_string();
+            if let Some(rest) = message.split("duplicate JSON key ").nth(1) {
+                let key = rest
+                    .split(" at line ")
+                    .next()
+                    .unwrap_or(rest)
+                    .trim()
+                    .trim_matches('"')
+                    .to_string();
+                return Err(TerrainError::DuplicateJsonKey {
+                    subject: subject.to_string(),
+                    key,
+                });
+            }
+            Err(TerrainError::Json(format!("{subject}: {message}")))
+        }
     }
 }
 
@@ -722,16 +857,23 @@ impl TerrainArea {
 
     /// Select the manifest tile index for integer cell `(tx, ty)`.
     ///
-    /// `path_slot` carries the runtime walkable path-network slot for this
-    /// cell when available; `None` is the reference `pathsOf == null` branch
-    /// and uses the slot-weighted cumulative table.
+    /// `path_slot` carries the runtime walkable path-network sub index for
+    /// this cell when available; `None` is the reference `pathsOf == null`
+    /// branch and uses the slot-weighted cumulative table. Following the
+    /// reference `sub ? floor.paths?.[sub] : undefined`, `Some(0)` also uses
+    /// the weighted cumulative table (only nonzero sub indices consult
+    /// `paths`).
     pub fn select_tile_index(
         &self,
         tx: i32,
         ty: i32,
         path_slot: Option<u32>,
     ) -> Result<usize, TerrainError> {
-        if let Some(path_slot) = path_slot
+        // Reference `Ground.tileOn`: `const variants = sub ? floor.paths?.[sub] : undefined`.
+        // A runtime sub index of 0 is falsy in the source and must fall back
+        // to the weighted cumulative pick; only nonzero sub indices consult
+        // the `paths` mapping.
+        if let Some(path_slot) = path_slot.filter(|slot| *slot != 0)
             && let Some(inner_slot) = self.paths.as_ref().and_then(|paths| paths.get(&path_slot))
         {
             let path_tiles: Vec<usize> = self
@@ -853,20 +995,22 @@ impl TerrainArea {
 }
 
 /// Center of integer logical tile cell `(tx, ty)` in right/down logical pixels:
-/// `(80 * (tx - ty - 1), 40 * (tx + ty - 1))`.
+/// `(80 * (tx - ty), 40 * (tx + ty))`. The source `ground.ts` places a
+/// default top-left anchored `160x80` sprite at
+/// `(80 * (tx - ty - 1), 40 * (tx + ty - 1))`; the rendered center adds
+/// `(80, 40)` to that top-left. Bevy sprites use the default center anchor, so
+/// the transform translation is this center directly.
 pub fn tile_center(tx: i32, ty: i32) -> Result<(i32, i32), TerrainError> {
     let tx64 = i64::from(tx);
     let ty64 = i64::from(ty);
     let x = tx64
         .checked_sub(ty64)
-        .and_then(|diff| diff.checked_sub(1))
         .and_then(|diff| diff.checked_mul(TILE_CENTER_X_STEP))
         .ok_or_else(|| TerrainError::ArithmeticOverflow {
             subject: "tile center x".to_string(),
         })?;
     let y = tx64
         .checked_add(ty64)
-        .and_then(|sum| sum.checked_sub(1))
         .and_then(|sum| sum.checked_mul(TILE_CENTER_Y_STEP))
         .ok_or_else(|| TerrainError::ArithmeticOverflow {
             subject: "tile center y".to_string(),
@@ -1062,6 +1206,65 @@ mod tests {
     }
 
     #[test]
+    fn rejects_duplicate_json_keys_at_every_nested_level_including_escaped_aliases() {
+        // Every case is valid JSON that a plain serde_json::Value parse would
+        // silently collapse (last key wins). Strict parsing must reject it.
+        let cases: Vec<(&str, &str)> = vec![
+            (r#"{"areas": {}, "areas": {}}"#, "areas"),
+            (
+                r#"{"areas": {"moor": {"file": "tiles/a.png", "file": "tiles/b.png", "levelType": "x", "slots": [], "tiles": []}}}"#,
+                "file",
+            ),
+            (
+                r#"{"areas": {"moor": {"file": "tiles/a.png", "levelType": "x", "slots": [{"share": 1, "share": 0, "file": "a.dt1", "main": 0, "sub": 0}], "tiles": []}}}"#,
+                "share",
+            ),
+            (
+                r#"{"areas": {"moor": {"file": "tiles/a.png", "levelType": "x", "slots": [{"share": 1, "file": "a.dt1", "main": 0, "sub": 0}], "tiles": [{"x": 0, "y": 0, "slot": 0, "rarity": 1, "rarity": 2}]}}}"#,
+                "rarity",
+            ),
+            (
+                r#"{"areas": {"moor": {"file": "tiles/a.png", "levelType": "x", "slots": [{"share": 1, "file": "a.dt1", "main": 0, "sub": 0}], "tiles": [{"x": 0, "y": 0, "slot": 0, "rarity": 1}], "paths": {"1": 0, "1": 0}}}}"#,
+                "1",
+            ),
+            (
+                r#"{"areas": {"moor": {"file": "tiles/a.png", "levelType": "x", "slots": [{"share": 1, "file": "a.dt1", "main": 0, "sub": 0}], "tiles": [{"x": 0, "y": 0, "slot": 0, "rarity": 1}], "borders": {"t": [{"x": 0, "y": 0, "corners": 1, "corners": 2, "kind": "cut"}]}}}}"#,
+                "corners",
+            ),
+            (
+                r#"{"areas": {"moor": {"file": "tiles/a.png", "levelType": "x", "slots": [{"share": 1, "file": "a.dt1", "main": 0, "sub": 0}], "tiles": [{"x": 0, "y": 0, "slot": 0, "rarity": 1}]}, "moor": {"file": "tiles/b.png", "levelType": "x", "slots": [], "tiles": []}}}"#,
+                "moor",
+            ),
+            // UTF-escaped alias for the same decoded key.
+            (
+                r#"{"areas": {"moor": {"file": "tiles/a.png", "leve\u006cType": "x", "levelType": "y", "slots": [], "tiles": []}}}"#,
+                "levelType",
+            ),
+            (
+                r#"{"areas": {"moor": {"file": "tiles/a.png", "levelType": "x", "slots": [{"share": 1, "sh\u0061re": 0, "file": "a.dt1", "main": 0, "sub": 0}], "tiles": []}}}"#,
+                "share",
+            ),
+            (
+                r#"{"areas": {"m\u006fo\u0072": {"file": "tiles/a.png", "levelType": "x", "slots": [], "tiles": []}, "moor": {"file": "tiles/b.png", "levelType": "x", "slots": [], "tiles": []}}}"#,
+                "moor",
+            ),
+        ];
+        for (raw, expected_key) in cases {
+            let error = TerrainManifest::from_json_bytes(raw.as_bytes()).unwrap_err();
+            match error {
+                TerrainError::DuplicateJsonKey { subject, key } => {
+                    assert_eq!(subject, "tiles.json");
+                    assert_eq!(key, expected_key, "raw: {raw}");
+                }
+                other => panic!("expected DuplicateJsonKey for {raw}, got {other:?}"),
+            }
+        }
+        // A clean document with escapes that do not alias still parses.
+        let clean = r#"{"areas": {"moor": {"file": "tiles/a.png", "leve\u006cType": "x", "slots": [{"share": 1, "file": "a.dt1", "main": 0, "sub": 0}], "tiles": [{"x": 0, "y": 0, "slot": 0, "rarity": 1}]}}}"#;
+        assert!(TerrainManifest::from_json_bytes(clean.as_bytes()).is_ok());
+    }
+
+    #[test]
     fn cumulative_weights_match_reference_arity_and_zero_share_behaviour() {
         let manifest = TerrainManifest::from_value(&sample_manifest()).unwrap();
         let moor = manifest.require_area("moor").unwrap();
@@ -1100,8 +1303,9 @@ mod tests {
 
     #[test]
     fn floor_hash_matches_reference_javascript_vectors() {
-        // Golden values produced by the pinned deminified JS hashes with Node
-        // (exact u32/2^32 arithmetic; also expressed as integer top-32 bits).
+        // Golden values derived from the pinned `borderEdge.ts` `hash(tx, ty)`
+        // constants (`0x27d4eb2d`, `0x165667b1`, `0x85ebca6b`, `0xc2b2ae35`) with
+        // Node (exact u32/2^32 arithmetic; also expressed as integer top-32 bits).
         let floor_vectors = [
             (0, 0, 0u32),
             (1, 0, 2_163_570_162),
@@ -1130,16 +1334,55 @@ mod tests {
         assert_eq!(moor.select_tile_index(1, 0, Some(1)).unwrap(), 3);
         // A path slot with no tiles/mapping falls back to the base floor.
         assert_eq!(moor.select_tile_index(1, 0, Some(2)).unwrap(), 1);
-        // Tile center formula: (80*(tx-ty-1), 40*(tx+ty-1)).
-        assert_eq!(tile_center(0, 0).unwrap(), (-80, -40));
-        assert_eq!(tile_center(1, 0).unwrap(), (0, 0));
-        assert_eq!(tile_center(0, 1).unwrap(), (-160, 0));
-        assert_eq!(tile_center(1, 1).unwrap(), (-80, 40));
-        assert_eq!(tile_center(-1, 0).unwrap(), (-160, -80));
+        // Tile center formula: (80*(tx-ty), 40*(tx+ty)); tile (0,0) is at
+        // the origin, matching the reference default top-left position plus
+        // half the 160x80 texture.
+        assert_eq!(tile_center(0, 0).unwrap(), (0, 0));
+        assert_eq!(tile_center(1, 0).unwrap(), (80, 40));
+        assert_eq!(tile_center(0, 1).unwrap(), (-80, 40));
+        assert_eq!(tile_center(1, 1).unwrap(), (0, 80));
+        assert_eq!(tile_center(-1, 0).unwrap(), (-80, -40));
         assert!(matches!(
             tile_center(i32::MAX, i32::MIN),
             Err(TerrainError::ArithmeticOverflow { .. } | TerrainError::ValueOutOfRange { .. })
         ));
+        // Reference falsy-sub behavior: path slot 0 must NOT activate
+        // `paths[0]`, while nonzero path slots still do.
+        let with_zero_path = TerrainManifest::from_value(&json!({
+            "areas": {"p": {
+                "file": "tiles/p.png", "levelType": "x",
+                "slots": [
+                    {"share": 1, "file": "a.dt1", "main": 0, "sub": 0},
+                    {"share": 0, "file": "a.dt1", "main": 0, "sub": 1}
+                ],
+                "tiles": [
+                    {"x": 0, "y": 0, "slot": 0, "rarity": 2},
+                    {"x": 162, "y": 0, "slot": 0, "rarity": 1},
+                    {"x": 324, "y": 0, "slot": 1, "rarity": 1}
+                ],
+                "paths": {"0": 0, "1": 1}
+            }}
+        }))
+        .unwrap();
+        let p = with_zero_path.require_area("p").unwrap();
+        for (tx, ty) in [(0, 0), (1, 0), (0, 1), (1, 1), (-2, 3)] {
+            let base = p.select_tile_index(tx, ty, None).unwrap();
+            assert_eq!(
+                p.select_tile_index(tx, ty, Some(0)).unwrap(),
+                base,
+                "Some(0) must equal base weighted selection at ({tx},{ty})"
+            );
+            assert!(base < 2, "base selection only chooses slot-0 tiles");
+        }
+        // A nonzero mapped slot still selects its path tile index.
+        assert_eq!(p.select_tile_index(1, 0, Some(1)).unwrap(), 2);
+        assert_eq!(p.select_tile_index(0, 0, Some(1)).unwrap(), 2);
+        // A nonzero sub with no mapping falls back to weighted selection.
+        assert_eq!(
+            p.select_tile_index(1, 0, Some(7)).unwrap(),
+            p.select_tile_index(1, 0, None).unwrap()
+        );
+
         // Source rect bounds and stride alignment.
         let rect = moor.tile_source_rect(1, PixelSize::new(600, 200)).unwrap();
         assert_eq!(rect, URect::new(162, 0, 160, 80));
@@ -1201,7 +1444,7 @@ mod tests {
         assert_eq!(cumulative[11], 1.0);
         assert_eq!(cumulative[12], 1.0);
         assert_eq!(cumulative.len(), 68);
-        // Real golden cell selections from the pinned bundle hash.
+        // Real golden cell selections from the pinned `borderEdge.ts` hash.
         let expectations = [
             (0, 0, 0usize, 0u32),
             (1, 0, 6, 972),
@@ -1239,5 +1482,72 @@ mod tests {
             crate::to_hex(&crate::sha256_bytes(&cold_png)),
             "snapshot Blood Moor/Cold Plains atlas bytes are identical"
         );
+
+        // Valid source mutation: mutate the real `tiles.json` bytes by adding a
+        // duplicate `blood-moor` key, write a hash-correct provenance entry in
+        // a temporary pack, prove the pack hash guard accepts the bytes, and
+        // prove strict parsing still rejects the duplicate key.
+        let text = String::from_utf8(bytes.clone()).expect("tiles.json is UTF-8");
+        let needle = "\"blood-moor\": {";
+        let at = text.find(needle).expect("blood-moor entry present");
+        let injected = "\"blood-moor\": {\"file\":\"tiles/blood-moor.png\",\"levelType\":\"DUP\",\"slots\":[],\"tiles\":[]}, ";
+        let mut mutated = String::with_capacity(text.len() + injected.len());
+        mutated.push_str(&text[..at]);
+        mutated.push_str(injected);
+        mutated.push_str(&text[at..]);
+        let mutated_bytes = mutated.into_bytes();
+        // Sanity: a loose value parse silently accepts and collapses it.
+        let loose: serde_json::Value = serde_json::from_slice(&mutated_bytes).unwrap();
+        assert!(
+            loose
+                .get("areas")
+                .and_then(|a| a.get("blood-moor"))
+                .is_some()
+        );
+        let base = std::env::temp_dir().join(format!(
+            "d2s-classic-assets-terrain-dup-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        let temp_root = base.join("snapshot");
+        std::fs::create_dir_all(&temp_root).unwrap();
+        std::fs::write(temp_root.join("tiles.json"), &mutated_bytes).unwrap();
+        let sha = crate::to_hex(&crate::sha256_bytes(&mutated_bytes));
+        let provenance_json = format!(
+            r#"{{
+                "probe": "Matching player-owned CLASSIC-install bounded test fixture",
+                "build_pin": {{"build": "test-build"}},
+                "run_status": {{"exitCode": 0, "error": null}},
+                "checks": {{
+                    "all_selected_manifests_present_and_valid_json": true,
+                    "all_selected_pinned_manifest_names_match": true
+                }},
+                "parts": [{{
+                    "part": "Floor tiles",
+                    "manifests": [{{"path": "tiles.json", "bytes": {}, "sha256": "{sha}"}}],
+                    "media": [{{"path": "tiles", "files": 1}}]
+                }}]
+            }}"#,
+            mutated_bytes.len()
+        );
+        let provenance_path = base.join("provenance.json");
+        std::fs::write(&provenance_path, provenance_json).unwrap();
+        let mutated_pack =
+            crate::LocalClassicPack::open(&temp_root, &provenance_path).expect("open temp pack");
+        let verified = mutated_pack
+            .read_verified_manifest(&manifest_rel, crate::SLICE_MAX_FILE_BYTES)
+            .expect("hash-correct mutated manifest passes provenance hash");
+        assert_eq!(verified, mutated_bytes);
+        match TerrainManifest::from_json_bytes(&verified).unwrap_err() {
+            TerrainError::DuplicateJsonKey { subject, key } => {
+                assert_eq!(subject, "tiles.json");
+                assert_eq!(key, "blood-moor");
+            }
+            other => panic!("expected duplicate key denial, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

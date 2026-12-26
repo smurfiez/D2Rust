@@ -16,13 +16,18 @@
 //!
 //! No home directory is compiled in; no runtime file is written under the
 //! pack. `--classic-capture` is an explicit opt-in bounded screenshot path for
-//! the native probe (it must be outside the pack root and use `.png`).
+//! the native probe. It is confined to the canonical workspace's gitignored
+//! `.local/artifacts` root (relative to the workspace, or an absolute path
+//! under that root), must use `.png`, must not escape via `..`, `.git`
+//! components or symlinks, and is written through a guarded same-directory
+//! temp file with atomic rename. No capture config means no artifact writes.
 
 use std::ffi::OsString;
 use std::path::PathBuf;
 
 use d2s_bevy::{
-    AppExit, ClassicCaptureConfig, build_app, build_classic_scene_app, prepare_classic_probe_scene,
+    AppExit, CaptureArtifactRoot, ClassicCaptureConfig, build_app, build_classic_scene_app,
+    prepare_classic_probe_scene,
 };
 
 const USAGE: &str = "usage: d2s-desktop [--classic-pack-root <snapshot-root> --classic-provenance <provenance.json> [--classic-capture <artifact.png>]]";
@@ -90,14 +95,48 @@ fn parse_cli(args: impl IntoIterator<Item = OsString>) -> Result<Cli, String> {
     })
 }
 
-fn run_classic(pack_root: PathBuf, provenance: PathBuf, capture: Option<PathBuf>) -> AppExit {
-    let capture = capture.map(ClassicCaptureConfig::new);
-    if let Some(config) = &capture
-        && let Err(error) = config.ensure_outside_pack_root(&pack_root)
-    {
-        eprintln!("classic capture rejected: {error}");
-        return AppExit::error();
+/// Resolve `--classic-capture` through the strong capture guard. Relative
+/// paths are interpreted against the canonical workspace root; absolute paths
+/// must lie under its gitignored `.local/artifacts` root. When `workspace_root`
+/// is `None`, the workspace is discovered from the current directory.
+fn resolve_capture_config(
+    requested: &std::path::Path,
+    workspace_root: Option<&std::path::Path>,
+    pack_root: &std::path::Path,
+) -> Result<ClassicCaptureConfig, String> {
+    let root = match workspace_root {
+        Some(root) => CaptureArtifactRoot::from_workspace_root(root),
+        None => CaptureArtifactRoot::discover_from_cwd(),
     }
+    .map_err(|error| format!("classic capture root rejected: {error}"))?;
+    let artifact = root
+        .artifact(requested)
+        .map_err(|error| format!("classic capture rejected: {error}"))?;
+    artifact
+        .ensure_outside_pack_root(pack_root)
+        .map_err(|error| format!("classic capture rejected: {error}"))?;
+    Ok(ClassicCaptureConfig::new(artifact))
+}
+
+/// Classic entrypoint with an explicit workspace root (used by unit tests for
+/// CLI path-confinement checks). No window is created until all capture path
+/// checks and bounded asset preparation succeed.
+fn run_classic_in_workspace(
+    pack_root: PathBuf,
+    provenance: PathBuf,
+    capture: Option<PathBuf>,
+    workspace_root: Option<&std::path::Path>,
+) -> AppExit {
+    let capture_config = match capture.as_deref() {
+        Some(requested) => match resolve_capture_config(requested, workspace_root, &pack_root) {
+            Ok(config) => Some(config),
+            Err(error) => {
+                eprintln!("{error}");
+                return AppExit::error();
+            }
+        },
+        None => None,
+    };
     let prepared = match prepare_classic_probe_scene(&pack_root, &provenance) {
         Ok(prepared) => prepared,
         Err(error) => {
@@ -108,13 +147,17 @@ fn run_classic(pack_root: PathBuf, provenance: PathBuf, capture: Option<PathBuf>
     for line in prepared.report.summary_lines() {
         println!("{line}");
     }
-    match build_classic_scene_app(prepared, capture) {
+    match build_classic_scene_app(prepared, capture_config) {
         Ok(mut app) => app.run(),
         Err(error) => {
             eprintln!("classic scene app failed: {error}");
             AppExit::error()
         }
     }
+}
+
+fn run_classic(pack_root: PathBuf, provenance: PathBuf, capture: Option<PathBuf>) -> AppExit {
+    run_classic_in_workspace(pack_root, provenance, capture, None)
 }
 
 /// Native entrypoint. No arguments run the shared Gate 1 demonstration app
@@ -211,5 +254,184 @@ mod tests {
         );
         assert!(parse_cli(os_args(&["--classic-pack-root"])).is_err());
         assert!(parse_cli(os_args(&["--unknown"])).is_err());
+    }
+
+    struct CliWorkspace {
+        base: PathBuf,
+        workspace: PathBuf,
+        pack: PathBuf,
+    }
+
+    impl CliWorkspace {
+        fn new(tag: &str) -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let base = std::env::temp_dir().join(format!(
+                "d2s-desktop-cli-{tag}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&base);
+            let workspace = base.join("workspace");
+            std::fs::create_dir_all(workspace.join(".git")).unwrap();
+            std::fs::write(workspace.join("Cargo.toml"), "[workspace]\n").unwrap();
+            std::fs::write(workspace.join(".gitignore"), "**/.local/\n").unwrap();
+            let pack = base.join("pack");
+            std::fs::create_dir_all(&pack).unwrap();
+            Self {
+                base,
+                workspace,
+                pack,
+            }
+        }
+    }
+
+    impl Drop for CliWorkspace {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.base);
+        }
+    }
+
+    #[cfg(unix)]
+    fn symlink(target: &std::path::Path, link: &std::path::Path) {
+        std::os::unix::fs::symlink(target, link).unwrap();
+    }
+
+    #[test]
+    fn cli_capture_resolution_is_confined_and_never_writes_on_denial() {
+        let ws = CliWorkspace::new("confinement");
+        let canonical = std::fs::canonicalize(&ws.workspace).unwrap();
+        // Valid relative path into nonexistent .local/artifacts is accepted
+        // and validation creates no directories or temp files.
+        let config = resolve_capture_config(
+            std::path::Path::new(".local/artifacts/classic-probe.png"),
+            Some(&ws.workspace),
+            &ws.pack,
+        )
+        .unwrap();
+        assert_eq!(
+            config.artifact().path(),
+            canonical.join(".local/artifacts/classic-probe.png")
+        );
+        assert_eq!(config.artifact().file_name(), "classic-probe.png");
+        assert!(!ws.workspace.join(".local/artifacts").exists());
+        assert!(!ws.pack.exists() || !ws.pack.join("artifacts").exists());
+
+        // Absolute path inside the canonical artifact root is accepted.
+        let absolute = canonical.join(".local/artifacts/absolute.png");
+        let abs_config = resolve_capture_config(&absolute, Some(&ws.workspace), &ws.pack).unwrap();
+        assert_eq!(abs_config.artifact().path(), absolute);
+
+        let git_path = ws.workspace.join(".git/review-should-not-write.png");
+        let outside = ws.base.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let adversarial: Vec<PathBuf> = vec![
+            PathBuf::from(".git/review-should-not-write.png"),
+            git_path.clone(),
+            PathBuf::from("legacy/out.png"),
+            PathBuf::from(".local/imports/out.png"),
+            PathBuf::from("snapshots/out.png"),
+            PathBuf::from("../escape.png"),
+            PathBuf::from(".local/artifacts/../escape.png"),
+            PathBuf::from(".local/artifacts/sub/../../escape.png"),
+            PathBuf::from(".local/artifacts/out.jpg"),
+            outside.join("shot.png"),
+            canonical.join(".local/artifacts"),
+        ];
+        for case in &adversarial {
+            assert!(
+                resolve_capture_config(case, Some(&ws.workspace), &ws.pack).is_err(),
+                "expected CLI denial for {}",
+                case.display()
+            );
+        }
+        assert!(!git_path.exists());
+        assert!(!ws.workspace.join("legacy").exists());
+        assert!(!outside.join("shot.png").exists());
+        assert!(!ws.workspace.join(".local/artifacts").exists());
+        // No guard attempt created a forced temp extension anywhere.
+        assert!(
+            !ws.workspace
+                .join(".git/review-should-not-write.png.tmp")
+                .exists()
+        );
+
+        // Capture destination that would be inside the host pack root is
+        // rejected even when lexically inside the artifact root.
+        let inside_pack = ws.pack.join("shot.png");
+        // Pack is not under artifact root, so lexical guard rejects first; a
+        // pack root covering `.local` also rejects through the pack check.
+        assert!(resolve_capture_config(&inside_pack, Some(&ws.workspace), &ws.pack).is_err());
+        std::fs::create_dir_all(ws.workspace.join(".local")).unwrap();
+        assert!(
+            resolve_capture_config(
+                std::path::Path::new(".local/artifacts/shot.png"),
+                Some(&ws.workspace),
+                &ws.workspace.join(".local")
+            )
+            .is_err()
+        );
+        assert!(!ws.workspace.join(".local/artifacts").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_capture_symlinks_are_rejected_and_sentinels_untouched() {
+        let ws = CliWorkspace::new("symlink");
+        let outside = ws.base.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let secret = outside.join("secret.txt");
+        std::fs::write(&secret, b"EXTERNAL-SECRET-SENTINEL").unwrap();
+        let pack_source = ws.pack.join("tiles.json");
+        std::fs::write(&pack_source, b"PACK-SOURCE-SENTINEL").unwrap();
+
+        // Parent `.local` symlink to outside.
+        let parent_link = ws.workspace.join(".local");
+        symlink(&outside, &parent_link);
+        assert!(
+            resolve_capture_config(
+                std::path::Path::new(".local/artifacts/shot.png"),
+                Some(&ws.workspace),
+                &ws.pack
+            )
+            .is_err()
+        );
+        assert!(!outside.join("artifacts").exists());
+        assert_eq!(std::fs::read(&secret).unwrap(), b"EXTERNAL-SECRET-SENTINEL");
+        std::fs::remove_file(&parent_link).unwrap();
+
+        // Leaf symlink to external secret and to pack source.
+        std::fs::create_dir_all(ws.workspace.join(".local/artifacts")).unwrap();
+        let dest = ws.workspace.join(".local/artifacts/shot.png");
+        symlink(&secret, &dest);
+        assert!(resolve_capture_config(&dest, Some(&ws.workspace), &ws.pack).is_err());
+        assert_eq!(std::fs::read(&secret).unwrap(), b"EXTERNAL-SECRET-SENTINEL");
+        std::fs::remove_file(&dest).unwrap();
+        symlink(&pack_source, &dest);
+        assert!(resolve_capture_config(&dest, Some(&ws.workspace), &ws.pack).is_err());
+        assert_eq!(
+            std::fs::read(&pack_source).unwrap(),
+            b"PACK-SOURCE-SENTINEL"
+        );
+        std::fs::remove_file(&dest).unwrap();
+
+        // Leaf directory is rejected, never overwritten/renamed over.
+        std::fs::create_dir(&dest).unwrap();
+        assert!(resolve_capture_config(&dest, Some(&ws.workspace), &ws.pack).is_err());
+        assert!(dest.is_dir());
+    }
+
+    #[test]
+    fn cli_run_classic_rejects_bad_capture_before_asset_scene_startup() {
+        let ws = CliWorkspace::new("run-reject");
+        let sentinel = ws.workspace.join(".git/review-should-not-write.png");
+        let exit = run_classic_in_workspace(
+            ws.pack.clone(),
+            ws.base.join("missing-provenance.json"),
+            Some(PathBuf::from(".git/review-should-not-write.png")),
+            Some(&ws.workspace),
+        );
+        assert!(exit.is_error());
+        assert!(!sentinel.exists());
     }
 }

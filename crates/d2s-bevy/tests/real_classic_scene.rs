@@ -179,6 +179,33 @@ fn real_classic_scene_opt_in() {
         "Fallen1 frame region must contain real pixels"
     );
 
+    // Valid source mutation of the real raw monster look manifest: add a
+    // duplicate top-level `NU` key. A loose Value parse would collapse it;
+    // the strict raw-manifest reader must reject it with a typed duplicate key.
+    let fallen_manifest_bytes = pack
+        .read_retained_file(
+            &AssetRelPath::parse("sprites/monsters/fallen1.json").unwrap(),
+            d2s_classic_assets::SLICE_MAX_FILE_BYTES,
+        )
+        .unwrap();
+    let fallen_manifest_text = String::from_utf8(fallen_manifest_bytes).unwrap();
+    assert!(fallen_manifest_text.starts_with("{\"NU\":"));
+    let mutated_fallen = fallen_manifest_text.replacen("{\"NU\":", "{\"NU\":null,\"NU\":", 1);
+    let loose: serde_json::Value = serde_json::from_str(&mutated_fallen).unwrap();
+    assert!(loose["NU"].is_object());
+    match d2s_classic_assets::terrain::parse_strict_json_bytes(
+        mutated_fallen.as_bytes(),
+        "sprites/monsters/fallen1.json",
+    )
+    .unwrap_err()
+    {
+        d2s_classic_assets::TerrainError::DuplicateJsonKey { subject, key } => {
+            assert_eq!(subject, "sprites/monsters/fallen1.json");
+            assert_eq!(key, "NU");
+        }
+        other => panic!("expected duplicate key denial, got {other:?}"),
+    }
+
     // --- Real Blood Moor terrain manifest + atlas ---
     let floor = &scene.report.floor;
     assert_eq!(floor.area, "blood-moor");
@@ -239,6 +266,34 @@ fn real_classic_scene_opt_in() {
         assert_eq!(sprite.visible_size, [160.0, 80.0]);
         assert_eq!(sprite.foot_logical, sprite.logical_center);
     }
+    // Geometry proof: rendered centers are source top-left + (80,40), so tile
+    // (0,0) is the logical/camera origin and neighbor spacing is (80,40).
+    let center_of = |tx: i32, ty: i32| {
+        floor_sprites
+            .iter()
+            .find_map(|sprite| match sprite.role {
+                ClassicSpriteRole::FloorTile {
+                    tx: found_tx,
+                    ty: found_ty,
+                    ..
+                } if found_tx == tx && found_ty == ty => {
+                    Some((sprite.foot_logical.x, sprite.foot_logical.y))
+                }
+                _ => None,
+            })
+            .expect("probe grid contains requested cell")
+    };
+    assert_eq!(center_of(0, 0), (0.0, 0.0));
+    assert_eq!(center_of(1, 0), (80.0, 40.0));
+    assert_eq!(center_of(0, 1), (-80.0, 40.0));
+    assert_eq!(center_of(1, 1), (0.0, 80.0));
+    assert_eq!(center_of(-8, -8), (0.0, -640.0));
+    assert_eq!(center_of(-8, 8), (-1280.0, 0.0));
+    assert_eq!(center_of(8, 8), (0.0, 640.0));
+    // Neighbor spacing equals half the 160x80 diamond size on each axis, so
+    // adjacent tiles meet/overlap like the centered source sprites.
+    assert_eq!(center_of(1, 0).0 - center_of(0, 0).0, 80.0);
+    assert_eq!(center_of(1, 0).1 - center_of(0, 0).1, 40.0);
     let actor_sprites: Vec<_> = scene
         .sprites
         .iter()
