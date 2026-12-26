@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>D2Rust - Gate 0 Bevy probe</title>
+    <!--
+      Self-contained bootstrap page for the Gate 0 Bevy WASM probe.
+      No external JavaScript, CSS, fonts or game assets are referenced; the only
+      script loaded is the locally generated wasm-bindgen glue `./d2s_web.js`.
+      Copy this file to `artifacts/web/index.html` after running wasm-bindgen.
+    -->
+    <style>
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        background: #05070b;
+      }
+
+      /* The canvas parent has an explicit size so fit_canvas_to_parent can set
+         the canvas to 100% x 100% without a resize feedback loop. */
+      #bevy-stage {
+        width: 100vw;
+        height: 100vh;
+      }
+
+      #bevy {
+        display: block;
+        width: 100%;
+        height: 100%;
+      }
+
+      #shell-status {
+        position: fixed;
+        inset: 0;
+        margin: 0;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 1.5rem;
+        color: #d6dbe6;
+        font: 14px/1.5 system-ui, sans-serif;
+        text-align: center;
+        pointer-events: none;
+      }
+
+      #shell-status[hidden] {
+        display: none;
+      }
+    </style>
+  </head>
+  <body>
+    <main id="bevy-stage">
+      <canvas id="bevy" aria-label="D2Rust Gate 0 Bevy rendering probe"></canvas>
+    </main>
+    <p id="shell-status" role="status">Starting D2Rust Gate 0 Bevy probe...</p>
+    <script type="module">
+      import init from "./d2s_web.js";
+
+      const status = document.getElementById("shell-status");
+
+      try {
+        await init();
+        if (status) status.hidden = true;
+      } catch (error) {
+        console.error("D2Rust Gate 0 Bevy probe failed to start", error);
+        if (status) {
+          status.hidden = false;
+          status.textContent = `D2Rust Gate 0 Bevy probe failed to start: ${
+            error instanceof Error ? error.message : String(error)
+          }`;
+        }
+      }
+    </script>
+  </body>
+</html>

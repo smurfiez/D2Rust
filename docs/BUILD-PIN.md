@@ -19,7 +19,9 @@ The current game is a semantic/mechanic reference. JavaScript runtime quirks, JS
 - Native build host: `aarch64-apple-darwin`.
 - The repository also has `x86_64-unknown-linux-gnu` installed explicitly under the pinned `1.99.1` toolchain for compile checks; cross-compilation is not a Linux runtime acceptance test.
 - Node reference/tooling: `v26.15.1`.
-- Bevy dependency version is intentionally unset until a native+WASM rendering probe selects a compatible release and lockfile.
+- Bevy is pinned to `=0.20.1` with a restricted 2D/winit feature set; no default or multithreaded features. Both current shell apps resolve this release.
+- WASM rendering uses `webgl2` (GL); `webgpu`, default features and 3D/UI/audio collections are not enabled.
+- WASM JavaScript binding generation is pinned to `wasm-bindgen =0.2.130`; the matching verified CLI is installed locally. CLI and crate versions must remain in lockstep rather than float separately.
 
 ## Reference roots (read-only)
 
