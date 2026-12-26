@@ -1,0 +1,1366 @@
+//! Composable authoritative Normal-mode combat world for the bounded opening slice.
+//!
+//! This module composes the already-evidenced sibling simulation modules into one ordered,
+//! transactional encounter state that the integration parent can embed in the Normal-mode
+//! controller **after** its hero command/movement phase. It is deliberately **not** a spawn
+//! director and it is **not** full Act I: the only actors it accepts are explicitly declared
+//! staged-fixture `fallen1`/`zombie1` spawns at caller-supplied bounded positions, derived from
+//! the host-supplied validated encounter manifest. Full director selection, other roster rows,
+//! champions/elites, scenery/props/chests/shrines, drops/equipment, full level-up upgrades and
+//! hostile projectiles remain explicitly typed unsupported work outside this module.
+//!
+//! # Bounded scope and content bindings
+//!
+//! - Fresh, gearless Normal level-1 Sorceress, 0 run gold, 80 life = 160 half-points
+//!   ([`HealthHalf`]); no equipment, summons, passives or movement-speed modifiers.
+//! - The constructor requires a [`NormalProfileIdentity`] that exactly equals the profile
+//!   revalidated from the host-supplied verified base manifest (four-record Sorceress/Act I
+//!   slice: 80 life, Str 10/Dex 25/Vit 10/Energy 35) and verified opening manifest (two-record
+//!   Sorceress mana/opening-skills content: mana 35, ordinary cast cost 0, Fire Bolt 21 / Charged
+//!   Bolt 5×11 / Ice Bolt 18 with pierce 1 and 36 000-unit chill). `SkillRules` and monster
+//!   `MonsterDefinition`s are always derived from those manifests; nothing is fetched from disk
+//!   during a tick, and no raw source bytes are required in a save payload.
+//! - The encounter manifest is revalidated (`require_verified`) and its typed `fallen1`/`zombie1`
+//!   rows are converted through [`MonsterDefinition::from_opening_row`]. The manifest's hero
+//!   facts (base speed 150, body radius 12, pickup radius 70, mana display 35 with no cast spend,
+//!   16 directions/east facing, exact XP thresholds 5 and 9) must agree with the implemented
+//!   bounded slice.
+//! - Initial skills are an explicit [`OpeningSkillSelection`] (`Empty` or one `OpeningSkill`,
+//!   mapped one-to-one to canonical [`SkillKind`]); there is no `Default` and no implicit first
+//!   card pick. A snapshot may restore `Empty` or one known opening skill only; multiple known
+//!   skills require full upgrade progression and fail explicitly.
+//! - All actors are marked as a staged fixture ([`NormalWorldScenarioKind::StagedFixture`]).
+//! - Ordinary Sorceress casts spend 0 mana (the verified `regular_cast_mana_cost = 0`,
+//!   `stays_full` rule); this world never mutates a mana pool.
+//!
+//! # Tick phase order (caller must run this after hero movement)
+//!
+//! [`NormalCombatWorld::step`] takes the caller's post-movement hero [`WorldPoint`], the
+//! authoritative [`Tick`] label and the caller-owned [`RngStreams`]. It never advances
+//! `HeroMovement`, never resets a controller tick and never consumes user commands/cards. One
+//! step executes exactly these ordered phases, inside one clone-and-commit transaction:
+//!
+//! 1. **Monster actors** in stable ascending [`MonsterId`] order via
+//!    [`crate::monster::tick_monsters`] against the canonical [`HeroTarget`] (hero position
+//!    passed in, hero health from this world, radius 12). Events and aggregate `HeroHit` half
+//!    damage are applied once to the world-owned hero [`HealthHalf`] (clamped at zero; no
+//!    rounding to whole life, no hero cold/status modifier is inferred).
+//! 2. **Acquisition and skills** via [`crate::skill_casts::step_skill_casts`] using the
+//!    post-actor positions of live actors in stable actor order as targets (dead actors are not
+//!    acquirable; equal squared distances retain the earlier actor ID). Cast origin is the
+//!    passed hero point; aim is computed by the skill module at cast time (hero facing is not a
+//!    cast gate).
+//! 3. **Friendly projectiles** via [`crate::projectiles::step_projectiles`] in the same tick,
+//!    including newly spawned projectiles, against the same post-actor actor snapshot. Each
+//!    ordered [`DamageRecord`] is routed back to the matching live/dead actor by its checked
+//!    `MonsterId` ↔ `FoeId` identity and applied **exactly once** through
+//!    [`MonsterActor::apply_ordinary_damage`]: the verified whole-life-unit skill amount is
+//!    converted to half-points by an exact checked `× 2` (so Fire Bolt's 21 removes 42 half
+//!    points: killing a 10-life Fallen outright and leaving a 38-life Zombie at 17 life / 34
+//!    half). A hit on an already-dead actor is a no-op: it never kills or emits XP twice. Ice
+//!    Bolt's [`crate::projectiles::ChillMetadata`] applies `apply_chill(36_000)` to the target
+//!    actor once per ordered hit (dead actors ignore chill); it never invents a hero movement
+//!    modifier.
+//! 4. **Pickups and experience** through a single per-tick
+//!    [`crate::pickups::ExperienceGemStore::begin_frame`] frame covering both the kill
+//!    `PickupCommand::SpawnGem` commands from phase 3 and the phase-4 pickup step. The frame is
+//!    created once per `Playing` tick, never per gem, and is dropped at tick end (or on error);
+//!    restores always start a fresh frame exactly like the source `world.time` boundary.
+//!    XP is only awarded by collection (`< 16` units), never directly on kill; magnet
+//!    activation is strict `< 70` and persistent; IDs/positions/values/worth and the
+//!    5-then-9 per-level curve are owned by the pickups module. XP beyond the verified
+//!    level-3 total (14) fails with [`crate::pickups::PickupError::UnsupportedSubsequentCurve`]
+//!    and rolls the entire world and RNG back.
+//!
+//! The tick is one transaction: the complete world and the caller's [`RngStreams`] are cloned
+//! and committed only after every phase succeeds. Any RNG boundary, geometry, content, snapshot
+//! or XP error returns typed with both the world and RNG byte-for-byte unchanged. For a hero
+//! that dies during phase 1, the *current* tick still runs the remaining ordered phases (no
+//! invented early abort); the outcome reports `hero_died = true`, and every subsequent call is
+//! blocked with [`NormalWorldBlock::HeroDead`] and performs no damage, mutation or RNG draw.
+//!
+//! # Caller contract
+//!
+//! - Call only while the controller play state is `Playing` and after hero movement; pass the
+//!   updated hero point. Paused/level-up/dead ticks must not call `step` (and the world itself
+//!   blocks once its hero health is zero).
+//! - The world owns hero health ([`HealthHalf`], full = 160 half). Do not apply
+//!   `hero_damage_half` a second time: read [`NormalWorldStepOutcome::hero_health_after`] /
+//!   [`NormalCombatWorld::hero_health`]. `hero_damage_half` is the half-point amount actually
+//!   removed this tick.
+//! - Treat `monster_events`, `skill_phase`, `projectile_events`, `hits`, `pickup` and `blocked`
+//!   as **ephemeral, read-only outputs** of this tick for presentation/UI/controller state
+//!   decisions (death state, level-up offer scheduling). Do not re-apply their damage, gem
+//!   spawns, XP or cooldowns.
+//! - `pending_level_ups` (and [`NormalCombatWorld::experience`]) is surfaced for the parent's
+//!   card-offer phase. Choosing/applying a non-opening upgrade card is outside this world and is
+//!   explicitly unsupported ([`NormalWorldUnsupported::FullLevelUpUpgrades`]); the world never
+//!   consumes pending level-ups or mutates level progress on its own.
+//! - On `Err(_)` nothing changed: surface the typed error and do not commit partial outcomes.
+//! - Saving/restoration: snapshot with [`NormalCombatWorld::snapshot`] and restore with
+//!   [`NormalCombatWorld::restore`] using the host-validated profile manifests. The snapshot's
+//!   profile and encounter content hash are revalidated against those manifests and every
+//!   actor's stored [`MonsterDefinition`] must equal the definition rederived from the verified
+//!   encounter row, so mutated definitions/hashes/IDs cannot be substituted.
+//!
+//! # Projection
+//!
+//! [`NormalCombatWorld::view`] returns deterministic read-only projection inputs (actors with
+//! id/kind/point/continuous facing/half life/max half life/mode/chill/alive; projectiles with
+//! id/skill/point/direction/lifetime/hit state; gems with positions/value/worth/magnet; hero
+//! half health and XP progress). Actor animation is derived from the actor mode and its verified
+//! attack timing (`Attack` frame/event flag) or is a typed
+//! [`NormalWorldActorAnimation::Unavailable`] in the plain Normal mode, where the source does
+//! not distinguish idle/chase/stand; no 8-way cardinal or invented clip is fabricated.
+//!
+//! # Snapshot schema
+//!
+//! [`NormalWorldSnapshot`] is a distinct `schema_version = 1` envelope with strict JSON
+//! (`deny_unknown_fields`), integer-only numbers and full invariants: profile identity,
+//! encounter content hash, staged scenario marker, hero half health, full [`SkillCastState`]
+//! (known mask, cooldowns), full mid-flight [`ProjectileStore`] (positions, directions,
+//! remainders, timers, life, per-skill hit sets/remaining hits, chill/jitter), [`ExperienceGemStore`]
+//! (next id, IDs, positions, value/worth, magnet flags), [`ExperienceProgress`] (level, cumulative
+//! total, pending level-ups) and every [`MonsterActor`] (definition, position, facing, half
+//! health, mode including `Attack { attack, event_fired }`, action clock, cooldown, chill) in
+//! strictly ascending unique identity order. RNG streams are owned by the parent controller and
+//! are intentionally not duplicated in this envelope.
+//!
+//! Unknown fields, floats/negative integers where unsigned, duplicate/unsorted actor IDs,
+//! out-of-range clocks/cooldowns/chill, invalid skill masks, schema mismatches and content-hash
+//! or profile changes all fail explicitly rather than silently defaulting.
+
+use std::collections::BTreeSet;
+use std::fmt;
+
+use d2s_content::encounter::{
+    ENCOUNTER_RECORD_ID, ENCOUNTER_RECORD_TYPE, EncounterSliceManifest, UnsupportedMechanism,
+};
+use d2s_content::types::Sha256Hex;
+use d2s_content::{ContentError, ContentManifest};
+use d2s_model::geometry::{GeometryError, Turn, UnitVector, WorldCoord, WorldPoint};
+use serde::de::Error as DeError;
+use serde::{Deserialize, Deserializer, Serialize};
+
+use crate::game::NormalProfileIdentity;
+use crate::ids::{FoeId, TIME_UNITS_PER_SECOND, Tick};
+use crate::monster::{
+    AttackMode, HealthHalf, HeroTarget, KillNotice, MonsterActor, MonsterDefinition, MonsterError,
+    MonsterId, MonsterKind, MonsterMode, MonsterTickEvent, tick_monsters,
+};
+use crate::movement::{HERO_SPEED_UNITS_PER_SECOND, MotionEligibility};
+use crate::opening::OpeningSkill;
+use crate::pickups::{
+    ExperienceGemStore, ExperienceProgress, GemId, HERO_PICKUP_RADIUS_UNITS, PickupError,
+    PickupStepResult, XP_FOR_LEVEL_1, XP_FOR_LEVEL_2,
+};
+use crate::projectiles::{
+    DamageRecord, ProjectileError, ProjectileEvent, ProjectileId, ProjectileStore,
+    ProjectileUpdateContext, step_projectiles,
+};
+use crate::rng::{RngError, RngStreams};
+use crate::skill_casts::{
+    Element, PipelinePhase, SkillCastError, SkillCastState, SkillKind, SkillPhaseResult,
+    SkillRules, TargetActor, step_skill_casts,
+};
+
+/// Schema version of the strict [`NormalWorldSnapshot`] envelope.
+pub const NORMAL_WORLD_SCHEMA_VERSION: u32 = 1;
+
+/// Checked factor converting the verified whole-life-unit skill damage into the
+/// half-point health unit used by [`crate::monster`] (`1 life = 2 half`). Fire Bolt's
+/// 21 whole damage therefore removes at most 42 half points; no float or rounding enters.
+pub const ORDINARY_DAMAGE_TO_HALF_FACTOR: u32 = 2;
+
+/// Bounded Normal mechanisms that stay explicitly unsupported by this composed world.
+///
+/// They are never filled with guessed defaults; the parent controller and later modules own
+/// them. [`NormalCombatWorld::unsupported_mechanisms`] exposes the static list for
+/// projection/UI honesty.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NormalWorldUnsupported {
+    /// Full spawn director, wave/area selection and its RNG sequence.
+    SpawnDirector,
+    /// Roster rows beyond `fallen1`/`zombie1`, champions, uniques, bosses and elites.
+    OtherRosterChampionsAndElites,
+    /// Scenery, props, walls, chests and shrines.
+    PropsSceneryAndChests,
+    /// Monster/potion/gold/item drops and equipment.
+    DropsAndItems,
+    /// Hostile monster projectiles.
+    HostileProjectiles,
+    /// Non-opening card pool, full level-up choice/upgrade effects and meta-run progression.
+    FullLevelUpUpgrades,
+    /// Movement-speed or other status modifiers (including any hero cold modifier).
+    MovementSpeedModifiers,
+    /// Semantic hero/monster animation clips and frames beyond raw actor mode/timing.
+    AnimationProfile,
+    /// Non-opening/other class/act actions and menus.
+    OtherActions,
+}
+
+impl NormalWorldUnsupported {
+    /// The complete explicit unsupported list of this bounded composition.
+    pub const ALL: [Self; 9] = [
+        Self::SpawnDirector,
+        Self::OtherRosterChampionsAndElites,
+        Self::PropsSceneryAndChests,
+        Self::DropsAndItems,
+        Self::HostileProjectiles,
+        Self::FullLevelUpUpgrades,
+        Self::MovementSpeedModifiers,
+        Self::AnimationProfile,
+        Self::OtherActions,
+    ];
+
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::SpawnDirector => "spawn_director",
+            Self::OtherRosterChampionsAndElites => "other_roster_champions_elites",
+            Self::PropsSceneryAndChests => "props_scenery_chests",
+            Self::DropsAndItems => "drops_items",
+            Self::HostileProjectiles => "hostile_projectiles",
+            Self::FullLevelUpUpgrades => "full_level_up_upgrades",
+            Self::MovementSpeedModifiers => "movement_speed_modifiers",
+            Self::AnimationProfile => "animation_profile",
+            Self::OtherActions => "other_actions",
+        }
+    }
+}
+
+/// Explicit staged-scenario marker. This bounded world is only a declared staged fixture; it is
+/// never a claim of the full Blood Moor director or area population.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum NormalWorldScenarioKind {
+    /// Caller-declared staged fixture spawns only (no director).
+    StagedFixture,
+}
+
+/// Explicit initial opening-skill selection. There is deliberately no `Default`: the caller
+/// either keeps the first pick empty or chooses one of the three opening skills, mapped
+/// one-to-one to canonical [`SkillKind`] without reinterpretation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpeningSkillSelection {
+    /// The opening card has not been picked yet: no skill is known.
+    Empty,
+    /// The opening hand's chosen card: only that one opening skill is known at level 1.
+    Opening(OpeningSkill),
+}
+
+impl OpeningSkillSelection {
+    /// The selected opening skill, if any.
+    pub const fn selected(self) -> Option<OpeningSkill> {
+        match self {
+            Self::Empty => None,
+            Self::Opening(skill) => Some(skill),
+        }
+    }
+
+    /// Canonical skill kind for the selected opening skill (`None` for `Empty`).
+    pub const fn canonical_kind(self) -> Option<SkillKind> {
+        match self {
+            Self::Empty => None,
+            Self::Opening(skill) => Some(skill_kind_for_opening(skill)),
+        }
+    }
+
+    /// Build the matching fresh [`SkillCastState`] (ready cooldowns, exactly the selected skill
+    /// known or none).
+    pub fn initial_skill_state(self) -> SkillCastState {
+        let mut known = [false; 3];
+        if let Some(kind) = self.canonical_kind() {
+            known[kind.index()] = true;
+        }
+        SkillCastState::new(known)
+    }
+}
+
+/// Explicit mapping from the opening hand's [`OpeningSkill`] to the canonical [`SkillKind`].
+pub const fn skill_kind_for_opening(skill: OpeningSkill) -> SkillKind {
+    match skill {
+        OpeningSkill::FireBolt => SkillKind::FireBolt,
+        OpeningSkill::ChargedBolt => SkillKind::ChargedBolt,
+        OpeningSkill::IceBolt => SkillKind::IceBolt,
+    }
+}
+
+/// One explicitly declared staged-fixture spawn request. Positions are bounded
+/// [`WorldPoint`]s, facing is a continuous [`UnitVector`] and the kind is limited to the two
+/// validated Normal opening rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StagedSpawnRequest {
+    pub id: MonsterId,
+    pub kind: MonsterKind,
+    pub position: WorldPoint,
+    pub facing: UnitVector,
+}
+
+impl StagedSpawnRequest {
+    pub const fn new(
+        id: MonsterId,
+        kind: MonsterKind,
+        position: WorldPoint,
+        facing: UnitVector,
+    ) -> Self {
+        Self {
+            id,
+            kind,
+            position,
+            facing,
+        }
+    }
+}
+
+/// Typed failures for construction, stepping, snapshots and content-bound restoration. Every
+/// error leaves the world and RNG untouched (clone-and-commit transactions).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NormalWorldError {
+    /// Verified content could not be imported/validated.
+    Content(ContentError),
+    /// Skill rules/cast/state failure.
+    SkillCast(SkillCastError),
+    /// Monster definition/actor/tick failure.
+    Monster(MonsterError),
+    /// Projectile phase failure.
+    Projectile(ProjectileError),
+    /// Pickup/XP/gem failure (including the explicit unsupported XP curve beyond level 3).
+    Pickup(PickupError),
+    /// Owned-geometry failure.
+    Geometry(GeometryError),
+    /// Named RNG stream failure (e.g. the safe-integer draw counter cap).
+    Rng(RngError),
+    /// Two spawn requests declared the same stable actor identity.
+    DuplicateActorId(MonsterId),
+    /// A projectile damage record named a target id absent from the actor set.
+    UnknownHitTarget(FoeId),
+    /// Skill damage conversion overflowed half-point units.
+    DamageOverflow,
+    /// The supplied [`NormalProfileIdentity`] is not the profile revalidated from the manifests.
+    ProfileMismatch { detail: String },
+    /// Snapshot content hash / actor definition does not match the verified manifests.
+    ContentBindingMismatch { detail: String },
+    /// Snapshot structural/validation failure.
+    InvalidSnapshot { detail: String },
+    /// An explicitly unsupported bounded mechanism was requested or persisted.
+    Unsupported {
+        mechanism: NormalWorldUnsupported,
+        detail: String,
+    },
+}
+
+impl fmt::Display for NormalWorldError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Content(error) => write!(f, "normal world content error: {error}"),
+            Self::SkillCast(error) => write!(f, "normal world skill cast error: {error}"),
+            Self::Monster(error) => write!(f, "normal world monster error: {error}"),
+            Self::Projectile(error) => write!(f, "normal world projectile error: {error}"),
+            Self::Pickup(error) => write!(f, "normal world pickup error: {error}"),
+            Self::Geometry(error) => write!(f, "normal world geometry error: {error}"),
+            Self::Rng(error) => write!(f, "normal world RNG error: {error}"),
+            Self::DuplicateActorId(id) => {
+                write!(f, "normal world duplicate actor id {}", id.get())
+            }
+            Self::UnknownHitTarget(target) => {
+                write!(f, "normal world hit target {} has no actor", target.get())
+            }
+            Self::DamageOverflow => f.write_str("normal world skill damage conversion overflowed"),
+            Self::ProfileMismatch { detail } => {
+                write!(
+                    f,
+                    "normal world profile does not match verified manifests: {detail}"
+                )
+            }
+            Self::ContentBindingMismatch { detail } => {
+                write!(f, "normal world content binding mismatch: {detail}")
+            }
+            Self::InvalidSnapshot { detail } => {
+                write!(f, "normal world invalid snapshot: {detail}")
+            }
+            Self::Unsupported { mechanism, detail } => {
+                write!(
+                    f,
+                    "normal world unsupported mechanism {}: {detail}",
+                    mechanism.code()
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for NormalWorldError {}
+
+impl From<ContentError> for NormalWorldError {
+    fn from(error: ContentError) -> Self {
+        Self::Content(error)
+    }
+}
+
+impl From<SkillCastError> for NormalWorldError {
+    fn from(error: SkillCastError) -> Self {
+        Self::SkillCast(error)
+    }
+}
+
+impl From<MonsterError> for NormalWorldError {
+    fn from(error: MonsterError) -> Self {
+        Self::Monster(error)
+    }
+}
+
+impl From<ProjectileError> for NormalWorldError {
+    fn from(error: ProjectileError) -> Self {
+        Self::Projectile(error)
+    }
+}
+
+impl From<PickupError> for NormalWorldError {
+    fn from(error: PickupError) -> Self {
+        Self::Pickup(error)
+    }
+}
+
+impl From<GeometryError> for NormalWorldError {
+    fn from(error: GeometryError) -> Self {
+        Self::Geometry(error)
+    }
+}
+
+impl From<RngError> for NormalWorldError {
+    fn from(error: RngError) -> Self {
+        Self::Rng(error)
+    }
+}
+
+/// Why a [`NormalCombatWorld::step`] call made no advance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NormalWorldBlock {
+    /// The world-owned hero health reached zero; no damage, mutation or RNG occurs.
+    HeroDead,
+}
+
+/// One ordered projectile-impact outcome with the damage applied exactly once to its actor.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct NormalWorldHitOutcome {
+    /// Projectile module damage record (projectile/target/skill/element/amount/chill/position).
+    pub damage: DamageRecord,
+    /// Checked actor identity for `damage.target`.
+    pub actor: MonsterId,
+    /// Half-points actually removed from the actor by this record (clamped at zero).
+    pub applied_half: u32,
+    /// Whether this record killed the actor (false when it was already dead).
+    pub killed: bool,
+    /// Kill notice emitted once on the killing record.
+    pub kill_notice: Option<KillNotice>,
+    /// XP gem created in the tick's single pickup frame for the killing record.
+    pub gem_spawned: Option<GemId>,
+    /// Actor half health after applying this record (and before any later record).
+    pub actor_health_after: HealthHalf,
+}
+
+/// Ephemeral ordered outcome of one authoritative [`NormalCombatWorld::step`] call.
+///
+/// All fields are read-only reports for this tick; the world has already applied the damage,
+/// kills, gem spawns, collection, XP and cooldowns. The caller must not re-apply them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NormalWorldStepOutcome {
+    /// Caller-provided tick label echoed in the skill/projectile events.
+    pub tick: Tick,
+    /// True when the tick advanced through all phases.
+    pub advanced: bool,
+    /// Set when the tick was blocked (`HeroDead`); all collections below are then empty/unchanged.
+    pub blocked: Option<NormalWorldBlock>,
+    /// Ordered monster actor events (including `HeroHit` raw half damage).
+    pub monster_events: Vec<MonsterTickEvent>,
+    /// Ordered skill casts and created projectiles for this tick.
+    pub skill_phase: SkillPhaseResult,
+    /// Ordered projectile events (jitter/motion/hit/expiry).
+    pub projectile_events: Vec<ProjectileEvent>,
+    /// Ordered hits applied to actors with kill/gem accounting.
+    pub hits: Vec<NormalWorldHitOutcome>,
+    /// Half-points actually removed from the world-owned hero health this tick.
+    pub hero_damage_half: u32,
+    /// World-owned hero health after this tick.
+    pub hero_health_after: HealthHalf,
+    /// True only when this tick reduced the living hero to zero.
+    pub hero_died: bool,
+    /// Pickup phase result (collected gems, XP, progress, per-level callbacks).
+    pub pickup: PickupStepResult,
+    /// Pending level-ups after this tick (surfaced for the parent's card-offer phase).
+    pub pending_level_ups: u32,
+}
+
+impl NormalWorldStepOutcome {
+    /// Whether the hero is dead after this call (newly dead or already blocked).
+    pub const fn hero_is_dead(&self) -> bool {
+        !self.hero_health_after.is_alive()
+    }
+}
+
+/// Authoritative bounded Normal combat world composition.
+///
+/// See the module documentation for the phase order, caller contract and snapshot schema.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NormalCombatWorld {
+    profile: NormalProfileIdentity,
+    encounter_content_hash: String,
+    scenario: NormalWorldScenarioKind,
+    hero_health: HealthHalf,
+    skills: SkillCastState,
+    rules: SkillRules,
+    projectiles: ProjectileStore,
+    gems: ExperienceGemStore,
+    experience: ExperienceProgress,
+    /// Always sorted by strictly ascending [`MonsterId`]; duplicates are rejected.
+    actors: Vec<MonsterActor>,
+}
+
+/// Verified, manifest-derived monster definitions and encounter-slice bindings.
+struct VerifiedEncounter {
+    fallen1: MonsterDefinition,
+    zombie1: MonsterDefinition,
+}
+
+impl VerifiedEncounter {
+    fn definition(&self, kind: MonsterKind) -> &MonsterDefinition {
+        match kind {
+            MonsterKind::Fallen1 => &self.fallen1,
+            MonsterKind::Zombie1 => &self.zombie1,
+        }
+    }
+}
+
+fn verify_encounter(
+    manifest: &EncounterSliceManifest,
+    profile: &NormalProfileIdentity,
+) -> Result<VerifiedEncounter, NormalWorldError> {
+    manifest.require_verified()?;
+    let record = manifest.record(ENCOUNTER_RECORD_ID)?;
+    if record.record_type() != ENCOUNTER_RECORD_TYPE {
+        return Err(NormalWorldError::ContentBindingMismatch {
+            detail: format!(
+                "encounter record type {} is not {ENCOUNTER_RECORD_TYPE}",
+                record.record_type()
+            ),
+        });
+    }
+    let data = record.data();
+    if data.unsupported != UnsupportedMechanism::ALL.to_vec() {
+        return Err(NormalWorldError::ContentBindingMismatch {
+            detail: "encounter manifest must keep the explicit unsupported mechanism list"
+                .to_owned(),
+        });
+    }
+    let hero = &data.hero;
+    let expected_xp = [(1_u32, XP_FOR_LEVEL_1), (2_u32, XP_FOR_LEVEL_2)];
+    let actual_xp: Vec<(u32, u64)> = hero
+        .xp_thresholds
+        .iter()
+        .map(|threshold| (threshold.level, threshold.xp_to_next))
+        .collect();
+    if hero.facing_directions != 16
+        || hero.initial_facing != [1, 0]
+        || hero.base_speed != HERO_SPEED_UNITS_PER_SECOND as u32
+        || hero.body_radius != crate::monster::HERO_TARGET_RADIUS_UNITS
+        || hero.pickup_radius != HERO_PICKUP_RADIUS_UNITS as u32
+        || hero.mana_display_baseline != profile.max_mana
+        || hero.mana_cast_spend
+        || actual_xp != expected_xp
+    {
+        return Err(NormalWorldError::ContentBindingMismatch {
+            detail: "encounter hero facts do not match the bounded Normal Sorceress slice"
+                .to_owned(),
+        });
+    }
+    let find_row = |key: &str| {
+        data.monsters
+            .iter()
+            .find(|row| row.logical_key == key)
+            .ok_or_else(|| NormalWorldError::ContentBindingMismatch {
+                detail: format!("encounter manifest has no {key} Normal row"),
+            })
+    };
+    let fallen1 = MonsterDefinition::from_opening_row(find_row("fallen1")?)?;
+    if fallen1.kind() != MonsterKind::Fallen1 {
+        return Err(NormalWorldError::ContentBindingMismatch {
+            detail: "fallen1 row did not derive the Fallen1 definition".to_owned(),
+        });
+    }
+    let zombie1 = MonsterDefinition::from_opening_row(find_row("zombie1")?)?;
+    if zombie1.kind() != MonsterKind::Zombie1 {
+        return Err(NormalWorldError::ContentBindingMismatch {
+            detail: "zombie1 row did not derive the Zombie1 definition".to_owned(),
+        });
+    }
+    Ok(VerifiedEncounter { fallen1, zombie1 })
+}
+
+/// Checked exact conversion of verified whole-life-unit ordinary skill damage to half-points.
+fn ordinary_damage_half(amount: u32) -> Result<u32, NormalWorldError> {
+    amount
+        .checked_mul(ORDINARY_DAMAGE_TO_HALF_FACTOR)
+        .ok_or(NormalWorldError::DamageOverflow)
+}
+
+/// One read-only actor projection input.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct NormalWorldActorView {
+    pub id: MonsterId,
+    pub kind: MonsterKind,
+    pub position: WorldPoint,
+    pub facing: UnitVector,
+    pub health_half: u32,
+    pub max_health_half: u32,
+    pub mode: MonsterMode,
+    pub action_clock_units: i64,
+    pub cooldown_units: i64,
+    pub chilled_for_units: i64,
+    pub alive: bool,
+    /// Mode/timing-derived animation semantic or typed unavailable (never a fake cardinal).
+    pub animation: NormalWorldActorAnimation,
+}
+
+/// Actor animation semantic derived only from the authoritative monster mode and its verified
+/// attack timing, or explicitly unavailable.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NormalWorldActorAnimation {
+    /// Active attack animation with its verified timing frame and event flag.
+    Attack {
+        attack: AttackMode,
+        frame: u32,
+        frames_per_direction: u32,
+        event_fired: bool,
+    },
+    /// The authoritative mode does not define a semantic animation (typed unavailable).
+    Unavailable {
+        reason: NormalWorldAnimationUnavailable,
+    },
+}
+
+/// Why an actor's semantic animation projection is typed unavailable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NormalWorldAnimationUnavailable {
+    /// Source `MonsterMode::Normal` covers idle/chase/stand and does not distinguish them.
+    NormalModeDoesNotDistinguishIdleWalkOrStand,
+}
+
+/// One read-only projectile projection input (mid-flight state preserved).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct NormalWorldProjectileView {
+    pub id: ProjectileId,
+    pub skill: SkillKind,
+    pub element: Element,
+    pub position: WorldPoint,
+    pub direction: Turn,
+    pub speed_units_per_second: u32,
+    pub damage: u32,
+    pub radius: WorldCoord,
+    pub life_units: i64,
+    pub timer_units: i64,
+    pub hits_remaining: u32,
+    pub hit_ids: Vec<FoeId>,
+    pub chill_units: i64,
+    pub residual_x: u16,
+    pub residual_y: u16,
+}
+
+/// One read-only XP gem projection input.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct NormalWorldGemView {
+    pub id: GemId,
+    pub position: WorldPoint,
+    pub value_xp: u64,
+    pub worth_xp: u64,
+    pub magnet: bool,
+}
+
+/// One read-only opening-skill cooldown projection input.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct NormalWorldSkillView {
+    pub kind: SkillKind,
+    pub known: bool,
+    pub cooldown_remaining_units: i64,
+}
+
+/// Deterministic read-only projection input snapshot for the composed world.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct NormalWorldView {
+    pub hero_health_half: u32,
+    pub hero_max_health_half: u32,
+    pub level: u32,
+    pub total_xp: u64,
+    pub xp_into_level: u64,
+    pub pending_level_ups: u32,
+    pub actors: Vec<NormalWorldActorView>,
+    pub projectiles: Vec<NormalWorldProjectileView>,
+    pub gems: Vec<NormalWorldGemView>,
+    pub skills: Vec<NormalWorldSkillView>,
+}
+
+fn attack_frame(
+    clock_units: i64,
+    frames_per_direction: u32,
+    fps_numerator: i64,
+    fps_denominator: u64,
+) -> u32 {
+    if clock_units <= 0 || frames_per_direction == 0 {
+        return 0;
+    }
+    let numerator = i128::from(clock_units) * i128::from(fps_numerator);
+    let denominator = i128::from(TIME_UNITS_PER_SECOND) * i128::from(fps_denominator);
+    if denominator <= 0 || numerator <= 0 {
+        return 0;
+    }
+    let frame = numerator / denominator;
+    let last = i128::from(frames_per_direction) - 1;
+    frame.clamp(0, last) as u32
+}
+
+fn actor_animation(actor: &MonsterActor) -> NormalWorldActorAnimation {
+    match actor.mode() {
+        MonsterMode::Normal => NormalWorldActorAnimation::Unavailable {
+            reason: NormalWorldAnimationUnavailable::NormalModeDoesNotDistinguishIdleWalkOrStand,
+        },
+        MonsterMode::Attack {
+            attack,
+            event_fired,
+        } => {
+            let timing = actor.definition().attack_timing(attack);
+            NormalWorldActorAnimation::Attack {
+                attack,
+                frame: attack_frame(
+                    actor.action_clock_units(),
+                    timing.frames_per_direction(),
+                    timing.fps_numerator(),
+                    timing.fps_denominator(),
+                ),
+                frames_per_direction: timing.frames_per_direction(),
+                event_fired,
+            }
+        }
+    }
+}
+
+impl NormalCombatWorld {
+    /// Construct a bounded staged-fixture combat world from host-supplied verified content.
+    ///
+    /// - `profile` must equal `NormalProfileIdentity::from_content(base_manifest, opening_manifest)`.
+    /// - `base_manifest` is the verified four-record Sorceress/Act I slice.
+    /// - `opening_manifest` is the verified two-record opening mana/skill content; skills are
+    ///   derived from it through [`SkillRules::from_manifest`].
+    /// - `encounter_manifest` is the verified Normal opening encounter slice; its `fallen1` and
+    ///   `zombie1` rows derive the only accepted [`MonsterDefinition`]s.
+    /// - `selection` explicitly chooses no skill or one opening card.
+    /// - `spawns` are explicit staged-fixture spawn requests (unique IDs, bounded positions).
+    ///
+    /// No files are read here or on any tick; the host passes the manifests from memory.
+    pub fn new(
+        profile: &NormalProfileIdentity,
+        base_manifest: &ContentManifest,
+        opening_manifest: &ContentManifest,
+        encounter_manifest: &EncounterSliceManifest,
+        selection: OpeningSkillSelection,
+        spawns: &[StagedSpawnRequest],
+    ) -> Result<Self, NormalWorldError> {
+        let expected_profile =
+            NormalProfileIdentity::from_content(base_manifest, opening_manifest)?;
+        if expected_profile != *profile {
+            return Err(NormalWorldError::ProfileMismatch {
+                detail: "provided profile differs from the verified base/opening manifests"
+                    .to_owned(),
+            });
+        }
+        let rules = SkillRules::from_manifest(opening_manifest)?;
+        let bindings = verify_encounter(encounter_manifest, profile)?;
+        let hero_health = HealthHalf::full_life_units(profile.max_life)?;
+        let mut seen = BTreeSet::new();
+        let mut actors = Vec::with_capacity(spawns.len());
+        for request in spawns {
+            if !seen.insert(request.id.get()) {
+                return Err(NormalWorldError::DuplicateActorId(request.id));
+            }
+            let definition = bindings.definition(request.kind).clone();
+            let actor =
+                MonsterActor::spawn(request.id, definition, request.position, request.facing)?;
+            actors.push(actor);
+        }
+        actors.sort_by_key(|actor| actor.identity().get());
+        Ok(Self {
+            profile: profile.clone(),
+            encounter_content_hash: encounter_manifest.content_hash().as_str().to_owned(),
+            scenario: NormalWorldScenarioKind::StagedFixture,
+            hero_health,
+            skills: selection.initial_skill_state(),
+            rules,
+            projectiles: ProjectileStore::new(),
+            gems: ExperienceGemStore::new(),
+            experience: ExperienceProgress::new(),
+            actors,
+        })
+    }
+
+    /// Restore a validated snapshot against host-supplied verified manifests.
+    ///
+    /// Revalidates the complete profile from `base_manifest`/`opening_manifest`, re-verifies the
+    /// encounter manifest, checks the snapshot's encounter content hash equals that manifest's
+    /// hash and checks every actor's stored definition equals the definition rederived from the
+    /// manifest row. `SkillRules` are rederived from the verified opening manifest.
+    pub fn restore(
+        snapshot: NormalWorldSnapshot,
+        base_manifest: &ContentManifest,
+        opening_manifest: &ContentManifest,
+        encounter_manifest: &EncounterSliceManifest,
+    ) -> Result<Self, NormalWorldError> {
+        snapshot.validate_structure()?;
+        let expected_profile =
+            NormalProfileIdentity::from_content(base_manifest, opening_manifest)?;
+        if snapshot.profile != expected_profile {
+            return Err(NormalWorldError::ProfileMismatch {
+                detail: "snapshot profile differs from the verified base/opening manifests"
+                    .to_owned(),
+            });
+        }
+        let rules = SkillRules::from_manifest(opening_manifest)?;
+        let bindings = verify_encounter(encounter_manifest, &snapshot.profile)?;
+        let expected_hash = encounter_manifest.content_hash().as_str();
+        if snapshot.encounter_content_hash != expected_hash {
+            return Err(NormalWorldError::ContentBindingMismatch {
+                detail: format!(
+                    "snapshot encounter content hash {} differs from verified manifest {expected_hash}",
+                    snapshot.encounter_content_hash
+                ),
+            });
+        }
+        for actor in &snapshot.actors {
+            let expected = bindings.definition(actor.definition().kind());
+            if actor.definition() != expected {
+                return Err(NormalWorldError::ContentBindingMismatch {
+                    detail: format!(
+                        "actor {} stored definition does not match the verified {} row",
+                        actor.identity().get(),
+                        actor.definition().kind().content_id()
+                    ),
+                });
+            }
+        }
+        Ok(Self {
+            profile: snapshot.profile,
+            encounter_content_hash: snapshot.encounter_content_hash,
+            scenario: snapshot.scenario,
+            hero_health: snapshot.hero_health,
+            skills: snapshot.skills,
+            rules,
+            projectiles: snapshot.projectiles,
+            gems: snapshot.gems,
+            experience: snapshot.experience,
+            actors: snapshot.actors,
+        })
+    }
+
+    /// Snapshot the complete authoritative bounded world for saving/continuation.
+    pub fn snapshot(&self) -> NormalWorldSnapshot {
+        NormalWorldSnapshot {
+            schema_version: NORMAL_WORLD_SCHEMA_VERSION,
+            scenario: self.scenario,
+            profile: self.profile.clone(),
+            encounter_content_hash: self.encounter_content_hash.clone(),
+            hero_health: self.hero_health,
+            skills: self.skills.clone(),
+            projectiles: self.projectiles.clone(),
+            gems: self.gems.clone(),
+            experience: self.experience,
+            actors: self.actors.clone(),
+        }
+    }
+
+    /// Verified profile identity bound to this world.
+    pub fn profile(&self) -> &NormalProfileIdentity {
+        &self.profile
+    }
+
+    /// Verified encounter manifest content hash bound to this world.
+    pub fn encounter_content_hash(&self) -> &str {
+        &self.encounter_content_hash
+    }
+
+    /// Always [`NormalWorldScenarioKind::StagedFixture`] for this bounded world.
+    pub const fn scenario(&self) -> NormalWorldScenarioKind {
+        self.scenario
+    }
+
+    /// Whether this world is the explicitly declared staged fixture (always true here).
+    pub const fn is_staged_fixture(&self) -> bool {
+        true
+    }
+
+    /// The static list of mechanisms this bounded composition does not implement.
+    pub const fn unsupported_mechanisms() -> &'static [NormalWorldUnsupported] {
+        &NormalWorldUnsupported::ALL
+    }
+
+    /// World-owned authoritative hero health in half-points (full = 160).
+    pub const fn hero_health(&self) -> HealthHalf {
+        self.hero_health
+    }
+
+    /// Whether the world-owned hero health reached zero.
+    pub const fn is_hero_dead(&self) -> bool {
+        !self.hero_health.is_alive()
+    }
+
+    /// Ordered actors in strictly ascending stable identity order.
+    pub fn actors(&self) -> &[MonsterActor] {
+        &self.actors
+    }
+
+    /// Look up one actor by stable identity.
+    pub fn actor(&self, id: MonsterId) -> Option<&MonsterActor> {
+        self.actors
+            .binary_search_by_key(&id.get(), |actor| actor.identity().get())
+            .ok()
+            .map(|index| &self.actors[index])
+    }
+
+    /// Opening-skill known/cooldown state.
+    pub const fn skills(&self) -> &SkillCastState {
+        &self.skills
+    }
+
+    /// Verified opening skill rules derived from the opening manifest.
+    pub const fn rules(&self) -> &SkillRules {
+        &self.rules
+    }
+
+    /// Live mid-flight projectile store.
+    pub const fn projectiles(&self) -> &ProjectileStore {
+        &self.projectiles
+    }
+
+    /// XP gem floor in stable ascending ID order.
+    pub const fn gems(&self) -> &ExperienceGemStore {
+        &self.gems
+    }
+
+    /// Bounded experience progress (level, cumulative total, pending level-ups).
+    pub const fn experience(&self) -> ExperienceProgress {
+        self.experience
+    }
+
+    /// Current hero level (`1..=3` in this bounded curve).
+    pub const fn level(&self) -> u32 {
+        self.experience.level()
+    }
+
+    /// Cumulative collected XP (`0..=14` in this bounded curve).
+    pub const fn total_xp(&self) -> u64 {
+        self.experience.total_xp()
+    }
+
+    /// XP accumulated into the current level.
+    pub const fn xp_into_level(&self) -> u64 {
+        self.experience.xp_into_level()
+    }
+
+    /// Pending level-ups surfaced for the parent's card-offer phase.
+    pub const fn pending_level_ups(&self) -> u32 {
+        self.experience.pending_level_ups()
+    }
+
+    /// Deterministic read-only projection input snapshot.
+    pub fn view(&self) -> NormalWorldView {
+        NormalWorldView {
+            hero_health_half: self.hero_health.current(),
+            hero_max_health_half: self.hero_health.max(),
+            level: self.experience.level(),
+            total_xp: self.experience.total_xp(),
+            xp_into_level: self.experience.xp_into_level(),
+            pending_level_ups: self.experience.pending_level_ups(),
+            actors: self
+                .actors
+                .iter()
+                .map(|actor| NormalWorldActorView {
+                    id: actor.identity(),
+                    kind: actor.definition().kind(),
+                    position: actor.position(),
+                    facing: actor.facing(),
+                    health_half: actor.health().current(),
+                    max_health_half: actor.health().max(),
+                    mode: actor.mode(),
+                    action_clock_units: actor.action_clock_units(),
+                    cooldown_units: actor.cooldown_units(),
+                    chilled_for_units: actor.chilled_for_units(),
+                    alive: actor.health().is_alive(),
+                    animation: actor_animation(actor),
+                })
+                .collect(),
+            projectiles: self
+                .projectiles
+                .projectiles()
+                .iter()
+                .map(|projectile| NormalWorldProjectileView {
+                    id: projectile.id(),
+                    skill: projectile.skill(),
+                    element: projectile.element(),
+                    position: projectile.position(),
+                    direction: projectile.direction(),
+                    speed_units_per_second: projectile.speed_units_per_second(),
+                    damage: projectile.damage(),
+                    radius: projectile.radius(),
+                    life_units: projectile.life_units(),
+                    timer_units: projectile.timer_units(),
+                    hits_remaining: projectile.hits_remaining(),
+                    hit_ids: projectile.hit_ids().to_vec(),
+                    chill_units: projectile.chill_units(),
+                    residual_x: projectile.residual_x(),
+                    residual_y: projectile.residual_y(),
+                })
+                .collect(),
+            gems: self
+                .gems
+                .iter()
+                .map(|gem| NormalWorldGemView {
+                    id: gem.id(),
+                    position: gem.position(),
+                    value_xp: gem.value_xp(),
+                    worth_xp: gem.worth_xp(),
+                    magnet: gem.is_magnet(),
+                })
+                .collect(),
+            skills: SkillKind::ALL
+                .iter()
+                .map(|kind| NormalWorldSkillView {
+                    kind: *kind,
+                    known: self.skills.is_known(*kind),
+                    cooldown_remaining_units: self.skills.cooldown(*kind).remaining_units(),
+                })
+                .collect(),
+        }
+    }
+
+    fn blocked_outcome(&self, tick: Tick) -> NormalWorldStepOutcome {
+        NormalWorldStepOutcome {
+            tick,
+            advanced: false,
+            blocked: Some(NormalWorldBlock::HeroDead),
+            monster_events: Vec::new(),
+            skill_phase: SkillPhaseResult {
+                phase: PipelinePhase::Skills,
+                casts: Vec::new(),
+                created: Vec::new(),
+            },
+            projectile_events: Vec::new(),
+            hits: Vec::new(),
+            hero_damage_half: 0,
+            hero_health_after: self.hero_health,
+            hero_died: false,
+            pickup: PickupStepResult {
+                advanced: false,
+                blocked: None,
+                collected_gems: Vec::new(),
+                collected_xp: 0,
+                progress: self.experience,
+                levelled: Vec::new(),
+            },
+            pending_level_ups: self.experience.pending_level_ups(),
+        }
+    }
+
+    /// Advance one authoritative combat tick after the caller's hero movement phase.
+    ///
+    /// `tick` is the caller's authoritative tick label (used for projectile event correlation);
+    /// `hero_position` is the post-movement hero point; `rng` is the caller-owned named stream
+    /// set (only the `gameplay` stream is consumed by actor/skill/projectile rules).
+    ///
+    /// The complete world and RNG are staged on clones and committed only if every phase
+    /// succeeds. When the world-owned hero health is already zero, the call returns a blocked
+    /// outcome with no damage, mutation or RNG draw.
+    pub fn step(
+        &mut self,
+        tick: Tick,
+        hero_position: WorldPoint,
+        rng: &mut RngStreams,
+    ) -> Result<NormalWorldStepOutcome, NormalWorldError> {
+        if !self.hero_health.is_alive() {
+            return Ok(self.blocked_outcome(tick));
+        }
+        let mut staged = self.clone();
+        let mut staged_rng = rng.clone();
+        let outcome = staged.step_inner(tick, hero_position, &mut staged_rng)?;
+        *self = staged;
+        *rng = staged_rng;
+        Ok(outcome)
+    }
+
+    fn step_inner(
+        &mut self,
+        tick: Tick,
+        hero_position: WorldPoint,
+        rng: &mut RngStreams,
+    ) -> Result<NormalWorldStepOutcome, NormalWorldError> {
+        let Self {
+            profile: _,
+            encounter_content_hash: _,
+            scenario: _,
+            hero_health,
+            skills,
+            rules,
+            projectiles,
+            gems,
+            experience,
+            actors,
+        } = self;
+
+        // One pickup frame per `Playing` tick covers kill gem spawns in phase 3 and the phase-4
+        // pickup step; it is never recreated per gem and is dropped at function exit.
+        let mut frame = gems.begin_frame(hero_position);
+
+        // Phase 1: ordered monster actors against the post-movement hero position and world-owned
+        // hero health.
+        let hero_target = HeroTarget::new(hero_position, *hero_health);
+        let monster_result = tick_monsters(actors, &hero_target, rng, MotionEligibility::Allowed)?;
+        if !monster_result.advanced() {
+            return Err(NormalWorldError::InvalidSnapshot {
+                detail: "monster phase unexpectedly blocked for a living allowed hero".to_owned(),
+            });
+        }
+        let monster_events = monster_result.events().to_vec();
+        let monster_damage_total = monster_result.hero_damage_total_half()?;
+        let hero_damage_half = hero_health.apply_damage(monster_damage_total);
+        let hero_died = !hero_health.is_alive();
+
+        // Post-actor positions with stable ascending actor order and live flags. `MonsterId` and
+        // `FoeId` share the same `u32` namespace; the conversion is lossless and every hit target
+        // is checked back against a present actor below.
+        let targets: Vec<TargetActor> = actors
+            .iter()
+            .map(|actor| {
+                let mut target = TargetActor::new(
+                    FoeId::new(actor.identity().get()),
+                    actor.position(),
+                    actor.definition().radius(),
+                );
+                target.alive = actor.is_targetable();
+                target
+            })
+            .collect();
+
+        // Phase 2: opening skills at the post-movement hero point against post-actor positions.
+        let skill_phase =
+            step_skill_casts(rules, skills, projectiles, rng, hero_position, &targets)?;
+
+        // Phase 3: friendly projectiles created above plus existing mid-flight projectiles, then
+        // exact-once damage/kill/gem routing in ordered hit-record order.
+        let projectile_result = step_projectiles(
+            projectiles,
+            rng,
+            ProjectileUpdateContext {
+                tick,
+                targets: &targets,
+            },
+        )?;
+
+        let mut hits = Vec::with_capacity(projectile_result.hits.len());
+        for record in &projectile_result.hits {
+            let actor_id = MonsterId::new(record.target.get());
+            let index = actors
+                .binary_search_by_key(&record.target.get(), |actor| actor.identity().get())
+                .map_err(|_| NormalWorldError::UnknownHitTarget(record.target))?;
+            if actors[index].identity() != actor_id {
+                return Err(NormalWorldError::UnknownHitTarget(record.target));
+            }
+            let damage_half = ordinary_damage_half(record.damage.amount())?;
+            let damage_outcome = actors[index].apply_ordinary_damage(damage_half)?;
+            let mut gem_spawned = None;
+            if damage_outcome.killed {
+                if damage_outcome.kill_notice.is_none() {
+                    return Err(NormalWorldError::InvalidSnapshot {
+                        detail: "killed actor is missing its kill notice".to_owned(),
+                    });
+                }
+                let command =
+                    damage_outcome
+                        .pickup
+                        .ok_or_else(|| NormalWorldError::InvalidSnapshot {
+                            detail: "killed actor is missing its gem pickup command".to_owned(),
+                        })?;
+                gem_spawned = Some(frame.spawn_from_pickup_command(command)?);
+            }
+            if let Some(chill) = &record.chill
+                && !chill.target_cold_immune
+            {
+                actors[index].apply_chill(chill.duration_units)?;
+            }
+            hits.push(NormalWorldHitOutcome {
+                damage: record.clone(),
+                actor: actor_id,
+                applied_half: damage_outcome.applied_half,
+                killed: damage_outcome.killed,
+                kill_notice: damage_outcome.kill_notice,
+                gem_spawned,
+                actor_health_after: actors[index].health(),
+            });
+        }
+
+        // Phase 4: single pickup/XP step on the same per-tick frame.
+        let pickup = frame.step(experience, MotionEligibility::Allowed)?;
+        drop(frame);
+
+        Ok(NormalWorldStepOutcome {
+            tick,
+            advanced: true,
+            blocked: None,
+            monster_events,
+            skill_phase,
+            projectile_events: projectile_result.events,
+            hits,
+            hero_damage_half,
+            hero_health_after: *hero_health,
+            hero_died,
+            pickup,
+            pending_level_ups: experience.pending_level_ups(),
+        })
+    }
+}
+
+/// Strict `schema_version = 1` snapshot envelope of the bounded Normal combat world.
+///
+/// Deserialization validates every structural invariant via [`Self::validate_structure`];
+/// [`NormalCombatWorld::restore`] additionally revalidates the profile/content hash and every
+/// actor definition against the host-supplied verified manifests.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct NormalWorldSnapshot {
+    pub schema_version: u32,
+    pub scenario: NormalWorldScenarioKind,
+    pub profile: NormalProfileIdentity,
+    pub encounter_content_hash: String,
+    pub hero_health: HealthHalf,
+    pub skills: SkillCastState,
+    pub projectiles: ProjectileStore,
+    pub gems: ExperienceGemStore,
+    pub experience: ExperienceProgress,
+    pub actors: Vec<MonsterActor>,
+}
+
+impl NormalWorldSnapshot {
+    /// Validate all manifest-independent structural invariants of this snapshot.
+    pub fn validate_structure(&self) -> Result<(), NormalWorldError> {
+        if self.schema_version != NORMAL_WORLD_SCHEMA_VERSION {
+            return Err(NormalWorldError::InvalidSnapshot {
+                detail: format!(
+                    "unsupported normal world snapshot schema {} (expected {NORMAL_WORLD_SCHEMA_VERSION})",
+                    self.schema_version
+                ),
+            });
+        }
+        self.profile
+            .validate_canonical()
+            .map_err(|detail| NormalWorldError::InvalidSnapshot {
+                detail: format!("snapshot profile is not canonical: {detail}"),
+            })?;
+        Sha256Hex::parse(&self.encounter_content_hash).map_err(|_| {
+            NormalWorldError::InvalidSnapshot {
+                detail: "snapshot encounter_content_hash must be 64 lowercase hex characters"
+                    .to_owned(),
+            }
+        })?;
+        let expected_max = self.profile.max_life.checked_mul(2).ok_or_else(|| {
+            NormalWorldError::InvalidSnapshot {
+                detail: "hero maximum half health overflowed".to_owned(),
+            }
+        })?;
+        if self.hero_health.max() != expected_max {
+            return Err(NormalWorldError::InvalidSnapshot {
+                detail: format!(
+                    "snapshot hero max half health {} differs from profile max {} half",
+                    self.hero_health.max(),
+                    expected_max
+                ),
+            });
+        }
+        self.skills
+            .validate_saved()
+            .map_err(|error| NormalWorldError::InvalidSnapshot {
+                detail: format!("snapshot skill state is invalid: {error}"),
+            })?;
+        let known_count = SkillKind::ALL
+            .iter()
+            .filter(|kind| self.skills.is_known(**kind))
+            .count();
+        if known_count > 1 {
+            return Err(NormalWorldError::Unsupported {
+                mechanism: NormalWorldUnsupported::FullLevelUpUpgrades,
+                detail: format!(
+                    "snapshot declares {known_count} known opening skills; only the empty opening state or one selected opening skill is within this bounded world"
+                ),
+            });
+        }
+        self.projectiles.validate_snapshot().map_err(|error| {
+            NormalWorldError::InvalidSnapshot {
+                detail: format!("snapshot projectile store is invalid: {error}"),
+            }
+        })?;
+        self.gems.validate()?;
+        self.experience.validate()?;
+        let mut previous: Option<u32> = None;
+        for actor in &self.actors {
+            let id = actor.identity().get();
+            if let Some(previous) = previous {
+                if id == previous {
+                    return Err(NormalWorldError::DuplicateActorId(actor.identity()));
+                }
+                if id < previous {
+                    return Err(NormalWorldError::InvalidSnapshot {
+                        detail: format!(
+                            "snapshot actors must be in strictly ascending identity order; {id} follows {previous}"
+                        ),
+                    });
+                }
+            }
+            previous = Some(id);
+            actor.validate()?;
+        }
+        Ok(())
+    }
+}
+
+impl<'de> Deserialize<'de> for NormalWorldSnapshot {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct RawNormalWorldSnapshot {
+            schema_version: u32,
+            scenario: NormalWorldScenarioKind,
+            profile: NormalProfileIdentity,
+            encounter_content_hash: String,
+            hero_health: HealthHalf,
+            skills: SkillCastState,
+            projectiles: ProjectileStore,
+            gems: ExperienceGemStore,
+            experience: ExperienceProgress,
+            actors: Vec<MonsterActor>,
+        }
+        let raw = RawNormalWorldSnapshot::deserialize(deserializer)?;
+        let snapshot = NormalWorldSnapshot {
+            schema_version: raw.schema_version,
+            scenario: raw.scenario,
+            profile: raw.profile,
+            encounter_content_hash: raw.encounter_content_hash,
+            hero_health: raw.hero_health,
+            skills: raw.skills,
+            projectiles: raw.projectiles,
+            gems: raw.gems,
+            experience: raw.experience,
+            actors: raw.actors,
+        };
+        snapshot.validate_structure().map_err(D::Error::custom)?;
+        Ok(snapshot)
+    }
+}
