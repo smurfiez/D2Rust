@@ -6,10 +6,12 @@
 //! `padControl.ts`, `gamepad.ts`): origin `(0, 0)`, facing east,
 //! `BASE_SPEED = 150`, `TICK = 1 / 30` (exactly 5 world units / 327_680 raw
 //! per full-speed tick), keyboard/touch direction normalized to full speed,
-//! pad analog deflection preserving magnitude (`stickVector` clamped to
-//! `<= 1` full deflection), open-field `x += dx * speed * dt` with normalized
-//! facing, and click-to-walk stopping at residual distance strictly below
-//! `ARRIVE_DISTANCE = 6` world units.
+//! pad analog deflection preserving magnitude (already conditioned by
+//! `stickVector` dead-zone/0.95 clamp to `<= 1` full deflection), open-field
+//! `x += dx * speed * dt` with normalized facing, click-to-walk stopping at
+//! residual distance strictly below `ARRIVE_DISTANCE = 6` world units, and
+//! explicit typed rejection of source speed modifiers (`chillSlow` statuses:
+//! `chill`, `frozen`, `webbed`, `decrepify`, `holyFreeze`).
 
 use d2s_model::geometry::{
     GeometryError, MAX_WORLD_COORD_RAW, MIN_WORLD_COORD_RAW, Q16_16_SCALE, UnitVector, WorldCoord,
@@ -19,7 +21,8 @@ use d2s_sim::movement::{
     ANALOG_MAGNITUDE_FULL_RAW, AnalogMagnitude, CLICK_STOP_DISTANCE_UNITS,
     HERO_MOVEMENT_SCHEMA_VERSION, HERO_SPEED_PER_TICK_RAW, HERO_SPEED_PER_TICK_UNITS,
     HERO_SPEED_UNITS_PER_SECOND, HeroMovement, InvalidMovementState, MotionEligibility,
-    MotionStage, MoveIntent, MovementError, MovementStep, UnsupportedMovement, advance_tick,
+    MotionStage, MoveIntent, MovementError, MovementModifier, MovementStep, SpeedModifierScope,
+    UnsupportedMovement, advance_tick, base_step_with_modifiers, check_supported_modifiers,
 };
 
 fn coord_units(units: i32) -> WorldCoord {
@@ -2512,6 +2515,305 @@ fn movement_error_display_and_unsupported_boundaries_are_explicit() {
         let text = error.to_string();
         assert!(text.contains("does not support"), "{text}");
         assert!(text.contains(needle), "{text}");
+    }
+}
+
+#[test]
+fn movement_modifiers_are_source_named_bounded_and_explicitly_unsupported() {
+    // Pinned playerAfflictions.ts newPlayerAfflictions/chillSlow fields:
+    // chill, frozen, webbed, decrepify, holyFreeze/holyFreezeLeft.
+    assert_eq!(MovementModifier::ALL.len(), 5);
+    assert_eq!(
+        MovementModifier::ALL,
+        [
+            MovementModifier::Chilled,
+            MovementModifier::Frozen,
+            MovementModifier::Webbed,
+            MovementModifier::Decrepify,
+            MovementModifier::HolyFreeze,
+        ]
+    );
+    let expected = [
+        (MovementModifier::Chilled, "chilled", "chill"),
+        (MovementModifier::Frozen, "frozen", "frozen"),
+        (MovementModifier::Webbed, "webbed", "webbed"),
+        (MovementModifier::Decrepify, "decrepify", "decrepify"),
+        (
+            MovementModifier::HolyFreeze,
+            "holy_freeze",
+            "holyFreeze/holyFreezeLeft",
+        ),
+    ];
+    for (modifier, name, source_field) in expected {
+        assert_eq!(modifier.name(), name);
+        assert_eq!(modifier.source_field(), source_field);
+        assert_eq!(modifier.to_string(), name);
+        assert_eq!(MovementModifier::from_name(name), Some(modifier));
+    }
+
+    // Base profile: only an empty modifier list is accepted.
+    assert_eq!(check_supported_modifiers(&[]), Ok(()));
+    assert_eq!(
+        SpeedModifierScope::from_modifiers(&[]),
+        SpeedModifierScope::BaseNoModifiers
+    );
+    assert_eq!(SpeedModifierScope::BaseNoModifiers.check(), Ok(()));
+
+    // Any present modifier fails typed with explicit source reason; never a
+    // base-150 fallback or an invented chill amplitude (no 50% slow here).
+    for (modifier, name, source_field) in expected {
+        let expected = MovementError::Unsupported(UnsupportedMovement::MovementModifier(modifier));
+        let expected_error = Err(expected);
+        assert_eq!(check_supported_modifiers(&[modifier]), expected_error);
+        assert_eq!(
+            SpeedModifierScope::from_modifiers(&[modifier]),
+            SpeedModifierScope::Unsupported {
+                first: modifier,
+                count: 1
+            }
+        );
+        assert_eq!(
+            SpeedModifierScope::from_modifiers(&[modifier]).check(),
+            expected_error
+        );
+        let rule_text = UnsupportedMovement::MovementModifier(modifier).to_string();
+        let text =
+            MovementError::Unsupported(UnsupportedMovement::MovementModifier(modifier)).to_string();
+        assert_eq!(
+            text,
+            format!("hero open-field movement does not support {rule_text}")
+        );
+        assert_eq!(text, expected.to_string());
+        assert!(text.contains("source speed modifier"), "{text}");
+        assert!(
+            text.contains(&format!("source speed modifier {name}")),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("source field {source_field}")),
+            "{text}"
+        );
+        assert!(text.contains("explicitly not modelled"), "{text}");
+        assert!(text.contains("base 150 units/s"), "{text}");
+        assert!(
+            text.contains("no invented slow or base-speed fallback"),
+            "{text}"
+        );
+        // The error never names a numeric slow percentage or silently accepts
+        // an amplitude: it names the status boundary only.
+        assert!(!text.contains("0.5"), "{text}");
+        assert!(!text.contains("50%"), "{text}");
+    }
+
+    // First supplied modifier is reported; total count retained without
+    // deduplicating or reordering caller input.
+    let active = [
+        MovementModifier::Webbed,
+        MovementModifier::Frozen,
+        MovementModifier::HolyFreeze,
+    ];
+    let scope = SpeedModifierScope::from_modifiers(&active);
+    assert_eq!(
+        scope,
+        SpeedModifierScope::Unsupported {
+            first: MovementModifier::Webbed,
+            count: 3,
+        }
+    );
+    assert_eq!(
+        check_supported_modifiers(&active),
+        Err(MovementError::Unsupported(
+            UnsupportedMovement::MovementModifier(MovementModifier::Webbed)
+        ))
+    );
+}
+
+#[test]
+fn movement_modifier_serialization_is_strict_and_bounded() {
+    let expected = [
+        (MovementModifier::Chilled, "\"chilled\""),
+        (MovementModifier::Frozen, "\"frozen\""),
+        (MovementModifier::Webbed, "\"webbed\""),
+        (MovementModifier::Decrepify, "\"decrepify\""),
+        (MovementModifier::HolyFreeze, "\"holy_freeze\""),
+    ];
+    for (modifier, json) in expected {
+        assert_eq!(serde_json::to_string(&modifier).expect("serialize"), json);
+        assert_eq!(
+            serde_json::from_str::<MovementModifier>(json).expect("restore"),
+            modifier
+        );
+        let parsed: serde_json::Value = serde_json::from_str(json).expect("value");
+        assert_json_integer_only(&parsed);
+    }
+
+    // Unknown, differently-cased, source-field alias, non-string and unbounded
+    // inputs are rejected; never an unbounded free-string modifier variant.
+    for bad in [
+        r#""swift""#,
+        r#""CHILLED""#,
+        r#""Chilled""#,
+        r#""chill""#,
+        r#""holyFreeze""#,
+        r#""""#,
+        r#""frozen ""#,
+        r#""\u0000""#,
+        "0",
+        "null",
+        "true",
+        "0.5",
+        "[]",
+        "{}",
+        r#"{"chilled":true}"#,
+        r#"["chilled"]"#,
+    ] {
+        assert!(
+            serde_json::from_str::<MovementModifier>(bad).is_err(),
+            "malformed modifier must fail: {bad}"
+        );
+        assert!(MovementModifier::from_name(bad.trim_matches('"')).is_none());
+    }
+    let unknown_error = serde_json::from_str::<MovementModifier>(r#""swift""#)
+        .expect_err("unknown modifier")
+        .to_string();
+    assert!(
+        unknown_error.contains("unknown source movement modifier"),
+        "{unknown_error}"
+    );
+    assert!(
+        unknown_error.contains("chilled, frozen, webbed, decrepify, holy_freeze"),
+        "{unknown_error}"
+    );
+    assert!(
+        serde_json::from_str::<MovementModifier>("1")
+            .expect_err("number modifier")
+            .to_string()
+            .contains("invalid type")
+    );
+
+    // Modifiers are never part of persisted HeroMovement: adding them did not
+    // change the schema version or the golden HeroMovement JSON payload.
+    assert_eq!(HERO_MOVEMENT_SCHEMA_VERSION, 1);
+    assert_eq!(
+        serde_json::to_string(&HeroMovement::new()).expect("serialize"),
+        r#"{"schema_version":1,"position":{"x":0,"y":0},"facing":{"x":65536,"y":0},"stage":"Idle"}"#
+    );
+}
+
+#[test]
+fn base_step_with_modifiers_rejects_present_modifiers_before_any_state_change() {
+    let half = MoveIntent::analog_from_raw_vector(32_768, 0).expect("half analog");
+    let initial = HeroMovement::new();
+    let walking = advance_tick(&initial, MoveIntent::WalkTo(point_units(100, 0)), allowed())
+        .expect("walk")
+        .state;
+    let analog = advance_tick(&initial, half, allowed()).expect("half").state;
+    let directed = advance_tick(
+        &initial,
+        MoveIntent::Direction(UnitVector::SOUTH),
+        allowed(),
+    )
+    .expect("direction")
+    .state;
+
+    let intents = [
+        MoveIntent::KeepCurrent,
+        MoveIntent::Direction(UnitVector::WEST),
+        half,
+        MoveIntent::analog_from_raw_vector(16_384, 0).expect("quarter"),
+        MoveIntent::WalkTo(point_units(0, 100)),
+        MoveIntent::Stop,
+    ];
+    for modifier in MovementModifier::ALL {
+        let expected = Err(MovementError::Unsupported(
+            UnsupportedMovement::MovementModifier(modifier),
+        ));
+        for state in [initial, walking, analog, directed] {
+            let snapshot = state;
+            for intent in intents {
+                // Present modifier fails first: no MovementStep, no moved
+                // flag, no displacement, no stage/position/facing change.
+                assert_eq!(
+                    base_step_with_modifiers(&state, intent, allowed(), &[modifier]),
+                    expected
+                );
+                assert_eq!(state, snapshot);
+                assert_eq!(state.position(), snapshot.position());
+                assert_eq!(state.facing(), snapshot.facing());
+                assert_eq!(state.stage(), snapshot.stage());
+                assert_eq!(state.analog(), snapshot.analog());
+                assert_eq!(state.click_target(), snapshot.click_target());
+            }
+            assert_eq!(
+                base_step_with_modifiers(&state, MoveIntent::KeepCurrent, allowed(), &[modifier]),
+                expected
+            );
+        }
+        // Even a blocked state cannot hide an unmodelled modifier: the
+        // modifier precondition is checked before eligibility/state logic.
+        for eligibility in [
+            MotionEligibility::Paused,
+            MotionEligibility::LevelUp,
+            MotionEligibility::Dead,
+        ] {
+            assert_eq!(
+                base_step_with_modifiers(
+                    &initial,
+                    MoveIntent::WalkTo(point_units(100, 0)),
+                    eligibility,
+                    &[modifier]
+                ),
+                expected
+            );
+        }
+        // Multiple modifiers report the first supplied and still fail before
+        // any state computation.
+        assert_eq!(
+            base_step_with_modifiers(
+                &walking,
+                MoveIntent::KeepCurrent,
+                allowed(),
+                &[MovementModifier::Frozen, modifier],
+            ),
+            Err(MovementError::Unsupported(
+                UnsupportedMovement::MovementModifier(MovementModifier::Frozen)
+            ))
+        );
+    }
+
+    // Empty modifier list is the verified base profile: exact delegation to
+    // advance_tick for movement, arrival, analog and blocked-state semantics.
+    assert_eq!(
+        base_step_with_modifiers(
+            &initial,
+            MoveIntent::WalkTo(point_units(100, 0)),
+            allowed(),
+            &[]
+        ),
+        advance_tick(&initial, MoveIntent::WalkTo(point_units(100, 0)), allowed())
+    );
+    assert_eq!(
+        base_step_with_modifiers(&analog, MoveIntent::KeepCurrent, allowed(), &[]),
+        advance_tick(&analog, MoveIntent::KeepCurrent, allowed())
+    );
+    let base_half =
+        base_step_with_modifiers(&initial, half, allowed(), &[]).expect("base half allowed");
+    assert_eq!(base_half.used, vector_raw(163_840, 0));
+    assert_eq!(base_half.state.position(), point_raw(163_840, 0));
+    assert_eq!(base_half.state.facing(), UnitVector::EAST);
+    assert_eq!(
+        base_step_with_modifiers(&walking, MoveIntent::KeepCurrent, allowed(), &[]),
+        advance_tick(&walking, MoveIntent::KeepCurrent, allowed())
+    );
+    for eligibility in [
+        MotionEligibility::Paused,
+        MotionEligibility::LevelUp,
+        MotionEligibility::Dead,
+    ] {
+        assert_eq!(
+            base_step_with_modifiers(&walking, MoveIntent::KeepCurrent, eligibility, &[]),
+            Err(MovementError::MotionBlocked(eligibility))
+        );
     }
 }
 

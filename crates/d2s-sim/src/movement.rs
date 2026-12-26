@@ -25,14 +25,37 @@
 //! - `input.ts` `moveVector()` normalizes keyboard/touch input to a full
 //!   unit vector, but returns the pad's left-stick vector with its magnitude
 //!   preserved (comment: "a stick pushed half way walks her at half pace").
-//!   `padControl.ts` supplies that vector through `gamepad.ts::stickVector`,
-//!   which maps the radial dead zone and clamps speed to `<= 1` full
-//!   deflection. In `Game.stepWorld`, position moves by
-//!   `move.x * speed * dt` (so half deflection moves 2.5 world units per
-//!   tick) while facing normalizes `move.x / length`; a zero move vector
-//!   leaves position and facing unchanged. Analog input is therefore a
-//!   distinct magnitude-preserving movement intent, never a keyboard
-//!   direction normalized to full speed.
+//!   `padControl.ts` sets `input.pad = gamepad.ts::stickVector(x, y, deadZone)`
+//!   only in a run; `stickVector` returns zero when the radial reach is at or
+//!   below the configured dead zone (default `0.2`) and otherwise returns the
+//!   unit stick direction times `speed = min(1, (reach - deadZone) / (OUTER -
+//!   deadZone))`, where `OUTER = 0.95`. The physical pad's axes are mapped
+//!   direct (`axes[0]` x, `axes[1]` y, no inversion); this module does not
+//!   reproduce OS dead-zone remapping or controller/animation-specific
+//!   remaps. [`MoveIntent::analog_from_raw_vector`] consumes **already
+//!   conditioned** input: a Q16.16 world vector whose length is the source
+//!   speed in `0..=1` full deflection (half axial fixture `32_768` raw means
+//!   conditioned speed `0.5`, not raw physical stick components before the
+//!   dead-zone/0.95 scale). Hosts must apply that conditioning first and
+//!   clamp to full deflection; raw physical stick values must not be passed
+//!   through as if they were world directions. In `Game.stepWorld`, position
+//!   moves by `move.x * speed * dt` (so half deflection moves 2.5 world units
+//!   per tick with base `speed = 150`) while facing normalizes
+//!   `move.x / length`; a zero move vector leaves position and facing
+//!   unchanged. Analog input is therefore a distinct magnitude-preserving
+//!   movement intent, never a keyboard direction normalized to full speed.
+//! - `playerAfflictions.ts` defines the source speed-affecting statuses on
+//!   the hero: `chill` (`CHILL_VELOCITY = 50`), `decrepify`
+//!   (`DECREPIFY_VELOCITY = 50`), `webbed` (`WEB_VELOCITY = 50`),
+//!   `holyFreeze`/`holyFreezeLeft` (monster aura slow points) and `frozen`
+//!   (full stop). `chillSlow(world)` combines them (floor `MIN_VELOCITY = 25`
+//!   percent) and `Game.stepWorld` computes `speed = player.speed *
+//!   chillSlow(world)`. None of those amplitudes or combinations is modelled
+//!   here: [`advance_tick`] authors the base `150` units/s profile only, and
+//!   any present status must be rejected through the typed
+//!   [`MovementModifier`] / [`check_supported_modifiers`] /
+//!   [`base_step_with_modifiers`] boundary instead of silently falling back
+//!   to base speed or inventing a slow multiplier.
 //!
 //! # D2Rust numeric rule
 //!
@@ -59,8 +82,17 @@
 //!   `32_768` moves exactly `163_840` raw (`2.5` world units), quarter moves
 //!   `81_920` raw, and full deflection matches the keyboard full step. The
 //!   bounded geometry step guarantees `used.length_squared() <= step^2` and
-//!   facing is normalized from the actual displacement; a zero magnitude is
-//!   [`MoveIntent::Stop`] semantics (no movement, facing retained).
+//!   facing is normalized from the actual displacement actually applied; a
+//!   zero magnitude is [`MoveIntent::Stop`] semantics (no movement, facing
+//!   retained).
+//! - Facing nuance: because facing is normalized from the integer bounded
+//!   displacement actually applied, it can differ by about +/-1 raw unit
+//!   from the stored analog direction at some extreme rounding cases (the
+//!   geometry integer policy). The authoritative facing is therefore the
+//!   normalized actual movement vector, not a bit-exact legacy `f64` unit
+//!   face mapping; tests pin the actual applied positions/facings for the
+//!   verified analog fixtures (for example half diagonal `(46341, 46341)`, raw
+//!   diagonal half `(46341, 46341)` from normalized `(23170, 23170)`).
 //! - Click-to-walk uses `WorldPoint::advance_towards_point`, which clamps a
 //!   closer approach to the exact remaining distance instead of overshooting
 //!   (at the fixed 5-unit step and strict 6-unit stop distance the clamp is
@@ -87,7 +119,7 @@
 //! replace `Game`'s `PlayState`/death gate; the controller maps its state into
 //! `MotionEligibility` and must only invoke movement in its eligible phase.
 //!
-//! # Explicitly unsupported boundaries
+//! # Explicitly unsupported boundaries and speed modifiers
 //!
 //! Source ordinary Act I open-field hero movement has no wall/prop collision
 //! branch (`world.walls` is null) and no hero-vs-monster separation. This
@@ -96,13 +128,29 @@
 //! fails with [`MovementError::Overflow`] instead of clamping, and the
 //! deferred rules are named by [`UnsupportedMovement`].
 //!
+//! [`advance_tick`] accepts only the **base** speed profile (no active speed
+//! modifiers). It does not store status effects in [`HeroMovement`], and it
+//! must not be called by a controller that has any active source modifier
+//! (chill, frozen, webbed, decrepify, holy freeze): such a controller invokes
+//! [`check_supported_modifiers`] or [`base_step_with_modifiers`] first with
+//! its active [`MovementModifier`] list (including an empty slice for "none
+//! active"), which returns [`MovementError::Unsupported`] with
+//! [`UnsupportedMovement::MovementModifier`] before any position, facing,
+//! stage, moved flag or displacement is computed or mutated. There is no
+//! silent fallback to `150` units/s and no invented slow fraction: the
+//! source `chillSlow(world)` amplitudes are explicitly unmodelled.
+//! [`SpeedModifierScope`] is an explicit no-`Default` classification helper
+//! so a controller cannot confuse "no modifiers active" with an accidentally
+//! defaulted boolean.
+//!
 //! # Controller integration note
 //!
-//! This file is an incremental module only. Registration in `d2s-sim/src/lib.rs`
-//! and the separate `Game` step between ticks (mapping `PlayState`/death to
-//! `MotionEligibility`, calling [`advance_tick`] in the hero phase, storing the
-//! returned state and publishing its position/facing through projection instead
-//! of `HeroProjection::Unavailable`) are integration-owned and intentionally
+//! This module is registered as `pub mod movement;` by the integration parent
+//! in `d2s-sim/src/lib.rs`. The separate `Game` step between ticks (mapping
+//! `PlayState`/death to `MotionEligibility`, calling [`advance_tick`] or
+//! [`base_step_with_modifiers`] in the hero phase, storing the returned state
+//! and publishing its position/facing through projection instead of
+//! `HeroProjection::Unavailable`) remains integration-owned and is intentionally
 //! not done here. No animation clock, target selection, collision, separation,
 //! projectile or full-game logic is implemented by this module.
 
@@ -283,6 +331,195 @@ pub enum MotionStage {
     WalkTo(WorldPoint),
 }
 
+/// Source-named hero speed modifier/status from `playerAfflictions.ts`.
+///
+/// The pinned source holds hero afflictions
+/// `{ chill, frozen, decrepify, holyFreeze, holyFreezeLeft, webbed }` and
+/// applies them in `chillSlow(world)` (`Game.stepWorld` computes
+/// `speed = player.speed * chillSlow(world)`):
+///
+/// - [`MovementModifier::Chilled`]: `world.afflictions.chill > 0`
+///   (`CHILL_VELOCITY = 50`, D2 cold slow points).
+/// - [`MovementModifier::Frozen`]: `world.afflictions.frozen > 0` (source
+///   `chillSlow` returns `0`, a full stop; note the pinned source comment
+///   says nothing sets `frozen` since HOR-8238, but the branch exists).
+/// - [`MovementModifier::Webbed`]: `world.afflictions.webbed > 0`
+///   (`WEB_VELOCITY = 50`, spider web slow points).
+/// - [`MovementModifier::Decrepify`]: `world.afflictions.decrepify > 0`
+///   (`DECREPIFY_VELOCITY = 50`, curse slow points).
+/// - [`MovementModifier::HolyFreeze`]: `world.afflictions.holyFreezeLeft > 0`
+///   (monster Holy Freeze aura applies `holyFreeze` slow points).
+///
+/// None of these amplitudes or additive `chillSlow` combinations is modelled
+/// by this base movement module: any presence is rejected explicitly by
+/// [`check_supported_modifiers`] / [`base_step_with_modifiers`] and is never
+/// coerced to base `150` units/s or to a guessed fraction. The wire form is a
+/// strict bounded string (`"chilled"`, `"frozen"`, `"webbed"`,
+/// `"decrepify"`, `"holy_freeze"`), never an unbounded free string.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum MovementModifier {
+    /// Source `chill` affliction active (cold slow; `CHILL_VELOCITY = 50`).
+    Chilled,
+    /// Source `frozen` affliction active (`chillSlow` returns `0`).
+    Frozen,
+    /// Source `webbed` affliction active (`WEB_VELOCITY = 50`).
+    Webbed,
+    /// Source `decrepify` curse active (`DECREPIFY_VELOCITY = 50`).
+    Decrepify,
+    /// Source `holyFreezeLeft > 0` monster Holy Freeze aura active.
+    HolyFreeze,
+}
+
+impl MovementModifier {
+    /// Every source speed modifier known to this boundary, in source order.
+    pub const ALL: [Self; 5] = [
+        Self::Chilled,
+        Self::Frozen,
+        Self::Webbed,
+        Self::Decrepify,
+        Self::HolyFreeze,
+    ];
+
+    /// Stable snake-case wire/diagnostic name for this modifier.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Chilled => "chilled",
+            Self::Frozen => "frozen",
+            Self::Webbed => "webbed",
+            Self::Decrepify => "decrepify",
+            Self::HolyFreeze => "holy_freeze",
+        }
+    }
+
+    /// Source hero-affliction field(s) this modifier maps from.
+    pub const fn source_field(self) -> &'static str {
+        match self {
+            Self::Chilled => "chill",
+            Self::Frozen => "frozen",
+            Self::Webbed => "webbed",
+            Self::Decrepify => "decrepify",
+            Self::HolyFreeze => "holyFreeze/holyFreezeLeft",
+        }
+    }
+
+    /// Parse a strict wire name back into the bounded enum (`None` for any
+    /// unknown, unbounded or differently-cased name).
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "chilled" => Some(Self::Chilled),
+            "frozen" => Some(Self::Frozen),
+            "webbed" => Some(Self::Webbed),
+            "decrepify" => Some(Self::Decrepify),
+            "holy_freeze" => Some(Self::HolyFreeze),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for MovementModifier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+impl Serialize for MovementModifier {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(self.name())
+    }
+}
+
+impl<'de> Deserialize<'de> for MovementModifier {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct MovementModifierVisitor;
+
+        impl<'de> Visitor<'de> for MovementModifierVisitor {
+            type Value = MovementModifier;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(
+                    "one of the bounded source movement modifiers \"chilled\", \"frozen\", \"webbed\", \"decrepify\", \"holy_freeze\"",
+                )
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                MovementModifier::from_name(value).ok_or_else(|| {
+                    de::Error::custom(format!(
+                        "unknown source movement modifier {value:?}; expected one of chilled, frozen, webbed, decrepify, holy_freeze"
+                    ))
+                })
+            }
+        }
+
+        deserializer.deserialize_str(MovementModifierVisitor)
+    }
+}
+
+/// Explicit classification of the active hero speed-modifier scope.
+///
+/// Deliberately has **no `Default`** implementation: a defaulted `false`/zero
+/// boolean must never silently mean "no chill active". Build it from the
+/// controller's actual active modifier list through
+/// [`SpeedModifierScope::from_modifiers`] or [`SpeedModifierScope::check`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SpeedModifierScope {
+    /// Verified base profile (`150` units/s, no active speed modifiers).
+    BaseNoModifiers,
+    /// At least one source speed modifier is active; modifiers are not
+    /// modelled so movement must fail typed (the first active modifier in
+    /// caller order is reported, plus the total active count).
+    Unsupported {
+        /// First active modifier in caller order.
+        first: MovementModifier,
+        /// Total number of active modifiers supplied (>= 1).
+        count: usize,
+    },
+}
+
+impl SpeedModifierScope {
+    /// Classify the controller's active modifiers without mutating anything.
+    pub fn from_modifiers(modifiers: &[MovementModifier]) -> Self {
+        match modifiers.split_first() {
+            None => Self::BaseNoModifiers,
+            Some((first, rest)) => Self::Unsupported {
+                first: *first,
+                count: 1 + rest.len(),
+            },
+        }
+    }
+
+    /// Return `Ok(())` only for [`SpeedModifierScope::BaseNoModifiers`]; any
+    /// present modifier fails typed with [`UnsupportedMovement::MovementModifier`].
+    pub const fn check(self) -> Result<(), MovementError> {
+        match self {
+            Self::BaseNoModifiers => Ok(()),
+            Self::Unsupported { first, .. } => Err(MovementError::Unsupported(
+                UnsupportedMovement::MovementModifier(first),
+            )),
+        }
+    }
+}
+
+/// Check the base-profile precondition: no active source movement modifier.
+///
+/// Returns `Ok(())` only for an empty slice. Any present modifier returns
+/// [`MovementError::Unsupported`] with
+/// [`UnsupportedMovement::MovementModifier`] for the first supplied modifier,
+/// before any movement state, stage, moved flag or displacement is computed.
+/// Modifier amplitudes (`chillSlow` / `CHILL_VELOCITY` etc.) are explicitly
+/// not modelled; there is no base-speed fallback or invented multiplier.
+pub fn check_supported_modifiers(modifiers: &[MovementModifier]) -> Result<(), MovementError> {
+    SpeedModifierScope::from_modifiers(modifiers).check()
+}
+
 /// Explicit movement evidence boundary that is not modelled in this increment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum UnsupportedMovement {
@@ -297,6 +534,11 @@ pub enum UnsupportedMovement {
     /// Clamping a move to the bounded world limit; checked overflow fails
     /// typed instead.
     WorldBoundaryClamping,
+    /// A source hero speed modifier/status (`chillSlow`: chill, frozen, web,
+    /// decrepify, holy freeze) is active. Its amplitude is not modelled; the
+    /// move is rejected before any state change and never falls back to base
+    /// `150` units/s or an invented slow multiplier.
+    MovementModifier(MovementModifier),
 }
 
 impl fmt::Display for UnsupportedMovement {
@@ -313,6 +555,12 @@ impl fmt::Display for UnsupportedMovement {
             }
             Self::WorldBoundaryClamping => f.write_str(
                 "world-boundary clamping of an out-of-range move (checked overflow fails typed)",
+            ),
+            Self::MovementModifier(modifier) => write!(
+                f,
+                "source speed modifier {} (source field {}) is active; modifier amplitudes and chillSlow combinations are explicitly not modelled (base 150 units/s speed only, no invented slow or base-speed fallback)",
+                modifier.name(),
+                modifier.source_field()
             ),
         }
     }
@@ -666,9 +914,28 @@ impl MoveIntent {
         Self::direction_from_vector(vector)
     }
 
-    /// Build an analog [`MoveIntent::Analog`] from a bounded raw Q16.16
-    /// deflection vector, preserving its magnitude (source `input.ts` pad
-    /// vector: a stick pushed half way walks at half pace).
+    /// Build an analog [`MoveIntent::Analog`] from an **already conditioned**
+    /// bounded raw Q16.16 deflection vector, preserving its magnitude (source
+    /// `input.ts` pad vector: a stick pushed half way walks at half pace).
+    ///
+    /// # Conditioned-input precondition
+    ///
+    /// The pinned host pipeline is `padControl.ts` -> `input.pad =
+    /// gamepad.ts::stickVector(pad.x, pad.y, deadZone)` ->
+    /// `input.ts::moveVector()` -> `Game.stepWorld`. `stickVector` returns
+    /// zero at or inside the radial dead zone (default `0.2`) and otherwise
+    /// returns the stick unit direction times
+    /// `min(1, (reach - deadZone) / (0.95 - deadZone))`. Physical pad axes are
+    /// read direct (`axes[0]` x, `axes[1]` y, no axis inversion; no
+    /// animation-specific remap is implied here). This constructor takes the
+    /// **conditioned** speed vector in Q16.16 world units (`1.0` full
+    /// deflection = `65_536` raw), not raw physical stick axis readings:
+    /// hosts must apply the dead-zone and `0.95` outer-scale conditioning
+    /// first, then convert to Q16 and clamp to full deflection. The simulator
+    /// does not recreate OS dead-zone math; the half axial fixture
+    /// `(32_768, 0)` already denotes conditioned speed `0.5` (and a half
+    /// diagonal fixture likewise keeps its conditioned magnitude instead of
+    /// becoming full speed).
     ///
     /// * `(32_768, 0)` -> direction east, magnitude `32_768` (`0.5`), which
     ///   moves exactly `163_840` raw (`2.5` world units) per tick.
@@ -718,11 +985,19 @@ pub struct MovementStep {
     pub used: WorldVector,
 }
 
-/// Advance the hero movement state by one eligible 30 Hz play tick.
+/// Advance the hero movement state by one eligible 30 Hz play tick using the
+/// **base** speed profile only (`150` units/s; no active speed modifier).
 ///
 /// This function is pure: it never mutates `state` or any global state. On
 /// any failure the typed [`MovementError`] is returned and no next state is
 /// produced, so callers observe atomic rollback by construction.
+///
+/// A controller that has any source hero speed modifier input (see
+/// [`MovementModifier`]: chill, frozen, webbed, decrepify, holy freeze) must
+/// not call this function directly; it must call
+/// [`base_step_with_modifiers`] or [`check_supported_modifiers`] first so a
+/// present modifier fails explicitly instead of silently moving at base
+/// speed or an invented slow fraction.
 ///
 /// Rules implemented from the pinned source:
 /// 1. `MotionEligibility` must be `Allowed`; otherwise `MotionBlocked`.
@@ -793,6 +1068,26 @@ pub fn advance_tick(
         } => advance_analog(state.position, state.facing, direction, magnitude),
         MoveIntent::WalkTo(target) => advance_to_target(state.position, state.facing, target, step),
     }
+}
+
+/// Check the base-profile modifier precondition and advance one eligible tick.
+///
+/// [`check_supported_modifiers`] runs **first**, before any eligibility check,
+/// step arithmetic, stage decision, movement boolean or world-position/facing
+/// computation: an empty slice returns `Ok(())` and delegates to
+/// [`advance_tick`] exactly; any present modifier returns the typed
+/// [`MovementError::Unsupported`] / [`UnsupportedMovement::MovementModifier`]
+/// error with the input state untouched. This is the typed boundary a future
+/// controller must call when it carries world status input, so source
+/// `chillSlow` statuses cannot be silently ignored or approximated.
+pub fn base_step_with_modifiers(
+    state: &HeroMovement,
+    intent: MoveIntent,
+    eligibility: MotionEligibility,
+    modifiers: &[MovementModifier],
+) -> Result<MovementStep, MovementError> {
+    check_supported_modifiers(modifiers)?;
+    advance_tick(state, intent, eligibility)
 }
 
 /// Apply analog deflection: preserve magnitude (`5 * magnitude_raw` raw step)
