@@ -38,9 +38,11 @@
 //!   fail closed.
 //! * Sheet resolution uses the class manifest's map value (the `.bin` stem),
 //!   not the lookup key, so aliases resolve to the real file. Values are
-//!   validated stems; [`load_gear_bin_sheet`] reads through
-//!   [`LocalClassicPack::read_retained_file`] (canonical containment, no
-//!   symlink components, retained media group checks, bounded read).
+//!   validated stems; [`load_gear_bin_sheet`] reads through the supplied
+//!   [`ClassicPackReader`]'s `read_retained_file` (native guarded containment
+//!   on `LocalClassicPack` or sealed in-memory staging on
+//!   `MemoryClassicPack`; retained media group checks and bounded reads in
+//!   both cases).
 //! * Frame lookup uses the direct sprite direction `d` for the bin table and
 //!   clamps the animation frame to `bin.framesPerDirection - 1` when the bin
 //!   has fewer frames. COF `order` uses the inverse direction LUT
@@ -77,7 +79,7 @@ use crate::gear_metadata::{
 };
 use crate::path::AssetRelPath;
 use crate::png_decode::RgbaImage;
-use crate::provenance::LocalClassicPack;
+use crate::source::ClassicPackReader;
 
 /// Evidenced class presentation defaults needed to resolve a gear loadout.
 ///
@@ -1354,15 +1356,16 @@ impl LoadedGearSheet {
     }
 }
 
-/// Read one gear `.bin` through the validated local pack, bounded-decompress
+/// Read one gear `.bin` through any [`ClassicPackReader`], bounded-decompress
 /// and parse it, reporting compressed/decompressed byte counts.
 ///
-/// The read uses `LocalClassicPack::read_retained_file`, which enforces the
-/// provenance media root (`sprites/gear`), symlink rejection, regular-file
-/// and canonical containment, and a bounded read using
-/// `limits.max_compressed_bytes`. Nothing is written to disk or network.
-pub fn load_gear_bin_sheet_with_stats(
-    pack: &LocalClassicPack,
+/// The read uses `read_retained_file`, which enforces the provenance media
+/// root (`sprites/gear`) and a bounded read using
+/// `limits.max_compressed_bytes` (native `LocalClassicPack` also enforces
+/// filesystem containment while `MemoryClassicPack` reads sealed in-memory
+/// bytes). Nothing is written to disk or network.
+pub fn load_gear_bin_sheet_with_stats<P: ClassicPackReader + ?Sized>(
+    pack: &P,
     class_id: &str,
     sheet_stem: &str,
     limits: GearBinLimits,
@@ -1379,15 +1382,15 @@ pub fn load_gear_bin_sheet_with_stats(
     })
 }
 
-/// Read one gear `.bin` through the validated local pack and parse it.
+/// Read one gear `.bin` through any [`ClassicPackReader`] and parse it.
 ///
-/// `LocalClassicPack::read_retained_file` enforces the provenance media root
-/// (`sprites/gear`), symlink rejection, regular-file and canonical
-/// containment, and a bounded read using `limits.max_compressed_bytes`.
+/// `read_retained_file` enforces the provenance media root (`sprites/gear`)
+/// and a bounded read using `limits.max_compressed_bytes` (native containment
+/// on `LocalClassicPack`, immutable staged bytes on `MemoryClassicPack`).
 /// Bytes are zlib-decompressed in-process with bounded logical caps and parsed
 /// by [`crate::gear::parse_gear_bin_file`].
-pub fn load_gear_bin_sheet(
-    pack: &LocalClassicPack,
+pub fn load_gear_bin_sheet<P: ClassicPackReader + ?Sized>(
+    pack: &P,
     class_id: &str,
     sheet_stem: &str,
     limits: GearBinLimits,
@@ -1401,8 +1404,8 @@ pub fn load_gear_bin_sheet(
 /// `None` marks an explicitly unloaded hand-slot layer (genuinely absent
 /// equipment); it is skipped and no file is read for it. `Some` entries are
 /// read with the same retained containment checks as [`load_gear_bin_sheet`].
-pub fn load_resolved_gear_sheets_with_stats(
-    pack: &LocalClassicPack,
+pub fn load_resolved_gear_sheets_with_stats<P: ClassicPackReader + ?Sized>(
+    pack: &P,
     class_id: &str,
     resolved: &ResolvedGearAnimation,
     limits: GearBinLimits,
@@ -1425,8 +1428,8 @@ pub fn load_resolved_gear_sheets_with_stats(
 /// Returns one slot per resolved layer; `None` marks a genuinely unloaded
 /// hand layer and is aligned with [`crate::gear_compose::ResolvedGearAnimation::layers`]
 /// and the `order` nibble indices.
-pub fn load_resolved_gear_sheets(
-    pack: &LocalClassicPack,
+pub fn load_resolved_gear_sheets<P: ClassicPackReader + ?Sized>(
+    pack: &P,
     class_id: &str,
     resolved: &ResolvedGearAnimation,
     limits: GearBinLimits,

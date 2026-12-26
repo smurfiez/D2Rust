@@ -22,6 +22,15 @@
 //! concurrent-mutation contract. `AssetRelPath` rejects `%` and `#` so manifest
 //! strings are never silently URL-decoded or turned into fragments.
 //!
+//! [`ClassicPackReader`] is the synchronous read-only pack seam. On native
+//! targets [`LocalClassicPack`] implements it with the guarded filesystem
+//! reader; on native and WASM [`MemoryClassicPack`] implements the same
+//! interface from staged, bounded, immutable in-memory bytes with an explicit
+//! seal step. The memory reader uses no filesystem, network or ambient host
+//! state and enters no simulation state; see `source` for the staged request
+//! protocol and retained-subset trust scope. `LocalClassicPack` is not
+//! compiled for `wasm32`.
+//!
 //! # Real-media opt-in validation
 //!
 //! No real media is embedded or committed. Unit tests use in-memory PNG
@@ -79,6 +88,7 @@ pub mod manifest;
 pub mod path;
 pub mod png_decode;
 pub mod provenance;
+pub mod source;
 pub mod terrain;
 pub mod validate;
 
@@ -118,7 +128,13 @@ pub use path::{AssetPathError, AssetRelPath, MAX_ASSET_REL_PATH_LEN};
 pub use png_decode::{
     DecodedPng, PngDecodeLimits, PngInputEncoding, RgbaImage, decode_png_rgba8, read_png_dimensions,
 };
-pub use provenance::{LocalClassicPack, PackProvenance, SourceDigest, sha256_bytes, to_hex};
+#[cfg(not(target_arch = "wasm32"))]
+pub use provenance::LocalClassicPack;
+pub use provenance::{PackProvenance, SourceDigest, sha256_bytes, to_hex};
+pub use source::{
+    ClassicPackReader, DEFAULT_MEMORY_MAX_FILE_BYTES, DEFAULT_MEMORY_MAX_TOTAL_BYTES,
+    MemoryClassicPack, MemoryPackLimits, PackRequest, PackRequestKind,
+};
 pub use terrain::{
     MAX_TERRAIN_AREAS, MAX_TERRAIN_BORDER_ENTRIES, MAX_TERRAIN_PATH_ENTRIES, MAX_TERRAIN_SLOTS,
     MAX_TERRAIN_TILES, TERRAIN_API_VERSION, TILE_CELL_HEIGHT, TILE_CELL_WIDTH, TILE_STRIDE_X,

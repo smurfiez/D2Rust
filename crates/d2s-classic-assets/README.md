@@ -55,7 +55,13 @@ direction tables; nothing here imports Bevy or gameplay code.
   claims every snapshot page is decodable.
 - **Provenance gate and containment** — `PackProvenance` requires a Classic
   probe, completed run (`exitCode == 0`, no error), manifest integrity checks,
-  hashed manifests and retained media roots. `LocalClassicPack` selects the
+  hashed manifests and retained media roots. `ClassicPackReader` is the public
+  synchronous read-only seam (`provenance()`, `read_verified_manifest`,
+  `read_retained_file`) consumed by the bounded helpers. Native
+  `LocalClassicPack` is compiled on non-WASM targets only and implements the
+  trait by delegating to its existing guarded calls; `MemoryClassicPack` is the
+  pure in-memory implementation that compiles natively and for `wasm32`
+  without any `std::fs`. `LocalClassicPack` selects the
   snapshot root and provenance path explicitly, canonicalizes the root at open,
   and on every nested read rejects symlink components, non-directory
   intermediates, non-regular files, missing/dangling paths and canonical
@@ -69,6 +75,43 @@ direction tables; nothing here imports Bevy or gameplay code.
   returned, but std-only reads are not atomic against a hostile process
   concurrently mutating the root (see `provenance` module docs). No claim is
   made that concurrent races can never happen.
+- **`ClassicPackReader` / `MemoryClassicPack` (staged browser transport
+  reader protocol)** — `MemoryClassicPack::from_provenance_bytes` parses
+  provenance with the exact `PackProvenance::from_json_bytes` method and holds
+  immutable typed `AssetRelPath -> Box<[u8]>` bytes in a `BTreeMap`. Rust
+  requires only what it needs: `require_manifest` accepts only paths hashed by
+  provenance (`MissingHash` otherwise), and `require_retained_file` accepts
+  only paths under a retained provenance media root (`MissingRetained`
+  otherwise; component-wise `AssetRelPath::starts_with`, never textual prefix
+  matching). `requests()`/`pending_requests()` return stable Rust-derived
+  `PackRequest { kind, path }` lists with every `manifest` request first (path
+  sorted) and requested `retained` files after (path sorted); repeat calls
+  produce the same order. All paths use the `AssetRelPath` guard, so absolute,
+  `.`/`..`, percent-encoded, fragment, drive/scheme, backslash and control
+  forms cannot become requests or staged keys. `stage_file` supplies each
+  requested path exactly once: post-seal writes (`SourceAfterSeal`),
+  unrequested paths (`UnexpectedSource`), duplicates (`DuplicateSource`),
+  unretained paths (`MissingRetained`), per-file/total budget overruns
+  (`LimitExceeded` for per-file `subject = path` or total `subject = "memory
+  pack total staged bytes"`) and exact manifest digest/length mismatches
+  (`HashMismatch`) are explicit typed errors; failed supplies are atomic.
+  `seal()` requires every requested file staged, every required manifest byte
+  count and SHA-256 exact, every staged retained file rooted under a retained
+  media root, and no unrequested staged path; it is atomic/resumable on
+  failure, idempotent on success, and freezes bytes against later writes.
+  `read_verified_manifest` verifies the exact provenance byte count and SHA-256
+  on every call before returning bytes; `read_retained_file` rechecks root
+  membership and the caller's `max_bytes`, verifies the exact-path manifest
+  digest when provenance records one, and otherwise claims no tree hash or
+  beyond-membership verification. Missing staged bytes are always
+  `MissingRequiredContent`; there is no filesystem, artifact-root, URL or
+  empty-bytes fallback. `MemoryPackLimits` defaults to 4 MiB per file (the
+  existing `SLICE_MAX_FILE_BYTES` cap) and 16 MiB total and is configurable for
+  a bounded scene; no full media tree is assumed downloaded. The bounded PNG
+  decode helpers (`decode_grid_sheet_page`, `decode_packed_page`,
+  `validate_slice`) and gear loaders are generic over
+  `P: ClassicPackReader + ?Sized`, preserving existing `&LocalClassicPack`
+  callers and limits.
 - **Gear `.bin`** — `GearBinSheet::parse_decompressed` safely parses the
   evidenced version-1 layout (header, page sizes, 13-byte records, palette
   index payload) with checked bounds and typed `GearBinError`s. Shipped
@@ -158,9 +201,12 @@ direction tables; nothing here imports Bevy or gameplay code.
   - `load_gear_bin_sheet` / `load_gear_bin_sheet_with_stats` /
     `load_resolved_gear_sheets` / `load_resolved_gear_sheets_with_stats` build
     `sprites/gear/<class>/<stem>.bin` from validated class/stem parts and read
-    through `LocalClassicPack::read_retained_file` (retained `sprites/gear`
-    root, canonical containment, symlink rejection, bounded read), then
-    bounded-decompress and parse with the same parser. `load_resolved_gear_sheets*`
+    through `ClassicPackReader::read_retained_file` (retained `sprites/gear`
+    root and bounded read; native `LocalClassicPack` additionally enforces
+    canonical containment and symlink rejection, while `MemoryClassicPack`
+    serves sealed in-memory bytes), then bounded-decompress and parse with the
+    same parser. The resolved class-manifest map value is the `.bin` stem;
+    alias keys are never used as file paths. `load_resolved_gear_sheets*`
     return one slot per resolved layer (`Vec<Option<...>>` in layer order);
     unloaded hand layers are `None` and no file is read for them.
     `gear_bin_asset_path` exposes the validated relative path.
@@ -196,6 +242,80 @@ direction tables; nothing here imports Bevy or gameplay code.
     a bounded preliminary Sorceress (and explicitly typed subset) path; later
     first-class class/item metadata loaders must match these evidenced
     archetypes without guessing, and no fallback ever draws an unadorned hero.
+
+
+## Browser transport reader protocol and limitations
+
+This crate provides the pure Rust reader side only. It does **not** implement
+HTTP, fetch, HTML/JS execution or a web host, and nothing here claims browser
+pixels or a browser runtime frame. `MemoryClassicPack` compiles on native and
+`wasm32` with no `std::fs` and no root-manifest or dependency changes;
+`LocalClassicPack` is excluded from `wasm32`.
+
+**Retained-subset trust scope:** provenance and the selected local pack are
+trusted configuration. Top-level manifests and any exact retained path that
+provenance also hashes are byte/SHA-256 checked before typed parsing. Other
+retained files (for example `gear/sorceress.json`, `.bin` pages and PNG pages)
+are checked only for retained-root membership, bounded size and strict
+typed decoding; `media.tree_sha256` is not verified by `PackProvenance` and a
+browser that fetches only the requested bounded subset must not claim full
+media-tree authentication. Provenance parsing retains only probe/build
+strings, relative manifest digests and relative media roots; it does not store
+the raw provenance document or its absolute host paths. The browser host must
+still avoid printing/embedding provenance bytes or machine paths.
+
+**Browser host needs still owned by the parent/`Node_BROWSER` side:**
+
+- Fetch only same-origin root-relative provenance
+  (`/pack-provenance.json`, exact status 200, JSON content type, no redirect,
+  no `Content-Range`/206, no HTML or artifact-root fallback) and pass the
+  bounded bytes to `MemoryClassicPack::from_provenance_bytes`; never print or
+  embed the raw provenance JSON or its absolute paths.
+- Drive the Rust-derived request list: call `require_manifest` /
+  `require_retained_file` and process `pending_requests()` in returned order
+  (manifests first, then retained files). The host must not invent paths from
+  JS strings or media-path conventions; the parent/Rust side derives paths with
+  typed `AssetRelPath` values and helpers such as `gear_bin_asset_path`.
+- For each request fetch `'/pack/' + request.path.as_str()` as a raw relative
+  path (no manifest string percent-decoding), with same-origin credentials,
+  `cache: 'no-store'`, `redirect: 'error'`, require status 200 and no
+  `Content-Range`, reject HTML/wrong MIME (JSON for manifests/`.json`, PNG for
+  `.png`, octet-stream for `.bin`; no content sniffing), enforce the
+  `MemoryPackLimits` per-file/total byte caps while streaming (defaults 4 MiB /
+  16 MiB), and then call `stage_file` once per request. Read
+  `/pack/`/provenance bytes only from the explicitly configured host mounts
+  (the web host already owns `/pack/` extension/symlink/containment checks);
+  never use `std::fs`, synchronous XHR, a whole-pack blob or an artifact-root
+  fallback in WASM.
+- Present typed failures visibly (missing staged file, `HashMismatch`,
+  `LimitExceeded`, `MissingRetained`, `MissingHash`, `UnexpectedSource`,
+  `DuplicateSource`, `SourceAfterSeal`, strict JSON/PNG/bin decoder errors)
+  instead of substituting empty bytes, an artifact or a colored placeholder;
+  call `seal()` only after every request is supplied and before treating the
+  pack as the sealed scene reader. No sealed bytes may mutate across retries;
+  create a fresh memory pack for a reload.
+
+Native debug/release tests and the WASM `--lib` check validate this reader
+protocol; real browser loading, network fetch, WebGL2 rendering and screenshot
+smoke remain separate parent/app work.
+
+### Real bounded memory-pack opt-in
+
+The same environment variables used by the native real gear opt-in also run a
+memory-pack comparison that fetches nothing from disk inside the memory pack
+itself: it reads local source bytes only in the test, stages the four bounded
+scene manifests and 12 Rust-derived retained files into `MemoryClassicPack`,
+seals it, compares every staged source byte with `LocalClassicPack`, and
+requires the identical golden Sorceress direction 4 frame 0 bounds
+`at(-40, -68) 54x72`, 1,132 opaque pixels and SHA-256
+`17a71143f5acaefc515a2afc793ce4ec85d6304c5f497ba3222271ded8e5612c` plus
+identical compressed/decompressed/payload gear stats:
+
+```text
+D2S_CLASSIC_ASSETS_ROOT=/Users/smurf/games/D2Rust/.local/imports/classic-sorceress-a1-0-2m/snapshot \
+D2S_CLASSIC_ASSETS_PROVENANCE=/Users/smurf/games/D2Rust/.local/imports/classic-sorceress-a1-0-2m/provenance.json \
+  cargo test -p d2s-classic-assets --locked --test memory_pack real_memory_pack_opt_in -- --nocapture
+```
 
 ## Tests and real-media opt-in
 

@@ -19,7 +19,7 @@ use crate::path::AssetRelPath;
 use crate::png_decode::{
     DecodedPng, PngDecodeLimits, PngInputEncoding, decode_png_rgba8, read_png_dimensions,
 };
-use crate::provenance::LocalClassicPack;
+use crate::source::ClassicPackReader;
 
 /// Maximum bytes read for one metadata or PNG file in the bounded slice.
 pub const SLICE_MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
@@ -64,8 +64,8 @@ pub fn validate_packed_sheet_totals(
 }
 
 /// Read and decode one grid sheet page, checking its dimensions.
-pub fn decode_grid_sheet_page(
-    pack: &LocalClassicPack,
+pub fn decode_grid_sheet_page<P: ClassicPackReader + ?Sized>(
+    pack: &P,
     sheet: &GridSheet,
     max_file_bytes: u64,
     limits: PngDecodeLimits,
@@ -82,8 +82,8 @@ pub fn decode_grid_sheet_page(
 /// `expected_size` is supplied, the header dimensions must also match it
 /// (`DimsMismatch`); when `None`, no external expected size is claimed. This
 /// function never silently skips the dimension check.
-pub fn decode_packed_page(
-    pack: &LocalClassicPack,
+pub fn decode_packed_page<P: ClassicPackReader + ?Sized>(
+    pack: &P,
     sheet: &PackedSheet,
     page_index: usize,
     expected_size: Option<PixelSize>,
@@ -188,8 +188,8 @@ impl SliceReport {
 ///
 /// The caller must construct the pack from explicit root/provenance paths;
 /// this function has no file writes and no network access.
-pub fn validate_slice(
-    pack: &LocalClassicPack,
+pub fn validate_slice<P: ClassicPackReader + ?Sized>(
+    pack: &P,
     limits: PngDecodeLimits,
 ) -> Result<SliceReport, ClassicAssetError> {
     let mut verified_manifests = Vec::new();
@@ -378,6 +378,7 @@ pub fn validate_slice(
 mod tests {
     use super::*;
     use crate::geometry::{FrameBox, PackedFrame, URect};
+    use crate::provenance::LocalClassicPack;
     use std::fs;
     use std::io::Write;
     use std::path::{Path, PathBuf};
