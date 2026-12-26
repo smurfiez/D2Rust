@@ -1368,6 +1368,8 @@ fn old_four_record_fixtures_and_manifest_schemas_are_untouched_by_new_fixture() 
 
 const HERO_COLD_LIST: &str = "<dl class=\"wiki-facts\"><div><dt><span data-in=\"en\">Skill</span></dt><dd><span data-in=\"en\">Sorceress</span> · <span data-in=\"en\">Cold Skills</span></dd></div><div><dt><span data-in=\"en\">Element</span></dt><dd><span data-in=\"en\">Cold</span></dd></div></dl>";
 const WHAT_22_LIST: &str = "<dl class=\"wiki-facts\"><div><dt><span data-in=\"en\">At level 1</span></dt><dd><span data-in=\"en\">Fires 1 bolt at the nearest monsters for 22 damage.</span></dd></div></dl>";
+const WHAT_22_INNER: &str = "<div><dt><span data-in=\"en\">At level 1</span></dt><dd><span data-in=\"en\">Fires 1 bolt at the nearest monsters for 22 damage.</span></dd></div>";
+const WHAT_22_SINGLE_DL: &str = "<dl class='wiki-facts'><div><dt><span data-in=\"en\">At level 1</span></dt><dd><span data-in=\"en\">Fires 1 bolt at the nearest monsters for 22 damage.</span></dd></div></dl>";
 
 #[test]
 fn duplicate_hero_fact_list_fails_explicitly_not_first_wins() {
@@ -1723,11 +1725,12 @@ fn real_wiki_corrigendum_attacks(root_path: &Path) {
             (serde_json::to_string(&value).unwrap(), provider)
         };
 
-    let run_attack = |name: &str,
-                      mutated_uri: &str,
-                      mutated_bytes: Vec<u8>,
-                      expected_phrase: &str,
-                      expected_label: &str| {
+    let run_attack_code = |name: &str,
+                           mutated_uri: &str,
+                           mutated_bytes: Vec<u8>,
+                           expected_codes: &[&str],
+                           expected_phrase: Option<&str>,
+                           expected_label: &str| {
         let mutated_sha = sha256_hex(&mutated_bytes);
         let mutated_len = mutated_bytes.len();
         let (input_text, provider) = mutated_input(mutated_uri, &mutated_bytes);
@@ -1744,24 +1747,25 @@ fn real_wiki_corrigendum_attacks(root_path: &Path) {
             ),
             Err(error) => error,
         };
-        assert_eq!(
-            error.code(),
-            "EXTRACTOR_LAYOUT_UNSUPPORTED",
-            "{name}: expected extraction error, got {error:?}"
+        assert!(
+            expected_codes.contains(&error.code()),
+            "{name}: expected one of {expected_codes:?}, got {} ({error:?})",
+            error.code()
         );
         let message = error.to_string();
+        if let Some(phrase) = expected_phrase {
+            assert!(
+                message.contains(phrase),
+                "{name}: missing phrase {phrase:?}: {message}"
+            );
+        }
         assert!(
-            message.contains(expected_phrase),
-            "{name}: missing phrase {expected_phrase:?}: {message}"
-        );
-        assert!(
-            message.contains(expected_label),
-            "{name}: missing source label {expected_label:?}: {message}"
+            message.contains(expected_label) || message.contains(mutated_uri),
+            "{name}: missing source label {expected_label:?} or URI {mutated_uri:?}: {message}"
         );
         for forbidden in [
             "SOURCE_HASH_MISMATCH",
             "SOURCE_SIZE_MISMATCH",
-            "BUILD_MISMATCH",
             "NON_TEXT_SOURCE_REJECTED",
             "BINARY_SOURCE_REJECTED",
         ] {
@@ -1781,6 +1785,20 @@ fn real_wiki_corrigendum_attacks(root_path: &Path) {
         println!(
             "real-wiki Sorceress attack {name}: uri={mutated_uri} mutated_bytes={mutated_len} mutated_sha256={mutated_sha} rejected code={} detail={message}",
             error.code()
+        );
+    };
+    let run_attack = |name: &str,
+                      mutated_uri: &str,
+                      mutated_bytes: Vec<u8>,
+                      expected_phrase: &str,
+                      expected_label: &str| {
+        run_attack_code(
+            name,
+            mutated_uri,
+            mutated_bytes,
+            &["EXTRACTOR_LAYOUT_UNSUPPORTED"],
+            Some(expected_phrase),
+            expected_label,
         );
     };
 
@@ -2025,6 +2043,323 @@ fn real_wiki_corrigendum_attacks(root_path: &Path) {
         "wiki.attributes",
     );
 
+    // ——— DeepSeek adversarial set: attributes, raw-text, comments,
+    // template, script/style inert, list auto-closing ———
+    const WHAT_TAIL: &str = "</dl></section><section id=\"notes\">";
+    let what_22_single = "<dl class='wiki-facts'><div><dt><span data-in=\"en\">At level 1</span></dt><dd><span data-in=\"en\">Fires 1 bolt at the nearest monsters for 22 damage.</span></dd></div></dl>";
+    let what_single = format!("</dl>{what_22_single}</section><section id=\"notes\">");
+    let what_unquoted = "</dl><dl class=wiki-facts><div><dt><span data-in=\"en\">At level 1</span></dt><dd><span data-in=\"en\">Fires 1 bolt at the nearest monsters for 22 damage.</span></dd></div></dl></section><section id=\"notes\">";
+    let what_spaced = "</dl><dl class = \"wiki-facts\"><div><dt><span data-in=\"en\">At level 1</span></dt><dd><span data-in=\"en\">Fires 1 bolt at the nearest monsters for 22 damage.</span></dd></div></dl></section><section id=\"notes\">";
+    let single_quote_attack = replace_exactly_one(
+        &fire_html,
+        WHAT_TAIL,
+        &what_single,
+        "single-quoted extra facts",
+    );
+    run_attack(
+        "what-second-list-single-quoted-class",
+        &fire_uri,
+        single_quote_attack.into_bytes(),
+        "expected exactly one dl.wiki-facts list inside section#what, found 2",
+        "wiki.fire-bolt",
+    );
+    let unquoted_attack =
+        replace_exactly_one(&fire_html, WHAT_TAIL, what_unquoted, "unquoted extra facts");
+    run_attack(
+        "what-second-list-unquoted-class",
+        &fire_uri,
+        unquoted_attack.into_bytes(),
+        "expected exactly one dl.wiki-facts list inside section#what, found 2",
+        "wiki.fire-bolt",
+    );
+    let spaced_attack =
+        replace_exactly_one(&fire_html, WHAT_TAIL, what_spaced, "spaced extra facts");
+    run_attack(
+        "what-second-list-spaced-attr",
+        &fire_uri,
+        spaced_attack.into_bytes(),
+        "expected exactly one dl.wiki-facts list inside section#what, found 2",
+        "wiki.fire-bolt",
+    );
+    let extra_section_attack = replace_exactly_one(
+        &fire_html,
+        WHAT_TAIL,
+        &format!(
+            "</dl></section><section id='what'>{WHAT_22_LIST}</section><section id=\"notes\">"
+        ),
+        "extra single-quoted section",
+    );
+    run_attack_code(
+        "extra-active-single-quoted-what-section",
+        &fire_uri,
+        extra_section_attack.into_bytes(),
+        &["WIKI_SECTION_AMBIGUOUS", "EXTRACTOR_LAYOUT_UNSUPPORTED"],
+        Some("duplicate section #what"),
+        "wiki.fire-bolt",
+    );
+    let duplicate_class_attr = replace_exactly_one(
+        &fire_html,
+        WHAT_TAIL,
+        &format!(
+            "</dl><dl class=\"wiki-facts\" class=\"wiki-facts\">{WHAT_22_INNER}</dl></section><section id=\"notes\">"
+        ),
+        "duplicate class attribute",
+    );
+    run_attack(
+        "duplicate-class-attribute-on-dl",
+        &fire_uri,
+        duplicate_class_attr.into_bytes(),
+        "duplicate attribute \"class\" on <dl>",
+        "wiki.fire-bolt",
+    );
+    let duplicate_id_attr = replace_exactly_one(
+        &fire_html,
+        "<section id=\"what\">",
+        "<section id=\"what\" id=\"not-what\">",
+        "duplicate id attribute",
+    );
+    run_attack(
+        "duplicate-id-attribute-on-section",
+        &fire_uri,
+        duplicate_id_attr.into_bytes(),
+        "duplicate attribute \"id\" on <section>",
+        "wiki.fire-bolt",
+    );
+
+    // Raw-text closing variants: `</script foo>` and `</style/>` close the
+    // raw element in browsers, exposing the second active facts list.
+    let script_foo_attack = replace_exactly_one(
+        &fire_html,
+        WHAT_TAIL,
+        &format!(
+            "</dl><script>x</script foo>{WHAT_22_LIST}<script>y</script></section><section id=\"notes\">"
+        ),
+        "script foo close",
+    );
+    run_attack(
+        "what-script-close-with-attr-hides-second-list",
+        &fire_uri,
+        script_foo_attack.into_bytes(),
+        "expected exactly one dl.wiki-facts list inside section#what, found 2",
+        "wiki.fire-bolt",
+    );
+    let style_slash_attack = replace_exactly_one(
+        &fire_html,
+        WHAT_TAIL,
+        &format!(
+            "</dl><style>x</style/>{WHAT_22_LIST}<style>y</style></section><section id=\"notes\">"
+        ),
+        "style slash close",
+    );
+    run_attack(
+        "what-style-slash-close-hides-second-list",
+        &fire_uri,
+        style_slash_attack.into_bytes(),
+        "expected exactly one dl.wiki-facts list inside section#what, found 2",
+        "wiki.fire-bolt",
+    );
+
+    // Comment aliases and bogus declarations.
+    let comment_bang_attack = replace_exactly_one(
+        &fire_html,
+        WHAT_TAIL,
+        &format!("</dl><!-- x --!>{WHAT_22_LIST}<!-- y --></section><section id=\"notes\">"),
+        "comment --!>",
+    );
+    run_attack(
+        "what-comment-bang-end-second-list",
+        &fire_uri,
+        comment_bang_attack.into_bytes(),
+        "expected exactly one dl.wiki-facts list inside section#what, found 2",
+        "wiki.fire-bolt",
+    );
+    let comment_empty_attack = replace_exactly_one(
+        &fire_html,
+        WHAT_TAIL,
+        &format!("</dl><!-->{WHAT_22_LIST}<!-- --></section><section id=\"notes\">"),
+        "comment <!-->",
+    );
+    run_attack(
+        "what-abrupt-empty-comment-second-list",
+        &fire_uri,
+        comment_empty_attack.into_bytes(),
+        "expected exactly one dl.wiki-facts list inside section#what, found 2",
+        "wiki.fire-bolt",
+    );
+    let comment_dash_attack = replace_exactly_one(
+        &fire_html,
+        WHAT_TAIL,
+        &format!("</dl><!--->{WHAT_22_LIST}<!-- --></section><section id=\"notes\">"),
+        "comment <!--->",
+    );
+    run_attack(
+        "what-abrupt-dash-comment-second-list",
+        &fire_uri,
+        comment_dash_attack.into_bytes(),
+        "expected exactly one dl.wiki-facts list inside section#what, found 2",
+        "wiki.fire-bolt",
+    );
+    let bogus_decl_attack = replace_exactly_one(
+        &fire_html,
+        WHAT_TAIL,
+        &format!("</dl><!x \">{what_22_single} \"></section><section id=\"notes\">"),
+        "bogus declaration",
+    );
+    run_attack(
+        "what-bogus-declaration-quote-hides-second-list",
+        &fire_uri,
+        bogus_decl_attack.into_bytes(),
+        "expected exactly one dl.wiki-facts list inside section#what, found 2",
+        "wiki.fire-bolt",
+    );
+
+    // Inert template / raw script / raw style content never satisfies evidence.
+    let template_wrap_attack = replace_exactly_one(
+        &replace_exactly_one(
+            &fire_html,
+            "<section id=\"what\"><h2><span data-in=\"en\">What it does</span><span data-in=\"ko\" lang=\"ko\">효과</span></h2><dl class=\"wiki-facts\">",
+            "<section id=\"what\"><h2><span data-in=\"en\">What it does</span><span data-in=\"ko\" lang=\"ko\">효과</span></h2><template><dl class=\"wiki-facts\">",
+            "template wrap open",
+        ),
+        WHAT_TAIL,
+        "</dl></template></section><section id=\"notes\">",
+        "template wrap close",
+    );
+    run_attack(
+        "what-facts-inside-template-rejected",
+        &fire_uri,
+        template_wrap_attack.into_bytes(),
+        "inert <template> content is unsupported",
+        "wiki.fire-bolt",
+    );
+    let template_mana_attack = replace_exactly_one(
+        &attributes_html,
+        "no skill uses mana here.",
+        "<template>no skill uses mana here.</template>",
+        "template mana claim",
+    );
+    run_attack(
+        "mana-claim-inside-template-rejected",
+        &attributes_uri,
+        template_mana_attack.into_bytes(),
+        "inert <template> content is unsupported",
+        "wiki.attributes",
+    );
+    let script_mana_attack = replace_exactly_one(
+        &attributes_html,
+        "no skill uses mana here.",
+        "<script>no skill uses mana here.</script>",
+        "script mana claim",
+    );
+    run_attack_code(
+        "mana-claim-inside-script-not-evidence",
+        &attributes_uri,
+        script_mana_attack.into_bytes(),
+        &["EXTRACTOR_CLAIM_NOT_FOUND", "EXTRACTOR_LAYOUT_UNSUPPORTED"],
+        Some("expected evidence sentence not found"),
+        "wiki.attributes",
+    );
+    let style_mana_attack = replace_exactly_one(
+        &attributes_html,
+        "no skill uses mana here.",
+        "<style>no skill uses mana here.</style>",
+        "style mana claim",
+    );
+    run_attack_code(
+        "mana-claim-inside-style-not-evidence",
+        &attributes_uri,
+        style_mana_attack.into_bytes(),
+        &["EXTRACTOR_CLAIM_NOT_FOUND", "EXTRACTOR_LAYOUT_UNSUPPORTED"],
+        Some("expected evidence sentence not found"),
+        "wiki.attributes",
+    );
+    // `<script/>` in HTML5 starts raw text that consumes the rest of the page;
+    // the required #what evidence is therefore absent (browser-faithful).
+    let script_slash_attack = replace_exactly_one(
+        &fire_html,
+        "<section id=\"what\"><h2>",
+        "<script/><section id=\"what\"><h2>",
+        "script self-close before what",
+    );
+    run_attack_code(
+        "script-self-close-consumes-what-evidence",
+        &fire_uri,
+        script_slash_attack.into_bytes(),
+        &[
+            "WIKI_SECTION_NOT_FOUND",
+            "EXTRACTOR_LAYOUT_UNSUPPORTED",
+            "EXTRACTOR_CLAIM_NOT_FOUND",
+            "BUILD_MISMATCH",
+        ],
+        None,
+        "wiki.fire-bolt",
+    );
+    let style_slash_before_what = replace_exactly_one(
+        &fire_html,
+        "<section id=\"what\"><h2>",
+        "<style/><section id=\"what\"><h2>",
+        "style self-close before what",
+    );
+    run_attack_code(
+        "style-self-close-consumes-what-evidence",
+        &fire_uri,
+        style_slash_before_what.into_bytes(),
+        &[
+            "WIKI_SECTION_NOT_FOUND",
+            "EXTRACTOR_LAYOUT_UNSUPPORTED",
+            "EXTRACTOR_CLAIM_NOT_FOUND",
+            "BUILD_MISMATCH",
+        ],
+        None,
+        "wiki.fire-bolt",
+    );
+    // HTML5 list auto-closing: nested <li> splits the note sentence across
+    // two list items, so no item has the complete required claim.
+    let nested_li_attack = replace_exactly_one(
+        &fire_html,
+        "<li><span data-in=\"en\">Each bolt bursts on the first monster it hits.</span>",
+        "<li><span data-in=\"en\">Each bolt bursts<li> on the first monster it hits.</span>",
+        "nested li note",
+    );
+    run_attack_code(
+        "nested-li-splits-note-sentence",
+        &fire_uri,
+        nested_li_attack.into_bytes(),
+        &["EXTRACTOR_CLAIM_NOT_FOUND", "EXTRACTOR_LAYOUT_UNSUPPORTED"],
+        None,
+        "wiki.fire-bolt",
+    );
+
+    // ——— Kimi hidden-comment provenance attacks ———
+    let hidden_stamp_attack = replace_exactly_one(
+        &fire_html,
+        "20261224.1 ·b9cdbd537",
+        "<!-- </section> 20261224.1 · b9cdbd537 -->",
+        "hidden build stamp comment",
+    );
+    run_attack_code(
+        "hidden-comment-build-stamp-not-verified",
+        &fire_uri,
+        hidden_stamp_attack.into_bytes(),
+        &["BUILD_MISMATCH", "EXTRACTOR_LAYOUT_UNSUPPORTED"],
+        None,
+        "wiki.fire-bolt",
+    );
+    let hidden_mana_attack = replace_exactly_one(
+        &attributes_html,
+        "no skill uses mana here.",
+        "<!-- </section> no skill uses mana here. -->",
+        "hidden mana claim comment",
+    );
+    run_attack_code(
+        "hidden-comment-mana-claim-not-evidence",
+        &attributes_uri,
+        hidden_mana_attack.into_bytes(),
+        &["EXTRACTOR_CLAIM_NOT_FOUND", "EXTRACTOR_LAYOUT_UNSUPPORTED"],
+        Some("expected evidence sentence not found"),
+        "wiki.attributes",
+    );
+
     // ——— Positive mutations: comments ignored, formatting highlights/spaces
     // still match the same complete English grammar ———
     let comment_only_fire = replace_exactly_one(
@@ -2054,6 +2389,37 @@ fn real_wiki_corrigendum_attacks(root_path: &Path) {
         "english-cell-formatting-highlight-and-spaces",
         &fire_uri,
         highlight_fire.into_bytes(),
+    );
+    // Alternate HTML-valid attribute quoting on the real #what facts list is
+    // recognized exactly like the double-quoted original.
+    let what_dl_needle = "<section id=\"what\"><h2><span data-in=\"en\">What it does</span><span data-in=\"ko\" lang=\"ko\">효과</span></h2><dl class=\"wiki-facts\">";
+    for (name, replacement) in [
+        (
+            "what-single-quoted-class-accepted",
+            "<section id=\"what\"><h2><span data-in=\"en\">What it does</span><span data-in=\"ko\" lang=\"ko\">효과</span></h2><dl class='wiki-facts'>",
+        ),
+        (
+            "what-unquoted-class-accepted",
+            "<section id=\"what\"><h2><span data-in=\"en\">What it does</span><span data-in=\"ko\" lang=\"ko\">효과</span></h2><dl class=wiki-facts>",
+        ),
+        (
+            "what-spaced-class-accepted",
+            "<section id=\"what\"><h2><span data-in=\"en\">What it does</span><span data-in=\"ko\" lang=\"ko\">효과</span></h2><dl class = \"wiki-facts\">",
+        ),
+    ] {
+        let quoted = replace_exactly_one(&fire_html, what_dl_needle, replacement, name);
+        run_positive(name, &fire_uri, quoted.into_bytes());
+    }
+    let void_inline_fire = replace_exactly_one(
+        &fire_html,
+        "<td><span data-in=\"en\">Fires 1 bolt at the nearest monsters for 21 damage.</span>",
+        "<td><span class=\"hl\"><img src=\"x\" alt=\"\"><span data-in=\"en\">Fires 1 bolt at the nearest monsters for <b>21</b> damage.</span><br><unknown-inline></unknown-inline></span>",
+        "void and unknown inline in cell",
+    );
+    run_positive(
+        "void-and-unknown-inline-cell-accepted",
+        &fire_uri,
+        void_inline_fire.into_bytes(),
     );
 }
 
@@ -2311,8 +2677,15 @@ fn nested_section_comment_and_nested_h3_attacks_fail_explicitly_without_manifest
         "unexpected message: {error}"
     );
 
-    // 5. Malformed structural HTML is an explicit extraction error:
-    //    (a) unclosed section
+    // 5. HTML5 parser recovery is browser-faithful: unclosed sections,
+    //    mismatched/stray closing tags and unterminated comments do not
+    //    fabricate or hide active evidence; the same visible records still
+    //    validate. An unterminated attribute quote becomes a different DOM
+    //    where the required wiki-facts list is absent, rejected explicitly.
+    let baseline_fixture = SyntheticFixture::new();
+    let baseline = import_fixture(&baseline_fixture).unwrap();
+    let baseline_manifest = baseline.content_manifest().unwrap();
+
     let mut fixture = SyntheticFixture::new();
     fixture.fire = replace_exactly_one(
         &fixture.fire,
@@ -2320,13 +2693,19 @@ fn nested_section_comment_and_nested_h3_attacks_fail_explicitly_without_manifest
         "</dl>\n<section id=\"notes\">",
         "synthetic unclosed section",
     );
-    let error = expect_code(import_fixture(&fixture), "EXTRACTOR_LAYOUT_UNSUPPORTED");
-    assert!(
-        error.to_string().contains("malformed HTML"),
-        "unexpected message: {error}"
-    );
+    let imported = import_fixture(&fixture).expect("HTML5 auto-closed section is browser-faithful");
+    for id in ["sorceress.initial_mana", "sorceress.opening_skills"] {
+        assert_eq!(
+            imported
+                .content_manifest()
+                .unwrap()
+                .record(id)
+                .unwrap()
+                .data(),
+            baseline_manifest.record(id).unwrap().data()
+        );
+    }
 
-    //    (b) mismatched closing tag
     let mut fixture = SyntheticFixture::new();
     fixture.fire = replace_exactly_one(
         &fixture.fire,
@@ -2334,14 +2713,19 @@ fn nested_section_comment_and_nested_h3_attacks_fail_explicitly_without_manifest
         "</dl></div>\n<section id=\"notes\">",
         "synthetic mismatched close",
     );
-    let error = expect_code(import_fixture(&fixture), "EXTRACTOR_LAYOUT_UNSUPPORTED");
-    assert!(
-        error.to_string().contains("malformed HTML")
-            && error.to_string().contains("mismatched closing tag"),
-        "unexpected message: {error}"
-    );
+    let imported = import_fixture(&fixture).expect("HTML5 ignores stray end tag");
+    for id in ["sorceress.initial_mana", "sorceress.opening_skills"] {
+        assert_eq!(
+            imported
+                .content_manifest()
+                .unwrap()
+                .record(id)
+                .unwrap()
+                .data(),
+            baseline_manifest.record(id).unwrap().data()
+        );
+    }
 
-    //    (c) unterminated HTML comment
     let mut fixture = SyntheticFixture::new();
     fixture.fire = replace_exactly_one(
         &fixture.fire,
@@ -2349,14 +2733,41 @@ fn nested_section_comment_and_nested_h3_attacks_fail_explicitly_without_manifest
         "<!-- unterminated comment</article></body></html>",
         "synthetic unterminated comment",
     );
-    let error = expect_code(import_fixture(&fixture), "EXTRACTOR_LAYOUT_UNSUPPORTED");
-    assert!(
-        error.to_string().contains("malformed HTML")
-            && error.to_string().contains("unterminated HTML comment"),
-        "unexpected message: {error}"
-    );
+    let imported = import_fixture(&fixture).expect("HTML5 comment-to-EOF before close");
+    for id in ["sorceress.initial_mana", "sorceress.opening_skills"] {
+        assert_eq!(
+            imported
+                .content_manifest()
+                .unwrap()
+                .record(id)
+                .unwrap()
+                .data(),
+            baseline_manifest.record(id).unwrap().data()
+        );
+    }
 
-    //    (d) unterminated attribute quote
+    let mut fixture = SyntheticFixture::new();
+    fixture.fire = replace_exactly_one(
+        &fixture.fire,
+        SYNTH_HERO_END,
+        "</dl></div></div></div>\n<section id=\"what\">",
+        "synthetic stray close",
+    );
+    let imported = import_fixture(&fixture).expect("HTML5 ignores extra stray end tag");
+    for id in ["sorceress.initial_mana", "sorceress.opening_skills"] {
+        assert_eq!(
+            imported
+                .content_manifest()
+                .unwrap()
+                .record(id)
+                .unwrap()
+                .data(),
+            baseline_manifest.record(id).unwrap().data()
+        );
+    }
+
+    // Unterminated attribute quote: HTML5 consumes until a later quote, so
+    // the #what facts list no longer has class wiki-facts.
     let mut fixture = SyntheticFixture::new();
     fixture.fire = replace_exactly_one(
         &fixture.fire,
@@ -2366,21 +2777,9 @@ fn nested_section_comment_and_nested_h3_attacks_fail_explicitly_without_manifest
     );
     let error = expect_code(import_fixture(&fixture), "EXTRACTOR_LAYOUT_UNSUPPORTED");
     assert!(
-        error.to_string().contains("malformed HTML"),
-        "unexpected message: {error}"
-    );
-
-    //    (e) stray closing tag
-    let mut fixture = SyntheticFixture::new();
-    fixture.fire = replace_exactly_one(
-        &fixture.fire,
-        SYNTH_HERO_END,
-        "</dl></div></div></div>\n<section id=\"what\">",
-        "synthetic stray close",
-    );
-    let error = expect_code(import_fixture(&fixture), "EXTRACTOR_LAYOUT_UNSUPPORTED");
-    assert!(
-        error.to_string().contains("malformed HTML"),
+        error
+            .to_string()
+            .contains("expected one dl.wiki-facts list inside section#what was not found"),
         "unexpected message: {error}"
     );
 }
@@ -2461,4 +2860,351 @@ fn comments_and_formatting_highlights_keep_valid_cells_unchanged() {
             .record_type(),
         RecordType::ClassOpeningSkills
     );
+}
+
+// ——— Maintained HTML5 parser regression suite (scraper integration) ———
+
+#[test]
+fn html5_attribute_quoting_and_duplicate_attributes() {
+    let baseline = import_fixture(&SyntheticFixture::new()).unwrap();
+    let baseline_manifest = baseline.content_manifest().unwrap();
+
+    // Single-quoted, unquoted and spaced attributes on the existing valid
+    // #what facts list are recognized exactly like double-quoted originals.
+    let original_head = "<section id=\"what\"><h2><span data-in=\"en\">What it does</span></h2><dl class=\"wiki-facts\">";
+    for (name, replacement) in [
+        (
+            "single-quoted",
+            "<section id='what'><h2><span data-in=\"en\">What it does</span></h2><dl class='wiki-facts'>",
+        ),
+        (
+            "unquoted",
+            "<section id=what><h2><span data-in=\"en\">What it does</span></h2><dl class=wiki-facts>",
+        ),
+        (
+            "spaced",
+            "<section id = \"what\"><h2><span data-in=\"en\">What it does</span></h2><dl class = \"wiki-facts\">",
+        ),
+    ] {
+        let mut fixture = SyntheticFixture::new();
+        fixture.fire = replace_exactly_one(&fixture.fire, original_head, replacement, name);
+        let imported = import_fixture(&fixture)
+            .unwrap_or_else(|error| panic!("{name}: accepted attribute form failed: {error:?}"));
+        let manifest = imported.content_manifest().unwrap();
+        for id in ["sorceress.initial_mana", "sorceress.opening_skills"] {
+            assert_eq!(
+                manifest.record(id).unwrap().data(),
+                baseline_manifest.record(id).unwrap().data(),
+                "{name}: record data changed"
+            );
+            assert_eq!(
+                manifest.record(id).unwrap().record_hash(),
+                baseline_manifest.record(id).unwrap().record_hash(),
+                "{name}: record hash changed"
+            );
+        }
+    }
+
+    // Extra active facts lists written with single-quoted, unquoted or spaced
+    // attributes are all seen by the DOM and rejected as ambiguous.
+    for (name, extra_dl) in [
+        (
+            "single-quoted",
+            format!("<dl class='wiki-facts'>{WHAT_22_INNER}</dl>"),
+        ),
+        (
+            "unquoted",
+            format!("<dl class=wiki-facts>{WHAT_22_INNER}</dl>"),
+        ),
+        (
+            "spaced",
+            format!("<dl class = \"wiki-facts\">{WHAT_22_INNER}</dl>"),
+        ),
+    ] {
+        let mut fixture = SyntheticFixture::new();
+        fixture.fire = replace_exactly_one(
+            &fixture.fire,
+            SYNTH_WHAT_END,
+            &format!("</dl>{extra_dl}</section>\n<section id=\"notes\">"),
+            name,
+        );
+        let error = expect_code(import_fixture(&fixture), "EXTRACTOR_LAYOUT_UNSUPPORTED");
+        assert!(
+            error
+                .to_string()
+                .contains("expected exactly one dl.wiki-facts list inside section#what, found 2"),
+            "{name}: unexpected message: {error}"
+        );
+    }
+
+    // Extra section with single-quoted id=what is ambiguous.
+    let mut fixture = SyntheticFixture::new();
+    fixture.fire = replace_exactly_one(
+        &fixture.fire,
+        SYNTH_WHAT_END,
+        &format!(
+            "</dl></section><section id='what'>{WHAT_22_LIST}</section>\n<section id=\"notes\">"
+        ),
+        "single-quoted extra section",
+    );
+    let error = expect_code(import_fixture(&fixture), "WIKI_SECTION_AMBIGUOUS");
+    assert!(error.to_string().contains("duplicate section #what"));
+
+    // Duplicate attribute names on one start tag are rejected explicitly
+    // instead of letting HTML5 silently keep the first attribute.
+    let mut fixture = SyntheticFixture::new();
+    fixture.fire = replace_exactly_one(
+        &fixture.fire,
+        SYNTH_WHAT_HEAD,
+        "<section id=\"what\"><h2><span data-in=\"en\">What it does</span></h2><dl class=\"wiki-facts\" class=\"other\">",
+        "duplicate class attr",
+    );
+    let error = expect_code(import_fixture(&fixture), "EXTRACTOR_LAYOUT_UNSUPPORTED");
+    assert!(
+        error
+            .to_string()
+            .contains("duplicate attribute \"class\" on <dl> is unsupported"),
+        "unexpected message: {error}"
+    );
+
+    let mut fixture = SyntheticFixture::new();
+    fixture.fire = replace_exactly_one(
+        &fixture.fire,
+        "<section id=\"what\">",
+        "<section id=\"what\" id=\"other\">",
+        "duplicate id attr",
+    );
+    let error = expect_code(import_fixture(&fixture), "EXTRACTOR_LAYOUT_UNSUPPORTED");
+    assert!(
+        error
+            .to_string()
+            .contains("duplicate attribute \"id\" on <section> is unsupported"),
+        "unexpected message: {error}"
+    );
+}
+
+#[test]
+fn html5_raw_text_comment_aliases_template_and_list_recovery() {
+    // Raw-text closing variants: browser closes on `</script foo>` and
+    // `</style/>`, exposing the second active contradictory facts list.
+    for (name, replacement) in [
+        (
+            "script-foo-close",
+            format!(
+                "</dl><script>x</script foo>{WHAT_22_LIST}<script>y</script></section>\n<section id=\"notes\">"
+            ),
+        ),
+        (
+            "style-slash-close",
+            format!(
+                "</dl><style>x</style/>{WHAT_22_LIST}<style>y</style></section>\n<section id=\"notes\">"
+            ),
+        ),
+        (
+            "comment-bang-end",
+            format!("</dl><!-- x --!>{WHAT_22_LIST}<!-- y --></section>\n<section id=\"notes\">"),
+        ),
+        (
+            "comment-abrupt-empty",
+            format!("</dl><!-->{WHAT_22_LIST}<!-- --></section>\n<section id=\"notes\">"),
+        ),
+        (
+            "comment-abrupt-dash",
+            format!("</dl><!--->{WHAT_22_LIST}<!-- --></section>\n<section id=\"notes\">"),
+        ),
+        (
+            "bogus-declaration",
+            format!(
+                "</dl><!x \">{} \"></section>\n<section id=\"notes\">",
+                WHAT_22_SINGLE_DL
+            ),
+        ),
+    ] {
+        let mut fixture = SyntheticFixture::new();
+        fixture.fire = replace_exactly_one(&fixture.fire, SYNTH_WHAT_END, &replacement, name);
+        let error = expect_code(import_fixture(&fixture), "EXTRACTOR_LAYOUT_UNSUPPORTED");
+        assert!(
+            error
+                .to_string()
+                .contains("expected exactly one dl.wiki-facts list inside section#what, found 2"),
+            "{name}: unexpected message: {error}"
+        );
+    }
+
+    // Inert template content is rejected for evidence documents.
+    let mut fixture = SyntheticFixture::new();
+    let stage = replace_exactly_one(
+        &fixture.fire,
+        SYNTH_WHAT_HEAD,
+        "<section id=\"what\"><h2><span data-in=\"en\">What it does</span></h2><template><dl class=\"wiki-facts\">",
+        "template open",
+    );
+    fixture.fire = replace_exactly_one(
+        &stage,
+        SYNTH_WHAT_END,
+        "</dl></template></section>\n<section id=\"notes\">",
+        "template close",
+    );
+    let error = expect_code(import_fixture(&fixture), "EXTRACTOR_LAYOUT_UNSUPPORTED");
+    assert!(
+        error
+            .to_string()
+            .contains("inert <template> content is unsupported in evidence documents"),
+        "unexpected message: {error}"
+    );
+
+    // Hidden comment / raw script / style text cannot satisfy the mana
+    // mantra; the templates case is rejected earlier as inert.
+    let mut fixture = SyntheticFixture::new();
+    fixture.attributes = replace_exactly_one(
+        &fixture.attributes,
+        "no skill uses mana here.",
+        "<!-- </section> no skill uses mana here. -->",
+        "hidden mana comment",
+    );
+    let error = expect_code(import_fixture(&fixture), "EXTRACTOR_CLAIM_NOT_FOUND");
+    assert!(
+        error
+            .to_string()
+            .contains("expected evidence sentence not found")
+    );
+
+    let mut fixture = SyntheticFixture::new();
+    fixture.attributes = replace_exactly_one(
+        &fixture.attributes,
+        "no skill uses mana here.",
+        "<script>no skill uses mana here.</script>",
+        "hidden mana script",
+    );
+    let error = expect_code(import_fixture(&fixture), "EXTRACTOR_CLAIM_NOT_FOUND");
+    assert!(
+        error
+            .to_string()
+            .contains("expected evidence sentence not found")
+    );
+
+    let mut fixture = SyntheticFixture::new();
+    fixture.attributes = replace_exactly_one(
+        &fixture.attributes,
+        "no skill uses mana here.",
+        "<style>no skill uses mana here.</style>",
+        "hidden mana style",
+    );
+    let error = expect_code(import_fixture(&fixture), "EXTRACTOR_CLAIM_NOT_FOUND");
+    assert!(
+        error
+            .to_string()
+            .contains("expected evidence sentence not found")
+    );
+
+    // Hidden comment build stamp does not verify.
+    let mut fixture = SyntheticFixture::new();
+    fixture.fire = replace_exactly_one(
+        &fixture.fire,
+        &format!("{0} ·{1}", REFERENCE_BUILD, REFERENCE_COMMIT),
+        &format!(
+            "<!-- </section> {0} · {1} -->",
+            REFERENCE_BUILD, REFERENCE_COMMIT
+        ),
+        "hidden build stamp",
+    );
+    let error = expect_code(import_fixture(&fixture), "BUILD_MISMATCH");
+    assert!(error.to_string().contains("unknown version"));
+
+    // `<script/>` / `<style/>` in HTML5 start raw text and consume the rest
+    // of the page; required evidence (and footer) is absent browser-faithfully.
+    for (name, replacement) in [
+        ("script self-close", "<script/>"),
+        ("style self-close", "<style/>"),
+    ] {
+        let mut fixture = SyntheticFixture::new();
+        fixture.fire = replace_exactly_one(
+            &fixture.fire,
+            "<section id=\"what\"><h2><span data-in=\"en\">What it does</span></h2>",
+            &format!(
+                "{replacement}<section id=\"what\"><h2><span data-in=\"en\">What it does</span></h2>"
+            ),
+            name,
+        );
+        let error = expect_code(import_fixture(&fixture), "BUILD_MISMATCH");
+        assert!(
+            error.to_string().contains("unknown version"),
+            "{name}: {error}"
+        );
+    }
+
+    // Nested <li> auto-closes into two list items; neither holds the complete
+    // required note sentence.
+    let mut fixture = SyntheticFixture::new();
+    fixture.fire = replace_exactly_one(
+        &fixture.fire,
+        &format!("<li><span data-in=\"en\">{FIRE_NOTE}</span>"),
+        "<li><span data-in=\"en\">Each bolt bursts<li> on the first monster it hits.</span>",
+        "nested li note",
+    );
+    let error = expect_code(import_fixture(&fixture), "EXTRACTOR_CLAIM_NOT_FOUND");
+    assert!(
+        error
+            .to_string()
+            .contains("expected Fire Bolt evidence sentence not found"),
+        "unexpected message: {error}"
+    );
+}
+
+#[test]
+fn explicit_dom_depth_node_count_and_large_raw_text_bounds() {
+    // 300 nested elements exceed the explicit DOM depth bound.
+    let mut fixture = SyntheticFixture::new();
+    fixture.fire = replace_exactly_one(
+        &fixture.fire,
+        "<article>",
+        &format!("<article>{}", "<div>".repeat(300)),
+        "deep nesting",
+    );
+    let error = expect_code(import_fixture(&fixture), "EXTRACTOR_LAYOUT_UNSUPPORTED");
+    assert!(
+        error
+            .to_string()
+            .contains("DOM element depth exceeds the explicit bound"),
+        "unexpected message: {error}"
+    );
+
+    // Excessive node count exceeds the explicit DOM node bound. Use a source
+    // that has valid build/claims apart from the bound check.
+    let mut fixture = SyntheticFixture::new();
+    fixture.fire = replace_exactly_one(
+        &fixture.fire,
+        "</article></body></html>",
+        &format!("{}</article></body></html>", "<br>".repeat(50_001)),
+        "node count flood",
+    );
+    let error = expect_code(import_fixture(&fixture), "EXTRACTOR_LAYOUT_UNSUPPORTED");
+    assert!(
+        error
+            .to_string()
+            .contains("DOM node count exceeds the explicit bound"),
+        "unexpected message: {error}"
+    );
+
+    // Large raw-text bodies with many non-closing `</style x` candidates are
+    // tokenized linearly by html5ever (no hand quadratic scan); the page stays
+    // valid and active records are unchanged.
+    let baseline = import_fixture(&SyntheticFixture::new()).unwrap();
+    let baseline_manifest = baseline.content_manifest().unwrap();
+    let mut fixture = SyntheticFixture::new();
+    let raw_block = format!("<style>{}</style>", "</style x ".repeat(16_000));
+    fixture.fire = replace_exactly_one(
+        &fixture.fire,
+        "<section id=\"what\">",
+        &format!("{raw_block}<section id=\"what\">"),
+        "large raw text",
+    );
+    let imported = import_fixture(&fixture).expect("linear raw text parser accepts valid page");
+    let manifest = imported.content_manifest().unwrap();
+    for id in ["sorceress.initial_mana", "sorceress.opening_skills"] {
+        assert_eq!(
+            manifest.record(id).unwrap().data(),
+            baseline_manifest.record(id).unwrap().data()
+        );
+    }
 }

@@ -105,27 +105,52 @@
 //!
 //! ## Accepted HTML evidence grammar and unsupported forms
 //!
-//! The extractors read hash-verified pinned wiki pages through the bounded
-//! strict tree parser in `wiki.rs` (`parse_html_tree`), never by regex
-//! first-match or DOM guessing. Accepted markup is the strictly well-nested
-//! structure of the pinned pages: matching open/close tags, comments
-//! `<!-- ... -->` and declarations ignored exactly as non-content (closing
-//! tags inside comments never close a scope), raw `script`/`style` bodies
-//! opaque, standard HTML void and explicit `/>` elements empty, and `>` inside
-//! quoted attribute values allowed. Section/hero/tree scopes are balanced to
-//! their own closing tag; facts lists, level tables, headers and cells must be
-//! structurally unique in their scope; cells are judged by their complete
-//! normalized English view (other-language spans excluded, English spans
-//! nested formatting allowed), never by the first English fragment. Multiple
-//! applicable English values, nested `<h3>` headings, multiple facts lists or
-//! malformed/unclosed/mismatched/comment-unterminated markup fail explicitly
-//! with `EXTRACTOR_LAYOUT_UNSUPPORTED` before any manifest can be verified.
-//! Browser HTML error recovery (implicit closes for `p`/`li`/table cells),
-//! `<template>`/foreign-content semantics and other future layouts are
-//! explicitly unsupported rather than approximated; a future page layout
-//! needs its own evidenced extractor change. This is not a general HTML
-//! parser or a general HTML-security claim.
+//! The extractors parse hash-verified pinned wiki pages with the maintained
+//! HTML5 DOM parser behind `scraper` / `html5ever` (`Html::parse_document`,
+//! `scraper = 0.29.0`, `default-features = false`, `features =
+//! ["deterministic"]`), not with a hand-written lexer or regex first-match.
+//! Browser HTML5 behavior is inherited from the parser: nested tags and
+//! browser auto-closing (`li`, `p`, table cells, headings), attribute quoting
+//! (double, single, unquoted, whitespace around `=`), raw-text `script` /
+//! `style` closing rules including end-tag attributes (`</script foo>`) and
+//! `/>`, comment forms (`<!-- ... -->`, `--!>`, abrupt `<!-->`/`<!--->`, bogus
+//! declarations `<!...>`) and inert `<template>` content all follow the DOM
+//! model, never a literal first-close scan. DOM text that is not visible
+//! evidence (comments, script/style raw text, template and noscript content)
+//! never contributes to cells, claims or the legacy normalized text used for
+//! build-stamp and mana-claim checks.
+//!
+//! On top of the parser this module enforces a narrow evidence grammar:
+//! - explicit resource bounds: document node count (`<= 50_000`) and element
+//!   depth (`<= 256`) fail with `EXTRACTOR_LAYOUT_UNSUPPORTED`; input bytes
+//!   stay capped by the existing text/source policy;
+//! - duplicate attribute names on one start tag are rejected explicitly
+//!   (HTML5 would silently keep the first attribute); single-quoted,
+//!   unquoted and spaced attributes are otherwise accepted and matched
+//!   exactly like double-quoted ones;
+//! - `<template>` elements are unsupported in evidence documents (inert
+//!   content is never evidence); `noscript` is excluded from visible text;
+//! - section/hero/tree scopes must be DOM-unique (`#what`, `#notes`,
+//!   `#levels`, `div.wiki-hero`, `div.wiki-tree`, `div.wiki-trees`), facts
+//!   lists must be exactly one applicable `dl.wiki-facts` per scope, tables/
+//!   headers/rows are structurally unique, and skill trees require exactly
+//!   one `h3` per `wiki-tree` block;
+//! - cells are judged by their complete normalized English view (English
+//!   `data-in="en"` spans kept with nested formatting, other-language spans
+//!   excluded and recorded), never by the first English fragment: multiple
+//!   applicable English values, contradictory damage/level/Recharge/energy
+//!   values and missing required claims fail explicitly before any manifest
+//!   can be verified.
+//!
+//! This is not a general HTML sanitizer, a browser-security boundary or a
+//! claim that arbitrary hostile HTML is safe: unchecked legacy JavaScript is
+//! never executed, the parser only reads bounded evidence text, and
+//! future/unrecognized page layouts need their own evidenced extractor
+//! change rather than guessed fallback. `class.initial_mana` and
+//! `class.opening_skills` typed values, decimal/precision policy, canonical
+//! output and hash names are unchanged by the parser integration.
 
+use scraper::{ElementRef, Html, Node};
 use serde_json::{Map, Value};
 
 use crate::canonical::{check_exact_keys, require_field};
@@ -138,7 +163,8 @@ use crate::types::{
     parse_safe_uint,
 };
 use crate::wiki::{
-    HtmlNode, article_node, normalize_text, parse_html_tree, render_english, section_node,
+    element_has_class, elements_named, normalize_text, parse_evidence_document, render_english,
+    visible_text_of_element,
 };
 
 /// The only class in this narrow evidence scope.
@@ -1861,13 +1887,11 @@ impl ContentManifest {
 
 // ——— Extraction from hash-verified wiki pages ———
 //
-// The new extractors use the bounded strict tree parser in `wiki.rs`:
-// comments are ignored like the DOM (never trusted as markup or text),
-// section/div/tree/span scopes are balanced to their own closing tag, and
-// cells are judged by their complete normalized English view (never their
-// first English text fragment). Malformed HTML, mismatched/unclosed tags,
-// nested same-name structural headings or multiple applicable English
-// values are explicit unsupported-layout errors.
+// The extractors parse hash-verified pinned wiki pages with the maintained
+// HTML5 DOM parser (`scraper`, see `wiki.rs`). They work on scoped DOM
+// elements and complete normalized English views, never regex/first-match
+// fragments; hidden comments, script/style raw text and inert template
+// content are never evidence.
 
 #[derive(Debug, Clone, Copy)]
 struct WikiSource<'a> {
@@ -1876,8 +1900,8 @@ struct WikiSource<'a> {
 }
 
 impl<'a> WikiSource<'a> {
-    fn parse(&self) -> Result<HtmlNode<'a>, ContentError> {
-        parse_html_tree(self.html, self.id)
+    fn parse(&self) -> Result<Html, ContentError> {
+        parse_evidence_document(self.html, self.id)
     }
 }
 
@@ -1891,8 +1915,8 @@ struct EnglishCell {
     other_spans: Vec<(String, String)>,
 }
 
-fn parse_english_cell(node: &HtmlNode<'_>) -> EnglishCell {
-    let rendered = render_english(node);
+fn parse_english_cell(element: ElementRef<'_>) -> EnglishCell {
+    let rendered = render_english(element);
     EnglishCell {
         text: rendered.text,
         english_spans: rendered.english_spans,
@@ -2061,38 +2085,72 @@ fn exactly_one<T>(
     }
 }
 
+fn article_node<'a>(root: ElementRef<'a>, label: &str) -> Result<ElementRef<'a>, ContentError> {
+    let articles = elements_named(root, "article");
+    exactly_one(
+        articles,
+        label,
+        "page",
+        "article element",
+        "EXTRACTOR_LAYOUT_UNSUPPORTED",
+        "EXTRACTOR_LAYOUT_UNSUPPORTED",
+    )
+}
+
+fn section_node<'a>(
+    root: ElementRef<'a>,
+    section_id: &str,
+    label: &str,
+) -> Result<ElementRef<'a>, ContentError> {
+    let sections: Vec<ElementRef<'a>> = elements_named(root, "section")
+        .into_iter()
+        .filter(|node| node.attr("id") == Some(section_id))
+        .collect();
+    match sections.len() {
+        1 => Ok(sections[0]),
+        0 => Err(unsupported(
+            "WIKI_SECTION_NOT_FOUND",
+            format!("{label}: section #{section_id} was not found; page layout is unsupported"),
+        )),
+        _ => Err(unsupported(
+            "WIKI_SECTION_AMBIGUOUS",
+            format!("{label}: duplicate section #{section_id}"),
+        )),
+    }
+}
+
 struct WikiFact {
     label: EnglishCell,
     value: EnglishCell,
 }
 
 fn parse_facts_dl(
-    dl_node: &HtmlNode<'_>,
+    dl_element: ElementRef<'_>,
     label: &str,
     context: &str,
 ) -> Result<Vec<WikiFact>, ContentError> {
     let mut facts = Vec::new();
-    for child in dl_node.child_elements() {
-        if !child.is_element("div") {
+    for child in dl_element.child_elements() {
+        if child.value().name() != "div" {
             return Err(layout_error(
                 label,
                 context,
                 format!(
                     "dl.wiki-facts must contain only div fact rows, found <{}>",
-                    child.tag_name()
+                    child.value().name()
                 ),
             ));
         }
-        let cells = child.child_elements();
-        let tags: Vec<&str> = cells.iter().map(|cell| cell.tag_name()).collect();
-        if tags != ["dt", "dd"] {
+        let cells: Vec<ElementRef<'_>> = child.child_elements().collect();
+        let names: Vec<&str> = cells.iter().map(|cell| cell.value().name()).collect();
+        if names != ["dt", "dd"] {
             return Err(layout_error(
                 label,
                 context,
                 format!(
                     "fact row must contain exactly one dt and one dd in order, found {} direct child element(s) {:?}",
                     cells.len(),
-                    tags
+                    names
                 ),
             ));
         }
@@ -2150,12 +2208,10 @@ fn unique_fact<'a>(
     }
 }
 
-fn source_has_section(html: &str, section_id: &str, label: &str) -> Result<bool, ContentError> {
-    let root = parse_html_tree(html, label)?;
-    Ok(root
-        .descendants_named("section")
-        .iter()
-        .any(|node| node.attr("id").as_deref() == Some(section_id)))
+fn has_section_node(root: ElementRef<'_>, section_id: &str) -> bool {
+    elements_named(root, "section")
+        .into_iter()
+        .any(|node| node.attr("id") == Some(section_id))
 }
 
 fn class_mana_source_role<'a>(
@@ -2174,8 +2230,10 @@ fn class_mana_source_role<'a>(
     let mut attributes = Vec::new();
     let mut stats = Vec::new();
     for source in sources {
-        let is_attributes = source_has_section(source.html, "classes", source.id)?;
-        let is_stats = source_has_section(source.html, "life-and-mana", source.id)?;
+        let document = source.parse()?;
+        let root = document.root_element();
+        let is_attributes = has_section_node(root, "classes");
+        let is_stats = has_section_node(root, "life-and-mana");
         match (is_attributes, is_stats) {
             (true, false) => attributes.push(*source),
             (false, true) => stats.push(*source),
@@ -2205,23 +2263,23 @@ fn class_mana_source_role<'a>(
     }
 }
 
-fn table_rows<'a, 'b>(
-    table: &'b HtmlNode<'a>,
+fn table_rows<'a>(
+    table: ElementRef<'a>,
     label: &str,
     context: &str,
-) -> Result<Vec<&'b HtmlNode<'a>>, ContentError> {
+) -> Result<Vec<ElementRef<'a>>, ContentError> {
     let mut rows = Vec::new();
     for child in table.child_elements() {
-        match child.tag_name() {
+        match child.value().name() {
             "thead" | "tbody" | "tfoot" => {
                 for grand in child.child_elements() {
-                    if !grand.is_element("tr") {
+                    if grand.value().name() != "tr" {
                         return Err(layout_error(
                             label,
                             context,
                             format!(
                                 "table section must contain only tr rows, found <{}>",
-                                grand.tag_name()
+                                grand.value().name()
                             ),
                         ));
                     }
@@ -2241,20 +2299,20 @@ fn table_rows<'a, 'b>(
     Ok(rows)
 }
 
-fn row_cells<'a, 'b>(
-    row: &'b HtmlNode<'a>,
+fn row_cells<'a>(
+    row: ElementRef<'a>,
     label: &str,
     context: &str,
-) -> Result<Vec<&'b HtmlNode<'a>>, ContentError> {
+) -> Result<Vec<ElementRef<'a>>, ContentError> {
     let mut cells = Vec::new();
     for child in row.child_elements() {
-        if !(child.is_element("th") || child.is_element("td")) {
+        if !matches!(child.value().name(), "th" | "td") {
             return Err(layout_error(
                 label,
                 context,
                 format!(
                     "table row must contain only th/td cells, found <{}>",
-                    child.tag_name()
+                    child.value().name()
                 ),
             ));
         }
@@ -2263,20 +2321,20 @@ fn row_cells<'a, 'b>(
     Ok(cells)
 }
 
-fn find_class_row<'a, 'b>(
-    tables: &[&'b HtmlNode<'a>],
+fn find_class_row<'a>(
+    tables: &[ElementRef<'a>],
     header_prefix: &[&str],
     class_id: &str,
     label: &str,
     context: &str,
-) -> Result<Vec<&'b HtmlNode<'a>>, ContentError> {
-    let mut matches: Option<Vec<Vec<&'b HtmlNode<'a>>>> = None;
+) -> Result<Vec<ElementRef<'a>>, ContentError> {
+    let mut matches: Option<Vec<Vec<ElementRef<'a>>>> = None;
     for table in tables {
-        let rows = table_rows(table, label, context)?;
+        let rows = table_rows(*table, label, context)?;
         let Some(header_row) = rows.first() else {
             continue;
         };
-        let header_cells = row_cells(header_row, label, context)?;
+        let header_cells = row_cells(*header_row, label, context)?;
         if header_cells.len() < header_prefix.len() {
             continue;
         }
@@ -2307,7 +2365,7 @@ fn find_class_row<'a, 'b>(
         }
         let mut found = Vec::new();
         for row in rows.iter().skip(1) {
-            let cells = row_cells(row, label, context)?;
+            let cells = row_cells(*row, label, context)?;
             if cells.is_empty() {
                 continue;
             }
@@ -2394,9 +2452,10 @@ pub(crate) fn extract_class_mana(
         .collect();
     let (attributes_src, stats_src) = class_mana_source_role(&wiki_sources, record_id)?;
     let attributes_label = attributes_src.id;
-    let attributes_root = attributes_src.parse()?;
-    let classes_node = section_node(&attributes_root, "classes", attributes_label)?;
-    let tables = classes_node.descendants_named("table");
+    let attributes_document = attributes_src.parse()?;
+    let attributes_root = attributes_document.root_element();
+    let classes_node = section_node(attributes_root, "classes", attributes_label)?;
+    let tables: Vec<ElementRef<'_>> = elements_named(classes_node, "table");
 
     let attribute_row = find_class_row(
         &tables,
@@ -2460,7 +2519,9 @@ pub(crate) fn extract_class_mana(
         "mana a point of Energy cell",
     )?;
 
-    // Wiki claims backing "no skill uses mana; globe stays full".
+    // Wiki claims backing "no skill uses mana; globe stays full". Only
+    // active, comment-excluded DOM text counts; hidden comments, script/style
+    // or template text cannot satisfy them.
     require_unique_sentence(
         &normalize_text(attributes_src.html),
         "Unlike Diablo II, Energy doesn’t power your skills with mana: no skill uses mana here.",
@@ -2468,9 +2529,10 @@ pub(crate) fn extract_class_mana(
         "no skill uses mana here (attributes page)",
     )?;
     let stats_label = stats_src.id;
-    let stats_root = stats_src.parse()?;
-    let stats_section = section_node(&stats_root, "life-and-mana", stats_label)?;
-    let stats_text = normalize_text(stats_section.inner_html());
+    let stats_document = stats_src.parse()?;
+    let stats_root = stats_document.root_element();
+    let stats_section = section_node(stats_root, "life-and-mana", stats_label)?;
+    let stats_text = visible_text_of_element(stats_section);
     require_unique_sentence(
         &stats_text,
         "no skill uses mana here, so the globe stays full.",
@@ -2531,30 +2593,30 @@ fn opening_skill_level_one_sentence(skill: OpeningSkillId) -> String {
 /// span). Any extra English value, misplaced text or unexpected language
 /// span is an explicit layout error.
 fn parse_seconds_cell(
-    cell_node: &HtmlNode<'_>,
+    cell_node: ElementRef<'_>,
     label: &str,
     context: &str,
 ) -> Result<String, ContentError> {
     let mut prefix = String::new();
     let mut saw_element = false;
     for child in cell_node.children() {
-        if child.is_text() {
-            if saw_element {
-                if !child.text().trim().is_empty() {
-                    return Err(layout_error(
-                        label,
-                        context,
-                        format!(
-                            "recharge cell has text {:?} after its unit span",
-                            child.text()
-                        ),
-                    ));
+        match child.value() {
+            Node::Text(text) => {
+                if saw_element {
+                    if !text.trim().is_empty() {
+                        return Err(layout_error(
+                            label,
+                            context,
+                            format!("recharge cell has text {:?} after its unit span", &**text),
+                        ));
+                    }
+                } else {
+                    prefix.push_str(text);
                 }
-            } else {
-                prefix.push_str(child.text());
             }
-        } else {
-            saw_element = true;
+            Node::Element(_) => saw_element = true,
+            Node::Comment(_) | Node::Doctype(_) | Node::ProcessingInstruction(_) => {}
+            Node::Document | Node::Fragment => {}
         }
     }
     let prefix = prefix.trim();
@@ -2616,39 +2678,33 @@ fn required_notes_claims(skill: OpeningSkillId) -> &'static [&'static str] {
     }
 }
 
-fn article_icon_name(article: &HtmlNode<'_>, label: &str) -> Result<String, ContentError> {
-    let mut names: Vec<String> = Vec::new();
-    for icon in article
-        .descendants_named("span")
+fn article_icon_name(article: ElementRef<'_>, label: &str) -> Result<String, ContentError> {
+    let icons: Vec<ElementRef<'_>> = elements_named(article, "span")
         .into_iter()
-        .filter(|node| node.has_class("wiki-icon-l"))
-    {
-        let Some(icon_name) = icon.attr("data-icon") else {
-            return Err(unsupported(
-                "EXTRACTOR_LAYOUT_UNSUPPORTED",
-                format!("{label}: skill page hero icon has no data-icon attribute"),
-            ));
-        };
-        names.push(icon_name);
-    }
-    match names.len() {
-        1 => Ok(names.remove(0)),
-        0 => Err(unsupported(
+        .filter(|element| element_has_class(*element, "wiki-icon-l"))
+        .collect();
+    let icon = exactly_one(
+        icons,
+        label,
+        "hero",
+        "hero icon span (wiki-icon-l)",
+        "EXTRACTOR_LAYOUT_UNSUPPORTED",
+        "EXTRACTOR_LAYOUT_UNSUPPORTED",
+    )?;
+    icon.attr("data-icon").map(str::to_owned).ok_or_else(|| {
+        unsupported(
             "EXTRACTOR_LAYOUT_UNSUPPORTED",
-            format!("{label}: skill page hero icon (wiki-icon-l) was not found"),
-        )),
-        count => Err(unsupported(
-            "EXTRACTOR_LAYOUT_UNSUPPORTED",
-            format!("{label}: skill page has {count} hero icons; expected exactly one"),
-        )),
-    }
+            format!("{label}: skill page hero icon has no data-icon attribute"),
+        )
+    })
 }
 
 fn verify_skill_page(source: &WikiSource<'_>, skill: OpeningSkillId) -> Result<(), ContentError> {
     let label = source.id;
     let expected = opening_skill_rule(skill);
-    let root = source.parse()?;
-    let article = article_node(&root, label)?;
+    let document = source.parse()?;
+    let root = document.root_element();
+    let article = article_node(root, label)?;
     let icon_name = article_icon_name(article, label)?;
     if icon_name != skill.display_name() {
         return Err(unsupported(
@@ -2663,11 +2719,10 @@ fn verify_skill_page(source: &WikiSource<'_>, skill: OpeningSkillId) -> Result<(
 
     // Hero header facts (skill class/tree, element, required/max level):
     // exactly one div.wiki-hero in the article and exactly one applicable
-    // dl.wiki-facts inside its balanced scope.
-    let hero_divs: Vec<&HtmlNode<'_>> = article
-        .descendants_named("div")
+    // dl.wiki-facts inside its DOM scope.
+    let hero_divs: Vec<ElementRef<'_>> = elements_named(article, "div")
         .into_iter()
-        .filter(|node| node.has_class("wiki-hero"))
+        .filter(|element| element_has_class(*element, "wiki-hero"))
         .collect();
     let hero_div = exactly_one(
         hero_divs,
@@ -2677,10 +2732,9 @@ fn verify_skill_page(source: &WikiSource<'_>, skill: OpeningSkillId) -> Result<(
         "EXTRACTOR_LAYOUT_UNSUPPORTED",
         "EXTRACTOR_LAYOUT_UNSUPPORTED",
     )?;
-    let hero_dls: Vec<&HtmlNode<'_>> = hero_div
-        .descendants_named("dl")
+    let hero_dls: Vec<ElementRef<'_>> = elements_named(hero_div, "dl")
         .into_iter()
-        .filter(|node| node.has_class("wiki-facts"))
+        .filter(|element| element_has_class(*element, "wiki-facts"))
         .collect();
     let hero_dl = exactly_one(
         hero_dls,
@@ -2779,14 +2833,12 @@ fn verify_skill_page(source: &WikiSource<'_>, skill: OpeningSkillId) -> Result<(
     }
 
     // "What it does" -> "At level 1" claim: unique section#what, exactly one
-    // applicable dl.wiki-facts inside its balanced scope (nested sections and
-    // comments are handled by the strict tree), and a single-English-value
-    // cell matching the full expected sentence exactly.
-    let what_section = section_node(&root, "what", label)?;
-    let what_dls: Vec<&HtmlNode<'_>> = what_section
-        .descendants_named("dl")
+    // applicable dl.wiki-facts inside its DOM scope, and a single-English
+    // value cell matching the full expected sentence exactly.
+    let what_section = section_node(root, "what", label)?;
+    let what_dls: Vec<ElementRef<'_>> = elements_named(what_section, "dl")
         .into_iter()
-        .filter(|node| node.has_class("wiki-facts"))
+        .filter(|element| element_has_class(*element, "wiki-facts"))
         .collect();
     let what_dl = exactly_one(
         what_dls,
@@ -2825,16 +2877,16 @@ fn verify_skill_page(source: &WikiSource<'_>, skill: OpeningSkillId) -> Result<(
     // "Every level" table: unique section#levels, one matching table, a
     // level-1 row whose level / statement / Recharge labels each follow the
     // strict English-cell grammar.
-    let levels_section = section_node(&root, "levels", label)?;
-    let level_tables = levels_section.descendants_named("table");
+    let levels_section = section_node(root, "levels", label)?;
+    let level_tables = elements_named(levels_section, "table");
     let header_prefix = ["level", "what it does", "recharge"];
-    let mut matching_tables: Vec<Vec<&HtmlNode<'_>>> = Vec::new();
+    let mut matching_tables: Vec<Vec<ElementRef<'_>>> = Vec::new();
     for table in level_tables {
         let rows = table_rows(table, label, "#levels table")?;
         let Some(header_row) = rows.first() else {
             continue;
         };
-        let header_cells = row_cells(header_row, label, "#levels table")?;
+        let header_cells = row_cells(*header_row, label, "#levels table")?;
         if header_cells.len() != header_prefix.len() {
             continue;
         }
@@ -2881,13 +2933,13 @@ fn verify_skill_page(source: &WikiSource<'_>, skill: OpeningSkillId) -> Result<(
             ));
         }
     };
-    let mut level_one_rows: Vec<Vec<&HtmlNode<'_>>> = Vec::new();
+    let mut level_one_rows: Vec<Vec<ElementRef<'_>>> = Vec::new();
     for row in rows.iter().skip(1) {
-        let cells = row_cells(row, label, "#levels table")?;
+        let cells = row_cells(*row, label, "#levels table")?;
         let Some(first) = cells.first() else {
             continue;
         };
-        let level_cell = parse_english_cell(first);
+        let level_cell = parse_english_cell(*first);
         let level = parse_canonical_uint_cell(
             &level_cell,
             label,
@@ -2956,10 +3008,10 @@ fn verify_skill_page(source: &WikiSource<'_>, skill: OpeningSkillId) -> Result<(
     }
 
     // "In this game" caption claims: each `<li>` is judged by its complete
-    // English view, never by its first English span.
-    let notes_section = section_node(&root, "notes", label)?;
-    let note_items: Vec<EnglishCell> = notes_section
-        .descendants_named("li")
+    // English view, never by its first English span; browser list
+    // auto-closing yields the real DOM list items.
+    let notes_section = section_node(root, "notes", label)?;
+    let note_items: Vec<EnglishCell> = elements_named(notes_section, "li")
         .into_iter()
         .map(parse_english_cell)
         .collect();
@@ -3007,11 +3059,10 @@ fn verify_skill_page(source: &WikiSource<'_>, skill: OpeningSkillId) -> Result<(
     Ok(())
 }
 
-fn row_name_cell(row: &HtmlNode<'_>, label: &str) -> Result<EnglishCell, ContentError> {
-    let names: Vec<&HtmlNode<'_>> = row
-        .descendants_named("span")
+fn row_name_cell(row: ElementRef<'_>, label: &str) -> Result<EnglishCell, ContentError> {
+    let names: Vec<ElementRef<'_>> = elements_named(row, "span")
         .into_iter()
-        .filter(|node| node.has_class("wiki-row-name"))
+        .filter(|element| element_has_class(*element, "wiki-row-name"))
         .collect();
     let name_node = exactly_one(
         names,
@@ -3024,11 +3075,10 @@ fn row_name_cell(row: &HtmlNode<'_>, label: &str) -> Result<EnglishCell, Content
     Ok(parse_english_cell(name_node))
 }
 
-fn row_meta_text(row: &HtmlNode<'_>, label: &str) -> Result<String, ContentError> {
-    let metas: Vec<&HtmlNode<'_>> = row
-        .descendants_named("span")
+fn row_meta_text(row: ElementRef<'_>, label: &str) -> Result<String, ContentError> {
+    let metas: Vec<ElementRef<'_>> = elements_named(row, "span")
         .into_iter()
-        .filter(|node| node.has_class("wiki-row-meta"))
+        .filter(|element| element_has_class(*element, "wiki-row-meta"))
         .collect();
     let meta_node = exactly_one(
         metas,
@@ -3068,12 +3118,12 @@ fn verify_skills_index(
     expected_skills: &[OpeningSkillId; 3],
 ) -> Result<(), ContentError> {
     let label = source.id;
-    let root = source.parse()?;
-    let article = article_node(&root, label)?;
-    let containers = article
-        .descendants_named("div")
+    let document = source.parse()?;
+    let root = document.root_element();
+    let article = article_node(root, label)?;
+    let containers = elements_named(article, "div")
         .into_iter()
-        .filter(|node| node.has_class("wiki-trees"))
+        .filter(|element| element_has_class(*element, "wiki-trees"))
         .count();
     if containers != 1 {
         return Err(layout_error(
@@ -3082,10 +3132,9 @@ fn verify_skills_index(
             format!("expected one wiki-trees container, found {containers}"),
         ));
     }
-    let tree_nodes: Vec<&HtmlNode<'_>> = article
-        .descendants_named("div")
+    let tree_nodes: Vec<ElementRef<'_>> = elements_named(article, "div")
         .into_iter()
-        .filter(|node| node.has_class("wiki-tree"))
+        .filter(|element| element_has_class(*element, "wiki-tree"))
         .collect();
     if tree_nodes.len() != 3 {
         return Err(layout_error(
@@ -3100,7 +3149,7 @@ fn verify_skills_index(
     let mut seen_trees: Vec<SkillTree> = Vec::new();
     let mut matched_rows: Vec<(OpeningSkillId, SkillTree)> = Vec::new();
     for tree_node in tree_nodes {
-        let h3_nodes = tree_node.descendants_named("h3");
+        let h3_nodes = elements_named(tree_node, "h3");
         let h3_node = exactly_one(
             h3_nodes,
             label,
@@ -3135,10 +3184,9 @@ fn verify_skills_index(
             ));
         }
         seen_trees.push(tree);
-        for row in tree_node
-            .descendants_named("a")
+        for row in elements_named(tree_node, "a")
             .into_iter()
-            .filter(|node| node.has_class("wiki-row"))
+            .filter(|element| element_has_class(*element, "wiki-row"))
         {
             // Unrelated skill rows (evolutions and later skills) may carry
             // legitimate extra badge spans (`Fire Ball` + `Evolution`); they
@@ -3304,17 +3352,15 @@ pub(crate) fn extract_opening_skills(
     let mut index_pages: Vec<WikiSource<'_>> = Vec::new();
     let mut skill_pages: Vec<WikiSource<'_>> = Vec::new();
     for source in &wiki_sources {
-        let root = source.parse()?;
-        let article = article_node(&root, source.id)?;
-        let has_trees = article
-            .descendants_named("div")
+        let document = source.parse()?;
+        let root = document.root_element();
+        let article = article_node(root, source.id)?;
+        let has_trees = elements_named(article, "div")
             .into_iter()
-            .any(|node| node.has_class("wiki-trees"));
-        let has_skill_sections = ["what", "levels", "notes"].iter().all(|section_id| {
-            root.descendants_named("section")
-                .iter()
-                .any(|node| node.attr("id").as_deref() == Some(*section_id))
-        });
+            .any(|element| element_has_class(element, "wiki-trees"));
+        let has_skill_sections = ["what", "levels", "notes"]
+            .iter()
+            .all(|section_id| has_section_node(root, section_id));
         match (has_trees, has_skill_sections) {
             (true, false) => index_pages.push(*source),
             (false, true) => skill_pages.push(*source),
@@ -3346,8 +3392,9 @@ pub(crate) fn extract_opening_skills(
     // expected skill must appear exactly once and no unknown skill may appear.
     let mut pages: Vec<(OpeningSkillId, WikiSource<'_>)> = Vec::new();
     for page in &skill_pages {
-        let root = page.parse()?;
-        let article = article_node(&root, page.id)?;
+        let document = page.parse()?;
+        let root = document.root_element();
+        let article = article_node(root, page.id)?;
         let icon_name = article_icon_name(article, page.id)?;
         let Some(skill) = OpeningSkillId::ALL
             .iter()
