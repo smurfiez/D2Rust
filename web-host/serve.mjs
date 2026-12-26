@@ -176,6 +176,25 @@ function requestPathPart(requestTarget) {
   return terminator === -1 ? requestTarget : requestTarget.slice(0, terminator);
 }
 
+/** Reserved provenance namespace prefix, normalized for comparison. */
+const PACK_PROVENANCE_NAMESPACE = 'pack-provenance.json';
+
+/**
+ * Normalizes a decoded path segment for the reserved-namespace comparison.
+ * NFKC folds compatibility characters consistently across platforms and
+ * runtimes (for example U+017F LONG S `ſ` -> `s`, which JavaScript's
+ * `toLowerCase()` leaves unchanged but some filesystem casefoldings match as
+ * `s`), then lowercases the ASCII/Unicode result. This is only used for the
+ * reserved provenance prefix check; ordinary artifact and pack paths keep
+ * their original decoded spelling.
+ *
+ * @param {string} segment
+ * @returns {string}
+ */
+function normalizeReservedSegment(segment) {
+  return segment.normalize('NFKC').toLowerCase();
+}
+
 /**
  * Classifies the reserved provenance route. Only the exact raw
  * `/pack-provenance.json` path (query stripped) is the mount. Any path
@@ -183,6 +202,13 @@ function requestPathPart(requestTarget) {
  * to the same artifact-root location is reported as `variation` so it is
  * denied explicitly and can never fall through to artifact resolution or an
  * artifact-root `index.html` directory fallback.
+ *
+ * The same reserved-namespace guard is applied after percent-decoding, using
+ * the NFKC-normalized first meaningful decoded path segment as a prefix check
+ * so encoded suffix forms such as `/pack-provenance%2Ejsonx/`, decoded
+ * compatibility aliases such as `/pack-provenance.j%C5%BFon/` and longer
+ * suffixes cannot fall through to an artifact-root decoy directory. Only the
+ * raw exact pathname can ever select the mount.
  *
  * @param {unknown} requestTarget
  * @returns {'exact' | 'variation' | null}
@@ -199,13 +225,17 @@ function provenanceRouteKind(requestTarget) {
     return null;
   }
   if (decoded.includes('\0')) return null;
-  const segments = [];
+  let firstSegment = null;
   for (const segment of decoded.replace(/\\/g, '/').split('/')) {
     if (segment === '' || segment === '.') continue;
     if (segment === '..') return null;
-    segments.push(segment);
+    firstSegment = segment;
+    break;
   }
-  if (segments.length > 0 && segments[0].toLowerCase() === 'pack-provenance.json') {
+  if (
+    firstSegment !== null &&
+    normalizeReservedSegment(firstSegment).startsWith(PACK_PROVENANCE_NAMESPACE)
+  ) {
     return 'variation';
   }
   return null;

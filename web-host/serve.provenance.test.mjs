@@ -504,6 +504,7 @@ describe('pack provenance HTTP mount behavior', () => {
   let packOnlyPort;
   let bothPort;
   let decoyWithProvenancePort;
+  let rootOnlyPort;
   let swapFilePort;
   let swapParentPort;
   let swapDirectoryPort;
@@ -531,8 +532,13 @@ describe('pack provenance HTTP mount behavior', () => {
     outsideProvenancePath = join(workspace, 'outside', 'provenance.json');
 
     await mkdir(join(root), { recursive: true });
+    await mkdir(join(root, 'pack-provenance.jsonx', 'nested'), { recursive: true });
+    await mkdir(join(root, 'pack-provenance.json'), { recursive: true });
+    await mkdir(join(root, 'sub'), { recursive: true });
     await mkdir(join(decoyFileRoot), { recursive: true });
+    await mkdir(join(decoyFileRoot, 'pack-provenance.jsonx'), { recursive: true });
     await mkdir(join(decoyDirRoot, 'pack-provenance.json'), { recursive: true });
+    await mkdir(join(decoyDirRoot, 'pack-provenance.jsonx', 'nested'), { recursive: true });
     await mkdir(join(packRoot, 'nested'), { recursive: true });
     await mkdir(join(workspace, 'outside'), { recursive: true });
 
@@ -542,13 +548,45 @@ describe('pack provenance HTTP mount behavior', () => {
     );
     await writeFile(join(root, 'd2s_web.js'), 'export default async function init() {}\n');
     await writeFile(join(root, 'd2s_web_bg.wasm'), WASM_BYTES);
+    // Decoy directories inside the main artifact root for the reserved
+    // provenance namespace and its encoded suffixes.
+    await writeFile(
+      join(root, 'pack-provenance.jsonx', 'index.html'),
+      `<!DOCTYPE html><title>${DECOY_ARTIFACT_TEXT}</title>`,
+    );
+    await writeFile(
+      join(root, 'pack-provenance.jsonx', 'nested', 'index.html'),
+      `<!DOCTYPE html><title>${DECOY_ARTIFACT_TEXT} nested</title>`,
+    );
+    await writeFile(
+      join(root, 'pack-provenance.json', 'index.html'),
+      `<!DOCTYPE html><title>${DECOY_ARTIFACT_TEXT}</title>`,
+    );
+    // Legitimate static files outside the reserved namespace must stay
+    // reachable through normal artifact resolution.
+    await writeFile(join(root, 'alias.file'), 'legitimate artifact file\n');
+    await writeFile(join(root, 'pack-provenance-note.txt'), 'legitimate note\n');
+    await writeFile(join(root, 'provenance.jsonx'), 'legitimate jsonx-named file\n');
+    await writeFile(join(root, 'sub', 'index.html'), '<!DOCTYPE html><title>legit sub</title>');
 
     await writeFile(join(decoyFileRoot, 'index.html'), '<!DOCTYPE html><title>decoy file root</title>');
     await writeFile(join(decoyFileRoot, 'pack-provenance.json'), DECOY_ARTIFACT_TEXT);
+    await writeFile(
+      join(decoyFileRoot, 'pack-provenance.jsonx', 'index.html'),
+      `<!DOCTYPE html><title>${DECOY_ARTIFACT_TEXT}</title>`,
+    );
     await writeFile(join(decoyDirRoot, 'index.html'), '<!DOCTYPE html><title>decoy dir root</title>');
     await writeFile(
       join(decoyDirRoot, 'pack-provenance.json', 'index.html'),
       `<!DOCTYPE html><title>${DECOY_ARTIFACT_TEXT}</title>`,
+    );
+    await writeFile(
+      join(decoyDirRoot, 'pack-provenance.jsonx', 'index.html'),
+      `<!DOCTYPE html><title>${DECOY_ARTIFACT_TEXT}</title>`,
+    );
+    await writeFile(
+      join(decoyDirRoot, 'pack-provenance.jsonx', 'nested', 'index.html'),
+      `<!DOCTYPE html><title>${DECOY_ARTIFACT_TEXT} nested</title>`,
     );
 
     await writeFile(join(packRoot, 'data.json'), PACK_JSON);
@@ -568,6 +606,7 @@ describe('pack provenance HTTP mount behavior', () => {
 
     defaultDecoyFilePort = await listen(createStaticServer({ root: decoyFileRoot }));
     defaultDecoyDirPort = await listen(createStaticServer({ root: decoyDirRoot }));
+    rootOnlyPort = await listen(createStaticServer({ root }));
     provenancePort = await listen(createStaticServer({ root, packProvenance: provenancePath }));
     if (aliasTxtCreated) {
       aliasPort = await listen(createStaticServer({ root, packProvenance: aliasTxtPath }));
@@ -779,12 +818,35 @@ describe('pack provenance HTTP mount behavior', () => {
       '/./pack-provenance.json',
       '/%2e/pack-provenance.json',
       '/pack-provenance.jsonx',
+      '/pack-provenance.jsonx/',
+      '/pack-provenance.jsonx/index.html',
+      '/pack-provenance.jsonx/nested/',
+      '/pack-provenance.jsonx/nested/index.html',
+      '/pack-provenance%2Ejsonx',
+      '/pack-provenance%2Ejsonx/',
+      '/pack-provenance%2Ejsonx/index.html',
+      '/pack-provenance%2Ejsonx/nested/',
+      '/pack-provenance%2Ejsonx/nested/index.html',
+      '/pack-provenance%2Ejsonx%2Findex.html',
+      '/pack-provenance%2Ejsonx%2Fnested%2F',
+      '/pack-provenance%2ejson%78',
+      '/pack-provenance%2ejson%78/',
+      '/pack-provenance%2ejson%78/index.html',
+      '/pack-provenance%2ejson%78%2Findex.html',
+      '/pack-provenance%2ejson%78%2Fnested%2Findex.html',
+      '/pack-provenance%2Ejson%78/',
+      '/pack-provenance%2Ejson%78?v=1',
+      '/pack-provenance%2Ejson/',
+      '/pack-provenance%2Ejson%2Fextra',
+      '/pack-provenance%2Ejson/../index.html',
+      '/PACK-PROVENANCE%2EJSONX/',
       '/PACK-PROVENANCE.JSON',
       '/pack-provenance.json/../index.html',
     ];
     for (const port of [
       provenancePort,
       bothPort,
+      rootOnlyPort,
       defaultDecoyFilePort,
       defaultDecoyDirPort,
     ]) {
@@ -800,6 +862,132 @@ describe('pack provenance HTTP mount behavior', () => {
       const head = await requestOn(provenancePort, target, 'HEAD');
       assert.equal(head.status, 404, `HEAD ${target}`);
       assert.equal(head.body.length, 0, `HEAD ${target}`);
+    }
+  });
+
+  test('encoded reserved prefix cannot reach artifact decoy directories (Kimi reproduction)', async () => {
+    const attacks = [
+      '/pack-provenance%2Ejsonx/',
+      '/pack-provenance%2ejson%78/',
+      '/pack-provenance%2Ejsonx',
+      '/pack-provenance%2ejson%78',
+      '/pack-provenance%2Ejsonx/index.html',
+      '/pack-provenance%2ejson%78/index.html',
+      '/pack-provenance%2Ejsonx/nested/',
+      '/pack-provenance%2Ejsonx/nested/index.html',
+      '/pack-provenance%2ejson%78/nested/',
+      '/pack-provenance%2ejson%78/nested/index.html',
+      '/pack-provenance%2Ejsonx%2F',
+      '/pack-provenance%2Ejsonx%2Fnested%2F',
+      '/pack-provenance%2ejson%78%2Findex.html',
+      '/pack-provenance%2ejson%78?v=1',
+      '/pack-provenance%2Ejsonx/?v=1',
+      '/pack-provenance%2Ejson/',
+      '/./pack-provenance%2Ejsonx/',
+      '//pack-provenance%2Ejsonx/',
+    ];
+    // Disabled (root only, pack only, decoy roots) and enabled servers alike.
+    for (const port of [
+      rootOnlyPort,
+      packOnlyPort,
+      provenancePort,
+      bothPort,
+      decoyWithProvenancePort,
+      defaultDecoyFilePort,
+      defaultDecoyDirPort,
+    ]) {
+      for (const target of attacks) {
+        for (const method of ['GET', 'HEAD']) {
+          const response = await requestOn(port, target, method);
+          assert.equal(response.status, 404, `${method} ${port} ${target} -> ${response.status}`);
+          assertNoSecretsOrMachinePath(response, workspace, `${method} ${target}`);
+          assert.ok(!response.body.toString('utf8').includes('<html'), `${method} ${target}`);
+          if (method === 'HEAD') {
+            assert.equal(response.body.length, 0, `${method} ${target}`);
+          }
+        }
+      }
+    }
+    // The exact raw reserved route still serves the configured provenance and
+    // is still 404 when disabled, while the encoded forms never do.
+    const enabled = await requestOn(provenancePort, PACK_PROVENANCE_PATH);
+    assert.equal(enabled.status, 200);
+    assert.deepEqual(enabled.body, PROVENANCE_BYTES);
+    const encodedExact = await requestOn(provenancePort, '/pack-provenance%2Ejson');
+    assert.equal(encodedExact.status, 404);
+    assertNoSecretsOrMachinePath(encodedExact, workspace, 'encoded exact name');
+    const disabled = await requestOn(rootOnlyPort, PACK_PROVENANCE_PATH);
+    assert.equal(disabled.status, 404);
+    assertNoSecretsOrMachinePath(disabled, workspace, 'disabled exact');
+  });
+
+  test('Unicode long-s casefold aliases of the reserved namespace are denied (DeepSeek reproduction)', async () => {
+    const attacks = [
+      '/pack-provenance.j%C5%BFon',
+      '/pack-provenance.j%C5%BFon/',
+      '/pack-provenance.j%C5%BFon/extra',
+      '/pack-provenance.j%C5%BFon/index.html',
+      '/pack-provenance.j%C5%BFon/nested/',
+      '/pack-provenance.j%C5%BFon/nested/index.html',
+      '/pack-provenance.j%C5%BFon%2F',
+      '/pack-provenance.j%C5%BFon%2Fextra',
+      '/pack-provenance.j%C5%BFon?v=1',
+      '/pack-provenance.j%c5%bfon/',
+      '/pack-provenance%2Ej%C5%BFon',
+      '/pack-provenance%2ej%C5%BFon/',
+      '/pack-provenance%2ej%c5%bfon/extra',
+      '/pack-provenance.j%C5%BFonx/',
+      '/pack-provenance.j%C5%BFonx/nested/',
+      '/PACK-PROVENANCE.J%C5%BFON/',
+      '/./pack-provenance.j%C5%BFon/',
+      '//pack-provenance.j%C5%BFon/',
+    ];
+    for (const port of [
+      rootOnlyPort,
+      packOnlyPort,
+      provenancePort,
+      bothPort,
+      decoyWithProvenancePort,
+      defaultDecoyFilePort,
+      defaultDecoyDirPort,
+    ]) {
+      for (const target of attacks) {
+        for (const method of ['GET', 'HEAD']) {
+          const response = await requestOn(port, target, method);
+          assert.equal(response.status, 404, `${method} ${port} ${target} -> ${response.status}`);
+          assertNoSecretsOrMachinePath(response, workspace, `${method} ${target}`);
+          assert.ok(!response.body.toString('utf8').includes('<html'), `${method} ${target}`);
+          assert.ok(!response.body.toString('utf8').includes('caf'), `${method} ${target}`);
+          if (method === 'HEAD') {
+            assert.equal(response.body.length, 0, `${method} ${target}`);
+          }
+        }
+      }
+    }
+  });
+
+  test('legitimate static files outside the reserved namespace still resolve normally', async () => {
+    for (const port of [rootOnlyPort, provenancePort, bothPort]) {
+      const alias = await requestOn(port, '/alias.file');
+      assert.equal(alias.status, 200, `alias.file on ${port}`);
+      assert.equal(alias.headers['content-type'], 'application/octet-stream');
+      assert.equal(alias.body.toString('utf8'), 'legitimate artifact file\n');
+
+      const note = await requestOn(port, '/pack-provenance-note.txt');
+      assert.equal(note.status, 200, `note on ${port}`);
+      assert.equal(note.body.toString('utf8'), 'legitimate note\n');
+
+      const jsonxNamed = await requestOn(port, '/provenance.jsonx');
+      assert.equal(jsonxNamed.status, 200, `provenance.jsonx on ${port}`);
+      assert.equal(jsonxNamed.body.toString('utf8'), 'legitimate jsonx-named file\n');
+
+      const sub = await requestOn(port, '/sub/');
+      assert.equal(sub.status, 200, `sub/ on ${port}`);
+      assert.equal(sub.headers['content-type'], 'text/html; charset=utf-8');
+      assert.match(sub.body.toString('utf8'), /<title>legit sub<\/title>/);
+
+      const index = await requestOn(port, '/');
+      assert.equal(index.status, 200, `index on ${port}`);
     }
   });
 

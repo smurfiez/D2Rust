@@ -256,14 +256,26 @@ Rules:
   never `206`/partial.
 - There is no artifact fallback: a same-named decoy in the artifact root is
   never served, and disabled/absent `--pack-provenance` returns `404` for the
-  reserved path. Path variants such as `/pack-provenance.json/`,
-  `/pack-provenance.json/extra`, encoded spellings (`/%70ack-provenance.json`,
-  `/pack-provenance.json%2F`), doubled/dot segments or case variants are denied
-  with `404` and never fall through to artifact resolution or an artifact
-  `index.html` directory fallback. Strictly different paths such as
-  `/pack/../provenance.json`, `/pack/%2e%2e/provenance.json`,
-  `/pack/provenance.json`, `/snapshot.status.json` or other legacy sibling
-  directories are denied/`404` and never expose sibling files. With only
+  reserved path. The reserved namespace is guarded before artifact resolution
+  on both the raw pathname and the percent-decoded first path segment (after
+  Unicode NFKC normalization plus lowercasing, used only for this reserved
+  comparison): the mount itself is selectable only when the raw requested
+  pathname is exactly `/pack-provenance.json` (query accepted) and the option
+  is enabled. Every other reserved-namespace form returns `404` without artifact
+  lookup or an artifact `index.html` directory fallback, including trailing or
+  extra suffixes (`/pack-provenance.json/`, `/pack-provenance.json/extra`,
+  `/pack-provenance.jsonx/`), encoded spellings and encoded suffixes
+  (`/pack-provenance%2Ejsonx/`, `/pack-provenance%2ejson%78/`,
+  `/pack-provenance.json%2F`, `/%70ack-provenance.json`), doubled or dot
+  segments (`//pack-provenance.json`, `/./pack-provenance.json`), case variants
+  (`/PACK-PROVENANCE.JSON`) and decoded compatibility aliases such as long-s
+  `ſ` (`/pack-provenance.j%C5%BFon/`, which NFKC folds to `s`). An encoded exact
+  pathname (`/pack-provenance%2Ejson`) is a variant (`404`), never the mount.
+  Strictly different paths outside this namespace (`/pack/../provenance.json`,
+  `/pack/%2e%2e/provenance.json`, `/pack/provenance.json`,
+  `/snapshot.status.json`, other legacy sibling directories) are denied/`404`
+  and never expose sibling files; ordinary artifact paths such as `/alias.file`,
+  `/provenance.jsonx` and `/sub/` keep normal resolution. With only
   `--pack-provenance`, `/pack/...` remains `404`; with only `--pack-root`, no
   sibling provenance file is discovered or served.
 - **Per-request revalidation:** every request resolves the originally selected
