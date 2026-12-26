@@ -1,0 +1,20 @@
+[package]
+name = "d2s-host"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# Composition crate: owns the authoritative Normal-mode `d2s_sim::Game` and
+# presents only read-only `d2s-client-api` projection/frame output. It never
+# depends on Bevy, web-host or replay I/O. `d2s-content` is required to name the
+# two verified `ContentManifest`s accepted by `Game::new_normal` and
+# `Game::load_normal_save`; `d2s-sim` does not re-export that type.
+[dependencies]
+d2s-client-api = { path = "../d2s-client-api" }
+d2s-content = { path = "../d2s-content" }
+d2s-sim = { path = "../d2s-sim" }

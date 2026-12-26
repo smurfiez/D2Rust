@@ -2430,6 +2430,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "d2s-host"
+version = "0.0.0"
+dependencies = [
+ "d2s-client-api",
+ "d2s-content",
+ "d2s-sim",
+]
+
+[[package]]
 name = "d2s-model"
 version = "0.0.0"
 dependencies = [

@@ -18,6 +18,7 @@ The integration parent assigns exclusive write scopes per thread. A worker must 
 
 ```text
 d2s-content → d2s-model → d2s-sim → d2s-client-api
+d2s-content, d2s-sim and d2s-client-api → d2s-host
 
 d2s-content and d2s-client-api → d2s-classic-assets
 d2s-client-api and d2s-classic-assets → d2s-bevy
@@ -35,6 +36,7 @@ Rules:
 
 - Simulation crates never depend on Bevy, web-host, a renderer or replay I/O.
 - `d2s-sim` depends only on model/content primitives, never on the renderer-facing client API.
+- `d2s-host` hosts authoritative Normal controllers and versioned read-only presentation snapshots. It may depend on `d2s-content`, `d2s-sim` and `d2s-client-api`, but never on Bevy, browsers, network services or replay I/O. Presentation checkpoints, coordinates, entity IDs and animation availability cannot modify authoritative game state or RNG. Authoritative projection inputs and strictly paired producer/consumer resume points stay internal to typed simulation/client-API contracts; simulation modules must not depend on `d2s-host`.
 - Replay/server code belongs in sibling private repos, never in this public client repo.
 - The public repo may expose versioned client simulation interfaces for a private replay repo to consume.
 - `d2s-d2r-assets` is a proposed later crate, not permission to introduce it before the optional D2R track starts.
