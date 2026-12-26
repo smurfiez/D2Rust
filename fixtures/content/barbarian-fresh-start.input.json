@@ -1,7 +1,7 @@
 {
   "schema": "d2rust.content-input/1",
   "mode": "normalize",
-  "description": "Gate 0 barbarian fresh-start permitted-content input: extracts typed records only from the pinned D2 Survivors semantic wiki pages.",
+  "description": "Gate 0 barbarian fresh-start permitted-content input: extracts typed records only from the pinned D2 Survivors semantic wiki pages. Class-scoped records carry class_id args; run.first_hand and run.initial_skills are class-generic evidence and take no args.",
   "reference": {
     "product": "D2 Survivors",
     "build": "20261224.1",
@@ -38,29 +38,41 @@
       "id": "barbarian.base_attributes",
       "type": "class.base_attributes",
       "extractor": "wiki.class_table.attributes",
-      "sources": ["wiki.attributes"],
-      "args": { "class_id": "barbarian" }
+      "sources": [
+        "wiki.attributes"
+      ],
+      "args": {
+        "class_id": "barbarian"
+      }
     },
     {
       "id": "barbarian.starting_life",
       "type": "class.starting_life",
       "extractor": "wiki.class_table.starting_life",
-      "sources": ["wiki.attributes"],
-      "args": { "class_id": "barbarian" }
+      "sources": [
+        "wiki.attributes"
+      ],
+      "args": {
+        "class_id": "barbarian"
+      }
     },
     {
       "id": "run.first_hand",
       "type": "run.first_hand",
       "extractor": "wiki.run.first_hand",
-      "sources": ["wiki.skill-systems", "wiki.a-run"],
-      "args": { "class_id": "barbarian" }
+      "sources": [
+        "wiki.skill-systems",
+        "wiki.a-run"
+      ]
     },
     {
       "id": "run.initial_skills",
       "type": "run.initial_skills",
       "extractor": "wiki.run.initial_skills",
-      "sources": ["wiki.skill-systems", "wiki.a-run"],
-      "args": { "class_id": "barbarian" }
+      "sources": [
+        "wiki.skill-systems",
+        "wiki.a-run"
+      ]
     }
   ]
 }

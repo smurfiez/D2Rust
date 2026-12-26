@@ -15,7 +15,12 @@ import {
   resolveStockRoot,
   resolveUnderRoot,
 } from './paths.mjs';
-import { REFERENCE_PIN, assertReferencePin } from './pin.mjs';
+import {
+  REFERENCE_APP_RELEASE,
+  REFERENCE_PIN,
+  appReleaseToGameBuild,
+  assertReferencePin,
+} from './pin.mjs';
 import {
   MAX_SOURCE_BYTES,
   PolicyError,
@@ -69,7 +74,13 @@ function loadInput(inputPath) {
 }
 
 function verifyDeclaredFile(buffer, declared, label) {
-  if (!Number.isInteger(declared.bytes) || declared.bytes < 0) {
+  if (typeof declared.bytes !== 'number' || !Number.isSafeInteger(declared.bytes)) {
+    throw new ContentImportError(
+      'FIELD_INVALID',
+      `${label}.bytes must be an exact safe non-negative integer (<= Number.MAX_SAFE_INTEGER)`,
+    );
+  }
+  if (declared.bytes < 0) {
     throw new ContentImportError('FIELD_INVALID', `${label}.bytes must be a non-negative integer`);
   }
   if (!isSha256Hex(declared.sha256)) {
@@ -130,17 +141,31 @@ async function loadSource(spec, index, context) {
     const buffer = readSourceFile(filePath, `${label} (${normalizedUri})`, MAX_SOURCE_BYTES);
     verifyDeclaredFile(buffer, spec, label);
     const html = decodeTextSource(buffer, `${label} (${normalizedUri})`);
-    let build = { build: null, commit: null, match: false };
+    let build = {
+      namespace: 'game_build',
+      version: null,
+      game_build: null,
+      commit: null,
+      match: false,
+    };
     try {
       const pin = extractBuildPin(html, `${label} (${normalizedUri})`);
       build = {
-        build: pin.build,
+        namespace: 'game_build',
+        version: pin.build,
+        game_build: pin.build,
         commit: pin.commit,
         match: pin.build === REFERENCE_PIN.build && pin.commit === REFERENCE_PIN.commit,
       };
     } catch (error) {
       if (error instanceof WikiExtractionError && error.code === 'WIKI_BUILD_PIN_MISSING') {
-        build = { build: null, commit: null, match: false };
+        build = {
+          namespace: 'game_build',
+          version: null,
+          game_build: null,
+          commit: null,
+          match: false,
+        };
       } else {
         throw error;
       }
@@ -190,7 +215,23 @@ async function loadSource(spec, index, context) {
     if (stamp === null || typeof stamp !== 'object' || Array.isArray(stamp) || typeof stamp.app !== 'string' || stamp.app.length === 0) {
       throw new ContentImportError('STAMP_INVALID', `${label}: desktop-stamp.json must contain a non-empty "app" string`);
     }
-    const build = { build: stamp.app, commit: null, match: stamp.app === REFERENCE_PIN.build };
+    // desktop-stamp.json "app" is an Electron app release (YYYY.MMDD.N), a
+    // different namespace from the game build (YYYYMMDD.N). Map it before
+    // comparing with the pinned game build; never compare the namespaces raw.
+    const mappedGameBuild = appReleaseToGameBuild(stamp.app);
+    if (mappedGameBuild === null) {
+      throw new ContentImportError(
+        'STAMP_INVALID',
+        `${label}: desktop-stamp.json "app" ${JSON.stringify(stamp.app)} is not a recognisable app release (expected YYYY.MMDD.N such as ${REFERENCE_APP_RELEASE}); refusing to guess build_match`,
+      );
+    }
+    const build = {
+      namespace: 'app_release',
+      version: stamp.app,
+      game_build: mappedGameBuild,
+      commit: null,
+      match: mappedGameBuild === REFERENCE_PIN.build,
+    };
     return {
       id: spec.id,
       kind: 'stock-table',
@@ -208,9 +249,16 @@ async function loadSource(spec, index, context) {
 }
 
 function formatMismatch(source) {
-  const actualBuild = source.build.build === null ? 'unknown build' : `build ${source.build.build}`;
-  const actualCommit = source.build.commit === null ? 'unknown commit' : `commit ${source.build.commit}`;
-  return `${JSON.stringify(source.id)} (${source.uri}) is ${actualBuild} / ${actualCommit} (build_match=false)`;
+  const { build } = source;
+  const namespaceLabel = build.namespace === 'app_release' ? 'app release' : 'game build';
+  const actualVersion = build.version === null
+    ? 'unknown version'
+    : `${namespaceLabel} ${build.version}`;
+  const mapped = build.namespace === 'app_release' && build.game_build !== null
+    ? ` (maps to game build ${build.game_build})`
+    : '';
+  const actualCommit = build.commit === null ? 'unknown commit' : `commit ${build.commit}`;
+  return `${JSON.stringify(source.id)} (${source.uri}) is ${actualVersion}${mapped} / ${actualCommit} (build_match=false)`;
 }
 
 function publicSource(source) {
@@ -292,12 +340,21 @@ function validateRecordSpec(record, index, sourceMap, usedSourceIds) {
   return { record, extractor, args, label };
 }
 
+const CLASS_SCOPED_TYPES = new Set(['class.base_attributes', 'class.starting_life']);
+
 function validateExtractedData(recordId, type, data) {
   if (data === null || typeof data !== 'object' || Array.isArray(data)) {
     throw new ContentImportError('EXTRACTOR_OUTPUT_INVALID', `${recordId}: extractor did not return an object`);
   }
-  if (typeof data.class_id !== 'string' || !CLASS_ID_PATTERN.test(data.class_id)) {
-    throw new ContentImportError('EXTRACTOR_OUTPUT_INVALID', `${recordId}: extractor output lacks a valid class_id`);
+  if (CLASS_SCOPED_TYPES.has(type)) {
+    if (typeof data.class_id !== 'string' || !CLASS_ID_PATTERN.test(data.class_id)) {
+      throw new ContentImportError('EXTRACTOR_OUTPUT_INVALID', `${recordId}: extractor output lacks a valid class_id`);
+    }
+  } else if (Object.prototype.hasOwnProperty.call(data, 'class_id')) {
+    throw new ContentImportError(
+      'EXTRACTOR_OUTPUT_INVALID',
+      `${recordId}: ${type} records are class-generic and must not carry class_id`,
+    );
   }
   if (type === 'class.base_attributes') {
     for (const key of ['strength', 'dexterity', 'vitality', 'energy']) {
@@ -421,7 +478,7 @@ export async function normalizeContent({
   if (enforceBuildMatch && mismatched.length > 0) {
     throw new ContentImportError(
       'BUILD_MISMATCH',
-      `build-identical input required for reference ${REFERENCE_PIN.build} (${REFERENCE_PIN.commit}); refusing non-matching source(s): ${mismatched.map(formatMismatch).join('; ')}`,
+      `build-identical input required for reference game build ${REFERENCE_PIN.build} / app release ${REFERENCE_APP_RELEASE} (${REFERENCE_PIN.commit}); refusing non-matching source(s): ${mismatched.map(formatMismatch).join('; ')}`,
     );
   }
 
@@ -429,6 +486,7 @@ export async function normalizeContent({
     const report = {
       schema: SOURCE_REPORT_SCHEMA,
       reference: REFERENCE_PIN,
+      reference_app_release: REFERENCE_APP_RELEASE,
       sources: sources.map(publicSource).sort((a, b) => compareByKey(a.id, b.id)),
       any_build_mismatch: mismatched.length > 0,
     };

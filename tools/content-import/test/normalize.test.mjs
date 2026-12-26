@@ -5,7 +5,12 @@ import { join } from 'node:path';
 import { normalizeContent } from '../lib/normalize.mjs';
 import { canonicalize } from '../lib/canonical-json.mjs';
 import { computeContentHash, recordHash } from '../lib/content-hash.mjs';
-import { REFERENCE_PIN } from '../lib/pin.mjs';
+import {
+  REFERENCE_APP_RELEASE,
+  REFERENCE_PIN,
+  appReleaseToGameBuild,
+  gameBuildToAppRelease,
+} from '../lib/pin.mjs';
 import { sha256Hex } from '../lib/hash.mjs';
 import {
   canonicalSources,
@@ -35,6 +40,27 @@ async function setup(t, options = {}) {
   return { refRoot, inputDir, inputPath, out, sources, cleanup };
 }
 
+async function stockSetup(t, appValue) {
+  const stockRoot = tempDir('d2rust-stock-');
+  const inputDir = tempDir('d2rust-input-');
+  const out = makeArtifactsOutPath('sources.json');
+  t.after(() => {
+    cleanupDir(stockRoot);
+    cleanupDir(inputDir);
+    out.cleanup();
+  });
+  const stamp = { app: appValue, installDir: '/Users/example/private/install', at: '2026-12-17T00:00:00Z' };
+  const stampPath = join(stockRoot, 'desktop-stamp.json');
+  writeFileSync(stampPath, JSON.stringify(stamp), 'utf8');
+  const stampBuffer = Buffer.from(JSON.stringify(stamp), 'utf8');
+  const inputPath = join(inputDir, 'probe.json');
+  writeJson(inputPath, makeInputSpec(
+    [stockProbeSource(stampPath, sha256Hex(stampBuffer), stampBuffer.length)],
+    { mode: 'source-report', records: [], requireBuildMatch: false },
+  ));
+  return { stockRoot, inputDir, out, inputPath, stamp };
+}
+
 test('normalizes the four Gate 0 barbarian records from verified build-pinned wiki sources', async (t) => {
   const { refRoot, inputPath, out, sources } = await setup(t);
   writeJson(inputPath, makeInputSpec(canonicalSources(sources)));
@@ -52,7 +78,9 @@ test('normalizes the four Gate 0 barbarian records from verified build-pinned wi
     assert.equal(source.kind, 'wiki-html');
     assert.equal(source.build_match, true);
     assert.deepEqual(source.build, {
-      build: REFERENCE_PIN.build,
+      namespace: 'game_build',
+      version: REFERENCE_PIN.build,
+      game_build: REFERENCE_PIN.build,
       commit: REFERENCE_PIN.commit,
       match: true,
     });
@@ -79,16 +107,18 @@ test('normalizes the four Gate 0 barbarian records from verified build-pinned wi
     class_id: 'barbarian',
     max_life: 110,
   });
+  // Generic run records: no class_id pretending per-class evidence.
   assert.deepEqual(byId.get('run.first_hand').data, {
-    class_id: 'barbarian',
     hand_size: 3,
     one_per_tree: true,
     tree_count: 3,
   });
   assert.deepEqual(byId.get('run.initial_skills').data, {
-    class_id: 'barbarian',
     learned_skill_count: 0,
   });
+  for (const recordId of ['run.first_hand', 'run.initial_skills']) {
+    assert.equal(Object.hasOwn(byId.get(recordId).data, 'class_id'), false);
+  }
   for (const record of manifest.records) {
     assert.equal(record.record_hash, recordHash(record));
     assert.match(record.record_hash, /^[0-9a-f]{64}$/);
@@ -124,17 +154,22 @@ test('canonical output is deterministic across reference roots, input ordering, 
   assert.equal(readFileSync(first.outPath, 'utf8'), readFileSync(otherRoot.outPath, 'utf8'));
 });
 
-test('reordering records and sources keeps per-record and content hashes stable', async (t) => {
+test('reordering input records, sources and source_refs keeps canonical records and hashes stable', async (t) => {
   const { refRoot, inputDir, out, sources } = await setup(t);
   const specA = makeInputSpec(canonicalSources(sources));
+  const reorderedRecords = [...defaultRecordSpecs()].reverse().map((record) => ({ ...record }));
+  // Reverse source_refs order inside both generic records as well.
+  for (const record of reorderedRecords) {
+    if (record.id === 'run.first_hand' || record.id === 'run.initial_skills') {
+      record.sources = [...record.sources].reverse();
+    }
+  }
   const specB = makeInputSpec(
     [sourceSpec('wiki.skill-systems', sources.skillSystems),
       sourceSpec('wiki.attributes', sources.attributes),
       sourceSpec('wiki.a-run', sources.aRun)],
-    { records: [defaultRecordSpecs()[0], defaultRecordSpecs()[1], defaultRecordSpecs()[2], defaultRecordSpecs()[3]] },
+    { records: reorderedRecords },
   );
-  // Change the source order inside records while keeping the same semantics.
-  specB.records[2].sources = ['wiki.skill-systems', 'wiki.a-run'];
   const inputA = join(inputDir, 'a.json');
   const inputB = join(inputDir, 'b.json');
   writeJson(inputA, specA);
@@ -142,54 +177,76 @@ test('reordering records and sources keeps per-record and content hashes stable'
   const resultA = await normalizeContent({ inputPath: inputA, outPath: join(out.dir, 'a.json'), referenceRoot: refRoot });
   const resultB = await normalizeContent({ inputPath: inputB, outPath: out.outPath, referenceRoot: refRoot });
   assert.equal(resultA.manifest.content_hash, resultB.manifest.content_hash);
+  assert.deepEqual(resultA.manifest.records, resultB.manifest.records);
+  assert.deepEqual(resultA.manifest.sources, resultB.manifest.sources);
+  assert.deepEqual(
+    resultA.manifest.records.map((record) => record.record_hash),
+    resultB.manifest.records.map((record) => record.record_hash),
+  );
 });
 
-test('local stock tables are reported with build_match=false and never imported', async (t) => {
-  const refRoot = tempDir('d2rust-ref-');
-  const stockRoot = tempDir('d2rust-stock-');
-  const inputDir = tempDir('d2rust-input-');
-  const out = makeArtifactsOutPath('sources.json');
-  t.after(() => {
-    cleanupDir(refRoot);
-    cleanupDir(stockRoot);
-    cleanupDir(inputDir);
-    out.cleanup();
-  });
-  assert.equal(existsSync(refRoot), true);
-  const stamp = { app: '2026.1217.1', installDir: '/Users/example/private/install', at: '2026-12-17T00:00:00Z' };
-  const stampPath = join(stockRoot, 'desktop-stamp.json');
-  writeFileSync(stampPath, JSON.stringify(stamp), 'utf8');
-  const stampBuffer = Buffer.from(JSON.stringify(stamp), 'utf8');
-  const inputPath = join(inputDir, 'probe.json');
-  const probeSpec = makeInputSpec(
-    [stockProbeSource(stampPath, sha256Hex(stampBuffer), stampBuffer.length)],
-    { mode: 'source-report', records: [], requireBuildMatch: false },
+test('run.first_hand and run.initial_skills are class-generic records that reject class_id args', async (t) => {
+  const { refRoot, inputPath, out, sources } = await setup(t);
+  const records = defaultRecordSpecs();
+  const generic = records.filter((record) => record.id === 'run.first_hand' || record.id === 'run.initial_skills');
+  for (const record of generic) {
+    record.args = { class_id: 'barbarian' };
+  }
+  writeJson(inputPath, makeInputSpec(canonicalSources(sources), {
+    records: generic,
+  }));
+  await assert.rejects(
+    normalizeContent({ inputPath, outPath: out.outPath, referenceRoot: refRoot }),
+    (error) => {
+      assert.equal(error.code, 'EXTRACTOR_ARGS_INVALID');
+      assert.match(error.message, /class-generic extractor takes no args/);
+      return true;
+    },
   );
-  writeJson(inputPath, probeSpec);
+  assert.equal(existsSync(out.outPath), false);
+});
+
+test('app release and game build namespaces map explicitly and stay pinned', () => {
+  assert.equal(gameBuildToAppRelease('20261224.1'), '2026.1224.1');
+  assert.equal(appReleaseToGameBuild('2026.1224.1'), '20261224.1');
+  assert.equal(gameBuildToAppRelease(REFERENCE_PIN.build), REFERENCE_APP_RELEASE);
+  assert.equal(appReleaseToGameBuild(REFERENCE_APP_RELEASE), REFERENCE_PIN.build);
+  assert.equal(gameBuildToAppRelease('20261224.1x'), null);
+  assert.equal(appReleaseToGameBuild('20261224.1'), null);
+});
+
+test('local stock tables report build_match=false for the stale 2026.1217.1 app release and never import', async (t) => {
+  const { stockRoot, out, inputPath } = await stockSetup(t, '2026.1217.1');
   const { manifest } = await normalizeContent({
     inputPath,
     outPath: out.outPath,
     stockRoot,
   });
   assert.equal(manifest.schema, 'd2rust.source-report/1');
+  assert.equal(manifest.reference_app_release, '2026.1224.1');
   assert.equal(manifest.any_build_mismatch, true);
   assert.equal(manifest.sources.length, 1);
   assert.equal(manifest.sources[0].kind, 'stock-table');
   assert.equal(manifest.sources[0].uri, 'desktop-stamp.json');
   assert.equal(manifest.sources[0].build_match, false);
-  assert.deepEqual(manifest.sources[0].build, { build: '2026.1217.1', commit: null, match: false });
+  // App release namespace is mapped to a game build, never compared raw.
+  assert.deepEqual(manifest.sources[0].build, {
+    namespace: 'app_release',
+    version: '2026.1217.1',
+    game_build: '20261217.1',
+    commit: null,
+    match: false,
+  });
   const written = readFileSync(out.outPath, 'utf8');
   assert.equal(written.includes('/Users/example'), false);
   assert.equal(written.includes('installDir'), false);
   assert.equal(written.includes('2026-12-17'), false);
 
   // A second probe that explicitly requires build-identical input must fail clearly and write nothing.
-  const requiredInput = join(inputDir, 'probe-required.json');
   const requiredOut = join(out.dir, 'required.json');
-  writeJson(requiredInput, probeSpec);
   await assert.rejects(
     normalizeContent({
-      inputPath: requiredInput,
+      inputPath,
       outPath: requiredOut,
       stockRoot,
       requireBuildMatch: true,
@@ -197,12 +254,59 @@ test('local stock tables are reported with build_match=false and never imported'
     (error) => {
       assert.equal(error.code, 'BUILD_MISMATCH');
       assert.match(error.message, /build-identical input required/);
-      assert.match(error.message, /20261224\.1/);
-      assert.match(error.message, /2026\.1217\.1/);
+      assert.match(error.message, /game build 20261224\.1 \/ app release 2026\.1224\.1/);
+      assert.match(error.message, /app release 2026\.1217\.1 \(maps to game build 20261217\.1\)/);
       return true;
     },
   );
   assert.equal(existsSync(requiredOut), false);
+});
+
+test('local stock tables report build_match=true for the current 2026.1224.1 app release', async (t) => {
+  const { stockRoot, out, inputPath } = await stockSetup(t, '2026.1224.1');
+  const { manifest } = await normalizeContent({
+    inputPath,
+    outPath: out.outPath,
+    stockRoot,
+    requireBuildMatch: true,
+  });
+  assert.equal(manifest.schema, 'd2rust.source-report/1');
+  assert.equal(manifest.any_build_mismatch, false);
+  assert.equal(manifest.sources[0].build_match, true);
+  assert.deepEqual(manifest.sources[0].build, {
+    namespace: 'app_release',
+    version: '2026.1224.1',
+    game_build: '20261224.1',
+    commit: null,
+    match: true,
+  });
+});
+
+test('stock stamps in the wrong release namespace or another patch release stay rejected', async (t) => {
+  const wrongNamespace = await stockSetup(t, '20261224.1');
+  await assert.rejects(
+    normalizeContent({
+      inputPath: wrongNamespace.inputPath,
+      outPath: wrongNamespace.out.outPath,
+      stockRoot: wrongNamespace.stockRoot,
+    }),
+    (error) => {
+      assert.equal(error.code, 'STAMP_INVALID');
+      assert.match(error.message, /not a recognisable app release/);
+      return true;
+    },
+  );
+  assert.equal(existsSync(wrongNamespace.out.outPath), false);
+
+  const otherPatch = await stockSetup(t, '2026.1224.2');
+  const { manifest } = await normalizeContent({
+    inputPath: otherPatch.inputPath,
+    outPath: otherPatch.out.outPath,
+    stockRoot: otherPatch.stockRoot,
+  });
+  assert.equal(manifest.any_build_mismatch, true);
+  assert.equal(manifest.sources[0].build_match, false);
+  assert.equal(manifest.sources[0].build.game_build, '20261224.2');
 });
 
 test('wiki sources with a different embedded build pin report build_match=false', async (t) => {
@@ -217,10 +321,17 @@ test('wiki sources with a different embedded build pin report build_match=false'
   }));
   const { manifest } = await normalizeContent({ inputPath, outPath: out.outPath, referenceRoot: refRoot });
   assert.equal(manifest.schema, 'd2rust.source-report/1');
+  assert.equal(manifest.reference_app_release, '2026.1224.1');
   assert.equal(manifest.any_build_mismatch, true);
   for (const source of manifest.sources) {
     assert.equal(source.build_match, false);
-    assert.deepEqual(source.build, { build: '20261217.1', commit: 'deadbee', match: false });
+    assert.deepEqual(source.build, {
+      namespace: 'game_build',
+      version: '20261217.1',
+      game_build: '20261217.1',
+      commit: 'deadbee',
+      match: false,
+    });
   }
 });
 

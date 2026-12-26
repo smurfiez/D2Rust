@@ -24,20 +24,29 @@ node --test tools/content-import/test
 
 Key guarantees:
 
-- Source byte sizes, SHA-256 hashes and embedded wiki build pins are verified
-  on every run; mismatches fail explicitly (`SOURCE_HASH_MISMATCH`,
-  `SOURCE_SIZE_MISMATCH`, `BUILD_MISMATCH`).
+- Source byte sizes (exact safe integers), SHA-256 hashes and embedded wiki
+  build pins are verified on every run; mismatches fail explicitly
+  (`SOURCE_HASH_MISMATCH`, `SOURCE_SIZE_MISMATCH`, `BUILD_MISMATCH`).
+- Game builds (`20261224.1`, `YYYYMMDD.N`) and desktop app releases
+  (`2026.1224.1`, `YYYY.MMDD.N` in `desktop-stamp.json` `"app"`) are separate
+  namespaces mapped explicitly; a stale `2026.1217.1` stamp maps to
+  `20261217.1` and reports `build_match=false`, a current `2026.1224.1` stamp
+  maps to `20261224.1` and reports `build_match=true`, and a wrong-namespace
+  stamp fails `STAMP_INVALID`.
 - Sources are `wiki-html` semantic pages or `stock-table` build-stamp probes
-  only. Local stock tables stamped `2026.1217.1` report `build_match=false`
-  against the `20261224.1` pin and are never imported as current content;
-  `--require-build-match` fails clearly and writes nothing.
+  only. Local stock tables are never imported as current content;
+  `--require-build-match` fails clearly and writes nothing on mismatch.
 - `itemstats.json`/Diablo II metadata is rejected as a stock source and is not
   used for Survivors skill rules.
+- `run.first_hand` and `run.initial_skills` are class-generic records (no
+  `class_id` output or args); class-scoped records keep `class_id`.
 - Manifests contain relative source URIs only, no machine paths/timestamps, and
   `content_hash` excludes source paths while covering the reference pin,
   source content hashes/build flags and canonical typed records.
 - Media paths/bytes, embedded base64/data URIs, unapproved `bytes` fields,
   legacy world-hash fields and machine-specific paths are rejected.
+- Output is only via explicit `--out` under the gitignored `artifacts/`
+  directory; nested Windows-separated paths (`artifacts\content\x.json`)
+  normalize after absolute-path root confinement is proved.
 
-Generated manifests are written only via explicit `--out` under the gitignored
-`artifacts/` directory and are not committed.
+Generated manifests are not committed.

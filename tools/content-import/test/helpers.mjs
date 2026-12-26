@@ -146,14 +146,12 @@ export function defaultRecordSpecs() {
       type: 'run.first_hand',
       extractor: 'wiki.run.first_hand',
       sources: ['wiki.skill-systems', 'wiki.a-run'],
-      args: { class_id: 'barbarian' },
     },
     {
       id: 'run.initial_skills',
       type: 'run.initial_skills',
       extractor: 'wiki.run.initial_skills',
       sources: ['wiki.skill-systems', 'wiki.a-run'],
-      args: { class_id: 'barbarian' },
     },
   ];
 }

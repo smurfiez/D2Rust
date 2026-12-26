@@ -13,13 +13,17 @@ export class ExtractorError extends Error {
 
 const CLASS_ID_PATTERN = /^[a-z][a-z0-9-]*$/;
 
-function requireClassId(args) {
+function requireArgsObject(args) {
   if (!args || typeof args !== 'object' || Array.isArray(args)) {
     throw new ExtractorError('EXTRACTOR_ARGS_INVALID', 'extractor args must be an object');
   }
-  const allowed = new Set(['class_id']);
-  for (const key of Object.keys(args)) {
-    if (!allowed.has(key)) {
+  return args;
+}
+
+function requireClassId(args) {
+  const keys = Object.keys(requireArgsObject(args));
+  for (const key of keys) {
+    if (key !== 'class_id') {
       throw new ExtractorError('EXTRACTOR_ARGS_INVALID', `unknown extractor arg ${JSON.stringify(key)}`);
     }
   }
@@ -27,6 +31,18 @@ function requireClassId(args) {
     throw new ExtractorError('EXTRACTOR_ARGS_INVALID', 'args.class_id must be a lowercase class id');
   }
   return args.class_id;
+}
+
+// Class-generic run extractors take no arguments: their wiki evidence is not
+// per-class, so callers must not pass (or pretend) a class scope here.
+function requireNoArgs(args) {
+  const keys = Object.keys(requireArgsObject(args));
+  if (keys.length > 0) {
+    throw new ExtractorError(
+      'EXTRACTOR_ARGS_INVALID',
+      `this class-generic extractor takes no args; got ${keys.join(', ')}`,
+    );
+  }
 }
 
 function parseIntegerCell(value, label) {
@@ -129,7 +145,7 @@ function combinedText(sources) {
 }
 
 function extractFirstHand({ sources, args }) {
-  const classId = requireClassId(args);
+  requireNoArgs(args);
   const text = combinedText(sources);
   const skillMatch = requireSentence(
     text,
@@ -157,7 +173,6 @@ function extractFirstHand({ sources, args }) {
     throw new ExtractorError('EXTRACTOR_VALUE_UNSUPPORTED', `unsupported tree count ${JSON.stringify(rawCount)}`);
   }
   return {
-    class_id: classId,
     hand_size: treeCount,
     one_per_tree: true,
     tree_count: treeCount,
@@ -165,13 +180,12 @@ function extractFirstHand({ sources, args }) {
 }
 
 function extractInitialSkills({ sources, args }) {
-  const classId = requireClassId(args);
+  requireNoArgs(args);
   const text = combinedText(sources);
   const label = sources.map((s) => s.id).join('+');
   requireSentence(text, /A new run starts with no skill/, label, 'a new run starts with no skill');
   requireSentence(text, /starts at level 1 with no skill/, label, 'a new hero starts at level 1 with no skill');
   return {
-    class_id: classId,
     learned_skill_count: 0,
   };
 }
@@ -179,24 +193,28 @@ function extractInitialSkills({ sources, args }) {
 export const EXTRACTORS = Object.freeze({
   'wiki.class_table.attributes': {
     outputType: 'class.base_attributes',
+    classScoped: true,
     sourceKinds: ['wiki-html'],
     sourceCount: 1,
     run: extractClassAttributes,
   },
   'wiki.class_table.starting_life': {
     outputType: 'class.starting_life',
+    classScoped: true,
     sourceKinds: ['wiki-html'],
     sourceCount: 1,
     run: extractClassStartingLife,
   },
   'wiki.run.first_hand': {
     outputType: 'run.first_hand',
+    classScoped: false,
     sourceKinds: ['wiki-html'],
     sourceCount: 2,
     run: extractFirstHand,
   },
   'wiki.run.initial_skills': {
     outputType: 'run.initial_skills',
+    classScoped: false,
     sourceKinds: ['wiki-html'],
     sourceCount: 2,
     run: extractInitialSkills,

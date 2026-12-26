@@ -2,7 +2,7 @@
   "schema": "d2rust.semantic-fixture/1",
   "fixture_id": "barbarian-fresh-start",
   "status": "draft",
-  "description": "Draft Gate 0 semantic fixture for a Barbarian fresh start: base attributes, maximum life at level 1, first-hand card structure and initial learned-skill state. Only facts quoted from the pinned build-20261224.1 semantic wiki are asserted; exact RNG, offered cards, mana and starter weapon id are explicitly not asserted.",
+  "description": "Draft Gate 0 semantic fixture for a Barbarian fresh start: base attributes, maximum life at level 1, first-hand card structure and initial learned-skill state. Only facts quoted from the pinned build-20261224.1 semantic wiki are asserted; exact RNG, offered cards, mana and starter weapon id are explicitly not asserted. run.first_hand and run.initial_skills are class-generic evidence records (no class_id in record data); the Barbarian class id is container-level fixture context and is class-scoped only in the class attribute/life records.",
   "reference": {
     "product": "D2 Survivors",
     "build": "20261224.1",
@@ -12,7 +12,7 @@
   },
   "content": {
     "schema": "d2rust.content/1",
-    "content_hash": "7ed3e275ac8cdd15383e164211f5dd1d421e191df8790ad06f01bac4d1a0b4ee",
+    "content_hash": "e406c6ca4d02184802e4895c6439dbace1af39886cbf88e66fbadf9e260ce8d6",
     "record_ids": [
       "barbarian.base_attributes",
       "barbarian.starting_life",
@@ -155,6 +155,10 @@
     {
       "topic": "legacy_js_world_hash",
       "reason": "Legacy JavaScript world hashes and replay verdict bytes are out of scope for D2Rust and are never asserted."
+    },
+    {
+      "topic": "run.class_id_per_class_evidence",
+      "reason": "The first-hand and initial-skill rules come from class-generic wiki evidence; run.first_hand and run.initial_skills records carry no class_id, and no class-specific run record is derived from that generic evidence."
     }
   ]
 }

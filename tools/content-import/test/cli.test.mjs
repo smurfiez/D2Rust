@@ -1,10 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import {
+  existsSync, readFileSync, rmdirSync, rmSync,
+} from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { REFERENCE_PIN } from '../lib/pin.mjs';
+import { ARTIFACTS_DIR_REAL } from '../lib/paths.mjs';
 import {
   canonicalSources,
   cleanupDir,
@@ -80,4 +83,48 @@ test('CLI requires explicit --input and --out', () => {
   assert.match(result.stderr, /--input/);
   const help = execFileSync(NODE, [CLI, '--help'], { encoding: 'utf8' });
   assert.match(help, /--out artifacts/);
+});
+
+
+test('CLI accepts nested Windows-separated artifacts output paths and rejects traversal alternates', (t) => {
+  const refRoot = tempDir('d2rust-cli-ref-');
+  const inputDir = tempDir('d2rust-cli-input-');
+  t.after(() => {
+    cleanupDir(refRoot);
+    cleanupDir(inputDir);
+  });
+  const sources = writeSyntheticReference(refRoot);
+  const inputPath = join(inputDir, 'input.json');
+  writeJson(inputPath, makeInputSpec(canonicalSources(sources)));
+  const name = `d2rust-cli-win-${process.pid}-${Date.now()}.json`;
+  const expected = join(ARTIFACTS_DIR_REAL, 'content', name);
+  t.after(() => {
+    rmSync(expected, { force: true });
+    try {
+      rmdirSync(join(ARTIFACTS_DIR_REAL, 'content'));
+    } catch {
+      // Keep non-empty generated directories.
+    }
+  });
+  const winArg = `artifacts\\content\\${name}`;
+  const result = spawnSync(NODE, [CLI, '--input', inputPath, '--out', winArg], {
+    env: { ...process.env, D2S_REFERENCE_ROOT: refRoot },
+    encoding: 'utf8',
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(existsSync(expected), true);
+  assert.equal(JSON.parse(readFileSync(expected, 'utf8')).schema, 'd2rust.content/1');
+
+  for (const badOut of [
+    'artifacts\\content\\..\\escape.json',
+    '..\\artifacts\\escape.json',
+    'artifacts\\content\\..\\..\\escape.json',
+  ]) {
+    const rejected = spawnSync(NODE, [CLI, '--input', inputPath, '--out', badOut], {
+      env: { ...process.env, D2S_REFERENCE_ROOT: refRoot },
+      encoding: 'utf8',
+    });
+    assert.equal(rejected.status, 1, badOut);
+    assert.match(rejected.stderr, /OUTPUT_OUTSIDE_ARTIFACTS/);
+  }
 });

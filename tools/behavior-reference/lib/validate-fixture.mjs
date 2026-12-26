@@ -19,6 +19,12 @@ export const FIXTURE_SCHEMA = 'd2rust.semantic-fixture/1';
 export const CONTENT_SCHEMA = 'd2rust.content/1';
 
 export const FIXTURE_STATUSES = Object.freeze(['draft', 'proposed', 'accepted', 'superseded']);
+export const VERIFICATION_MODES = Object.freeze([
+  'full',
+  'unverified-content',
+  'schema-only',
+  'schema-only+content-hash',
+]);
 
 export class FixtureValidationError extends Error {
   constructor(code, path, message) {
@@ -62,9 +68,27 @@ function requireString(value, path, label, { pattern = null, nonEmpty = true } =
   return value;
 }
 
-function requireInteger(value, path, label, { min = 0 } = {}) {
-  if (!Number.isInteger(value) || value < min) {
-    fail('FIELD_INVALID', path, `${label} must be an integer >= ${min}`);
+/**
+ * Require an exact safe integer for identity/counter fields (RNG seeds, command
+ * seq/tick, source/evidence byte counts). Values above Number.MAX_SAFE_INTEGER
+ * can silently alias each other in JS numbers, so they are rejected separately
+ * from type, fractional and lower-bound errors.
+ */
+function requireSafeInteger(value, path, label, {
+  min = 0, code = 'FIELD_INVALID', unsafeCode = 'INTEGER_UNSAFE',
+} = {}) {
+  if (typeof value !== 'number' || !Number.isFinite(value) || !Number.isInteger(value)) {
+    fail(code, path, `${label} must be an integer`);
+  }
+  if (!Number.isSafeInteger(value)) {
+    fail(
+      unsafeCode,
+      path,
+      `${label} ${value} is outside the exact safe-integer range (|value| <= ${Number.MAX_SAFE_INTEGER}); numeric identity would be lost`,
+    );
+  }
+  if (value < min) {
+    fail(code, path, `${label} must be >= ${min}`);
   }
   return value;
 }
@@ -74,6 +98,7 @@ const RECORD_ID_PATTERN = /^[a-z][a-z0-9_]*(?:\.[a-z0-9_]+)+$/;
 const EVIDENCE_ID_PATTERN = /^[a-z][a-z0-9_-]*(?:\.[a-z0-9_-]+)+$/;
 const SEED_STREAM_PATTERN = /^[a-z][a-z0-9_]*(?:\.[a-z0-9_]+)*$/;
 const COMMAND_TYPE_PATTERN = /^[a-z][a-z0-9_]*(?:\.[a-z0-9_]+)+$/;
+const SOURCE_ID_PATTERN = /^[a-z][a-z0-9_-]*(?:\.[a-z0-9_-]+)+$/;
 
 const TOP_LEVEL_KEYS = [
   'schema', 'fixture_id', 'status', 'description', 'reference', 'content',
@@ -86,13 +111,32 @@ const OUTCOME_KEYS = ['id', 'surface', 'target', 'op', 'value', 'evidence'];
 const EVIDENCE_KEYS = ['id', 'path', 'sha256', 'bytes', 'claim', 'quote'];
 const NOT_ASSERTED_KEYS = ['topic', 'reason'];
 
+const MANIFEST_KEYS = ['schema', 'reference', 'sources', 'records', 'content_hash'];
+const MANIFEST_SOURCE_KEYS = ['id', 'kind', 'uri', 'sha256', 'bytes', 'build', 'build_match'];
+const MANIFEST_BUILD_KEYS = ['namespace', 'version', 'game_build', 'commit', 'match'];
+const MANIFEST_RECORD_KEYS = ['id', 'type', 'source_refs', 'data', 'record_hash'];
+
+function compareCodeUnits(a, b) {
+  if (a < b) return -1;
+  if (a > b) return 1;
+  return 0;
+}
+
+function requireSafeRelativeUri(value, path, label, allowedExtensions) {
+  const uri = requireString(value, path, label);
+  try {
+    return assertSafeRelativeUri(uri, label, { allowedExtensions });
+  } catch (error) {
+    if (error instanceof PolicyError) fail(error.code, path, error.message);
+    throw error;
+  }
+}
+
 function validateEvidence(fixture, options, evidenceIds) {
   if (!Array.isArray(fixture.evidence) || fixture.evidence.length === 0) {
     fail('EVIDENCE_REQUIRED', 'evidence', 'evidence must be a non-empty array of path+hash+claim entries');
   }
-  const referenceRoot = options.referenceRoot
-    ? resolveReferenceRoot(options.referenceRoot)
-    : null;
+  const referenceRoot = options.referenceRoot ?? null;
   let verified = 0;
   fixture.evidence.forEach((entry, index) => {
     const path = `evidence[${index}]`;
@@ -102,19 +146,13 @@ function validateEvidence(fixture, options, evidenceIds) {
     if (evidenceIds.has(id)) fail('EVIDENCE_ID_DUPLICATE', `${path}.id`, `duplicate evidence id ${id}`);
     evidenceIds.add(id);
     const sourcePath = requireString(entry.path, `${path}.path`, 'evidence path');
-    try {
-      // Validated again on resolution; reject machine paths/media before any read.
-      const normalizedPath = checkEvidencePath(sourcePath, `${path}.path`);
-      entry.path = normalizedPath;
-    } catch (error) {
-      if (error instanceof PolicyError) fail(error.code, `${path}.path`, error.message);
-      throw error;
-    }
+    // Portable relative URI policy (also rejects machine paths/media/traversal).
+    entry.path = checkEvidencePath(sourcePath, `${path}.path`);
     if (!isSha256Hex(entry.sha256)) {
       fail('EVIDENCE_HASH_INVALID', `${path}.sha256`, 'evidence sha256 must be 64 lowercase hex characters');
     }
     if (entry.bytes !== undefined) {
-      requireInteger(entry.bytes, `${path}.bytes`, 'evidence bytes');
+      requireSafeInteger(entry.bytes, `${path}.bytes`, 'evidence bytes');
     }
     requireString(entry.claim, `${path}.claim`, 'evidence claim');
     if (entry.quote !== undefined) {
@@ -142,12 +180,7 @@ function validateEvidence(fixture, options, evidenceIds) {
           `evidence ${entry.path} is ${buffer.length} bytes, declared ${entry.bytes}`,
         );
       }
-      let actualHash;
-      try {
-        actualHash = sha256Hex(buffer);
-      } catch (error) {
-        fail('EVIDENCE_HASH_INVALID', `${path}.sha256`, error.message);
-      }
+      const actualHash = sha256Hex(buffer);
       if (actualHash !== entry.sha256) {
         fail(
           'EVIDENCE_HASH_MISMATCH',
@@ -159,7 +192,8 @@ function validateEvidence(fixture, options, evidenceIds) {
       try {
         text = decodeTextSource(buffer, `evidence ${entry.path}`);
       } catch (error) {
-        fail(error.code ?? 'EVIDENCE_NOT_TEXT', `${path}.path`, error.message);
+        if (error instanceof PolicyError) fail(error.code, `${path}.path`, error.message);
+        throw error;
       }
       if (entry.quote !== undefined) {
         const haystack = /\.html?$/i.test(entry.path)
@@ -184,18 +218,7 @@ function checkEvidencePath(value, path) {
   if (value.includes('Library/Application Support') || /^[A-Za-z]:/.test(value) || value.startsWith('/')) {
     fail('MACHINE_SPECIFIC_PATH', path, 'evidence path must be relative and machine-independent');
   }
-  // Reuse the shared relative-URI/path policy.
-  return policyAssertSafeRelativeUri(value, path, ['.html', '.htm', '.json', '.md', '.txt']);
-}
-
-// Local wrapper so policy failures surface with the fixture path.
-function policyAssertSafeRelativeUri(value, path, allowedExtensions) {
-  try {
-    return assertSafeRelativeUri(value, path, { allowedExtensions });
-  } catch (error) {
-    if (error instanceof PolicyError) fail(error.code, path, error.message);
-    throw error;
-  }
+  return requireSafeRelativeUri(value, path, path, ['.html', '.htm', '.json', '.md', '.txt']);
 }
 
 function validateSeedStreams(fixture) {
@@ -210,8 +233,12 @@ function validateSeedStreams(fixture) {
     const name = requireString(entry.name, `${path}.name`, 'stream name', { pattern: SEED_STREAM_PATTERN });
     if (names.has(name)) fail('SEED_STREAM_DUPLICATE', `${path}.name`, `duplicate seed stream name ${name}`);
     names.add(name);
-    if (entry.seed !== null && (!Number.isInteger(entry.seed) || entry.seed < 0)) {
-      fail('SEED_INVALID', `${path}.seed`, 'seed must be a non-negative integer or null when unasserted');
+    if (entry.seed !== null) {
+      requireSafeInteger(entry.seed, `${path}.seed`, 'seed', {
+        min: 0,
+        code: 'SEED_INVALID',
+        unsafeCode: 'SEED_UNSAFE_INTEGER',
+      });
     }
     if (typeof entry.draws_asserted !== 'boolean') {
       fail('FIELD_INVALID', `${path}.draws_asserted`, 'draws_asserted must be a boolean');
@@ -235,11 +262,11 @@ function validateCommands(fixture) {
     const path = `commands[${index}]`;
     requireObject(step, path, path);
     requireAllowedKeys(step, COMMAND_KEYS, path, path);
-    requireInteger(step.seq, `${path}.seq`, 'command seq');
+    requireSafeInteger(step.seq, `${path}.seq`, 'command seq');
     if (step.seq !== index) {
       fail('COMMAND_ORDER_INVALID', `${path}.seq`, `command seq must be ${index} (ordered contiguous steps), got ${step.seq}`);
     }
-    requireInteger(step.tick, `${path}.tick`, 'command tick');
+    requireSafeInteger(step.tick, `${path}.tick`, 'command tick');
     if (step.tick < previousTick) {
       fail('COMMAND_ORDER_INVALID', `${path}.tick`, `command tick ${step.tick} precedes previous tick ${previousTick}`);
     }
@@ -271,6 +298,9 @@ function validateOutcomes(fixture, evidenceIds) {
     if (!Object.prototype.hasOwnProperty.call(outcome, 'value')) {
       fail('FIELD_REQUIRED', `${path}.value`, 'expected outcome requires a value');
     }
+    // Outcome values are general stat/visible values: legitimate non-integer
+    // numbers (e.g. 1.5 life per level) remain allowed; identity fields above
+    // are the exact-integer category.
     if (outcome.evidence !== undefined) {
       if (!Array.isArray(outcome.evidence) || outcome.evidence.length === 0) {
         fail('FIELD_INVALID', `${path}.evidence`, 'outcome evidence must be a non-empty array of evidence ids');
@@ -304,40 +334,192 @@ function validateNotAsserted(fixture) {
   });
 }
 
-function verifyContentManifest(manifest, fixture) {
-  requireObject(manifest, 'content', 'content manifest');
+/**
+ * Fully validate a normalized content manifest: exact keys, no unhashed
+ * unapproved fields, portable source URIs, reference pin/build provenance,
+ * canonical record ordering, per-record hashes, portable content hash,
+ * fixture binding, and (when verifySources) source bytes/hash against the
+ * reference root. All failures are FixtureValidationError.
+ */
+function verifyContentManifest(manifest, fixture, { referenceRoot = null, verifySources = false } = {}) {
+  if (manifest === null || typeof manifest !== 'object' || Array.isArray(manifest)) {
+    fail('CONTENT_MANIFEST_INVALID', 'content', 'content manifest must be an object');
+  }
+  try {
+    scanForbiddenContent(manifest, 'content manifest', {
+      allowBytes: (path) => /^sources\[\d+\]\.bytes$/.test(path),
+    });
+  } catch (error) {
+    if (error instanceof PolicyError) fail(error.code, 'content', error.message);
+    throw error;
+  }
+  requireAllowedKeys(manifest, MANIFEST_KEYS, 'content', 'content manifest');
   if (manifest.schema !== CONTENT_SCHEMA) {
-    fail('CONTENT_SCHEMA_UNSUPPORTED', 'content', `content manifest schema must be ${CONTENT_SCHEMA}`);
+    fail('CONTENT_SCHEMA_UNSUPPORTED', 'content.schema', `content manifest schema must be ${CONTENT_SCHEMA}`);
   }
   try {
     assertReferencePin(manifest.reference, 'content manifest reference');
   } catch (error) {
     fail(error.code ?? 'REFERENCE_PIN_INVALID', 'content.reference', error.message);
   }
-  if (!Array.isArray(manifest.sources) || !Array.isArray(manifest.records)) {
-    fail('CONTENT_MANIFEST_INVALID', 'content', 'content manifest must contain sources and records arrays');
+  if (!Array.isArray(manifest.sources) || manifest.sources.length === 0) {
+    fail('CONTENT_MANIFEST_INVALID', 'content.sources', 'content manifest must contain a non-empty sources array');
   }
-  if (manifest.sources.some((source) => source.build_match !== true)) {
-    fail('CONTENT_BUILD_MISMATCH', 'content.sources', 'normalized content manifest contains a non-build-matching source');
+  if (!Array.isArray(manifest.records) || manifest.records.length === 0) {
+    fail('CONTENT_MANIFEST_INVALID', 'content.records', 'content manifest must contain a non-empty records array');
   }
   if (!isSha256Hex(manifest.content_hash)) {
     fail('CONTENT_HASH_INVALID', 'content.content_hash', 'content_hash must be 64 lowercase hex characters');
   }
-  for (const [index, record] of manifest.records.entries()) {
-    requireObject(record, `content.records[${index}]`, `record ${index}`);
-    if (typeof record.id !== 'string' || typeof record.type !== 'string' || !Array.isArray(record.source_refs)
-      || record.data === null || typeof record.data !== 'object') {
-      fail('CONTENT_MANIFEST_INVALID', `content.records[${index}]`, 'record lacks id/type/source_refs/data');
+
+  const sourceIds = new Set();
+  const sourceOrder = [];
+  manifest.sources.forEach((source, index) => {
+    const path = `content.sources[${index}]`;
+    requireObject(source, path, path);
+    requireAllowedKeys(source, MANIFEST_SOURCE_KEYS, path, path);
+    const id = requireString(source.id, `${path}.id`, 'source id', { pattern: SOURCE_ID_PATTERN });
+    if (sourceIds.has(id)) fail('CONTENT_SOURCE_ID_DUPLICATE', `${path}.id`, `duplicate content source id ${id}`);
+    sourceIds.add(id);
+    sourceOrder.push(id);
+    if (source.kind !== 'wiki-html') {
+      fail(
+        'CONTENT_SOURCE_KIND_UNSUPPORTED',
+        `${path}.kind`,
+        `normalized content manifests may only contain wiki-html semantic sources, got ${JSON.stringify(source.kind)}`,
+      );
+    }
+    const uri = requireSafeRelativeUri(source.uri, `${path}.uri`, 'source uri', ['.html', '.htm']);
+    if (!isSha256Hex(source.sha256)) {
+      fail('CONTENT_SOURCE_HASH_INVALID', `${path}.sha256`, 'source sha256 must be 64 lowercase hex characters');
+    }
+    requireSafeInteger(source.bytes, `${path}.bytes`, 'source bytes');
+    if (source.build_match !== true) {
+      fail('CONTENT_BUILD_MISMATCH', `${path}.build_match`, 'normalized content manifest contains a non-build-matching source');
+    }
+    requireObject(source.build, `${path}.build`, `${path}.build`);
+    requireAllowedKeys(source.build, MANIFEST_BUILD_KEYS, `${path}.build`, `${path}.build`);
+    if (source.build.namespace !== 'game_build') {
+      fail(
+        'CONTENT_SOURCE_BUILD_INVALID',
+        `${path}.build.namespace`,
+        `wiki source build namespace must be "game_build", got ${JSON.stringify(source.build.namespace)}`,
+      );
+    }
+    if (
+      source.build.version !== REFERENCE_PIN.build
+      || source.build.game_build !== REFERENCE_PIN.build
+      || source.build.commit !== REFERENCE_PIN.commit
+      || source.build.match !== true
+    ) {
+      fail(
+        'CONTENT_SOURCE_BUILD_INVALID',
+        `${path}.build`,
+        `source build metadata must be pinned game build ${REFERENCE_PIN.build} / commit ${REFERENCE_PIN.commit}`,
+      );
+    }
+    if (verifySources) {
+      if (!referenceRoot) {
+        fail('REFERENCE_ROOT_MISSING', 'content.sources', 'manifest source verification requires a reference root');
+      }
+      let resolved;
+      try {
+        resolved = resolveUnderRoot(referenceRoot, uri, `${path}.uri`, { allowedExtensions: ['.html', '.htm'] });
+      } catch (error) {
+        if (error instanceof PolicyError) fail(error.code, `${path}.uri`, error.message);
+        if (error && error.code === 'SOURCE_NOT_FOUND') {
+          fail('CONTENT_SOURCE_NOT_FOUND', `${path}.uri`, `content manifest source does not exist under the reference root: ${uri}`);
+        }
+        fail(error?.code ?? 'CONTENT_SOURCE_INVALID', `${path}.uri`, error?.message ?? String(error));
+      }
+      let buffer;
+      try {
+        buffer = readFileSync(resolved.filePath);
+      } catch (error) {
+        fail('CONTENT_SOURCE_NOT_READABLE', `${path}.uri`, `cannot read content source ${uri}: ${error.code ?? error.message}`);
+      }
+      if (buffer.length !== source.bytes) {
+        fail(
+          'CONTENT_SOURCE_SIZE_MISMATCH',
+          `${path}.bytes`,
+          `content source ${uri} is ${buffer.length} bytes, manifest declares ${source.bytes}`,
+        );
+      }
+      const actualHash = sha256Hex(buffer);
+      if (actualHash !== source.sha256) {
+        fail(
+          'CONTENT_SOURCE_HASH_MISMATCH',
+          `${path}.sha256`,
+          `content source ${uri} sha256 is ${actualHash}, manifest declares ${source.sha256}`,
+        );
+      }
+      try {
+        decodeTextSource(buffer, `content manifest source ${uri}`);
+      } catch (error) {
+        if (error instanceof PolicyError) fail(error.code, `${path}.uri`, error.message);
+        throw error;
+      }
+    }
+  });
+  const sortedSources = [...sourceOrder].sort(compareCodeUnits);
+  if (sourceOrder.some((id, index) => id !== sortedSources[index])) {
+    fail('CONTENT_SOURCE_ORDER', 'content.sources', 'manifest sources must be sorted by id in canonical output');
+  }
+
+  const usedSources = new Set();
+  const recordIds = [];
+  const recordIdSet = new Set();
+  manifest.records.forEach((record, index) => {
+    const path = `content.records[${index}]`;
+    requireObject(record, path, path);
+    requireAllowedKeys(record, MANIFEST_RECORD_KEYS, path, path);
+    const id = requireString(record.id, `${path}.id`, 'record id', { pattern: RECORD_ID_PATTERN });
+    if (recordIdSet.has(id)) fail('CONTENT_RECORD_ID_DUPLICATE', `${path}.id`, `duplicate content record id ${id}`);
+    recordIdSet.add(id);
+    recordIds.push(id);
+    requireString(record.type, `${path}.type`, 'record type', { pattern: RECORD_ID_PATTERN });
+    if (!Array.isArray(record.source_refs) || record.source_refs.length === 0) {
+      fail('CONTENT_RECORD_SOURCE_REFS_INVALID', `${path}.source_refs`, 'record source_refs must be a non-empty array');
+    }
+    const refs = [];
+    for (const [refIndex, ref] of record.source_refs.entries()) {
+      requireString(ref, `${path}.source_refs[${refIndex}]`, 'record source ref', { pattern: SOURCE_ID_PATTERN });
+      if (!sourceIds.has(ref)) {
+        fail('CONTENT_RECORD_SOURCE_MISSING', `${path}.source_refs[${refIndex}]`, `record references unknown source id ${ref}`);
+      }
+      if (refs.includes(ref)) {
+        fail('CONTENT_RECORD_SOURCE_DUPLICATE', `${path}.source_refs[${refIndex}]`, `record lists source ${ref} twice`);
+      }
+      refs.push(ref);
+    }
+    const sortedRefs = [...refs].sort(compareCodeUnits);
+    if (refs.some((ref, refIndex) => ref !== sortedRefs[refIndex])) {
+      fail('CONTENT_RECORD_SOURCE_ORDER', `${path}.source_refs`, 'record source_refs must be sorted by id');
+    }
+    for (const ref of refs) usedSources.add(ref);
+    requireObject(record.data, `${path}.data`, `${path}.data`);
+    if (!isSha256Hex(record.record_hash)) {
+      fail('CONTENT_RECORD_HASH_INVALID', `${path}.record_hash`, 'record_hash must be 64 lowercase hex characters');
     }
     const expectedHash = recordHash(record);
     if (record.record_hash !== expectedHash) {
       fail(
         'RECORD_HASH_MISMATCH',
-        `content.records[${index}].record_hash`,
+        `${path}.record_hash`,
         `record ${record.id} record_hash ${JSON.stringify(record.record_hash)} does not match ${expectedHash}`,
       );
     }
+  });
+  for (const sourceId of sourceIds) {
+    if (!usedSources.has(sourceId)) {
+      fail('CONTENT_SOURCE_UNUSED', 'content.sources', `manifest source ${sourceId} is not referenced by any record`);
+    }
   }
+  const sortedRecordIds = [...recordIds].sort(compareCodeUnits);
+  if (recordIds.some((id, index) => id !== sortedRecordIds[index])) {
+    fail('CONTENT_RECORD_ORDER', 'content.records', 'manifest records must be sorted by id in canonical output');
+  }
+
   const recomputed = computeContentHash(manifest);
   if (recomputed !== manifest.content_hash) {
     fail(
@@ -353,9 +535,8 @@ function verifyContentManifest(manifest, fixture) {
       `fixture content_hash ${fixture.content.content_hash} does not match manifest ${manifest.content_hash}`,
     );
   }
-  const manifestIds = new Set(manifest.records.map((record) => record.id));
   for (const [index, recordId] of fixture.content.record_ids.entries()) {
-    if (!manifestIds.has(recordId)) {
+    if (!recordIdSet.has(recordId)) {
       fail(
         'FIXTURE_CONTENT_RECORD_MISSING',
         `content.record_ids[${index}]`,
@@ -369,21 +550,38 @@ function verifyContentManifest(manifest, fixture) {
 /**
  * Validate a semantic fixture object.
  * @param {object} fixture parsed fixture JSON
- * @param {{referenceRoot?: string|null, contentManifest?: object|null, schemaOnly?: boolean}} options
+ * @param {{
+ *   referenceRoot?: string|null,
+ *   contentManifest?: object|null,
+ *   schemaOnly?: boolean,
+ *   allowUnverifiedContent?: boolean,
+ * }} options
  */
 export function validateFixture(fixture, options = {}) {
+  if (options === null || typeof options !== 'object' || Array.isArray(options)) {
+    fail('OPTION_INVALID', '$', 'validateFixture options must be an object');
+  }
+  if (options.allowUnverifiedContent !== undefined && typeof options.allowUnverifiedContent !== 'boolean') {
+    fail('OPTION_INVALID', '$', 'allowUnverifiedContent must be a boolean');
+  }
   const schemaOnly = options.schemaOnly === true;
+  const allowUnverifiedContent = options.allowUnverifiedContent === true;
   const envRoot = process.env.D2S_REFERENCE_ROOT ?? null;
-  const effectiveReferenceRoot = schemaOnly
+  const requestedReferenceRoot = schemaOnly
     ? null
     : (options.referenceRoot ?? envRoot);
-  if (!schemaOnly && !effectiveReferenceRoot) {
+  if (!schemaOnly && !requestedReferenceRoot) {
     fail(
       'REFERENCE_ROOT_MISSING',
       '$',
       'evidence verification requires --reference-root or D2S_REFERENCE_ROOT (or pass --schema-only for format-only validation)',
     );
   }
+  // Resolve once to a real directory so evidence and manifest source checks
+  // share identical root confinement (including symlinked temp roots).
+  const effectiveReferenceRoot = requestedReferenceRoot
+    ? resolveReferenceRoot(requestedReferenceRoot)
+    : null;
   const effectiveOptions = { referenceRoot: effectiveReferenceRoot };
   requireObject(fixture, '$', 'fixture');
   try {
@@ -438,9 +636,33 @@ export function validateFixture(fixture, options = {}) {
   const evidenceSummary = validateEvidence(fixture, effectiveOptions, evidenceIds);
   validateOutcomes(fixture, evidenceIds);
   validateNotAsserted(fixture);
+
+  const hasManifest = options.contentManifest !== undefined && options.contentManifest !== null;
   let contentVerified = false;
-  if (options.contentManifest) {
-    contentVerified = verifyContentManifest(options.contentManifest, fixture);
+  let verification;
+  if (schemaOnly) {
+    if (hasManifest) {
+      contentVerified = verifyContentManifest(options.contentManifest, fixture, {
+        verifySources: false,
+      });
+      verification = 'schema-only+content-hash';
+    } else {
+      verification = 'schema-only';
+    }
+  } else if (hasManifest) {
+    contentVerified = verifyContentManifest(options.contentManifest, fixture, {
+      referenceRoot: effectiveReferenceRoot,
+      verifySources: true,
+    });
+    verification = 'full';
+  } else if (allowUnverifiedContent) {
+    verification = 'unverified-content';
+  } else {
+    fail(
+      'CONTENT_MANIFEST_REQUIRED',
+      'content',
+      'non-schema validation requires --content <manifest.json> to verify the fixture content hash and records (or pass --allow-unverified-content for an explicitly unverified run)',
+    );
   }
   return {
     ok: true,
@@ -450,6 +672,7 @@ export function validateFixture(fixture, options = {}) {
     evidence_count: evidenceSummary.total,
     evidence_verified: evidenceSummary.verified,
     content_verified: contentVerified,
+    verification,
   };
 }
 

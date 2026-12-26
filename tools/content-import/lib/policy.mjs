@@ -28,8 +28,10 @@ const MEDIA_EXTENSION_PATTERN = new RegExp(
 );
 
 const FORBIDDEN_KEY_PATTERNS = [
-  /^(?:base64|b64|data_?url|blob|raw_?bytes|binary|asset_?bytes|media_?bytes|file_?bytes)$/i,
+  /^(?:base64|b64|data_?url|blob|raw_?bytes|raw_?data|binary|asset_?bytes|media_?bytes|file_?bytes)$/i,
   /^(?:media|asset_?metadata|sprite|sprites|texture|textures|image|images|audio|sound|sounds|music|video|videos|movie|movies|shader|shaders|font|fonts)$/i,
+  /^(?:local|source|file|machine|absolute|abs|real|disk|host)[_-]?path$/i,
+  /^(?:media|asset|image|audio|sprite|texture)[_-]?path$/i,
   /world[_-]?hash/i,
   /js[_-]?world/i,
   /legacy[_-]?(?:replay|verdict|world|hash)/i,

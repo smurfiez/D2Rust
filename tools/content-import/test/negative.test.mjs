@@ -1,10 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import {
+  existsSync, readFileSync, rmdirSync, rmSync, writeFileSync,
+} from 'node:fs';
 import { join } from 'node:path';
 import { normalizeContent } from '../lib/normalize.mjs';
 import { sha256Hex } from '../lib/hash.mjs';
 import { REFERENCE_PIN } from '../lib/pin.mjs';
+import { ARTIFACTS_DIR_REAL, resolveOutputPath } from '../lib/paths.mjs';
 import {
   canonicalSources,
   cleanupDir,
@@ -305,7 +308,7 @@ test('provenance and build-match failures are explicit', async (t) => {
   await expectCode(
     normalizeContent({ inputPath, outPath: out.outPath, referenceRoot: refNoRoot }),
     'BUILD_MISMATCH',
-    /unknown build/,
+    /unknown version/,
   );
 
   await withoutEnv('D2S_REFERENCE_ROOT', async () => {
@@ -559,6 +562,19 @@ test('extractor failures are explicit for unsupported layouts and missing eviden
   );
 });
 
+test('source bytes must be exact safe integers', async (t) => {
+  const { refRoot, inputPath, out, sources, writeSpec } = await setup(t);
+  const spec = makeInputSpec(canonicalSources(sources));
+  spec.sources[0].bytes = Number.MAX_SAFE_INTEGER + 1;
+  writeSpec(spec);
+  await expectCode(
+    normalizeContent({ inputPath, outPath: out.outPath, referenceRoot: refRoot }),
+    'FIELD_INVALID',
+    /safe/,
+  );
+  assert.equal(existsSync(out.outPath), false);
+});
+
 test('output must be an explicit .json path under ignored artifacts/', async (t) => {
   const { refRoot, inputPath, out, sources, writeSpec } = await setup(t);
   writeSpec(makeInputSpec(canonicalSources(sources)));
@@ -566,6 +582,17 @@ test('output must be an explicit .json path under ignored artifacts/', async (t)
     'fixtures/out.json',
     '/tmp/d2rust-out.json',
     'artifacts/../outside.json',
+    'artifacts\\..\\outside.json',
+    '..\\artifacts\\x.json',
+    './artifacts/x.json',
+    'artifacts//x.json',
+    'artifacts/./x.json',
+    'artifacts/content/../x.json',
+    'artifacts\\content\\..\\x.json',
+    'artifacts\\content\\..\\..\\outside.json',
+    'foo/artifacts/x.json',
+    'C:\\artifacts\\x.json',
+    '\\\\server\\share\\x.json',
   ]) {
     await expectCode(
       normalizeContent({ inputPath, outPath: badOut, referenceRoot: refRoot }),
@@ -577,4 +604,29 @@ test('output must be an explicit .json path under ignored artifacts/', async (t)
     'OUTPUT_EXTENSION',
   );
   assert.equal(existsSync('fixtures/out.json'), false);
+});
+
+test('nested Windows-separated artifacts paths normalize after root confinement', async (t) => {
+  const { refRoot, inputPath, sources, writeSpec } = await setup(t);
+  writeSpec(makeInputSpec(canonicalSources(sources)));
+  const name = `d2rust-win-${process.pid}-${Date.now()}.json`;
+  const expected = join(ARTIFACTS_DIR_REAL, 'content', name);
+  t.after(() => {
+    rmSync(expected, { force: true });
+    try {
+      rmdirSync(join(ARTIFACTS_DIR_REAL, 'content'));
+    } catch {
+      // Directory not empty (generated artifacts present); leave it.
+    }
+  });
+  assert.equal(resolveOutputPath(`artifacts\\content\\${name}`), expected);
+  assert.equal(resolveOutputPath(`artifacts/content\\${name}`), expected);
+  const { outPath } = await normalizeContent({
+    inputPath,
+    outPath: `artifacts\\content\\${name}`,
+    referenceRoot: refRoot,
+  });
+  assert.equal(outPath, expected);
+  assert.equal(existsSync(expected), true);
+  JSON.parse(readFileSync(expected, 'utf8'));
 });
