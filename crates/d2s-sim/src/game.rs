@@ -61,7 +61,7 @@ use crate::projection::{
     HeroProjectionInput, ProjectionField, ProjectionUnavailable, UiProjectionInput,
     UiProjectionScreen, UiRevision, project_ui_screen,
 };
-use crate::rng::{RngStreams, StreamSnapshot};
+use crate::rng::{RngError, RngStreams, StreamSnapshot};
 use crate::save::ContentIdentity;
 use crate::synthetic::{
     FoeState, GameTimer, Health, PickupEffect, ScenarioError, SyntheticPickup, SyntheticRules,
@@ -291,6 +291,8 @@ pub enum GameInitError {
         found: u32,
     },
     Timer(TimerError),
+    /// Initial RNG stream construction failed a checked draw boundary (typed, never panics).
+    Rng(RngError),
 }
 
 impl From<ScenarioError> for GameInitError {
@@ -305,6 +307,12 @@ impl From<ContentError> for GameInitError {
     }
 }
 
+impl From<RngError> for GameInitError {
+    fn from(value: RngError) -> GameInitError {
+        GameInitError::Rng(value)
+    }
+}
+
 impl fmt::Display for GameInitError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -315,6 +323,7 @@ impl fmt::Display for GameInitError {
                 "scenario hero health {found} does not match verified content starting life {expected}"
             ),
             GameInitError::Timer(err) => write!(f, "invalid initial timer schedule: {err}"),
+            GameInitError::Rng(err) => write!(f, "invalid initial RNG streams: {err}"),
         }
     }
 }
@@ -327,6 +336,9 @@ pub enum SimError {
     TickOverflow(NumericError),
     Cooldown(crate::cooldown::CooldownError),
     Timer(TimerError),
+    /// A required authoritative RNG draw failed its checked safe-integer counter boundary. The
+    /// controller transaction rolls back completely (stage clone/commit), never partially.
+    Rng(RngError),
     FrameTime(FrameTimeError),
     UiRevisionOverflow,
     CurrencyOverflow,
@@ -358,6 +370,12 @@ impl From<TimerError> for SimError {
     }
 }
 
+impl From<RngError> for SimError {
+    fn from(value: RngError) -> SimError {
+        SimError::Rng(value)
+    }
+}
+
 impl From<FrameTimeError> for SimError {
     fn from(value: FrameTimeError) -> SimError {
         SimError::FrameTime(value)
@@ -370,6 +388,7 @@ impl fmt::Display for SimError {
             SimError::TickOverflow(err) => write!(f, "{err}"),
             SimError::Cooldown(err) => write!(f, "cooldown error: {err}"),
             SimError::Timer(err) => write!(f, "timer error: {err}"),
+            SimError::Rng(err) => write!(f, "RNG error: {err}"),
             SimError::FrameTime(err) => write!(f, "host frame time error: {err}"),
             SimError::UiRevisionOverflow => f.write_str("authoritative ui revision overflow"),
             SimError::CurrencyOverflow => f.write_str("synthetic currency overflow"),
@@ -719,7 +738,7 @@ impl Game {
             foes,
             pickups,
             timers,
-            rng: RngStreams::new(init.seed.get()),
+            rng: RngStreams::new(init.seed.get()).map_err(GameInitError::Rng)?,
             ui_revision: UiRevision::INITIAL,
             opening_pick_pending: true,
             commands: VecDeque::new(),
@@ -1288,7 +1307,7 @@ impl Game {
     fn offer_phase(&mut self, now_tick: Tick, events: &mut Vec<SimEvent>) -> Result<(), SimError> {
         if self.opening_pick_pending {
             self.opening_pick_pending = false;
-            let cards = roll_opening_cards(self.rng.gameplay_mut());
+            let cards = roll_opening_cards(self.rng.gameplay_mut())?;
             self.state = PlayState::LevelUp(LevelUpState::opening(now_tick, cards));
             events.push(SimEvent::OfferOpened {
                 offer_tick: now_tick,
@@ -1392,8 +1411,9 @@ mod tests {
     use super::*;
     use crate::cooldown::Cooldown;
     use crate::host::HostFrameAccumulator;
-    use crate::ids::{GenerationId, SessionId, TICKS_PER_SECOND};
-    use crate::opening::OpeningSkill;
+    use crate::ids::{GenerationId, MAX_SAFE_INTEGER, SessionId, TICKS_PER_SECOND};
+    use crate::opening::{OpeningSkill, SORCERESS_OPENING_HAND};
+    use crate::rng::{RngError, RngStreams, StreamId};
     use crate::save::{SaveError, SimSavePayload};
     use crate::synthetic::GameTimer;
     use crate::synthetic::PickupEffect;
@@ -2944,5 +2964,140 @@ mod tests {
         assert_eq!(game.view().foe(FoeId::new(1)).unwrap().health.current(), 23);
         assert_eq!(game.view().pending_timers(), 0);
         assert_eq!(game.view().pending_pickups(), 0);
+    }
+
+    #[test]
+    fn rng_draw_boundary_rolls_back_full_game_and_allows_ordinary_max_three_draw_retry() {
+        let scenario = SyntheticScenario {
+            hero_currency: 5,
+            timers: vec![SyntheticTimer {
+                due_tick: tick(1),
+                effect: GameTimer::AddCurrency { amount: 3 },
+            }],
+            pickups: vec![SyntheticPickup {
+                id: PickupId::new(1),
+                collect_tick: tick(1),
+                effect: PickupEffect::AddXp(10),
+            }],
+            ..SyntheticScenario::default()
+        };
+        let game = game_with(scenario, 0x1234_5678);
+        let initial_export = game.export_save().unwrap();
+        assert_eq!(initial_export.tick(), tick(0));
+        assert_eq!(game.view().pending_command_count(), 0);
+        assert_eq!(game.view().pending_timers(), 1);
+        assert_eq!(game.view().pending_pickups(), 1);
+        assert_eq!(game.view().hero().currency, 5);
+        assert!(game.view().hero().action.is_none());
+        assert!(matches!(game.view().state(), PlayState::Playing));
+
+        // Failure positions: draws=MAX fails immediately; draws=MAX-2 fails on the third draw
+        // after two staged draws already advanced the staged RNG (mid-draw failure). In both
+        // cases the complete Game (including staged RNG/state/UI/pending/timers/pickups/cooldown)
+        // must be byte-equivalent and export-probe-equivalent after the error.
+        for draws in [MAX_SAFE_INTEGER, MAX_SAFE_INTEGER - 2] {
+            let mut failed = game.clone();
+            failed
+                .rng
+                .set_stream_draws_for_test(StreamId::Gameplay, draws);
+            let before_debug = format!("{:?}", failed);
+            let before_snapshots = failed.view().rng_snapshots();
+            let before_export_probe = format!("{:?}", failed.export_save());
+            let expected_error = SimError::Rng(RngError::CounterOutOfBounds { stream: "gameplay" });
+            for attempt in 0..2 {
+                if attempt == 1 {
+                    assert_eq!(format!("{:?}", failed), before_debug);
+                }
+                assert_eq!(failed.step_tick().unwrap_err(), expected_error);
+                assert_eq!(format!("{:?}", failed), before_debug);
+                assert_eq!(failed.view().rng_snapshots(), before_snapshots);
+                assert_eq!(failed.view().tick(), tick(0));
+                assert_eq!(
+                    failed.view().ui_revision().get(),
+                    initial_export.ui_revision()
+                );
+                assert_eq!(failed.view().pending_command_count(), 0);
+                assert_eq!(failed.view().pending_timers(), 1);
+                assert_eq!(failed.view().pending_pickups(), 1);
+                assert_eq!(failed.view().hero().currency, 5);
+                assert!(failed.view().hero().action.is_none());
+                assert!(matches!(failed.view().state(), PlayState::Playing));
+                assert_eq!(format!("{:?}", failed.export_save()), before_export_probe);
+                assert_eq!(
+                    failed.view().rng().snapshot(StreamId::Gameplay).draws,
+                    draws
+                );
+            }
+            // Host frame catch-up uses the same transaction boundary and resets the accumulator
+            // when the required opening draw fails inside tick execution.
+            let mut accumulator = HostFrameAccumulator::new();
+            assert_eq!(
+                failed
+                    .advance_host_frame(&mut accumulator, 0.2)
+                    .unwrap_err(),
+                expected_error
+            );
+            assert_eq!(format!("{:?}", failed), before_debug);
+            assert_eq!(accumulator.carry_seconds(), 0.0);
+            assert!(!accumulator.interpolation().active);
+            assert!(accumulator.interpolation().reset_this_frame);
+        }
+
+        // Ordinary allowed retry from MAX - 3: the three opening draws reach MAX, produce the
+        // canonical offer and fire timers/pickups exactly once. The resulting boundary RNG
+        // streams serialize/round-trip/validate, then reject a further draw unchanged.
+        let mut allowed = game.clone();
+        allowed
+            .rng
+            .set_stream_draws_for_test(StreamId::Gameplay, MAX_SAFE_INTEGER - 3);
+        let TickOutcome::Stepped(report) = allowed.step_tick().unwrap() else {
+            panic!("allowed MAX-3 opening draws must step");
+        };
+        assert_eq!(report.tick, tick(1));
+        let PlayState::LevelUp(level) = &report.post_state else {
+            panic!("opening tick must end in LevelUp");
+        };
+        assert_eq!(level.cards, SORCERESS_OPENING_HAND.to_vec());
+        assert_eq!(allowed.view().gameplay_draws(), MAX_SAFE_INTEGER);
+        assert_eq!(allowed.view().pending_timers(), 0);
+        assert_eq!(allowed.view().pending_pickups(), 0);
+        assert_eq!(allowed.view().hero().currency, 8);
+        assert_eq!(allowed.view().hero().xp, 10);
+        assert_eq!(allowed.view().hero().pending_level_ups, 1);
+        assert_eq!(allowed.view().pending_command_count(), 0);
+        assert_eq!(
+            allowed.view().ui_revision(),
+            UiRevision::new(initial_export.ui_revision() + 1).unwrap()
+        );
+        // The raw algorithm state matches an ordinary fresh 3-draw reference (no value drift).
+        let mut reference = RngStreams::new(0x1234_5678).unwrap();
+        for _ in 0..3 {
+            let _ = reference.draw_gameplay().unwrap();
+        }
+        assert_eq!(
+            allowed.view().rng().gameplay().state(),
+            reference.gameplay().state()
+        );
+        assert_eq!(
+            allowed.view().rng().gameplay().draw_count(),
+            MAX_SAFE_INTEGER
+        );
+        // Boundary RNG streams JSON round-trip + validate + reject further draw unchanged.
+        // (Game save lifecycle validation intentionally requires exact normal opening draw
+        // counts 0/3, so injected near-boundary streams are proven at the RngStreams boundary
+        // rather than weakening that exact lifecycle check.)
+        let rng = allowed.view().rng().clone();
+        let json = serde_json::to_string(&rng).unwrap();
+        let mut restored: RngStreams = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored, rng);
+        assert_eq!(restored.validate_saved(), Ok(()));
+        let before_draw = restored.snapshots();
+        for _ in 0..2 {
+            assert_eq!(
+                restored.draw_gameplay(),
+                Err(RngError::CounterOutOfBounds { stream: "gameplay" })
+            );
+            assert_eq!(restored.snapshots(), before_draw);
+        }
     }
 }

@@ -394,14 +394,14 @@ fn validate_saved_timer_entry(
 /// no gameplay draws before the first step (`Tick(0)`); exactly three gameplay draws for the
 /// opening first-choice roll at the end of `Tick(1)`; no other current system draws gameplay,
 /// item-id or Shattered Light evidence randomness.
-fn expected_rng_for_tick(run_seed: u32, tick: Tick) -> RngStreams {
-    let mut rng = RngStreams::new(run_seed);
+fn expected_rng_for_tick(run_seed: u32, tick: Tick) -> Result<RngStreams, RngError> {
+    let mut rng = RngStreams::new(run_seed)?;
     if tick != Tick::INITIAL {
         for _ in 0..SORCERESS_TREE_COUNT {
-            let _ = rng.draw_gameplay();
+            let _ = rng.draw_gameplay()?;
         }
     }
-    rng
+    Ok(rng)
 }
 
 /// Validate that a chosen action is one of the Sorceress opening hand's skills.
@@ -434,7 +434,7 @@ fn validate_saved_state_shape(payload: &SimSavePayload, save_tick: Tick) -> Resu
             .map_err(|reason| SaveError::InvalidPayload { reason })?;
     }
 
-    if payload.rng != expected_rng_for_tick(payload.rng.run_seed(), save_tick) {
+    if payload.rng != expected_rng_for_tick(payload.rng.run_seed(), save_tick)? {
         return Err(SaveError::InvalidPayload {
             reason: "saved RNG state does not match opening lifecycle draws",
         });
@@ -1585,7 +1585,7 @@ mod tests {
             Game::load_synthetic_save(wrong_rng),
             Err(SaveError::Rng(RngError::SeedMismatch { .. }))
         ));
-        let _ = RngStreams::new(123);
+        RngStreams::new(123).unwrap();
     }
 
     #[test]
@@ -2248,7 +2248,7 @@ mod tests {
         ));
         let prefabricated_rng = save_with_payload(&base, |payload| {
             for _ in 0..3 {
-                let _ = payload.rng.draw_gameplay();
+                payload.rng.draw_gameplay().unwrap();
             }
         });
         assert!(matches!(

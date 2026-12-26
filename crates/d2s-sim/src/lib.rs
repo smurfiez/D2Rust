@@ -24,6 +24,9 @@
 //!   Bolt), consuming one gameplay RNG draw per tree even for one-element candidate lists;
 //! - wrapping-32 mulberry32/fmix32 RNG evidence with named streams, draw counts, item-id salt
 //!   `0x1d5eed`, Shattered Light salt `5951975`, act-begin counting and isolated cosmetic RNG;
+//!   every public named/direct draw is checked against the canonical safe-integer counter bound
+//!   and returns a typed `RngError` before changing state or counters (MAX-1 -> MAX valid; no
+//!   clamp/saturate/partial mutation); act-begin counters are checked at their u32 boundary;
 //! - deterministic timer insertion-order due selection (matching reference `runTimers` filter
 //!   order, not due-tick sorting) and deferred timer-phase scheduling enforced by typestate; the
 //!   `compile_fail` doctest pins only the borrow rule, while runtime phase tokens remain the
@@ -118,5 +121,40 @@ mod crate_tests {
     fn crate_exports_gate_one_behavior_schema() {
         assert_eq!(super::SCHEMA_VERSION, 1);
         assert_eq!(super::TICKS_PER_SECOND, 30);
+    }
+
+    #[test]
+    fn root_boundary_generator_rejects_draw_past_max_safe_without_mutation() {
+        // Public serde boundary generator at draws=MAX: valid to load/serialize, typed error on
+        // draw with state and counter unchanged.
+        let json = format!(
+            r#"{{"seed":1,"state":1,"begun":{{}},"draws":{}}}"#,
+            super::MAX_SAFE_INTEGER
+        );
+        let mut rng: super::SimRandom = serde_json::from_str(&json).unwrap();
+        let before = rng.clone();
+        assert_eq!(
+            rng.next_raw(),
+            Err(super::RngError::CounterOutOfBounds {
+                stream: "sim_random"
+            })
+        );
+        assert_eq!(rng, before);
+        assert_eq!(
+            serde_json::to_value(&rng).unwrap()["draws"],
+            super::MAX_SAFE_INTEGER
+        );
+
+        // Named public facade stream boundary: validates/serializes at MAX but cannot advance.
+        let mut value = serde_json::to_value(super::RngStreams::new(1).unwrap()).unwrap();
+        value["gameplay"]["draws"] = serde_json::json!(super::MAX_SAFE_INTEGER);
+        let mut streams: super::RngStreams = serde_json::from_value(value).unwrap();
+        assert_eq!(streams.validate_saved(), Ok(()));
+        let snapshots = streams.snapshots();
+        assert_eq!(
+            streams.draw_gameplay(),
+            Err(super::RngError::CounterOutOfBounds { stream: "gameplay" })
+        );
+        assert_eq!(streams.snapshots(), snapshots);
     }
 }

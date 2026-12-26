@@ -37,11 +37,16 @@ pub const SHATTERED_LIGHT_SALT: u32 = 5_951_975;
 /// In the reference, `Game.newWorld` does `light: rollSeed(random.apart(0x5ad1e7))`: the apart
 /// generator is created from the run seed and salt, then immediately consumed once to produce the
 /// persisted Shattered Light plan seed. The apart source's own derived seed is therefore not the
-/// final light seed.
-pub fn roll_seed(random: &mut SimRandom) -> u32 {
+/// final light seed. A draw past the canonical safe-integer counter bound fails typedly before
+/// mutating the generator.
+pub fn roll_seed(random: &mut SimRandom) -> Result<u32, RngError> {
+    roll_seed_named(random, "sim_random")
+}
+
+fn roll_seed_named(random: &mut SimRandom, stream: &'static str) -> Result<u32, RngError> {
     // raw / 2^32 * 2^32 is exact in binary64 for every 32-bit raw value, so this is identical
     // to `Math.floor(random() * 2 ** 32) >>> 0` with no rounding difference.
-    (random.next_f64() * 4_294_967_296.0).floor() as u32
+    Ok((random.next_f64_named(stream)? * 4_294_967_296.0).floor() as u32)
 }
 
 /// Named authoritative stream identity.
@@ -184,18 +189,49 @@ impl SimRandom {
     /// One mulberry32 draw as an exact `u32` in `[0, 2^32)`.
     ///
     /// Reference `next()` returns `raw / 4294967296`; exposing the raw value makes vectors exact.
-    pub fn next_raw(&mut self) -> u32 {
-        self.state = self.state.wrapping_add(0x6d2b_79f5);
-        let mut t = self.state;
+    ///
+    /// At the canonical safe-integer draw bound (`MAX_SAFE_INTEGER`) a further draw is rejected
+    /// with a typed error **before** the wrapping state or draw counter changes, so a
+    /// boundary-valued generator can never become unloadable after an attempted draw. The raw
+    /// algorithm and its vectors are unchanged for every allowed draw.
+    pub fn next_raw(&mut self) -> Result<u32, RngError> {
+        self.next_raw_named("sim_random")
+    }
+
+    pub(crate) fn next_raw_named(&mut self, stream: &'static str) -> Result<u32, RngError> {
+        if self.draws >= MAX_SAFE_INTEGER {
+            return Err(RngError::CounterOutOfBounds { stream });
+        }
+        let next_state = self.state.wrapping_add(0x6d2b_79f5);
+        let mut t = next_state;
         t = (t ^ (t >> 15)).wrapping_mul(t | 1);
         t ^= t.wrapping_add((t ^ (t >> 7)).wrapping_mul(t | 61));
-        self.draws = self.draws.saturating_add(1);
-        t ^ (t >> 14)
+        let raw = t ^ (t >> 14);
+        self.state = next_state;
+        self.draws += 1;
+        Ok(raw)
     }
 
     /// One draw in `[0, 1)`, matching the reference `next()` return value.
-    pub fn next_f64(&mut self) -> f64 {
-        f64::from(self.next_raw()) / 4_294_967_296.0
+    pub fn next_f64(&mut self) -> Result<f64, RngError> {
+        self.next_f64_named("sim_random")
+    }
+
+    pub(crate) fn next_f64_named(&mut self, stream: &'static str) -> Result<f64, RngError> {
+        Ok(f64::from(self.next_raw_named(stream)?) / 4_294_967_296.0)
+    }
+
+    /// Test-only override of the draw counter to reach safe boundary states without
+    /// materializing billions of draws.
+    #[cfg(test)]
+    pub(crate) fn set_draw_count_for_test(&mut self, draws: u64) {
+        self.draws = draws;
+    }
+
+    /// Test-only override of one per-act begin count to reach the counter boundary.
+    #[cfg(test)]
+    pub(crate) fn set_act_begins_for_test(&mut self, act: u32, times: u32) {
+        self.begun.insert(act, times);
     }
 
     /// A separate generator seeded from the original run seed and `salt`, without drawing from or
@@ -216,13 +252,32 @@ impl SimRandom {
     /// Exact expression from `/src/game/simRandom.ts`:
     /// `mix(from ^ mix(imul(act + 1, 2654435761) ^ mix(imul(times + 1, 2146121005))))`.
     /// Does not reset draw bookkeeping.
-    pub fn act_began(&mut self, act: u32, given: Option<u32>) {
+    ///
+    /// The per-act begin count is a serialized `u32` counter (always within the JSON-safe integer
+    /// range). Increment is checked: at `u32::MAX` the call fails typedly before changing `begun`
+    /// or `state`, instead of saturating silently into a loadable-but-stuck counter. Reaching
+    /// `u32::MAX` from `u32::MAX - 1` succeeds and remains serializable/loadable.
+    pub fn act_began(&mut self, act: u32, given: Option<u32>) -> Result<(), RngError> {
+        self.act_began_named(act, given, "sim_random")
+    }
+
+    pub(crate) fn act_began_named(
+        &mut self,
+        act: u32,
+        given: Option<u32>,
+        stream: &'static str,
+    ) -> Result<(), RngError> {
         let times = *self.begun.get(&act).unwrap_or(&0);
-        self.begun.insert(act, times.saturating_add(1));
+        let next_times = times
+            .checked_add(1)
+            .ok_or(RngError::ActBeganCounterOutOfBounds { stream })?;
         let from = given.unwrap_or(self.seed);
         let act_part = (act.wrapping_add(1)).wrapping_mul(2_654_435_761);
         let times_part = (times.wrapping_add(1)).wrapping_mul(2_146_121_005);
-        self.state = mix32(from ^ mix32(act_part ^ mix32(times_part)));
+        let next_state = mix32(from ^ mix32(act_part ^ mix32(times_part)));
+        self.begun.insert(act, next_times);
+        self.state = next_state;
+        Ok(())
     }
 }
 
@@ -261,18 +316,23 @@ pub struct RngStreams {
 
 impl RngStreams {
     /// Construct the run's named streams from an explicit run seed.
-    pub fn new(run_seed: u32) -> RngStreams {
+    ///
+    /// The initial Shattered Light plan seed consumes one checked draw from its apart source;
+    /// with fresh zeroed draw counters this always succeeds, but it is represented as a typed
+    /// [`RngError`] rather than an unwrap/panic.
+    pub fn new(run_seed: u32) -> Result<RngStreams, RngError> {
         let gameplay = SimRandom::new(run_seed);
         let item_ids = SimRandom::apart_from(run_seed, ITEM_ID_SALT);
         let mut shattered_light = SimRandom::apart_from(run_seed, SHATTERED_LIGHT_SALT);
-        let shattered_light_plan_seed = roll_seed(&mut shattered_light);
-        RngStreams {
+        let shattered_light_plan_seed =
+            roll_seed_named(&mut shattered_light, StreamId::ShatteredLight.name())?;
+        Ok(RngStreams {
             run_seed,
             gameplay,
             item_ids,
             shattered_light,
             shattered_light_plan_seed,
-        }
+        })
     }
 
     /// Original run seed.
@@ -312,34 +372,67 @@ impl RngStreams {
         &mut self.gameplay
     }
 
-    /// Draw from the named stream. Selecting an unknown name is a typed error.
-    pub fn draw(&mut self, id: StreamId) -> f64 {
+    /// Test-only override of one named stream's draw counter to reach boundary states without
+    /// materializing billions of draws.
+    #[cfg(test)]
+    pub(crate) fn set_stream_draws_for_test(&mut self, id: StreamId, draws: u64) {
         match id {
-            StreamId::Gameplay => self.gameplay.next_f64(),
-            StreamId::ItemIds => self.item_ids.next_f64(),
-            StreamId::ShatteredLight => self.shattered_light.next_f64(),
+            StreamId::Gameplay => self.gameplay.draws = draws,
+            StreamId::ItemIds => self.item_ids.draws = draws,
+            StreamId::ShatteredLight => self.shattered_light.draws = draws,
         }
     }
 
+    /// Test-only override of one named stream's act-begin count to reach the counter boundary.
+    #[cfg(test)]
+    pub(crate) fn set_act_begins_for_test(&mut self, id: StreamId, act: u32, times: u32) {
+        match id {
+            StreamId::Gameplay => {
+                self.gameplay.begun.insert(act, times);
+            }
+            StreamId::ItemIds => {
+                self.item_ids.begun.insert(act, times);
+            }
+            StreamId::ShatteredLight => {
+                self.shattered_light.begun.insert(act, times);
+            }
+        }
+    }
+
+    /// Draw from the named stream. Every named stream reports its own stream name in a
+    /// boundary [`RngError::CounterOutOfBounds`] and is left untouched by a rejected draw.
+    pub fn draw(&mut self, id: StreamId) -> Result<f64, RngError> {
+        let stream = id.name();
+        let rng = match id {
+            StreamId::Gameplay => &mut self.gameplay,
+            StreamId::ItemIds => &mut self.item_ids,
+            StreamId::ShatteredLight => &mut self.shattered_light,
+        };
+        rng.next_f64_named(stream)
+    }
+
     /// Draw from ordinary gameplay (`simRandom()`).
-    pub fn draw_gameplay(&mut self) -> f64 {
+    pub fn draw_gameplay(&mut self) -> Result<f64, RngError> {
         self.draw(StreamId::Gameplay)
     }
 
     /// Draw an item save id number (`idRandom()`), isolated from gameplay.
-    pub fn draw_item_id(&mut self) -> f64 {
+    pub fn draw_item_id(&mut self) -> Result<f64, RngError> {
         self.draw(StreamId::ItemIds)
     }
 
     /// Draw the Shattered Light's separate stream.
-    pub fn draw_shattered_light(&mut self) -> f64 {
+    pub fn draw_shattered_light(&mut self) -> Result<f64, RngError> {
         self.draw(StreamId::ShatteredLight)
     }
 
     /// Begin an act on the gameplay stream. Special-purpose streams stay derived from the run
     /// seed unchanged (matching `useSimRandom` installing `ids = random.apart(ID_SALT)` once).
-    pub fn act_began(&mut self, act: u32, given: Option<u32>) {
-        self.gameplay.act_began(act, given);
+    ///
+    /// A begin-count boundary failure reports the gameplay stream name and changes nothing.
+    pub fn act_began(&mut self, act: u32, given: Option<u32>) -> Result<(), RngError> {
+        self.gameplay
+            .act_began_named(act, given, StreamId::Gameplay.name())
     }
 
     /// Ordered snapshots of all named streams (gameplay, item_id, shattered_light).
@@ -396,6 +489,10 @@ impl RngStreams {
     /// Validate that a restored stream set preserves the required salt derivations from its
     /// original run seed. States/draw counts/begun maps are preserved as saved.
     pub fn validate_saved(&self) -> Result<(), RngError> {
+        // Draw counters are validated against the exact safe-integer bound. Per-act begin
+        // counters are serialized `u32` values (intrinsically JSON-safe); `act_began` uses a
+        // checked increment and returns `ActBeganCounterOutOfBounds` before mutation at its
+        // upper boundary, so no saturating/stuck counter state is silently accepted.
         for (stream, draws) in [
             (StreamId::Gameplay, self.gameplay.draw_count()),
             (StreamId::ItemIds, self.item_ids.draw_count()),
@@ -418,7 +515,8 @@ impl RngStreams {
             });
         }
         let mut expected_light_source = SimRandom::apart_from(self.run_seed, SHATTERED_LIGHT_SALT);
-        let expected_light_seed = roll_seed(&mut expected_light_source);
+        let expected_light_seed =
+            roll_seed_named(&mut expected_light_source, StreamId::ShatteredLight.name())?;
         if self.shattered_light.seed() != expected_light_source.seed() {
             return Err(RngError::SeedMismatch {
                 stream: StreamId::ShatteredLight.name(),
@@ -477,8 +575,12 @@ impl CosmeticRng {
 pub enum RngError {
     /// A saved named stream's seed does not match its required derivation from the run seed/salt.
     SeedMismatch { stream: &'static str },
-    /// A saved named stream counter exceeds the exact safe-integer bound.
+    /// A named stream draw counter is at/above the exact safe-integer draw bound, so another
+    /// draw cannot be recorded/serialized. Returned before state or counter mutation.
     CounterOutOfBounds { stream: &'static str },
+    /// A named stream's per-act begin counter reached its bounded serialized `u32` maximum, so
+    /// another `act_began` cannot be recorded. Returned before state or counter mutation.
+    ActBeganCounterOutOfBounds { stream: &'static str },
 }
 
 impl fmt::Display for RngError {
@@ -493,7 +595,13 @@ impl fmt::Display for RngError {
             RngError::CounterOutOfBounds { stream } => {
                 write!(
                     f,
-                    "saved RNG stream {stream} draw counter exceeds the exact safe-integer bound"
+                    "RNG stream {stream} draw counter exceeds the exact safe-integer bound"
+                )
+            }
+            RngError::ActBeganCounterOutOfBounds { stream } => {
+                write!(
+                    f,
+                    "RNG stream {stream} act-begin counter exceeds its bounded u32 maximum"
                 )
             }
         }
@@ -509,12 +617,12 @@ mod tests {
     fn assert_raw_sequence(seed: u32, expected: &[u32]) {
         let mut rng = SimRandom::new(seed);
         for (i, want) in expected.iter().enumerate() {
-            let got = rng.next_raw();
+            let got = rng.next_raw().unwrap();
             assert_eq!(got, *want, "seed {seed} raw draw {i}");
         }
         // Reference next() returns raw / 2^32; verify the float conversion is the same arithmetic.
         assert_eq!(
-            SimRandom::new(seed).next_f64(),
+            SimRandom::new(seed).next_f64().unwrap(),
             f64::from(expected[0]) / 4_294_967_296.0
         );
     }
@@ -569,8 +677,8 @@ mod tests {
     fn draw_count_tracks_each_draw_including_one_element_candidate_draws() {
         let mut rng = SimRandom::new(0);
         assert_eq!(rng.draw_count(), 0);
-        let _ = rng.next_raw();
-        let _ = rng.next_f64();
+        let _ = rng.next_raw().unwrap();
+        let _ = rng.next_f64().unwrap();
         assert_eq!(rng.draw_count(), 2);
         assert_eq!(rng.state(), 0xda56_f3ea);
     }
@@ -592,13 +700,13 @@ mod tests {
         // Reference evidence: new SimRandom(mix(seed ^ mix(salt))) with seed=0x12345678.
         let expected_item_seed = 0xe4c3_a633;
         let expected_item_first = [0xbcd7_daf6_u32, 0x5097_edef, 0x07a2_f3f4];
-        let streams = RngStreams::new(run_seed);
+        let streams = RngStreams::new(run_seed).unwrap();
         assert_eq!(streams.item_ids().seed(), expected_item_seed);
         assert_eq!(streams.snapshot(StreamId::ItemIds).name, "item_id");
         assert_eq!(streams.snapshot(StreamId::ItemIds).salt, Some(0x001d_5eed));
         let mut ids = streams.item_ids().clone();
         for want in expected_item_first {
-            assert_eq!(ids.next_raw(), want);
+            assert_eq!(ids.next_raw().unwrap(), want);
         }
         // Shattered Light apart source seed is 0xe3adfca2; its one roll_seed draw yields
         // 0xd152c60c as the persisted plan seed (`world.light`), and the source has draw count 1.
@@ -611,13 +719,13 @@ mod tests {
         );
 
         // Drawing item ids must not move gameplay's state or draw count.
-        let mut streams = RngStreams::new(run_seed);
+        let mut streams = RngStreams::new(run_seed).unwrap();
         let before_gameplay = streams.snapshot(StreamId::Gameplay);
         for _ in 0..100 {
-            let _ = streams.draw_item_id();
+            let _ = streams.draw_item_id().unwrap();
         }
-        let _ = streams.draw_shattered_light();
-        let _ = streams.draw_shattered_light();
+        let _ = streams.draw_shattered_light().unwrap();
+        let _ = streams.draw_shattered_light().unwrap();
         assert_eq!(streams.snapshot(StreamId::Gameplay), before_gameplay);
         assert_eq!(streams.snapshot(StreamId::ItemIds).draws, 100);
         // Shattered Light source starts with its one roll_seed draw (draws=1), then two more.
@@ -626,8 +734,8 @@ mod tests {
 
         // Ordinary gameplay draws do not alter the item-id stream either.
         let item_before = streams.snapshot(StreamId::ItemIds);
-        let _ = streams.draw_gameplay();
-        let _ = streams.draw_gameplay();
+        let _ = streams.draw_gameplay().unwrap();
+        let _ = streams.draw_gameplay().unwrap();
         assert_eq!(streams.snapshot(StreamId::ItemIds), item_before);
         assert_eq!(streams.snapshot(StreamId::Gameplay).draws, 2);
     }
@@ -640,17 +748,17 @@ mod tests {
         assert_eq!(source.draw_count(), 0);
         assert_eq!(source.state(), 0xe3ad_fca2);
         // Direct reference rollSeed: floor(random() * 2**32) >>> 0; consumes one draw.
-        let rolled = roll_seed(&mut source);
+        let rolled = roll_seed(&mut source).unwrap();
         assert_eq!(rolled, 0xd152_c60c);
         assert_eq!(source.draw_count(), 1);
         assert_eq!(source.state(), 0xe3ad_fca2_u32.wrapping_add(0x6d2b_79f5));
         // The next draw from the source uses the advanced state (not the initial seed).
-        let next_raw = source.next_raw();
+        let next_raw = source.next_raw().unwrap();
         assert_eq!(source.draw_count(), 2);
         assert_eq!(next_raw, 0xbea8_606b);
         // RngStreams stores both the advanced source and the rolled plan seed, and does not
         // touch gameplay/RNG draws while rolling the light seed.
-        let streams = RngStreams::new(run_seed);
+        let streams = RngStreams::new(run_seed).unwrap();
         assert_eq!(streams.shattered_light_plan_seed(), rolled);
         assert_eq!(streams.shattered_light().draw_count(), 1);
         assert_eq!(
@@ -662,7 +770,7 @@ mod tests {
         // Item ID salt and stream are unaffected by light seed rolling.
         let mut item_source = SimRandom::apart_from(run_seed, ITEM_ID_SALT);
         assert_eq!(item_source.seed(), 0xe4c3_a633);
-        assert_eq!(item_source.next_raw(), 0xbcd7_daf6);
+        assert_eq!(item_source.next_raw().unwrap(), 0xbcd7_daf6);
     }
 
     #[test]
@@ -676,39 +784,39 @@ mod tests {
             (5, 0xb362_071e),
         ] {
             let mut rng = SimRandom::new(seed);
-            rng.act_began(act, None);
-            assert_eq!(rng.next_raw(), expected_first_raw, "act {act}");
+            rng.act_began(act, None).unwrap();
+            assert_eq!(rng.next_raw().unwrap(), expected_first_raw, "act {act}");
         }
 
         // Second beginning of act 0 / act 1 uses times=1 in the nested mix.
         let mut rng = SimRandom::new(seed);
-        rng.act_began(0, None);
-        let first = rng.next_raw();
+        rng.act_began(0, None).unwrap();
+        let first = rng.next_raw().unwrap();
         assert_eq!(first, 0x9c68_d037);
-        rng.act_began(0, None);
-        assert_eq!(rng.next_raw(), 0xe1b0_6614);
+        rng.act_began(0, None).unwrap();
+        assert_eq!(rng.next_raw().unwrap(), 0xe1b0_6614);
         assert_eq!(rng.act_begins().get(&0), Some(&2));
 
         let mut rng = SimRandom::new(seed);
-        rng.act_began(1, None);
-        rng.act_began(1, None);
-        assert_eq!(rng.next_raw(), 0x242c_9fba);
+        rng.act_began(1, None).unwrap();
+        rng.act_began(1, None).unwrap();
+        assert_eq!(rng.next_raw().unwrap(), 0x242c_9fba);
 
         // Explicit `given` act seed replaces the run seed for the derivation.
         let mut rng = SimRandom::new(seed);
-        rng.act_began(0, Some(0xabcd_ef01));
-        assert_eq!(rng.next_raw(), 0x4441_6c03);
-        rng.act_began(0, Some(0xabcd_ef01));
-        assert_eq!(rng.next_raw(), 0xf58c_3f8f);
+        rng.act_began(0, Some(0xabcd_ef01)).unwrap();
+        assert_eq!(rng.next_raw().unwrap(), 0x4441_6c03);
+        rng.act_began(0, Some(0xabcd_ef01)).unwrap();
+        assert_eq!(rng.next_raw().unwrap(), 0xf58c_3f8f);
     }
 
     #[test]
     fn act_began_does_not_reseed_special_streams() {
-        let mut streams = RngStreams::new(0x1234_5678);
+        let mut streams = RngStreams::new(0x1234_5678).unwrap();
         let item_before = streams.snapshot(StreamId::ItemIds);
         let light_before = streams.snapshot(StreamId::ShatteredLight);
-        let _ = streams.draw_gameplay();
-        streams.act_began(1, None);
+        let _ = streams.draw_gameplay().unwrap();
+        streams.act_began(1, None).unwrap();
         assert_eq!(streams.snapshot(StreamId::ItemIds), item_before);
         assert_eq!(streams.snapshot(StreamId::ShatteredLight), light_before);
         assert_eq!(streams.gameplay().seed(), 0x1234_5678);
@@ -717,7 +825,7 @@ mod tests {
 
     #[test]
     fn cosmetic_rng_is_separate_and_cannot_shift_normal_streams() {
-        let mut streams = RngStreams::new(0x1234_5678);
+        let mut streams = RngStreams::new(0x1234_5678).unwrap();
         let before = streams.snapshots();
         let mut cosmetic = CosmeticRng::new(0xc0ff_ee11);
         for _ in 0..10_000 {
@@ -725,7 +833,289 @@ mod tests {
             assert!((0.0..1.0).contains(&v));
         }
         assert_eq!(streams.snapshots(), before);
-        let _ = streams.draw_gameplay();
+        let _ = streams.draw_gameplay().unwrap();
         assert_eq!(streams.snapshot(StreamId::Gameplay).draws, 1);
+    }
+
+    fn stream_ref(streams: &RngStreams, id: StreamId) -> &SimRandom {
+        match id {
+            StreamId::Gameplay => &streams.gameplay,
+            StreamId::ItemIds => &streams.item_ids,
+            StreamId::ShatteredLight => &streams.shattered_light,
+        }
+    }
+
+    fn boundary_generator_json(seed: u32, draws: u64) -> String {
+        format!(r#"{{"seed":{seed},"state":{seed},"begun":{{}},"draws":{draws}}}"#)
+    }
+
+    #[test]
+    fn sim_random_draw_counter_boundary_rejects_before_state_or_count_mutation() {
+        let max = MAX_SAFE_INTEGER;
+        // Public serde path: a generator already at draws=MAX passes deserialization and
+        // serialization but cannot advance.
+        let mut at_max: SimRandom = serde_json::from_str(&boundary_generator_json(0, max)).unwrap();
+        assert_eq!(at_max.draw_count(), max);
+        let serialized = serde_json::to_value(&at_max).unwrap();
+        assert_eq!(serialized["draws"], max);
+        assert_eq!(
+            serde_json::from_value::<SimRandom>(serialized).unwrap(),
+            at_max
+        );
+        let before = at_max.clone();
+        assert_eq!(
+            at_max.next_raw(),
+            Err(RngError::CounterOutOfBounds {
+                stream: "sim_random"
+            })
+        );
+        assert_eq!(at_max, before);
+        assert_eq!(at_max.state(), 0);
+        assert_eq!(at_max.draw_count(), max);
+        // Repeated failures stay unchanged.
+        for _ in 0..3 {
+            assert_eq!(
+                at_max.next_raw(),
+                Err(RngError::CounterOutOfBounds {
+                    stream: "sim_random"
+                })
+            );
+            assert_eq!(at_max, before);
+        }
+        let mut at_max_f64 = at_max.clone();
+        assert_eq!(
+            at_max_f64.next_f64(),
+            Err(RngError::CounterOutOfBounds {
+                stream: "sim_random"
+            })
+        );
+        assert_eq!(at_max_f64, before);
+
+        // MAX - 1 -> MAX is the last valid draw; raw/state match the unmodified algorithm.
+        let mut last_valid = SimRandom::new(42);
+        last_valid.set_draw_count_for_test(max - 1);
+        let mut expected = SimRandom::new(42);
+        let expected_raw = expected.next_raw().unwrap();
+        let raw = last_valid.next_raw().unwrap();
+        assert_eq!(raw, expected_raw);
+        assert_eq!(last_valid.state(), expected.state());
+        assert_eq!(last_valid.draw_count(), max);
+        let last_valid_before = last_valid.clone();
+        assert_eq!(
+            last_valid.next_raw(),
+            Err(RngError::CounterOutOfBounds {
+                stream: "sim_random"
+            })
+        );
+        assert_eq!(last_valid, last_valid_before);
+        let encoded = serde_json::to_value(&last_valid).unwrap();
+        assert_eq!(encoded["draws"], max);
+        let restored: SimRandom = serde_json::from_value(encoded).unwrap();
+        assert_eq!(restored, last_valid);
+
+        // Ordinary allowed sequence MAX - 3 -> MAX over three draws matches a fresh generator's
+        // raw sequence and round-trips through JSON before the boundary error.
+        let mut sequence = SimRandom::new(0x1234_5678);
+        sequence.set_draw_count_for_test(max - 3);
+        let mut fresh = SimRandom::new(0x1234_5678);
+        for _ in 0..3 {
+            assert_eq!(sequence.next_raw().unwrap(), fresh.next_raw().unwrap());
+        }
+        assert_eq!(sequence.state(), fresh.state());
+        assert_eq!(sequence.draw_count(), max);
+        let json = serde_json::to_string(&sequence).unwrap();
+        let mut roundtripped: SimRandom = serde_json::from_str(&json).unwrap();
+        assert_eq!(roundtripped, sequence);
+        let roundtripped_before = roundtripped.clone();
+        assert_eq!(
+            roundtripped.next_raw(),
+            Err(RngError::CounterOutOfBounds {
+                stream: "sim_random"
+            })
+        );
+        assert_eq!(roundtripped, roundtripped_before);
+    }
+
+    #[test]
+    fn rng_streams_named_draw_boundaries_report_correct_stream_and_preserve_state() {
+        let run_seed = 0x1234_5678u32;
+        let max = MAX_SAFE_INTEGER;
+        for id in StreamId::ALL {
+            // Initial valid MAX - 1 -> MAX accepted through the named helper path.
+            let mut streams = RngStreams::new(run_seed).unwrap();
+            streams.set_stream_draws_for_test(id, max - 1);
+            let mut expected = stream_ref(&streams, id).clone();
+            let expected_raw = expected.next_raw().unwrap();
+            let draw = match id {
+                StreamId::Gameplay => streams.draw_gameplay(),
+                StreamId::ItemIds => streams.draw_item_id(),
+                StreamId::ShatteredLight => streams.draw_shattered_light(),
+            }
+            .unwrap();
+            assert_eq!(
+                draw,
+                f64::from(expected_raw) / 4_294_967_296.0,
+                "named draw value for {}",
+                id.name()
+            );
+            assert_eq!(stream_ref(&streams, id).state(), expected.state());
+            assert_eq!(stream_ref(&streams, id).draw_count(), max);
+            // Other streams are untouched by this draw.
+            for other in StreamId::ALL.into_iter().filter(|other| *other != id) {
+                let base = RngStreams::new(run_seed).unwrap();
+                assert_eq!(
+                    streams.snapshot(other),
+                    base.snapshot(other),
+                    "other stream {} unaffected by {}",
+                    other.name(),
+                    id.name()
+                );
+            }
+            // Serialize/deserialize at the boundary succeeds and preserves plan seed/identity.
+            let value = serde_json::to_value(&streams).unwrap();
+            let mut roundtripped: RngStreams = serde_json::from_value(value).unwrap();
+            assert_eq!(roundtripped, streams);
+            assert_eq!(roundtripped.validate_saved(), Ok(()));
+            assert_eq!(
+                roundtripped.snapshot(StreamId::ShatteredLight).rolled_seed,
+                streams.snapshot(StreamId::ShatteredLight).rolled_seed
+            );
+            let before = roundtripped.clone();
+            let before_snapshots = roundtripped.snapshots();
+            let helper_error = match id {
+                StreamId::Gameplay => roundtripped.draw_gameplay(),
+                StreamId::ItemIds => roundtripped.draw_item_id(),
+                StreamId::ShatteredLight => roundtripped.draw_shattered_light(),
+            }
+            .unwrap_err();
+            assert_eq!(
+                helper_error,
+                RngError::CounterOutOfBounds { stream: id.name() }
+            );
+            assert_eq!(roundtripped, before);
+            assert_eq!(roundtripped.snapshots(), before_snapshots);
+            // Direct named facade draw reports the same stream and remains unchanged, repeatedly.
+            for _ in 0..2 {
+                assert_eq!(
+                    roundtripped.draw(id),
+                    Err(RngError::CounterOutOfBounds { stream: id.name() })
+                );
+                assert_eq!(roundtripped, before);
+                assert_eq!(roundtripped.snapshots(), before_snapshots);
+            }
+
+            // Public serde boundary generator at exactly MAX loads/validates but cannot draw.
+            let mut at_max = RngStreams::new(run_seed).unwrap();
+            at_max.set_stream_draws_for_test(id, max);
+            let encoded = serde_json::to_value(&at_max).unwrap();
+            let mut decoded: RngStreams = serde_json::from_value(encoded).unwrap();
+            assert_eq!(decoded, at_max);
+            assert_eq!(decoded.validate_saved(), Ok(()));
+            let decoded_before = decoded.clone();
+            let decoded_snapshots = decoded.snapshots();
+            assert_eq!(
+                decoded.draw(id),
+                Err(RngError::CounterOutOfBounds { stream: id.name() })
+            );
+            assert_eq!(decoded, decoded_before);
+            assert_eq!(decoded.snapshots(), decoded_snapshots);
+            for _ in 0..2 {
+                assert_eq!(
+                    decoded.draw(id),
+                    Err(RngError::CounterOutOfBounds { stream: id.name() })
+                );
+                assert_eq!(decoded, decoded_before);
+            }
+            // Above the safe bound: serialization and saved validation reject explicitly.
+            let mut over = RngStreams::new(run_seed).unwrap();
+            over.set_stream_draws_for_test(id, max + 1);
+            assert_eq!(
+                over.validate_saved(),
+                Err(RngError::CounterOutOfBounds { stream: id.name() })
+            );
+            assert!(serde_json::to_string(&over).is_err());
+        }
+    }
+
+    #[test]
+    fn roll_seed_and_act_began_boundaries_are_typed_and_atomic() {
+        let max = MAX_SAFE_INTEGER;
+        // roll_seed on a boundary generator: MAX - 1 -> MAX valid, then typed error unchanged.
+        let mut rng = SimRandom::new(0x1234_5678);
+        rng.set_draw_count_for_test(max - 1);
+        let mut expected = rng.clone();
+        let expected_raw = expected.next_raw().unwrap();
+        let rolled = roll_seed(&mut rng).unwrap();
+        assert_eq!(
+            rolled,
+            (f64::from(expected_raw) / 4_294_967_296.0 * 4_294_967_296.0).floor() as u32
+        );
+        assert_eq!(rng.draw_count(), max);
+        assert_eq!(rng.state(), expected.state());
+        let serialized = serde_json::to_string(&rng).unwrap();
+        let mut restored: SimRandom = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(restored, rng);
+        let before = restored.clone();
+        for _ in 0..2 {
+            assert_eq!(
+                roll_seed(&mut restored),
+                Err(RngError::CounterOutOfBounds {
+                    stream: "sim_random"
+                })
+            );
+            assert_eq!(restored, before);
+        }
+        let mut at_max = SimRandom::new(0);
+        at_max.set_draw_count_for_test(max);
+        let at_max_before = at_max.clone();
+        assert_eq!(
+            roll_seed(&mut at_max),
+            Err(RngError::CounterOutOfBounds {
+                stream: "sim_random"
+            })
+        );
+        assert_eq!(at_max, at_max_before);
+
+        // Direct SimRandom act-begin counter: u32::MAX - 1 -> u32::MAX is serializable/loadable;
+        // at u32::MAX another act_began fails typedly with state/begun unchanged (no saturation).
+        let mut direct = SimRandom::new(0x1234_5678);
+        direct.set_act_begins_for_test(3, u32::MAX.checked_sub(1).expect("u32 max is non-zero"));
+        let state_before = direct.state();
+        direct.act_began(3, None).unwrap();
+        assert_eq!(direct.act_begins().get(&3), Some(&u32::MAX));
+        assert_ne!(direct.state(), state_before);
+        let encoded = serde_json::to_value(&direct).unwrap();
+        assert_eq!(encoded["begun"]["3"], serde_json::json!(u32::MAX));
+        let mut direct_restored: SimRandom = serde_json::from_value(encoded).unwrap();
+        assert_eq!(direct_restored, direct);
+        let direct_before = direct_restored.clone();
+        for _ in 0..2 {
+            assert_eq!(
+                direct_restored.act_began(3, None),
+                Err(RngError::ActBeganCounterOutOfBounds {
+                    stream: "sim_random"
+                })
+            );
+            assert_eq!(direct_restored, direct_before);
+        }
+
+        // Named RngStreams act_began maps the gameplay stream name and validates/loads a
+        // boundary counter without becoming silently stuck.
+        let mut streams = RngStreams::new(0x1234_5678).unwrap();
+        streams.set_act_begins_for_test(StreamId::Gameplay, 1, u32::MAX);
+        let streams_before = streams.clone();
+        let snapshots_before = streams.snapshots();
+        let encoded = serde_json::to_value(&streams).unwrap();
+        let mut streams_restored: RngStreams = serde_json::from_value(encoded).unwrap();
+        assert_eq!(streams_restored, streams);
+        assert_eq!(streams_restored.validate_saved(), Ok(()));
+        for _ in 0..2 {
+            assert_eq!(
+                streams_restored.act_began(1, None),
+                Err(RngError::ActBeganCounterOutOfBounds { stream: "gameplay" })
+            );
+            assert_eq!(streams_restored, streams_before);
+            assert_eq!(streams_restored.snapshots(), snapshots_before);
+        }
     }
 }
