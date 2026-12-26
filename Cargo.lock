@@ -2374,6 +2374,7 @@ dependencies = [
 name = "d2s-classic-assets"
 version = "0.0.0"
 dependencies = [
+ "flate2",
  "png",
  "serde",
  "serde_json",
