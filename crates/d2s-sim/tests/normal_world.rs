@@ -24,7 +24,7 @@ use d2s_sim::monster::{
     AttackMode, HealthHalf, MonsterId, MonsterKind, MonsterMode, MonsterTickEvent,
 };
 use d2s_sim::opening::OpeningSkill;
-use d2s_sim::pickups::{ExperienceGemStore, ExperienceProgress, GemId, PickupError};
+use d2s_sim::pickups::{ExperienceGemStore, ExperienceProgress, Levelled, PickupError};
 use d2s_sim::projectiles::{CHARGED_BOLT_JITTER, ProjectileError, ProjectileEvent, ProjectileId};
 use d2s_sim::rng::{RngError, RngStreams, SimRandom};
 use d2s_sim::skill_casts::{
@@ -852,19 +852,29 @@ fn xp_curve_reaches_level_three_pending_then_unsupported_gain_rolls_back_world_a
 
     while raw_tick <= 1_500 {
         let outcome = step(&mut world, raw_tick, 0, 0, &mut rng);
-        assert_eq!(
-            outcome.hero_health_after.current(),
-            160,
-            "spaced Fallen must be killed before reaching the hero"
-        );
         let level = world.level();
         let pending = world.pending_level_ups();
+        // Source `gainLevelLife` adds 8 half to current AND max per level; spaced Fallen are
+        // killed before reaching the hero, so the hero is always at full (but rising) life.
+        let expected_health = 160 + 8 * (level - 1);
+        assert_eq!(
+            outcome.hero_health_after.current(),
+            expected_health,
+            "spaced Fallen must be killed before reaching the hero"
+        );
+        assert_eq!(outcome.hero_health_after.max(), expected_health);
+        assert_eq!(world.hero_health().current(), expected_health);
+        assert_eq!(world.hero_health().max(), expected_health);
         if level == 2 && !reached_level_two {
             reached_level_two = true;
             assert_eq!(world.total_xp(), 5);
             assert_eq!(pending, 1);
             assert_eq!(world.xp_into_level(), 0);
             assert_eq!(outcome.pending_level_ups, 1);
+            assert!(!outcome.hero_died);
+            let view = world.view();
+            assert_eq!(view.hero_health_half, 168);
+            assert_eq!(view.hero_max_health_half, 168);
             // Parent pause phase: no step call, state and RNG stay exactly identical.
             let paused_snapshot = snapshot_value(&world);
             let paused_rng = rng_value(&rng);
@@ -880,6 +890,10 @@ fn xp_curve_reaches_level_three_pending_then_unsupported_gain_rolls_back_world_a
             assert_eq!(pending, 2);
             assert_eq!(world.xp_into_level(), 0);
             assert_eq!(outcome.pickup.progress.pending_level_ups(), 2);
+            assert_eq!(outcome.hero_health_after.current(), 176);
+            assert_eq!(outcome.hero_health_after.max(), 176);
+            assert_eq!(world.view().hero_health_half, 176);
+            assert_eq!(world.view().hero_max_health_half, 176);
             break;
         }
         assert_eq!(outcome.pending_level_ups, world.pending_level_ups());
@@ -897,6 +911,10 @@ fn xp_curve_reaches_level_three_pending_then_unsupported_gain_rolls_back_world_a
     );
     assert_eq!(world.total_xp(), 14);
     assert_eq!(world.pending_level_ups(), 2);
+    assert_eq!(
+        (world.hero_health().current(), world.hero_health().max()),
+        (176, 176)
+    );
 
     // Let the Fire cooldown become ready while the 15th Fallen is out of range (no cast/RNG).
     let mut settle_tick = raw_tick + 1;
@@ -931,6 +949,11 @@ fn xp_curve_reaches_level_three_pending_then_unsupported_gain_rolls_back_world_a
     assert_eq!(world.total_xp(), 14);
     assert_eq!(world.pending_level_ups(), 2);
     assert_eq!(world.gems().gem_count(), 0);
+    assert_eq!(
+        (world.hero_health().current(), world.hero_health().max()),
+        (176, 176),
+        "failed level-3 curve gain must not add level life"
+    );
     assert_eq!(
         world
             .actor(MonsterId::new(15))
@@ -1235,7 +1258,7 @@ fn charged_projectile_hit_identities_and_rng_records_are_exact() {
             assert_eq!(notice.foe_id, MonsterId::new(1));
             assert_eq!(notice.spot, point_units(17, 0));
             assert_eq!(notice.experience_points, 2);
-            assert_eq!(hit.gem_spawned.map(GemId::get), Some(1));
+            assert_eq!(hit.gem_spawned.map(|gem| gem.get()), Some(1));
         } else {
             assert!(!hit.killed);
             assert!(hit.kill_notice.is_none());
@@ -1463,7 +1486,7 @@ fn charged_late_fatal_half_step_one_hit_skips_fifth_spark() {
             .experience_points,
         2
     );
-    assert_eq!(outcome.hits[3].gem_spawned.map(GemId::get), Some(1));
+    assert_eq!(outcome.hits[3].gem_spawned.map(|gem| gem.get()), Some(1));
     assert_eq!(
         outcome.hits.iter().filter(|hit| hit.killed).count(),
         1,
@@ -1560,7 +1583,7 @@ fn charged_multi_actor_kill_skips_dead_target_and_hits_live_actor() {
     let fallen_notice = outcome.hits[0].kill_notice.expect("Fallen kill notice");
     assert_eq!(fallen_notice.foe_id, MonsterId::new(1));
     assert_eq!(fallen_notice.experience_points, 1);
-    assert_eq!(outcome.hits[0].gem_spawned.map(GemId::get), Some(1));
+    assert_eq!(outcome.hits[0].gem_spawned.map(|gem| gem.get()), Some(1));
     for hit in &outcome.hits[1..4] {
         assert!(hit.kill_notice.is_none());
         assert!(hit.gem_spawned.is_none());
@@ -1568,7 +1591,7 @@ fn charged_multi_actor_kill_skips_dead_target_and_hits_live_actor() {
     let zombie_notice = outcome.hits[4].kill_notice.expect("Zombie kill notice");
     assert_eq!(zombie_notice.foe_id, MonsterId::new(2));
     assert_eq!(zombie_notice.experience_points, 2);
-    assert_eq!(outcome.hits[4].gem_spawned.map(GemId::get), Some(2));
+    assert_eq!(outcome.hits[4].gem_spawned.map(|gem| gem.get()), Some(2));
     assert!(
         world
             .actors()
@@ -1711,7 +1734,13 @@ fn hit_gem_and_pickup_errors_after_prior_phases_roll_back_world_and_rng() {
         "total_xp": 14,
         "pending_level_ups": 2,
     });
+    // Level 3 max half health is 160 + 2*8 = 176; current keeps its prior 160 (partial).
+    value["hero_health"] = json!({"current": 160, "max": 176});
     let mut world = restore_value(&fx, value).expect("level-3 pending snapshot restores");
+    assert_eq!(
+        (world.hero_health().current(), world.hero_health().max()),
+        (160, 176)
+    );
     assert_eq!(world.level(), 3);
     assert_eq!(world.total_xp(), 14);
     assert_eq!(world.pending_level_ups(), 2);
@@ -1730,6 +1759,11 @@ fn hit_gem_and_pickup_errors_after_prior_phases_roll_back_world_and_rng() {
     assert_eq!(rng.gameplay().draw_count(), 0);
     assert_eq!(world.total_xp(), 14);
     assert_eq!(world.pending_level_ups(), 2);
+    assert_eq!(
+        (world.hero_health().current(), world.hero_health().max()),
+        (160, 176),
+        "failed pickup curve must not add level life or alter health"
+    );
     assert_eq!(
         world.actor(MonsterId::new(1)).unwrap().health().current(),
         20
@@ -2049,7 +2083,7 @@ fn hero_death_reports_typed_flag_orders_phases_and_blocks_future_calls() {
         assert_eq!(outcome.skill_phase.casts[0].skill, SkillKind::FireBolt);
         assert_eq!(outcome.hits.len(), 1);
         assert!(outcome.hits[0].killed);
-        assert_eq!(outcome.hits[0].gem_spawned.map(GemId::get), Some(1));
+        assert_eq!(outcome.hits[0].gem_spawned.map(|gem| gem.get()), Some(1));
         assert_eq!(outcome.pickup.collected_xp, 1);
         assert_eq!(world.total_xp(), 1);
     }
@@ -3876,6 +3910,1124 @@ fn restore_requires_selected_ice_for_actor_chill_and_cold_attack_clock() {
     assert_eq!(snapshot_value(&pending), unchilled_baseline);
     assert_eq!(rng_value(&pending_rng), rng_value(&attack_rng.clone()));
     let _ = attack_rng;
+}
+
+// ---------------------------------------------------------------------------
+// Source level-up life gain (gainLevelLife) and derived health invariants
+// ---------------------------------------------------------------------------
+
+/// Build a serialized gem store (valid snapshot payload) with the given `(x, y, xp)` gems
+/// spawned through the real pickup frame API. Gems at `< 70` become magnetised by the next
+/// pickup step; gems at `< 16` from the hero are collected that step and never grant XP before.
+fn staged_gem_store(gems: &[(i32, i32, u64)]) -> Value {
+    let mut store = ExperienceGemStore::new();
+    {
+        let mut frame = store.begin_frame(point_units(0, 0));
+        for (x, y, xp) in gems {
+            frame
+                .spawn_gem(point_units(*x, *y), *xp, *xp)
+                .expect("staged gem spawns");
+        }
+    }
+    serde_json::to_value(&store).expect("gem store serializes")
+}
+
+fn world_with_staged_gems(
+    fx: &Fixtures,
+    selection: OpeningSkillSelection,
+    spawns: &[StagedSpawnRequest],
+    gems: &[(i32, i32, u64)],
+) -> NormalCombatWorld {
+    let base = build(fx, selection, spawns);
+    let mut value = snapshot_value(&base);
+    value["gems"] = staged_gem_store(gems);
+    restore_value(fx, value).expect("staged snapshot restores")
+}
+
+#[test]
+fn level_up_life_gain_adds_eight_half_to_current_and_max_per_level_preserving_damage() {
+    let fx = fixtures();
+    assert_eq!(
+        SORCERESS_LEVEL_LIFE_HALF, 8,
+        "public source-derived constant"
+    );
+    assert_eq!(
+        SORCERESS_LEVEL_LIFE_HALF * 2,
+        16,
+        "eight half = four whole life"
+    );
+
+    // One level, damaged hero (140/160 half = 70/80 life): pickup 5 XP -> level 2, 148/168.
+    let mut value = snapshot_value(&build(
+        &fx,
+        OpeningSkillSelection::Opening(OpeningSkill::FireBolt),
+        &[],
+    ));
+    value["gems"] = staged_gem_store(&[(1, 0, 5), (400, 0, 9)]);
+    value["hero_health"] = json!({"current": 140, "max": 160});
+    let mut world = restore_value(&fx, value).expect("damaged level-1 snapshot restores");
+    assert_eq!(
+        (world.hero_health().current(), world.hero_health().max()),
+        (140, 160)
+    );
+    let mut rng = rng_streams(5);
+    let first = step(&mut world, 1, 0, 0, &mut rng);
+    assert_eq!(
+        first
+            .pickup
+            .collected_gems
+            .iter()
+            .map(|gem| gem.get())
+            .collect::<Vec<_>>(),
+        vec![1]
+    );
+    assert_eq!(first.pickup.collected_xp, 5);
+    assert_eq!(
+        first.pickup.levelled,
+        vec![Levelled {
+            level: 2,
+            pending: 1
+        }]
+    );
+    assert_eq!(first.pickup.progress.level(), 2);
+    assert_eq!(first.pickup.progress.total_xp(), 5);
+    assert_eq!(first.pickup.progress.pending_level_ups(), 1);
+    assert_eq!(first.hero_damage_half, 0, "level life is not hero damage");
+    assert!(!first.hero_died);
+    assert_eq!(
+        (
+            first.hero_health_after.current(),
+            first.hero_health_after.max()
+        ),
+        (148, 168)
+    );
+    assert_eq!(
+        (world.hero_health().current(), world.hero_health().max()),
+        (148, 168)
+    );
+    assert_eq!(
+        (
+            world.view().hero_health_half,
+            world.view().hero_max_health_half
+        ),
+        (148, 168)
+    );
+    assert_eq!(world.level(), 2);
+    assert_eq!(world.total_xp(), 5);
+    assert_eq!(world.xp_into_level(), 0);
+    assert_eq!(world.pending_level_ups(), 1);
+    assert!(
+        world.hero_health().current() < world.hero_health().max(),
+        "damage is preserved, not healed to max"
+    );
+    assert_eq!(rng.gameplay().draw_count(), 0, "life gain consumes no RNG");
+
+    // The far 9 XP gem (id 2) was not magnetised or collected on tick 1.
+    assert_eq!(world.gems().gem_count(), 1);
+    let far = world.gems().gems()[0];
+    assert_eq!(far.id().get(), 2);
+    assert_eq!(far.position(), point_units(400, 0));
+    assert!(!far.is_magnet());
+
+    // Level-2 partial snapshot round-trips byte-identically and restores equal.
+    let l2_snapshot = world.snapshot();
+    let l2_text = serde_json::to_string(&l2_snapshot).unwrap();
+    let parsed: NormalWorldSnapshot = serde_json::from_str(&l2_text).expect("L2 snapshot parses");
+    assert_eq!(serde_json::to_string(&parsed).unwrap(), l2_text);
+    let restored_l2 = NormalCombatWorld::restore(parsed, &fx.base, &fx.opening, &fx.encounter)
+        .expect("L2 partial restores");
+    assert_eq!(restored_l2, world);
+
+    // Second level on tick 2: hero moves to the far gem (caller movement), collects 9 XP -> L3.
+    let second = step(&mut world, 2, 400, 0, &mut rng);
+    assert_eq!(
+        second
+            .pickup
+            .collected_gems
+            .iter()
+            .map(|gem| gem.get())
+            .collect::<Vec<_>>(),
+        vec![2]
+    );
+    assert_eq!(second.pickup.collected_xp, 9);
+    assert_eq!(
+        second.pickup.levelled,
+        vec![Levelled {
+            level: 3,
+            pending: 2
+        }]
+    );
+    assert_eq!(second.hero_damage_half, 0);
+    assert_eq!(
+        (
+            second.hero_health_after.current(),
+            second.hero_health_after.max()
+        ),
+        (156, 176)
+    );
+    assert_eq!(
+        (world.hero_health().current(), world.hero_health().max()),
+        (156, 176)
+    );
+    assert_eq!(
+        (
+            world.view().hero_health_half,
+            world.view().hero_max_health_half
+        ),
+        (156, 176)
+    );
+    assert_eq!(world.level(), 3);
+    assert_eq!(world.total_xp(), 14);
+    assert_eq!(world.xp_into_level(), 0);
+    assert_eq!(world.pending_level_ups(), 2);
+    assert_eq!(rng.gameplay().draw_count(), 0);
+
+    // Level-3 partial snapshot exact round-trip.
+    let l3_text = serde_json::to_string(&world.snapshot()).unwrap();
+    let parsed: NormalWorldSnapshot = serde_json::from_str(&l3_text).expect("L3 snapshot parses");
+    assert_eq!(serde_json::to_string(&parsed).unwrap(), l3_text);
+    let restored_l3 = NormalCombatWorld::restore(parsed, &fx.base, &fx.opening, &fx.encounter)
+        .expect("L3 partial restores");
+    assert_eq!(restored_l3, world);
+
+    // Multi-level in one tick (1 -> 2 -> 3): two gems collected same tick, ordered callback
+    // levels 2 then 3, +8 half to current and max for EACH level (140/160 -> 156/176).
+    let mut value_multi = snapshot_value(&build(
+        &fx,
+        OpeningSkillSelection::Opening(OpeningSkill::FireBolt),
+        &[],
+    ));
+    value_multi["hero_health"] = json!({"current": 140, "max": 160});
+    value_multi["gems"] = staged_gem_store(&[(1, 0, 5), (1, 0, 9)]);
+    let mut multi = restore_value(&fx, value_multi).expect("multi-level setup restores");
+    let mut multi_rng = rng_streams(5);
+    let out = step(&mut multi, 1, 0, 0, &mut multi_rng);
+    assert_eq!(
+        out.pickup
+            .collected_gems
+            .iter()
+            .map(|gem| gem.get())
+            .collect::<Vec<_>>(),
+        vec![1, 2]
+    );
+    assert_eq!(out.pickup.collected_xp, 14);
+    assert_eq!(
+        out.pickup.levelled,
+        vec![
+            Levelled {
+                level: 2,
+                pending: 1
+            },
+            Levelled {
+                level: 3,
+                pending: 2
+            }
+        ],
+        "ordered per-level events 1 -> 2 -> 3"
+    );
+    assert_eq!(out.pickup.progress.level(), 3);
+    assert_eq!(out.pickup.progress.total_xp(), 14);
+    assert_eq!(out.pickup.progress.pending_level_ups(), 2);
+    assert_eq!(out.hero_damage_half, 0);
+    assert!(!out.hero_died);
+    assert_eq!(
+        (out.hero_health_after.current(), out.hero_health_after.max()),
+        (156, 176)
+    );
+    assert_eq!(
+        (multi.hero_health().current(), multi.hero_health().max()),
+        (156, 176)
+    );
+    assert_eq!(multi.level(), 3);
+    assert_eq!(multi.pending_level_ups(), 2);
+    assert_eq!(multi_rng.gameplay().draw_count(), 0);
+    assert!(
+        multi.hero_health().max()
+            == fx.profile.max_life * 2 + SORCERESS_LEVEL_LIFE_HALF * (multi.level() - 1)
+    );
+}
+
+/// Pending event-frame attack snapshot with the given staged actor kind/attack/clock and hero
+/// current/max half health (no gems). Used to exercise source damage followed by pickup/level
+/// life in the same tick.
+fn pending_event_attack_snapshot(
+    fx: &Fixtures,
+    kind: MonsterKind,
+    attack: AttackMode,
+    pre_event_clock: i64,
+    hero_current: u32,
+) -> Value {
+    let base = build(fx, OpeningSkillSelection::Empty, &[spawn(1, kind, 20, 0)]);
+    let mut value = snapshot_value(&base);
+    value["actors"][0]["mode"] = json!({
+        "attack": {
+            "attack": match attack {
+                AttackMode::A1 => "a1",
+                AttackMode::A2 => "a2",
+            },
+            "event_fired": false,
+        }
+    });
+    value["actors"][0]["action_clock_units"] = json!(pre_event_clock);
+    value["actors"][0]["cooldown_units"] = json!(0_i64);
+    value["actors"][0]["chilled_for_units"] = json!(0_i64);
+    value["hero_health"] = json!({"current": hero_current, "max": 160});
+    // Sanity: the staged snapshot is structurally/rule valid and round-trips.
+    let restored =
+        restore_value(fx, value.clone()).expect("staged pending attack snapshot restores");
+    assert_eq!(
+        restored.actor(MonsterId::new(1)).unwrap().position(),
+        point_units(20, 0)
+    );
+    value
+}
+
+fn find_event_frame_hit_seed(fx: &Fixtures, base_value: &Value, hero_x: i32) -> u32 {
+    for candidate in 0..128u32 {
+        let mut probe =
+            restore_value(fx, base_value.clone()).expect("pending attack snapshot restores");
+        let mut probe_rng = rng_streams(candidate);
+        let outcome = probe
+            .step(tick(2), point_units(hero_x, 0), &mut probe_rng)
+            .expect("probe step");
+        if outcome.hero_damage_half > 0 {
+            return candidate;
+        }
+    }
+    panic!("no deterministic seed landed the pending event-frame hit");
+}
+
+#[test]
+fn lethal_strike_rescued_by_same_tick_level_gain_survives_next_tick() {
+    // Source evidence (pinned 20261224.1 / b9cdbd537, read-only):
+    // - `combat.ts:1171` `player.life -= taken;` — damage is NOT clamped before pickups/XP.
+    // - `life.ts:136-141` `gainLevelLife` adds `lifePerLevel(sorceress) = 4` whole life (8 half)
+    //   to both `player.life` and `player.maxLife` for each level gained.
+    // - `Game.ts:6971` pickup phase runs `gainXp(updatePickups(...))`; `gainXp` (line 8250-8256)
+    //   invokes `gainLevelLife(player)` in its per-level callback; only afterwards at line 7073
+    //   does the tick check `if (player.life <= 0) this.onLifeGone();`.
+    // Therefore the post-pickup life is the signed tail
+    //   `pre_strike_current - monster_damage_total + 8 * levels_gained` in half units,
+    // and death is `raw <= 0`; only the committed stored current clamps to `max(raw, 0)`.
+    //
+    // Deep reviewer reproduction (Fallen A1 event frame, 9 half damage):
+    //   4 - 9 + 8 = 3  -> 3/168 alive  (source 2 - 4.5 + 4 = 1.5 whole)
+    //   1 - 9 + 8 = 0  -> 0/168 dead   (source 0.5 - 4.5 + 4 = 0)
+    //   1 - 9 + 16 = 8 -> 8/176 alive  (naive clamp 0 + 16 = 16 is wrong)
+    let fx = fixtures();
+    // Fallen A1 event frame 7 at 25 FPS fires at action clock >= 8_400; A2 frame 8 at >= 9_600.
+    // A1/A2 both deal 9 half; start just before the frame so tick 2 delivers it.
+    type OverkillCase = (u32, Vec<(i32, i32, u64)>, u32, u32, bool, usize);
+    let cases: [OverkillCase; 8] = [
+        // (hero current, gems, expected current, expected max, hero_died, levelled count)
+        (4, vec![(20, 0, 5)], 3, 168, false, 1),
+        (1, vec![(20, 0, 5)], 0, 168, true, 1),
+        (1, vec![(20, 0, 14)], 8, 176, false, 2),
+        (4, vec![(20, 0, 14)], 11, 176, false, 2),
+        (160, vec![(20, 0, 5)], 159, 168, false, 1),
+        (4, Vec::new(), 0, 160, true, 0),
+        (4, vec![(20, 0, 1)], 0, 160, true, 0),
+        (1, vec![(20, 0, 1)], 0, 160, true, 0),
+    ];
+    for (hero_current, gems, expected_current, expected_max, expected_died, levels) in cases {
+        let attack = AttackMode::A1;
+        let pre_event_clock = 8_000_i64;
+        let base_value = pending_event_attack_snapshot(
+            &fx,
+            MonsterKind::Fallen1,
+            attack,
+            pre_event_clock,
+            hero_current,
+        );
+        let hit_seed = find_event_frame_hit_seed(&fx, &base_value, 20);
+        let mut value = base_value.clone();
+        value["gems"] = staged_gem_store(&gems);
+        let mut world = restore_value(&fx, value).expect("lethal/overkill snapshot restores");
+        let mut rng = rng_streams(hit_seed);
+        let outcome = step(&mut world, 2, 20, 0, &mut rng);
+        assert!(outcome.advanced);
+        assert_eq!(outcome.blocked, None);
+        assert!(outcome.monster_events.iter().any(|event| matches!(
+            event,
+            MonsterTickEvent::HeroHit { actor, damage_half: 9, .. } if *actor == MonsterId::new(1)
+        )), "Fallen event-frame 9-half hit must land");
+        // `hero_damage_half` remains the analytic clamped removal `min(health_before, 9)`; it
+        // is not reconstructive HP and does not include level life.
+        assert_eq!(outcome.hero_damage_half, hero_current.min(9));
+        let expected_xp: u64 = gems.iter().map(|(_, _, xp)| *xp).sum();
+        assert_eq!(outcome.pickup.collected_xp, expected_xp);
+        match levels {
+            0 => {
+                assert!(outcome.pickup.levelled.is_empty());
+                assert_eq!(outcome.pending_level_ups, 0);
+                assert_eq!(world.level(), 1);
+            }
+            1 => {
+                assert_eq!(
+                    outcome.pickup.levelled,
+                    vec![Levelled {
+                        level: 2,
+                        pending: 1
+                    }]
+                );
+                assert_eq!(outcome.pending_level_ups, 1);
+                assert_eq!(world.level(), 2);
+            }
+            2 => {
+                assert_eq!(
+                    outcome.pickup.levelled,
+                    vec![
+                        Levelled {
+                            level: 2,
+                            pending: 1
+                        },
+                        Levelled {
+                            level: 3,
+                            pending: 2
+                        }
+                    ]
+                );
+                assert_eq!(outcome.pending_level_ups, 2);
+                assert_eq!(world.level(), 3);
+            }
+            _ => unreachable!(),
+        }
+        assert_eq!(
+            (
+                outcome.hero_health_after.current(),
+                outcome.hero_health_after.max()
+            ),
+            (expected_current, expected_max),
+            "hero {hero_current} half, {} gems -> signed post-pickup health",
+            gems.len()
+        );
+        assert_eq!(
+            (world.hero_health().current(), world.hero_health().max()),
+            (expected_current, expected_max)
+        );
+        assert_eq!(world.view().hero_health_half, expected_current);
+        assert_eq!(world.view().hero_max_health_half, expected_max);
+        assert_eq!(outcome.hero_died, expected_died);
+        assert_eq!(outcome.hero_is_dead(), expected_died);
+        assert_eq!(world.is_hero_dead(), expected_died);
+        // Committed snapshot is always nonnegative and restores byte-identically with its
+        // level-derived maximum (current preserves the damage history).
+        let post_snapshot = snapshot_value(&world);
+        assert_eq!(
+            post_snapshot["hero_health"]["current"],
+            json!(expected_current)
+        );
+        assert_eq!(post_snapshot["hero_health"]["max"], json!(expected_max));
+        let serde_parsed: NormalWorldSnapshot =
+            serde_json::from_value(post_snapshot.clone()).expect("post-tick snapshot parses");
+        let text = serde_json::to_string(&serde_parsed).unwrap();
+        assert_eq!(serde_json::to_string(&serde_parsed).unwrap(), text);
+        let restored_post =
+            NormalCombatWorld::restore(serde_parsed, &fx.base, &fx.opening, &fx.encounter)
+                .expect("post-tick snapshot restores");
+        assert_eq!(restored_post, world);
+
+        let frozen_snapshot = snapshot_value(&world);
+        let frozen_rng = rng_value(&rng);
+        if expected_died {
+            // Dead: next tick and later calls are blocked NoAdvance with no damage, mutation
+            // or RNG draw. Initial dead state likewise remains blocked.
+            let blocked = step(&mut world, 3, 20, 0, &mut rng);
+            assert!(!blocked.advanced);
+            assert_eq!(blocked.blocked, Some(NormalWorldBlock::HeroDead));
+            assert!(blocked.monster_events.is_empty());
+            assert!(blocked.skill_phase.casts.is_empty());
+            assert!(blocked.projectile_events.is_empty());
+            assert!(blocked.hits.is_empty());
+            assert_eq!(blocked.hero_damage_half, 0);
+            assert_eq!(
+                (
+                    blocked.hero_health_after.current(),
+                    blocked.hero_health_after.max()
+                ),
+                (0, expected_max)
+            );
+            assert!(!blocked.hero_died);
+            assert_eq!(snapshot_value(&world), frozen_snapshot);
+            assert_eq!(rng_value(&rng), frozen_rng);
+        } else {
+            // Alive (raw > 0): next eligible tick advances, event already fired so no second
+            // hit, health unchanged, and a restored copy of the post-tick snapshot continues
+            // byte-identically with the same RNG stream state.
+            assert_eq!(
+                rng.gameplay().draw_count(),
+                1,
+                "one event-frame hit roll; level life consumes no RNG"
+            );
+            let mut restored = restored_post;
+            let mut restored_rng = rng.clone();
+            let next = step(&mut world, 3, 20, 0, &mut rng);
+            let restored_next = step(&mut restored, 3, 20, 0, &mut restored_rng);
+            assert_eq!(next, restored_next);
+            assert_eq!(snapshot_value(&world), snapshot_value(&restored));
+            assert_eq!(rng_value(&rng), rng_value(&restored_rng));
+            assert!(
+                next.advanced,
+                "next eligible tick allowed after signed rescue"
+            );
+            assert_eq!(next.blocked, None);
+            assert_eq!(
+                next.hero_damage_half, 0,
+                "event already fired; no second hit"
+            );
+            assert_eq!(
+                (
+                    next.hero_health_after.current(),
+                    next.hero_health_after.max()
+                ),
+                (expected_current, expected_max)
+            );
+            assert!(!next.hero_died);
+            assert_eq!(next.pickup.collected_gems.len(), 0);
+            assert!(next.pickup.levelled.is_empty());
+            assert_eq!(rng_value(&rng), frozen_rng, "no RNG draw on the next tick");
+            assert_ne!(
+                snapshot_value(&world),
+                frozen_snapshot,
+                "world time/actor advanced"
+            );
+        }
+    }
+
+    // Zombie A1 (12 half) negative-remainder cases: 1 - 12 + 8 = -3 stays dead (no implicit
+    // revival), 5 - 12 + 8 = 1 alive at 1/168, 5 - 12 + 16 = 9 alive at 9/176, 5 - 12 dead.
+    let zombie_cases: [OverkillCase; 4] = [
+        (1, vec![(20, 0, 5)], 0, 168, true, 1),
+        (5, vec![(20, 0, 5)], 1, 168, false, 1),
+        (5, vec![(20, 0, 14)], 9, 176, false, 2),
+        (5, Vec::new(), 0, 160, true, 0),
+    ];
+    for (hero_current, gems, expected_current, expected_max, expected_died, levels) in zombie_cases
+    {
+        // Zombie A1 event frame 9 at 25 FPS fires at clock >= 10_800; completion is 19_200.
+        let base_value = pending_event_attack_snapshot(
+            &fx,
+            MonsterKind::Zombie1,
+            AttackMode::A1,
+            10_000,
+            hero_current,
+        );
+        let hit_seed = find_event_frame_hit_seed(&fx, &base_value, 20);
+        let mut value = base_value.clone();
+        value["gems"] = staged_gem_store(&gems);
+        let mut world = restore_value(&fx, value).expect("zombie staged snapshot restores");
+        let mut rng = rng_streams(hit_seed);
+        let outcome = step(&mut world, 2, 20, 0, &mut rng);
+        assert!(outcome.monster_events.iter().any(|event| matches!(
+            event,
+            MonsterTickEvent::HeroHit { actor, damage_half: 12, .. } if *actor == MonsterId::new(1)
+        )), "Zombie event-frame 12-half hit must land");
+        assert_eq!(outcome.hero_damage_half, hero_current.min(12));
+        assert_eq!(
+            (
+                outcome.hero_health_after.current(),
+                outcome.hero_health_after.max()
+            ),
+            (expected_current, expected_max)
+        );
+        assert_eq!(outcome.hero_died, expected_died);
+        assert_eq!(world.is_hero_dead(), expected_died);
+        assert_eq!(outcome.pickup.levelled.len(), levels);
+        assert_eq!(world.level(), 1 + levels as u32);
+        let restored =
+            restore_value(&fx, snapshot_value(&world)).expect("zombie post snapshot restores");
+        assert_eq!(restored, world);
+        if expected_died {
+            let frozen = snapshot_value(&world);
+            let frozen_rng = rng_value(&rng);
+            let blocked = step(&mut world, 3, 20, 0, &mut rng);
+            assert!(!blocked.advanced);
+            assert_eq!(blocked.blocked, Some(NormalWorldBlock::HeroDead));
+            assert_eq!(
+                (
+                    blocked.hero_health_after.current(),
+                    blocked.hero_health_after.max()
+                ),
+                (0, expected_max)
+            );
+            assert_eq!(snapshot_value(&world), frozen);
+            assert_eq!(rng_value(&rng), frozen_rng);
+        } else {
+            let next = step(&mut world, 3, 20, 0, &mut rng);
+            assert!(next.advanced);
+            assert_eq!(next.hero_damage_half, 0);
+            assert_eq!(
+                (
+                    next.hero_health_after.current(),
+                    next.hero_health_after.max()
+                ),
+                (expected_current, expected_max)
+            );
+        }
+    }
+}
+
+#[test]
+fn opening_selection_without_xp_keeps_full_life_and_no_free_level() {
+    let fx = fixtures();
+    // Empty selection (before a card pick): freshly 160/160, level 1, no XP; steps grant no life.
+    let mut empty = build(&fx, OpeningSkillSelection::Empty, &[]);
+    assert_eq!(
+        (empty.hero_health().current(), empty.hero_health().max()),
+        (160, 160)
+    );
+    assert_eq!(empty.level(), 1);
+    assert_eq!(empty.total_xp(), 0);
+    assert_eq!(empty.pending_level_ups(), 0);
+    let mut rng = rng_streams(3);
+    for raw_tick in 1..=3u64 {
+        let outcome = step(&mut empty, raw_tick, 0, 0, &mut rng);
+        assert!(outcome.pickup.collected_gems.is_empty());
+        assert!(outcome.pickup.levelled.is_empty());
+        assert_eq!(
+            (
+                outcome.hero_health_after.current(),
+                outcome.hero_health_after.max()
+            ),
+            (160, 160)
+        );
+        assert!(!outcome.hero_died);
+    }
+    assert_eq!(empty.level(), 1);
+    assert_eq!(empty.pending_level_ups(), 0);
+    assert_eq!(
+        (empty.hero_health().current(), empty.hero_health().max()),
+        (160, 160)
+    );
+    assert_eq!(rng.gameplay().draw_count(), 0);
+    // Opening pick selected but no XP collected: still no fake free level/life.
+    let mut picked = build(
+        &fx,
+        OpeningSkillSelection::Opening(OpeningSkill::FireBolt),
+        &[],
+    );
+    assert_eq!(
+        (picked.hero_health().current(), picked.hero_health().max()),
+        (160, 160)
+    );
+    let mut picked_rng = rng_streams(4);
+    for raw_tick in 1..=3u64 {
+        let outcome = step(&mut picked, raw_tick, 0, 0, &mut picked_rng);
+        assert!(outcome.skill_phase.casts.is_empty());
+        assert_eq!(
+            (
+                outcome.hero_health_after.current(),
+                outcome.hero_health_after.max()
+            ),
+            (160, 160)
+        );
+        assert_eq!(outcome.pending_level_ups, 0);
+    }
+    assert_eq!(picked.level(), 1);
+    assert_eq!(picked.total_xp(), 0);
+    assert_eq!(picked.pending_level_ups(), 0);
+    assert_eq!(
+        (picked.hero_health().current(), picked.hero_health().max()),
+        (160, 160)
+    );
+    assert_eq!(picked_rng.gameplay().draw_count(), 0);
+    // A 1 XP gem collected without reaching the 5 XP threshold grants no level or life.
+    let mut value = snapshot_value(&build(&fx, OpeningSkillSelection::Empty, &[]));
+    value["gems"] = staged_gem_store(&[(1, 0, 1)]);
+    let mut one_xp = restore_value(&fx, value).expect("1 XP gem snapshot restores");
+    let mut one_rng = rng_streams(4);
+    let outcome = step(&mut one_xp, 1, 0, 0, &mut one_rng);
+    assert_eq!(outcome.pickup.collected_xp, 1);
+    assert!(outcome.pickup.levelled.is_empty());
+    assert_eq!(one_xp.total_xp(), 1);
+    assert_eq!(one_xp.level(), 1);
+    assert_eq!(one_xp.pending_level_ups(), 0);
+    assert_eq!(
+        (
+            outcome.hero_health_after.current(),
+            outcome.hero_health_after.max()
+        ),
+        (160, 160)
+    );
+}
+
+#[test]
+fn level_life_gain_leaves_cast_rng_actor_death_positions_and_ids_unchanged() {
+    let fx = fixtures();
+
+    // (A) Empty selection + attacking Zombie + 5 XP collected: only hero level/health/XP change
+    // relative to a same-seed control with no covering gem. Monster state, skill mask/cooldowns,
+    // projectile/gem ID counters and RNG draws are identical.
+    let spawns = [spawn(1, MonsterKind::Zombie1, 20, 0)];
+    let mut leveled = world_with_staged_gems(
+        &fx,
+        OpeningSkillSelection::Empty,
+        &spawns,
+        &[(1, 0, 5), (400, 0, 9)],
+    );
+    let mut control_value = snapshot_value(&build(&fx, OpeningSkillSelection::Empty, &spawns));
+    control_value["gems"] = staged_gem_store(&[(400, 0, 9)]);
+    let mut control = restore_value(&fx, control_value).expect("control restores");
+    let mut leveled_rng = rng_streams(77);
+    let mut control_rng = rng_streams(77);
+    let leveled_out = step(&mut leveled, 1, 0, 0, &mut leveled_rng);
+    let control_out = step(&mut control, 1, 0, 0, &mut control_rng);
+    assert_eq!(leveled_out.monster_events, control_out.monster_events);
+    assert_eq!(leveled_out.hero_damage_half, control_out.hero_damage_half);
+    assert_eq!(rng_value(&leveled_rng), rng_value(&control_rng));
+    assert_eq!(
+        leveled_rng.gameplay().draw_count(),
+        1,
+        "one Zombie pick draw; no cast RNG"
+    );
+    assert_eq!(
+        leveled.actors(),
+        control.actors(),
+        "monster positions/modes/clocks unchanged"
+    );
+    let zombie = leveled.actor(MonsterId::new(1)).expect("zombie");
+    assert_eq!(zombie.position(), point_units(20, 0));
+    assert_eq!(zombie.action_clock_units(), 0);
+    assert_eq!(zombie.cooldown_units(), 0);
+    assert_eq!(zombie.chilled_for_units(), 0);
+    assert!(matches!(
+        zombie.mode(),
+        MonsterMode::Attack {
+            event_fired: false,
+            ..
+        }
+    ));
+    assert_eq!(leveled.skills(), control.skills());
+    for kind in SkillKind::ALL {
+        assert!(!leveled.skills().is_known(kind));
+        assert_eq!(leveled.skills().cooldown(kind).remaining_units(), 0);
+    }
+    assert_eq!(leveled.projectiles(), control.projectiles());
+    assert_eq!(leveled.projectiles().next_id(), 1);
+    assert!(leveled.projectiles().is_empty());
+    // Gem IDs: two preloaded gems (ids 1 and 2), near id 1 collected; id counter is 3, the
+    // remaining far gem id 2 keeps its position/value, and the life helper allocated nothing.
+    assert_eq!(leveled.gems().next_id(), 3);
+    assert_eq!(leveled.gems().gem_count(), 1);
+    let remaining = leveled.gems().gems()[0];
+    assert_eq!(remaining.id().get(), 2);
+    assert_eq!(remaining.position(), point_units(400, 0));
+    assert_eq!(remaining.value_xp(), 9);
+    assert_eq!(
+        (leveled.hero_health().current(), leveled.hero_health().max()),
+        (168, 168)
+    );
+    assert_eq!(leveled.level(), 2);
+    assert_eq!(leveled.pending_level_ups(), 1);
+    assert_eq!(
+        (control.hero_health().current(), control.hero_health().max()),
+        (160, 160)
+    );
+    assert_eq!(control.level(), 1);
+
+    // (B) Selected Fire Bolt kills a Fallen at its authoritative position; the kill spot, gem
+    // spawn ID/value/position, cooldown, RNG and dead actor state match a same-seed control,
+    // while the 4 pre-existing XP + 1 collected kill XP crosses level 2 and raises hero life.
+    let spawns = [spawn(1, MonsterKind::Fallen1, 15, 0)];
+    let mut leveled_value = snapshot_value(&build(
+        &fx,
+        OpeningSkillSelection::Opening(OpeningSkill::FireBolt),
+        &spawns,
+    ));
+    leveled_value["experience"] = json!({
+        "schema_version": 1,
+        "level": 1,
+        "total_xp": 4,
+        "pending_level_ups": 0,
+    });
+    let mut leveled = restore_value(&fx, leveled_value).expect("4 XP snapshot restores");
+    let mut control = build(
+        &fx,
+        OpeningSkillSelection::Opening(OpeningSkill::FireBolt),
+        &spawns,
+    );
+    let mut leveled_rng = rng_streams(88);
+    let mut control_rng = rng_streams(88);
+    let leveled_out = step(&mut leveled, 1, 0, 0, &mut leveled_rng);
+    let control_out = step(&mut control, 1, 0, 0, &mut control_rng);
+    assert_eq!(rng_value(&leveled_rng), rng_value(&control_rng));
+    assert_eq!(leveled_out.hits.len(), 1);
+    assert_eq!(control_out.hits.len(), 1);
+    assert_eq!(
+        leveled_out.hits[0].kill_notice,
+        control_out.hits[0].kill_notice
+    );
+    let notice = leveled_out.hits[0].kill_notice.expect("kill notice");
+    assert_eq!(notice.foe_id, MonsterId::new(1));
+    assert_eq!(
+        notice.spot,
+        point_units(15, 0),
+        "dying position unchanged by life gain"
+    );
+    assert_eq!(notice.experience_points, 1);
+    assert_eq!(
+        leveled_out.hits[0].gem_spawned,
+        control_out.hits[0].gem_spawned
+    );
+    assert_eq!(
+        leveled_out.hits[0].gem_spawned.map(|gem| gem.get()),
+        Some(1)
+    );
+    assert_eq!(
+        leveled_out.hits[0].actor_health_after,
+        control_out.hits[0].actor_health_after
+    );
+    assert_eq!(leveled.actors(), control.actors());
+    let fallen = leveled.actor(MonsterId::new(1)).expect("fallen actor");
+    assert!(!fallen.is_targetable());
+    assert_eq!(fallen.position(), point_units(15, 0));
+    assert_eq!(fallen.health().current(), 0);
+    assert_eq!(leveled.skills(), control.skills());
+    assert_eq!(
+        leveled
+            .skills()
+            .cooldown(SkillKind::FireBolt)
+            .remaining_units(),
+        24_500
+    );
+    assert_eq!(leveled.projectiles().next_id(), 2);
+    assert_eq!(control.projectiles().next_id(), 2);
+    assert_eq!(leveled.gems().next_id(), 2);
+    assert_eq!(control.gems().next_id(), 2);
+    assert_eq!(leveled.gems().gem_count(), 0);
+    assert_eq!(leveled_out.pickup.collected_xp, 1);
+    assert_eq!(
+        leveled_out.pickup.levelled,
+        vec![Levelled {
+            level: 2,
+            pending: 1
+        }]
+    );
+    assert_eq!(leveled.level(), 2);
+    assert_eq!(leveled.total_xp(), 5);
+    assert_eq!(
+        (leveled.hero_health().current(), leveled.hero_health().max()),
+        (168, 168)
+    );
+    assert_eq!(control_out.pickup.collected_xp, 1);
+    assert!(control_out.pickup.levelled.is_empty());
+    assert_eq!(control.level(), 1);
+    assert_eq!(control.total_xp(), 1);
+    assert_eq!(
+        (control.hero_health().current(), control.hero_health().max()),
+        (160, 160)
+    );
+}
+
+fn restore_snapshot_json(fx: &Fixtures, value: Value) -> Result<NormalCombatWorld, String> {
+    let parsed: NormalWorldSnapshot =
+        serde_json::from_value(value).map_err(|error| error.to_string())?;
+    NormalCombatWorld::restore(parsed, &fx.base, &fx.opening, &fx.encounter)
+        .map_err(|error| error.to_string())
+}
+
+#[test]
+fn saved_level_health_roundtrips_partial_odd_values_and_rejects_forged_bounds() {
+    let fx = fixtures();
+    let base = build(&fx, OpeningSkillSelection::Empty, &[]);
+
+    // Reach level 2 (5 XP) and level 3 (14 XP) through the real pickup step.
+    let make_level = |xp: u64, expected_level: u32| -> NormalCombatWorld {
+        let mut value = snapshot_value(&base);
+        value["gems"] = staged_gem_store(&[(1, 0, xp)]);
+        let mut world = restore_value(&fx, value).expect("level setup restores");
+        let mut rng = rng_streams(9);
+        let outcome = step(&mut world, 1, 0, 0, &mut rng);
+        assert_eq!(world.level(), expected_level);
+        assert!(outcome.pickup.levelled.len() as u32 == expected_level - 1);
+        world
+    };
+    let l2 = make_level(5, 2);
+    let l3 = make_level(14, 3);
+    assert_eq!(
+        (l2.hero_health().current(), l2.hero_health().max()),
+        (168, 168)
+    );
+    assert_eq!(
+        (l3.hero_health().current(), l3.hero_health().max()),
+        (176, 176)
+    );
+    assert_eq!(l2.pending_level_ups(), 1);
+    assert_eq!(l3.pending_level_ups(), 2);
+    assert_eq!(l2.total_xp(), 5);
+    assert_eq!(l3.total_xp(), 14);
+
+    // L2 with an ordinary odd partial half value round-trips exactly and is not recomputed or
+    // healed on step; continued stepping is byte-identical to the restored copy.
+    let mut l2_partial = snapshot_value(&l2);
+    l2_partial["hero_health"] = json!({"current": 151, "max": 168});
+    let l2_text = serde_json::to_string(
+        &serde_json::from_value::<NormalWorldSnapshot>(l2_partial.clone())
+            .expect("generic L2 partial parses"),
+    )
+    .unwrap();
+    let parsed: NormalWorldSnapshot =
+        serde_json::from_str(&l2_text).expect("L2 partial strict parse");
+    assert_eq!(serde_json::to_string(&parsed).unwrap(), l2_text);
+    let mut restarted_l2 = NormalCombatWorld::restore(parsed, &fx.base, &fx.opening, &fx.encounter)
+        .expect("L2 odd partial restores");
+    assert_eq!(
+        (
+            restarted_l2.hero_health().current(),
+            restarted_l2.hero_health().max()
+        ),
+        (151, 168)
+    );
+    assert_eq!(restarted_l2.view().hero_health_half, 151);
+    assert_eq!(restarted_l2.view().hero_max_health_half, 168);
+    let mut restarted_rng = rng_streams(12);
+    let restarted_out = step(&mut restarted_l2, 2, 0, 0, &mut restarted_rng);
+    assert_eq!(
+        (
+            restarted_out.hero_health_after.current(),
+            restarted_out.hero_health_after.max()
+        ),
+        (151, 168)
+    );
+    assert!(!restarted_out.hero_died);
+    assert_eq!(restarted_l2.level(), 2);
+    assert_eq!(restarted_l2.pending_level_ups(), 1);
+
+    // L3 odd partial half value round-trips exactly too.
+    let mut l3_partial = snapshot_value(&l3);
+    l3_partial["hero_health"] = json!({"current": 143, "max": 176});
+    let l3_text = serde_json::to_string(
+        &serde_json::from_value::<NormalWorldSnapshot>(l3_partial.clone())
+            .expect("generic L3 partial parses"),
+    )
+    .unwrap();
+    let parsed: NormalWorldSnapshot = serde_json::from_str(&l3_text).expect("L3 partial parse");
+    assert_eq!(serde_json::to_string(&parsed).unwrap(), l3_text);
+    let mut restarted_l3 = NormalCombatWorld::restore(parsed, &fx.base, &fx.opening, &fx.encounter)
+        .expect("L3 odd partial restores");
+    assert_eq!(
+        (
+            restarted_l3.hero_health().current(),
+            restarted_l3.hero_health().max()
+        ),
+        (143, 176)
+    );
+    assert_eq!(restarted_l3.level(), 3);
+    assert_eq!(restarted_l3.total_xp(), 14);
+    assert_eq!(restarted_l3.pending_level_ups(), 2);
+    let mut restarted_l3_rng = rng_streams(13);
+    let restarted_l3_out = step(&mut restarted_l3, 2, 0, 0, &mut restarted_l3_rng);
+    assert_eq!(
+        (
+            restarted_l3_out.hero_health_after.current(),
+            restarted_l3_out.hero_health_after.max()
+        ),
+        (143, 176)
+    );
+
+    // Valid level-2 partial 150/168 + 9 XP gain: +8 current and +8 max only for the one new
+    // level (158/176), never overwritten to maximum.
+    let mut l2_gain_value = snapshot_value(&l2);
+    l2_gain_value["hero_health"] = json!({"current": 150, "max": 168});
+    l2_gain_value["gems"] = staged_gem_store(&[(1, 0, 9)]);
+    let mut l2_gain = restore_value(&fx, l2_gain_value).expect("L2 150/168 + 9 XP restores");
+    let mut l2_gain_rng = rng_streams(14);
+    let gain_out = step(&mut l2_gain, 1, 0, 0, &mut l2_gain_rng);
+    assert_eq!(gain_out.pickup.collected_xp, 9);
+    assert_eq!(
+        gain_out.pickup.levelled,
+        vec![Levelled {
+            level: 3,
+            pending: 2
+        }]
+    );
+    assert_eq!(
+        (
+            gain_out.hero_health_after.current(),
+            gain_out.hero_health_after.max()
+        ),
+        (158, 176)
+    );
+    assert_eq!(l2_gain.total_xp(), 14);
+    assert_eq!(l2_gain.level(), 3);
+    assert_eq!(l2_gain.pending_level_ups(), 2);
+    assert!(l2_gain.hero_health().current() < l2_gain.hero_health().max());
+
+    // Forged health/level cross-fields must fail typed with no world/RNG mutation and no
+    // rewrite of the parsed snapshot.
+    let originals = [
+        ("l2", snapshot_value(&l2), 168_u32),
+        ("l3", snapshot_value(&l3), 176_u32),
+    ];
+    for (label, original, expected_max) in &originals {
+        let level = if *label == "l2" { 2 } else { 3 };
+        let cases: Vec<(&str, Value)> = vec![
+            // Old level-1 max 160 at level 2/3.
+            ("old_160_max", json!({"current": 150, "max": 160})),
+            // Wrong level max swapped between levels.
+            (
+                "swapped_max",
+                json!({"current": 150, "max": if level == 2 { 176 } else { 168 }}),
+            ),
+            // Full-health but wrong max.
+            (
+                "full_wrong_max",
+                json!({"current": *expected_max + 8, "max": *expected_max + 8}),
+            ),
+        ];
+        for (case, health) in cases {
+            let mut forged = original.clone();
+            forged["hero_health"] = health.clone();
+            match serde_json::from_value::<NormalWorldSnapshot>(forged.clone()) {
+                Err(error) => {
+                    // Strict snapshot parsing already derives the expected level max, so the
+                    // forged cross-field rejects before any snapshot/world exists.
+                    assert!(
+                        error.to_string().contains("snapshot hero max half health"),
+                        "{label}/{case}: unexpected parse error {error}"
+                    );
+                }
+                Ok(parsed) => {
+                    // If a path ever yields a structural snapshot, restore must still reject it
+                    // typed without rewriting the snapshot bytes.
+                    let parsed_text = serde_json::to_string(&parsed).unwrap();
+                    let parsed_clone = parsed.clone();
+                    let error =
+                        NormalCombatWorld::restore(parsed, &fx.base, &fx.opening, &fx.encounter)
+                            .expect_err("forged max must reject");
+                    assert!(
+                        matches!(error, NormalWorldError::InvalidSnapshot { .. }),
+                        "{label}/{case}: unexpected error {error:?}"
+                    );
+                    assert_eq!(
+                        serde_json::to_string(&parsed_clone).unwrap(),
+                        parsed_text,
+                        "{label}/{case}: rejected snapshot must not be rewritten"
+                    );
+                }
+            }
+        }
+        // Current > max is rejected structurally by HealthHalf.
+        let mut over = original.clone();
+        over["hero_health"] = json!({"current": *expected_max + 1, "max": *expected_max});
+        assert!(
+            serde_json::from_value::<NormalWorldSnapshot>(over).is_err(),
+            "{label}: current > max must reject"
+        );
+        // Full max allowed only with current <= max and exact level max.
+        let mut exact = original.clone();
+        exact["hero_health"] = json!({"current": 0, "max": *expected_max});
+        let restored_zero =
+            restore_value(&fx, exact).expect("dead 0/derived-max snapshot restores");
+        assert_eq!(
+            (
+                restored_zero.hero_health().current(),
+                restored_zero.hero_health().max()
+            ),
+            (0, *expected_max)
+        );
+        // Level 1 with level-2/3 max is forged.
+        let mut l1_forged = snapshot_value(&base);
+        l1_forged["hero_health"] = json!({"current": 160, "max": *expected_max});
+        if *expected_max != 160 {
+            assert!(
+                restore_snapshot_json(&fx, l1_forged).is_err(),
+                "{label}: level-1 snapshot with non-160 max must reject"
+            );
+        }
+    }
+
+    // Invalid experience levels/curves reject typed (level 4 unsupported curve, level 0,
+    // incoherent pending/total).
+    let mut l4 = snapshot_value(&l3);
+    l4["experience"] = json!({
+        "schema_version": 1,
+        "level": 4,
+        "total_xp": 23,
+        "pending_level_ups": 3,
+    });
+    l4["hero_health"] = json!({"current": 184, "max": 184});
+    let error = restore_snapshot_json(&fx, l4).expect_err("level 4 unsupported curve rejects");
+    assert!(
+        error.contains("experience gain beyond the verified level-3 threshold"),
+        "{error}"
+    );
+    let mut l0 = snapshot_value(&base);
+    l0["experience"] = json!({
+        "schema_version": 1,
+        "level": 0,
+        "total_xp": 0,
+        "pending_level_ups": 0,
+    });
+    assert!(restore_snapshot_json(&fx, l0).is_err(), "level 0 rejects");
+    // Pending level-ups may legitimately be consumed by the parent's card offer (level 2 with
+    // pending 0 is valid, life/max still derive from the level), but pending beyond the gained
+    // levels is invalid.
+    let mut consumed_pending = snapshot_value(&l2);
+    consumed_pending["experience"] = json!({
+        "schema_version": 1,
+        "level": 2,
+        "total_xp": 5,
+        "pending_level_ups": 0,
+    });
+    let after_card = restore_snapshot_json(&fx, consumed_pending)
+        .expect("consumed pending level-up at level 2 with its 168 max restores");
+    assert_eq!(after_card.pending_level_ups(), 0);
+    assert_eq!(
+        (
+            after_card.hero_health().current(),
+            after_card.hero_health().max()
+        ),
+        (168, 168)
+    );
+    let mut bad_pending = snapshot_value(&l2);
+    bad_pending["experience"] = json!({
+        "schema_version": 1,
+        "level": 2,
+        "total_xp": 5,
+        "pending_level_ups": 2,
+    });
+    assert!(
+        restore_snapshot_json(&fx, bad_pending).is_err(),
+        "pending mismatch rejects"
+    );
+    let mut bad_total = snapshot_value(&l2);
+    bad_total["experience"] = json!({
+        "schema_version": 1,
+        "level": 2,
+        "total_xp": 4,
+        "pending_level_ups": 1,
+    });
+    assert!(
+        restore_snapshot_json(&fx, bad_total).is_err(),
+        "total/level mismatch rejects"
+    );
+
+    // Next unsupported XP gain at level 3 fails typed while the world, health and RNG remain
+    // unchanged. (L3 176/176 + 1 XP gem in collection radius.)
+    let mut l3_gain_value = snapshot_value(&l3);
+    l3_gain_value["gems"] = staged_gem_store(&[(1, 0, 1)]);
+    let mut l3_gain = restore_value(&fx, l3_gain_value).expect("L3 + 1 XP setup restores");
+    let before_world = snapshot_value(&l3_gain);
+    let mut gain_rng = rng_streams(22);
+    let before_rng = rng_value(&gain_rng);
+    let error = l3_gain
+        .step(tick(1), point_units(0, 0), &mut gain_rng)
+        .expect_err("XP past level 3 rejects");
+    assert_eq!(
+        error,
+        NormalWorldError::Pickup(PickupError::UnsupportedSubsequentCurve)
+    );
+    assert_eq!(snapshot_value(&l3_gain), before_world);
+    assert_eq!(rng_value(&gain_rng), before_rng);
+    assert_eq!(gain_rng.gameplay().draw_count(), 0);
+    assert_eq!(
+        (l3_gain.hero_health().current(), l3_gain.hero_health().max()),
+        (176, 176)
+    );
+    assert_eq!(l3_gain.level(), 3);
+    assert_eq!(l3_gain.total_xp(), 14);
+    assert_eq!(l3_gain.pending_level_ups(), 2);
 }
 
 // ---------------------------------------------------------------------------
