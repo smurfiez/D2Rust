@@ -1,13 +1,29 @@
-//! D2Rust desktop shell: Gate 0 Bevy native rendering probe.
+//! D2Rust desktop shell: Gate 1 Bevy native demonstration app.
 //!
-//! No playable systems exist yet. The binary opens a native window showing one
-//! procedural square; closing the window returns [`AppExit::Success`] from
-//! Bevy's default window-close handling and exits the process with code 0.
+//! This binary owns only the native entrypoint. All app assembly, window
+//! configuration (including native window-close exit behavior), renderer
+//! selection and the demonstration scene live in the shared `d2s-bevy` crate.
+//! No playable systems exist yet.
 
-mod shell;
+use d2s_bevy::{AppExit, build_app};
 
-use bevy::app::AppExit;
-
+/// Native entrypoint running the shared demonstration app.
+///
+/// Closing the window returns the shared shell's [`AppExit`] (`Success`, code
+/// 0) from Bevy's default window-close handling.
 fn main() -> AppExit {
-    shell::build_app().run()
+    build_app().run()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn desktop_uses_the_shared_gate1_demonstration_identity() {
+        assert_eq!(d2s_bevy::APP_NAME, "D2Rust");
+        assert_eq!(d2s_bevy::APP_VERSION, env!("CARGO_PKG_VERSION"));
+        assert!(d2s_bevy::GATE_LABEL.contains("Gate 1"));
+        assert!(d2s_bevy::GATE_LABEL.contains("Classic 2D"));
+        assert!(d2s_bevy::WINDOW_TITLE.contains("Gate 1"));
+        assert!(d2s_bevy::CANVAS_SELECTOR.starts_with('#'));
+    }
 }

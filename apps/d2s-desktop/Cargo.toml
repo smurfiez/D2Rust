@@ -9,19 +9,8 @@ publish.workspace = true
 [lints]
 workspace = true
 
-# Gate 0 native Bevy shell probe. Same restricted feature set as `d2s-web`
-# (minus the wasm-only features/dependencies); no default features, no
-# multi_threaded, no 3d/ui collections, glTF, PBR, gamepad, clipboard, sysinfo,
-# audio or webgpu.
+# Gate 1 native app entrypoint. The shared `d2s-bevy` crate owns the restricted
+# Bevy feature selection, the re-exported `App`/`AppExit` entrypoint types,
+# window configuration and scene composition.
 [dependencies]
-bevy = { version = "=0.20.1", default-features = false, features = [
-    "2d_bevy_render",
-    "default_app",
-    "bevy_winit",
-    "mouse",
-    "keyboard",
-] }
-
-# Native Linux windowing backends only; never enabled on other targets.
-[target.'cfg(target_os = "linux")'.dependencies]
-bevy = { version = "=0.20.1", default-features = false, features = ["x11", "wayland"] }
+d2s-bevy = { path = "../../crates/d2s-bevy" }

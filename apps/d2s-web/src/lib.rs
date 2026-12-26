@@ -1,20 +1,29 @@
-//! Gate 0 web shell for D2Rust: the native+WASM Bevy compatibility probe.
+//! Gate 1 web entrypoint for D2Rust: the Bevy native+WASM demonstration shell.
 //!
 //! The crate is a `cdylib` (browser entrypoint) and `rlib` (native tests and
-//! future reuse). It contains no game mechanics: [`build_app`] assembles a 2D
-//! camera, a clear color and one procedural colored square so the browser build
-//! proves the selected Bevy feature set renders through WebGL2.
+//! future reuse). All app assembly, window configuration, renderer selection
+//! and scene composition live in the shared `d2s-bevy` crate; this app only
+//! owns the web entrypoint lifecycle and bootstrap-page contract. It contains
+//! no game mechanics and no playable systems yet.
 
-pub mod shell;
+/// Shared app builder re-exported for the browser entrypoint and native tests.
+pub use d2s_bevy::build_app;
 
-pub use shell::build_app;
+/// Shared application name for logical session/save identification.
+pub use d2s_bevy::APP_NAME;
+
+/// Shared crate/workspace version for logical session metadata.
+pub use d2s_bevy::APP_VERSION;
+
+/// Shared Gate 1 demonstration label (not a playable-build claim).
+pub const GATE_LABEL: &str = d2s_bevy::GATE_LABEL;
 
 /// Web schema version reserved for the future browser bootstrap contract.
 pub const WEB_SCHEMA_VERSION: u32 = 0;
 
-/// No playable web application has been started; only the rendering probe runs.
+/// Gate 1 demonstration label: the shell renders but no playable game exists.
 pub fn status() -> &'static str {
-    "D2Rust web foundation: no playable systems implemented yet (Gate 0 Bevy probe only)"
+    "D2Rust web Gate 1 demonstration shell: no playable systems implemented yet"
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -23,7 +32,7 @@ use wasm_bindgen::prelude::*;
 /// Browser entrypoint invoked by the generated `d2s_web.js` glue during `init()`.
 ///
 /// Installs a panic hook so Rust panics surface in the browser console, then
-/// runs the shared shell application. Only compiled for `wasm32`.
+/// runs the shared `d2s-bevy` demonstration app. Only compiled for `wasm32`.
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen(start)]
 pub fn start() {
@@ -33,83 +42,40 @@ pub fn start() {
 
 #[cfg(test)]
 mod tests {
-    use crate::shell;
+    use super::*;
 
-    const DESKTOP_SHELL: &str = include_str!("../../d2s-desktop/src/shell.rs");
-    const WEB_SHELL: &str = include_str!("shell.rs");
     const INDEX_HTML: &str = include_str!("../web/index.html");
     const SERVE_MJS: &str = include_str!("../../../web-host/serve.mjs");
     const WEB_HOST_README: &str = include_str!("../../../web-host/README.md");
     const ROOT_GITIGNORE: &str = include_str!("../../../.gitignore");
 
-    const BEGIN_MARKER: &str = "// BEGIN shared-shell-config";
-    const END_MARKER: &str = "// END shared-shell-config";
-
-    /// Returns the `BEGIN`/`END`-delimited configuration block from a shell source file.
-    fn shared_config_block(source: &str) -> &str {
-        let start = source
-            .find(BEGIN_MARKER)
-            .expect("shell source is missing the BEGIN shared-shell-config marker");
-        let end = source
-            .find(END_MARKER)
-            .expect("shell source is missing the END shared-shell-config marker");
-        assert!(start < end, "shared config markers are out of order");
-        &source[start..end + END_MARKER.len()]
-    }
-
     #[test]
-    fn foundation_is_explicitly_not_playable() {
-        assert!(super::status().contains("no playable systems"));
-        assert_eq!(super::WEB_SCHEMA_VERSION, 0);
-    }
-
-    #[test]
-    fn desktop_and_web_shells_share_identical_config_block() {
-        let web_block = shared_config_block(WEB_SHELL);
-        let desktop_block = shared_config_block(DESKTOP_SHELL);
-        assert_eq!(web_block, desktop_block);
-
-        // The shared block is the source of truth for the runtime constants.
-        assert!(
-            web_block.contains("pub const WINDOW_TITLE: &str = \"D2Rust - Gate 0 Bevy probe\";")
-        );
-        assert!(web_block.contains("pub const CANVAS_SELECTOR: &str = \"#bevy\";"));
-        assert_eq!(shell::WINDOW_TITLE, "D2Rust - Gate 0 Bevy probe");
-        assert_eq!(shell::CANVAS_SELECTOR, "#bevy");
-    }
-
-    #[test]
-    fn desktop_shell_uses_the_same_window_and_scene_contract() {
-        for required in [
-            "DefaultPlugins",
-            ".set(window_plugin())",
-            "app.insert_resource(ClearColor(CLEAR_COLOR));",
-            "app.add_systems(Startup, spawn_probe_scene);",
-            "Sprite::from_color(",
-            "fit_canvas_to_parent: true,",
-        ] {
-            assert!(
-                DESKTOP_SHELL.contains(required),
-                "desktop shell no longer matches the shared contract; missing: {required}"
-            );
-            assert!(
-                WEB_SHELL.contains(required),
-                "web shell no longer matches the shared contract; missing: {required}"
-            );
-        }
+    fn demonstration_app_is_labeled_and_not_playable() {
+        assert_eq!(APP_NAME, d2s_bevy::APP_NAME);
+        assert_eq!(APP_NAME, "D2Rust");
+        assert_eq!(APP_VERSION, d2s_bevy::APP_VERSION);
+        assert_eq!(APP_VERSION, env!("CARGO_PKG_VERSION"));
+        assert!(GATE_LABEL.contains("Gate 1"));
+        assert_eq!(WEB_SCHEMA_VERSION, 0);
+        let label = status();
+        assert!(label.contains("Gate 1 demonstration"));
+        assert!(label.contains("no playable systems"));
     }
 
     #[test]
     fn web_index_html_matches_canvas_and_bootstrap_contract() {
-        let canvas_id = shell::CANVAS_SELECTOR
+        let canvas_id = d2s_bevy::CANVAS_SELECTOR
             .strip_prefix('#')
-            .expect("web canvas selector must stay id-based for index.html");
+            .expect("shared canvas selector must stay id-based for index.html");
         assert!(INDEX_HTML.contains(&format!("<canvas id=\"{canvas_id}\"")));
-        assert!(INDEX_HTML.contains(&format!("<title>{}</title>", shell::WINDOW_TITLE)));
+        assert!(INDEX_HTML.contains(&format!("<title>{}</title>", d2s_bevy::WINDOW_TITLE)));
         assert!(INDEX_HTML.contains("<script type=\"module\">"));
         // The generated bindgen glue is emitted with `--out-name d2s_web`.
         assert!(INDEX_HTML.contains("import init from \"./d2s_web.js\";"));
         assert!(INDEX_HTML.contains("await init()"));
+        assert!(INDEX_HTML.contains("id=\"shell-status\""));
+        assert!(INDEX_HTML.contains("Gate 1"));
+        assert!(INDEX_HTML.contains("failed to start"));
     }
 
     #[test]
@@ -135,7 +101,16 @@ mod tests {
         assert!(SERVE_MJS.contains("'.wasm', 'application/wasm'"));
         assert!(SERVE_MJS.contains("'.js', 'text/javascript; charset=utf-8'"));
         assert!(SERVE_MJS.contains("join(REPO_ROOT, 'artifacts', 'web')"));
-        assert!(SERVE_MJS.contains("method !== 'HEAD'") || SERVE_MJS.contains("'HEAD'"));
+        assert!(SERVE_MJS.contains("method !== 'GET' && method !== 'HEAD'"));
+    }
+
+    #[test]
+    fn web_host_pack_mount_is_explicit_opt_in_only() {
+        assert!(SERVE_MJS.contains("export const PACK_PREFIX = '/pack/';"));
+        assert!(SERVE_MJS.contains("'--pack-root'"));
+        assert!(SERVE_MJS.contains("pack root is not enabled"));
+        assert!(SERVE_MJS.contains("export const PACK_MIME_TYPES"));
+        assert!(SERVE_MJS.contains("'Cache-Control': 'no-store'"));
     }
 
     #[test]
@@ -150,16 +125,21 @@ mod tests {
     #[test]
     fn web_host_readme_documents_exact_build_and_serve_commands() {
         for command in [
+            "cargo fmt --all -- --check",
+            "cargo test -p d2s-web --locked",
+            "cargo test -p d2s-desktop --locked",
             "cargo build -p d2s-desktop --locked",
             "cargo build -p d2s-web --target wasm32-unknown-unknown --release --locked",
             "wasm-bindgen --target web --out-dir artifacts/web --out-name d2s_web target/wasm32-unknown-unknown/release/d2s_web.wasm",
             "cp apps/d2s-web/web/index.html artifacts/web/index.html",
             "node web-host/serve.mjs",
             "node --test web-host/serve.test.mjs",
+            "node --test web-host/serve.pack.test.mjs",
+            "--pack-root <dir>",
         ] {
             assert!(
                 WEB_HOST_README.contains(command),
-                "web-host/README.md is missing the documented command: {command}"
+                "web-host/README.md is missing the documented command/contract: {command}"
             );
         }
     }

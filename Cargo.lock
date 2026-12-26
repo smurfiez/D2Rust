@@ -2398,7 +2398,7 @@ dependencies = [
 name = "d2s-desktop"
 version = "0.0.0"
 dependencies = [
- "bevy",
+ "d2s-bevy",
 ]
 
 [[package]]
@@ -2420,8 +2420,8 @@ dependencies = [
 name = "d2s-web"
 version = "0.0.0"
 dependencies = [
- "bevy",
  "console_error_panic_hook",
+ "d2s-bevy",
  "wasm-bindgen",
 ]
 
