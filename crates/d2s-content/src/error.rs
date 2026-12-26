@@ -106,7 +106,10 @@ impl ContentError {
             ContentError::UnknownField { .. } => "UNKNOWN_FIELD",
             ContentError::Duplicate { .. } => "DUPLICATE",
             ContentError::InvalidId { .. } => "INVALID_ID",
-            ContentError::Unsupported { .. } => "UNSUPPORTED",
+            // Preserve the specific Node-compatible code (e.g.
+            // SOURCE_UNUSED / UNAPPROVED_STOCK_METADATA) rather than
+            // flattening it to a generic outer label.
+            ContentError::Unsupported { code, .. } => code,
             ContentError::RecordTypeUnsupported { .. } => "RECORD_TYPE_UNSUPPORTED",
             ContentError::RecordTypeMismatch { .. } => "RECORD_TYPE_MISMATCH",
             ContentError::ExtractorUnsupported { .. } => "EXTRACTOR_UNSUPPORTED",
@@ -116,8 +119,12 @@ impl ContentError {
             ContentError::SourceNotAuthoritative { .. } => "SOURCE_NOT_AUTHORITATIVE",
             ContentError::ClassContextInvalid { .. } => "CLASS_CONTEXT_INVALID",
             ContentError::ClassGenericFieldForbidden { .. } => "CLASS_GENERIC_FIELD_FORBIDDEN",
-            ContentError::PathPolicy { .. } => "PATH_POLICY",
-            ContentError::ForbiddenContent { .. } => "FORBIDDEN_CONTENT",
+            // Preserve the specific Node policy code (e.g.
+            // MACHINE_SPECIFIC_PATH, MEDIA_METADATA_REJECTED,
+            // PATH_EXTENSION_REJECTED, EMBEDDED_MEDIA_REJECTED) instead of
+            // overriding callers with a generic outer label.
+            ContentError::PathPolicy { code, .. } => code,
+            ContentError::ForbiddenContent { code, .. } => code,
             ContentError::RecordHashMismatch { .. } => "RECORD_HASH_MISMATCH",
             ContentError::ContentHashMismatch { .. } => "CONTENT_HASH_MISMATCH",
             ContentError::CanonicalJson { .. } => "CANONICAL_JSON_INVALID",

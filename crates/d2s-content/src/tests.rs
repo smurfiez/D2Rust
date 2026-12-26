@@ -575,8 +575,7 @@ fn input_schema_version_fields_and_duplicates_are_rejected() {
     assert!(matches!(error, ContentError::Duplicate { .. }));
 
     let mut value = parse_strict_json(BARBARIAN_INPUT).unwrap();
-    value["records"].as_array_mut().unwrap()[1]["id"] =
-        serde_json::json!("barbarian.base_attributes");
+    value["records"].as_array_mut().unwrap()[3]["id"] = serde_json::json!("run.first_hand");
     let error = parse_content_input(&manifest_json_without_hash(&value)).unwrap_err();
     assert!(matches!(error, ContentError::Duplicate { .. }));
 
@@ -939,6 +938,10 @@ fn source_report_maps_app_release_and_marks_stale_unverified() {
         Err(ContentError::UnverifiedContent { .. })
     ));
     let canonical = report.to_canonical_json().unwrap();
+    assert!(!canonical.ends_with('\n'));
+    let canonical_line = report.to_canonical_json_line().unwrap();
+    assert_eq!(canonical_line, format!("{canonical}\n"));
+    assert_eq!(SourceReport::parse_json(&canonical_line).unwrap(), report);
     assert!(canonical.contains("\"namespace\":\"app_release\""));
     assert!(canonical.contains("\"game_build\":\"20261224.1\""));
     assert!(!canonical.contains("installDir"));
@@ -1428,5 +1431,843 @@ fn exact_typed_record_hash_values_match_node_contract() {
     assert_eq!(
         compute_content_hash(manifest.reference(), manifest.sources(), manifest.records()).unwrap(),
         *manifest.content_hash()
+    );
+}
+
+#[test]
+#[allow(clippy::excessive_precision)]
+fn canonical_json_numbers_match_node_ecmascript_vectors() {
+    // Expected canonical text captured from the Node contract canonicalizer
+    // (`JSON.stringify(Object.is(v, -0) ? 0 : v)`) on 2026-12-26 with Node
+    // v26.15.1. Inputs are raw JSON number literals parsed identically by
+    // Node and serde_json.
+    let raw_array = "[0,-0,-0.0,1,-1,1.0,3.0,-42.0,0.1,0.2,0.30000000000000004,1.5,-1.5,0.000001,1e-6,1e-7,9.999999999999999e-7,1.0000000000000001e-6,2.5e-7,1.23e-7,1e-5,1e-4,1e20,999999999999999900000,1e21,1.234e21,1e22,-1e21,1e15,1e16,1e17,1e18,1e19,12345678901234567890,9007199254740992,9007199254740993,9007199254740994,5e-324,1.7976931348623157e308,1e-300,123456789012345678901234567890,0.000001234,0.0000001,100.0,100000000000000000000.0,-0.000001,-0.0000001,18446744073709551615,-9223372036854775808]";
+    let expected_array = "[0,0,0,1,-1,1,3,-42,0.1,0.2,0.30000000000000004,1.5,-1.5,0.000001,0.000001,1e-7,0.000001,0.0000010000000000000002,2.5e-7,1.23e-7,0.00001,0.0001,100000000000000000000,999999999999999900000,1e+21,1.234e+21,1e+22,-1e+21,1000000000000000,10000000000000000,100000000000000000,1000000000000000000,10000000000000000000,12345678901234567000,9007199254740992,9007199254740992,9007199254740994,5e-324,1.7976931348623157e+308,1e-300,1.2345678901234568e+29,0.000001234,1e-7,100,100000000000000000000,-0.000001,-1e-7,18446744073709552000,-9223372036854776000]";
+    let parsed = parse_strict_json(raw_array).unwrap();
+    assert_eq!(canonical_json(&parsed).unwrap(), expected_array);
+
+    let raw_object = r#"{"b":1e20,"a":[1e-6,-0,1e21],"z":{"y":1.0,"x":12345678901234567890}}"#;
+    let expected_object = r#"{"a":[0.000001,0,1e+21],"b":100000000000000000000,"z":{"x":12345678901234567000,"y":1}}"#;
+    let parsed = parse_strict_json(raw_object).unwrap();
+    assert_eq!(canonical_json(&parsed).unwrap(), expected_object);
+
+    // Direct f64 formatter vectors (including signed zero and finite extremes).
+    let vector_table: &[(f64, &str)] = &[
+        (0.0, "0"),
+        (-0.0, "0"),
+        (1.0, "1"),
+        (-42.0, "-42"),
+        (0.1, "0.1"),
+        (0.30000000000000004, "0.30000000000000004"),
+        (1e-6, "0.000001"),
+        (9.999999999999999e-7, "0.000001"),
+        (1.0000000000000001e-6, "0.0000010000000000000002"),
+        (1e-7, "1e-7"),
+        (-1e-6, "-0.000001"),
+        (-1e-7, "-1e-7"),
+        (2.5e-7, "2.5e-7"),
+        (1e20, "100000000000000000000"),
+        (999999999999999900000.0, "999999999999999900000"),
+        (1e21, "1e+21"),
+        (1.234e21, "1.234e+21"),
+        (-1e21, "-1e+21"),
+        (1e-300, "1e-300"),
+        (5e-324, "5e-324"),
+        (f64::MAX, "1.7976931348623157e+308"),
+    ];
+    for (value, expected) in vector_table {
+        assert_eq!(
+            format_finite_json_number(*value).unwrap(),
+            *expected,
+            "f64 vector {value:e}"
+        );
+        assert_eq!(
+            canonical_json(&serde_json::Value::from(*value)).unwrap(),
+            *expected,
+            "canonical Value vector {value:e}"
+        );
+    }
+
+    // Deterministic finite-only policy: NaN and infinities are invalid and
+    // never receive guessed numeric output. serde_json cannot store them as
+    // JSON numbers either.
+    for non_finite in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let error = format_finite_json_number(non_finite).unwrap_err();
+        assert!(matches!(error, ContentError::CanonicalJson { .. }));
+        assert!(serde_json::Number::from_f64(non_finite).is_none());
+    }
+
+    // The pinned four-fact manifest's old canonical JSON and hashes remain
+    // byte-identical after switching the formatter.
+    let manifest = expected_manifest();
+    assert_eq!(manifest.content_hash().as_str(), EXPECTED_CONTENT_HASH);
+    assert_eq!(
+        sha256_hex(manifest.to_canonical_json_line().unwrap().as_bytes()),
+        EXPECTED_CANONICAL_MANIFEST_SHA256
+    );
+}
+
+#[test]
+fn identifier_patterns_match_current_node_tools_exactly() {
+    // Positive parity with Node SOURCE_ID_PATTERN:
+    // /^[a-z][a-z0-9_-]*(?:\.[a-z0-9_-]+)+$/
+    for valid in [
+        "wiki.1source",
+        "wiki._source",
+        "wiki._x",
+        "wiki._",
+        "wiki.2d",
+        "wiki.source._",
+        "wiki.source.2",
+        "wiki.-source",
+        "wiki.source-2",
+        "a.b",
+        "a.b.c",
+        "wiki.__-9",
+        "wiki.attributes",
+        "wiki.skill-systems",
+        "stock.local",
+    ] {
+        assert!(is_valid_source_id(valid), "source id {valid:?}");
+        assert_eq!(SourceId::parse(valid).unwrap().as_str(), valid);
+    }
+    // Negative parity: only the first character of the whole id is restricted
+    // to [a-z]; empty segments, uppercase and disallowed characters fail.
+    for invalid in [
+        "1wiki.source",
+        "_wiki.source",
+        "-wiki.source",
+        "wiki.",
+        "wiki..x",
+        ".wiki",
+        "wiki",
+        "wiki.Upper",
+        "wiki.sp ace",
+        "wiki.so!urce",
+        "wiki.source+",
+    ] {
+        assert!(!is_valid_source_id(invalid), "source id {invalid:?}");
+        assert!(matches!(
+            SourceId::parse(invalid),
+            Err(ContentError::InvalidId {
+                kind: "source id",
+                ..
+            })
+        ));
+    }
+
+    // Positive parity with Node RECORD_ID_PATTERN:
+    // /^[a-z][a-z0-9_]*(?:\.[a-z0-9_]+)+$/
+    for valid in [
+        "barbarian.1record",
+        "barbarian._record",
+        "barbarian._",
+        "run.2",
+        "run._",
+        "a.b._",
+        "a.b.c",
+        "a_b.c_d",
+        "barbarian.__",
+        "run.first_hand",
+        "run.initial_skills",
+    ] {
+        assert!(is_valid_record_id(valid), "record id {valid:?}");
+        assert_eq!(RecordId::parse(valid).unwrap().as_str(), valid);
+    }
+    for invalid in [
+        "1barbarian.record",
+        "_run.first",
+        "barbarian.-record",
+        "barbarian.",
+        "barbarian..x",
+        ".run",
+        "run",
+        "run.X",
+        "run.a-b",
+        "run.a b",
+        "barbarian.record!",
+    ] {
+        assert!(!is_valid_record_id(invalid), "record id {invalid:?}");
+        assert!(matches!(
+            RecordId::parse(invalid),
+            Err(ContentError::InvalidId {
+                kind: "record id",
+                ..
+            })
+        ));
+    }
+
+    // Class ids keep the exact CLASS_ID_PATTERN /^[a-z][a-z0-9-]*$/ and no
+    // wildcard or empty class is accepted.
+    for valid in ["barbarian", "necromancer", "a", "barb-2"] {
+        assert!(is_valid_class_id(valid), "class id {valid:?}");
+        assert_eq!(ClassId::parse(valid).unwrap().as_str(), valid);
+    }
+    for invalid in [
+        "Barbarian",
+        "*",
+        "",
+        "barb_arian",
+        "1barb",
+        "barb*",
+        "barb arian",
+        "barb.arian",
+    ] {
+        assert!(!is_valid_class_id(invalid), "class id {invalid:?}");
+        assert!(matches!(
+            ClassId::parse(invalid),
+            Err(ContentError::InvalidId {
+                kind: "class id",
+                ..
+            })
+        ));
+    }
+
+    // The permissive later-segment identifiers work through the whole
+    // input-spec validator too (source `wiki.1source`, record id
+    // `barbarian.1record`), without injecting class context into generic
+    // run records or accepting wildcard classes.
+    let mut value = parse_strict_json(BARBARIAN_INPUT).unwrap();
+    value["sources"][0]["id"] = serde_json::json!("wiki.1source");
+    for record in value["records"].as_array_mut().unwrap() {
+        if record["id"] == "run.first_hand" {
+            record["id"] = serde_json::json!("run.2");
+        }
+        for source in record["sources"].as_array_mut().unwrap() {
+            if *source == serde_json::json!("wiki.attributes") {
+                *source = serde_json::json!("wiki.1source");
+            }
+        }
+    }
+    let input = parse_content_input(&manifest_json_without_hash(&value)).unwrap();
+    assert_eq!(input.sources()[0].id().as_str(), "wiki.1source");
+    assert!(
+        input
+            .record_spec(&RecordId::parse("run.2").unwrap())
+            .is_ok()
+    );
+    // Class-scoped record ids remain bound to validated class context; a
+    // permissive-looking suffix does not bypass that binding.
+    let mut class_mismatch = parse_strict_json(BARBARIAN_INPUT).unwrap();
+    class_mismatch["records"][0]["id"] = serde_json::json!("barbarian.1record");
+    let error = content_input_from_value(&class_mismatch).unwrap_err();
+    assert!(matches!(error, ContentError::ClassContextInvalid { .. }));
+    let generic = input
+        .record_spec(&RecordId::parse("run.2").unwrap())
+        .unwrap();
+    assert_eq!(generic.class_id(), None);
+
+    // Manifest assembly also accepts permissive later-segment ids for
+    // class-generic records and still rejects a wildcard class context.
+    let source_a = Source::new(
+        SourceId::parse("wiki.2d").unwrap(),
+        SourceKind::WikiHtml,
+        PortableRelativeUri::parse("wiki/a/index.html", "source uri", &[".html", ".htm"]).unwrap(),
+        Sha256Hex::parse(&"b".repeat(64)).unwrap(),
+        84299,
+        pinned_build(),
+    )
+    .unwrap();
+    let source_b = Source::new(
+        SourceId::parse("wiki._x").unwrap(),
+        SourceKind::WikiHtml,
+        PortableRelativeUri::parse("wiki/b/index.html", "source uri", &[".html", ".htm"]).unwrap(),
+        Sha256Hex::parse(&"c".repeat(64)).unwrap(),
+        84299,
+        pinned_build(),
+    )
+    .unwrap();
+    let fact = RecordFact {
+        id: RecordId::parse("run._2").unwrap(),
+        source_refs: vec![
+            SourceId::parse("wiki.2d").unwrap(),
+            SourceId::parse("wiki._x").unwrap(),
+        ],
+        data: RecordData::RunFirstHand {
+            hand_size: 3,
+            one_per_tree: true,
+            tree_count: 3,
+        },
+    };
+    let manifest =
+        ContentManifest::assemble(ReferencePin::pinned(), vec![source_a, source_b], vec![fact])
+            .unwrap();
+    assert!(manifest.record("run._2").is_ok());
+
+    let mut wildcard = parse_strict_json(BARBARIAN_INPUT).unwrap();
+    wildcard["records"][0]["args"]["class_id"] = serde_json::json!("*");
+    let error = parse_content_input(&manifest_json_without_hash(&wildcard)).unwrap_err();
+    assert!(matches!(error, ContentError::ClassContextInvalid { .. }));
+}
+
+fn description_error(description: &str) -> ContentError {
+    let mut value = parse_strict_json(BARBARIAN_INPUT).unwrap();
+    value["description"] = serde_json::json!(description);
+    content_input_from_value(&value).unwrap_err()
+}
+
+fn recompute_manifest_hashes(value: &mut serde_json::Value) {
+    let mut sources: Vec<serde_json::Value> = value["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|source| {
+            serde_json::json!({
+                "id": source["id"],
+                "kind": source["kind"],
+                "sha256": source["sha256"],
+                "bytes": source["bytes"],
+                "build": source["build"],
+                "build_match": source["build_match"],
+            })
+        })
+        .collect();
+    sources.sort_by(|a, b| compare_utf16(a["id"].as_str().unwrap(), b["id"].as_str().unwrap()));
+    let mut records = value["records"].as_array().unwrap().clone();
+    records.sort_by(|a, b| compare_utf16(a["id"].as_str().unwrap(), b["id"].as_str().unwrap()));
+    for record in records.iter_mut() {
+        let id = record["id"].as_str().unwrap().to_owned();
+        let record_type = RecordType::parse(record["type"].as_str().unwrap()).unwrap();
+        let data =
+            RecordData::from_json_value(record_type, &record["data"], &id, "records.data").unwrap();
+        let refs: Vec<SourceId> = record["source_refs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|source| SourceId::parse(source.as_str().unwrap()).unwrap())
+            .collect();
+        let hash = compute_record_hash(&id, record_type, &refs, &data).unwrap();
+        record["record_hash"] = serde_json::json!(hash.as_str());
+    }
+    let content = serde_json::json!({
+        "reference": value["reference"].clone(),
+        "sources": sources,
+        "records": records,
+    });
+    let content_hash = hash_canonical(&content).unwrap();
+    value["records"] = serde_json::Value::Array(records);
+    value["content_hash"] = serde_json::json!(content_hash);
+}
+
+#[test]
+fn machine_path_policy_matches_node_case_and_boundary_rules() {
+    // Node MACHINE_PATH_PATTERN is case-insensitive, scans all occurrences
+    // (including embedded `xfile://a file:///...`), and requires its exact
+    // boundary set `^ [\s"'`(]` for path alternatives; `Library/Application
+    // Support` matches anywhere.
+    for description in [
+        "library/application support/evil",
+        "LIBRARY/APPLICATION SUPPORT/evil",
+        "fooLibrary/Application Supportbar",
+        "/users/smurf/x",
+        "/HOME/x",
+        "/Volumes/x",
+        "/private/x",
+        "/var/x",
+        "/tmp/x",
+        "/opt/x",
+        "/mnt/x",
+        "/media/x",
+        "/root/x",
+        "FILE:///etc/passwd",
+        "file:///etc/passwd",
+        "xfile://a file:///etc/passwd",
+        "(file:///etc/passwd)",
+        "(/Users/x",
+        "\t/Users/x",
+        "\u{00a0}/Users/x",
+        "note\n/Users/x",
+        "C:\\Users\\x",
+        "z:\\x",
+        "path C:\\Users\\x end",
+    ] {
+        let error = description_error(description);
+        assert_eq!(
+            error.code(),
+            "MACHINE_SPECIFIC_PATH",
+            "description {description:?}: {error:?}"
+        );
+        assert!(matches!(error, ContentError::ForbiddenContent { .. }));
+    }
+    // Boundary/grammar cases the Node regex does not match are not
+    // silently rejected by an expanded boundary set.
+    for description in [
+        "xfile://a",
+        "=/Users/x",
+        "x/Users/x",
+        "/Users",
+        "C:/Users/x",
+        "plain semantic description",
+    ] {
+        let mut value = parse_strict_json(BARBARIAN_INPUT).unwrap();
+        value["description"] = serde_json::json!(description);
+        let parsed = content_input_from_value(&value);
+        assert!(
+            parsed.is_ok(),
+            "description {description:?} should be allowed by exact Node grammar: {:?}",
+            parsed.err()
+        );
+    }
+
+    // Data URI boundary parity with Node `(?:^|[\s"'`(=])data:[^\s"']*;base64,`.
+    for description in [
+        "data:a;base64,b",
+        "=data:a;base64,b",
+        "(data:a;base64,b",
+        " data:a;base64,b",
+        "DATA:IMAGE/PNG;BASE64,AAAA",
+    ] {
+        let error = description_error(description);
+        assert_eq!(
+            error.code(),
+            "EMBEDDED_MEDIA_REJECTED",
+            "description {description:?}: {error:?}"
+        );
+    }
+    for description in [":data:a;base64,b", "xdata:a;base64,b", "data:a;plain,b"] {
+        let mut value = parse_strict_json(BARBARIAN_INPUT).unwrap();
+        value["description"] = serde_json::json!(description);
+        assert!(
+            content_input_from_value(&value).is_ok(),
+            "description {description:?} should not match exact Node data-URI grammar"
+        );
+    }
+
+    // Long base64-like strings: >= 256 UTF-16 units matching
+    // ^[A-Za-z0-9+/]+={0,2}$ (up to two trailing '='); 255 units and three
+    // trailing '=' are accepted by the Node regex.
+    let long_ok_255 = "a".repeat(255);
+    let mut value = parse_strict_json(BARBARIAN_INPUT).unwrap();
+    value["description"] = serde_json::json!(long_ok_255);
+    assert!(content_input_from_value(&value).is_ok());
+
+    for rejected in [
+        "a".repeat(256),
+        format!("{}==", "a".repeat(254)),
+        format!("{}==", "a".repeat(255)),
+        format!("{}=", "a".repeat(255)),
+    ] {
+        let error = description_error(&rejected);
+        assert_eq!(
+            error.code(),
+            "EMBEDDED_BINARY_REJECTED",
+            "len {}",
+            rejected.len()
+        );
+    }
+    for accepted in [
+        format!("{}===", "a".repeat(256)),
+        format!("{}===", "a".repeat(255)),
+    ] {
+        let mut value = parse_strict_json(BARBARIAN_INPUT).unwrap();
+        value["description"] = serde_json::json!(accepted);
+        assert!(
+            content_input_from_value(&value).is_ok(),
+            "len {} should be accepted by exact Node base64-like regex",
+            accepted.len()
+        );
+    }
+}
+
+#[test]
+fn forbidden_key_policy_matches_node_separator_grammar() {
+    // Keys matching Node patterns are rejected before unknown-field checks.
+    for (key, label) in [
+        ("data_url", "MEDIA_METADATA_REJECTED"),
+        ("Data-Url", "UNKNOWN_FIELD"),
+        ("raw-bytes", "UNKNOWN_FIELD"),
+        ("raw_bytes", "MEDIA_METADATA_REJECTED"),
+        ("raw__bytes", "UNKNOWN_FIELD"),
+        ("asset-metadata", "UNKNOWN_FIELD"),
+        ("data__url", "UNKNOWN_FIELD"),
+        ("asset_metadata", "MEDIA_METADATA_REJECTED"),
+        ("assetmetadata", "MEDIA_METADATA_REJECTED"),
+        ("Local-Path", "MEDIA_METADATA_REJECTED"),
+        ("media_path", "MEDIA_METADATA_REJECTED"),
+        ("mediapath", "MEDIA_METADATA_REJECTED"),
+        ("sprite", "MEDIA_METADATA_REJECTED"),
+        ("fonts", "MEDIA_METADATA_REJECTED"),
+        ("world_hash", "LEGACY_WORLD_HASH_FORBIDDEN"),
+        ("WorldHash", "LEGACY_WORLD_HASH_FORBIDDEN"),
+        ("wo_rld_hash", "UNKNOWN_FIELD"),
+        ("js_world", "LEGACY_WORLD_HASH_FORBIDDEN"),
+        ("js__world", "UNKNOWN_FIELD"),
+        ("legacy_replay", "LEGACY_REPLAY_FIELD_FORBIDDEN"),
+        ("legacy-verdict", "LEGACY_REPLAY_FIELD_FORBIDDEN"),
+        ("legacyworld", "LEGACY_REPLAY_FIELD_FORBIDDEN"),
+        ("legacy_hash", "LEGACY_REPLAY_FIELD_FORBIDDEN"),
+        ("leg_acy_hash", "UNKNOWN_FIELD"),
+    ] {
+        let mut value = parse_strict_json(BARBARIAN_INPUT).unwrap();
+        value[key] = serde_json::json!("x");
+        let error = content_input_from_value(&value).unwrap_err();
+        assert_eq!(error.code(), label, "key {key:?}: {error:?}");
+    }
+}
+
+#[test]
+fn error_codes_preserve_specific_node_policy_codes_and_old_stable_codes() {
+    // Inner policy codes are retained rather than flattened.
+    assert_eq!(
+        description_error("/Users/smurf/x").code(),
+        "MACHINE_SPECIFIC_PATH"
+    );
+    assert_eq!(
+        description_error("sprites/hero.png").code(),
+        "MEDIA_METADATA_REJECTED"
+    );
+    let uri_error =
+        PortableRelativeUri::parse("wiki/attributes/index.txt", "test uri", &[".html", ".htm"])
+            .unwrap_err();
+    assert_eq!(uri_error.code(), "PATH_EXTENSION_REJECTED");
+    let uri_error = PortableRelativeUri::parse("wiki/hero.png", "test uri", &[".png"]).unwrap_err();
+    assert_eq!(uri_error.code(), "MEDIA_PATH_REJECTED");
+    let uri_error =
+        PortableRelativeUri::parse("wiki/.local/index.html", "test uri", &[".html"]).unwrap_err();
+    assert_eq!(uri_error.code(), "UNAPPROVED_LOCAL_PATH");
+    let uri_error =
+        PortableRelativeUri::parse("wiki/../index.html", "test uri", &[".html"]).unwrap_err();
+    assert_eq!(uri_error.code(), "PATH_INVALID");
+    let uri_error =
+        PortableRelativeUri::parse("/Users/x/index.html", "test uri", &[".html"]).unwrap_err();
+    assert_eq!(uri_error.code(), "MACHINE_SPECIFIC_PATH");
+
+    let mut value = parse_strict_json(BARBARIAN_INPUT).unwrap();
+    value["records"].as_array_mut().unwrap().truncate(2);
+    let error = content_input_from_value(&value).unwrap_err();
+    assert_eq!(error.code(), "SOURCE_UNUSED");
+
+    let mut value = parse_strict_json(LOCAL_STOCK_INPUT).unwrap();
+    value["sources"][0]["stamp_uri"] = serde_json::json!("itemstats.json");
+    let error = content_input_from_value(&value).unwrap_err();
+    assert_eq!(error.code(), "UNAPPROVED_STOCK_METADATA");
+
+    // Existing stable codes for non-policy categories remain unchanged.
+    let mut value = ReferencePin::pinned().to_json_value();
+    value["build"] = serde_json::json!("20261217.1");
+    let parsed_reference = ReferencePin::from_json_value(&value, "reference").unwrap();
+    assert_eq!(
+        parsed_reference.validate_pinned().unwrap_err().code(),
+        "PROVENANCE_MISMATCH"
+    );
+    assert_eq!(
+        format_finite_json_number(f64::NAN).unwrap_err().code(),
+        "CANONICAL_JSON_INVALID"
+    );
+    assert_eq!(parse_strict_json("{").unwrap_err().code(), "JSON_INVALID");
+    assert_eq!(
+        parse_strict_json(r#"{"a":1,"a":2}"#).unwrap_err().code(),
+        "DUPLICATE"
+    );
+    assert_eq!(
+        SourceId::parse("1wiki.source").unwrap_err().code(),
+        "INVALID_ID"
+    );
+    assert_eq!(
+        ContentError::UnverifiedContent {
+            detail: "x".to_owned()
+        }
+        .code(),
+        "UNVERIFIED_CONTENT"
+    );
+    assert_eq!(
+        ContentError::MissingContent {
+            detail: "x".to_owned()
+        }
+        .code(),
+        "MISSING_CONTENT"
+    );
+    assert_eq!(
+        ContentError::FieldInvalid {
+            path: "x".to_owned(),
+            detail: "y".to_owned()
+        }
+        .code(),
+        "FIELD_INVALID"
+    );
+    assert_eq!(
+        ContentError::UnknownField {
+            path: "x".to_owned(),
+            field: "y".to_owned()
+        }
+        .code(),
+        "UNKNOWN_FIELD"
+    );
+    assert_eq!(
+        ContentError::ClassContextInvalid {
+            record_id: "x".to_owned(),
+            detail: "y".to_owned()
+        }
+        .code(),
+        "CLASS_CONTEXT_INVALID"
+    );
+    assert_eq!(
+        ContentError::ClassGenericFieldForbidden {
+            record_id: "x".to_owned(),
+            field: "class_id".to_owned()
+        }
+        .code(),
+        "CLASS_GENERIC_FIELD_FORBIDDEN"
+    );
+    assert_eq!(
+        ContentError::RecordHashMismatch {
+            record_id: "x".to_owned(),
+            expected: "a".to_owned(),
+            actual: "b".to_owned()
+        }
+        .code(),
+        "RECORD_HASH_MISMATCH"
+    );
+    assert_eq!(
+        ContentError::ContentHashMismatch {
+            expected: "a".to_owned(),
+            actual: "b".to_owned()
+        }
+        .code(),
+        "CONTENT_HASH_MISMATCH"
+    );
+}
+
+#[test]
+fn portable_relative_uri_limit_counts_utf16_code_units() {
+    // `é` * 300 is 600 UTF-8 bytes but 300 UTF-16 code units, so the Node
+    // `uri.length > 512` limit accepts it.
+    let accepted = format!("wiki/{}/index.html", "é".repeat(300));
+    assert!(accepted.len() > 512);
+    assert!(accepted.encode_utf16().count() <= 512);
+    let uri = PortableRelativeUri::parse(&accepted, "test uri", &[".html"]).unwrap();
+    assert_eq!(uri.as_str(), accepted);
+
+    // Exactly 512 UTF-16 units is accepted; 513 is PATH_INVALID.
+    let exact_512 = format!("a/{}.html", "b".repeat(512 - 2 - 5));
+    assert_eq!(exact_512.encode_utf16().count(), 512);
+    assert!(PortableRelativeUri::parse(&exact_512, "test uri", &[".html"]).is_ok());
+    let over_513 = format!("a/{}.html", "b".repeat(513 - 2 - 5));
+    assert_eq!(over_513.encode_utf16().count(), 513);
+    let error = PortableRelativeUri::parse(&over_513, "test uri", &[".html"]).unwrap_err();
+    assert_eq!(error.code(), "PATH_INVALID");
+
+    // Surrogate-pair astral characters count as two UTF-16 code units.
+    let astral = format!("a/{}.html", "\u{1F600}".repeat(300));
+    assert!(astral.encode_utf16().count() > 512);
+    let error = PortableRelativeUri::parse(&astral, "test uri", &[".html"]).unwrap_err();
+    assert_eq!(error.code(), "PATH_INVALID");
+}
+
+#[test]
+fn class_scoped_record_ids_bind_to_validated_class_context() {
+    let input = parse_content_input(BARBARIAN_INPUT).unwrap();
+    let wiki_attributes = fixture_sources(&input)
+        .into_iter()
+        .find(|source| source.id().as_str() == "wiki.attributes")
+        .unwrap();
+
+    // Direct caller-constructed RecordFact with id/data class mismatch is
+    // rejected at manifest assembly even though all hashes would recompute.
+    let wrong = RecordFact {
+        id: RecordId::parse("barbarian.base_attributes").unwrap(),
+        source_refs: vec![SourceId::parse("wiki.attributes").unwrap()],
+        data: RecordData::ClassBaseAttributes {
+            class_id: ClassId::parse("amazon").unwrap(),
+            strength: 20,
+            dexterity: 25,
+            vitality: 20,
+            energy: 15,
+        },
+    };
+    let error = ContentManifest::assemble(
+        ReferencePin::pinned(),
+        vec![wiki_attributes.clone()],
+        vec![wrong],
+    )
+    .unwrap_err();
+    assert!(matches!(error, ContentError::ClassContextInvalid { .. }));
+
+    // Wrong record-id suffix for the class-scoped type.
+    let wrong_suffix = RecordFact {
+        id: RecordId::parse("barbarian.base_attribute").unwrap(),
+        source_refs: vec![SourceId::parse("wiki.attributes").unwrap()],
+        data: RecordData::ClassBaseAttributes {
+            class_id: ClassId::parse("barbarian").unwrap(),
+            strength: 30,
+            dexterity: 20,
+            vitality: 25,
+            energy: 10,
+        },
+    };
+    let error = ContentManifest::assemble(
+        ReferencePin::pinned(),
+        vec![wiki_attributes.clone()],
+        vec![wrong_suffix],
+    )
+    .unwrap_err();
+    assert!(matches!(error, ContentError::ClassContextInvalid { .. }));
+
+    // Wrong id class prefix for starting life.
+    let wrong_life = RecordFact {
+        id: RecordId::parse("amazon.starting_life").unwrap(),
+        source_refs: vec![SourceId::parse("wiki.attributes").unwrap()],
+        data: RecordData::ClassStartingLife {
+            class_id: ClassId::parse("barbarian").unwrap(),
+            max_life: 110,
+        },
+    };
+    let error = ContentManifest::assemble(
+        ReferencePin::pinned(),
+        vec![wiki_attributes.clone()],
+        vec![wrong_life],
+    )
+    .unwrap_err();
+    assert!(matches!(error, ContentError::ClassContextInvalid { .. }));
+
+    // RecordSpec validation also binds the input record id to class args/data.
+    let input = parse_content_input(BARBARIAN_INPUT).unwrap();
+    let wrong_args = parse_strict_json(BARBARIAN_INPUT).unwrap();
+    let mut wrong_args = wrong_args;
+    wrong_args["records"][0]["args"]["class_id"] = serde_json::json!("amazon");
+    let error = content_input_from_value(&wrong_args).unwrap_err();
+    assert!(matches!(error, ContentError::ClassContextInvalid { .. }));
+    // Direct data with nonmatching class also fails spec validation.
+    let spec = input
+        .record_spec(&RecordId::parse("barbarian.base_attributes").unwrap())
+        .unwrap();
+    let amazon_data = RecordData::ClassBaseAttributes {
+        class_id: ClassId::parse("amazon").unwrap(),
+        strength: 20,
+        dexterity: 25,
+        vitality: 20,
+        energy: 15,
+    };
+    assert!(matches!(
+        spec.validate_data(&amazon_data),
+        Err(ContentError::ClassContextInvalid { .. })
+    ));
+
+    // Positive alternate class context: `amazon.*` records are accepted and
+    // canonicalize/round-trip normally.
+    let amazon_base = RecordFact {
+        id: RecordId::parse("amazon.base_attributes").unwrap(),
+        source_refs: vec![SourceId::parse("wiki.attributes").unwrap()],
+        data: RecordData::ClassBaseAttributes {
+            class_id: ClassId::parse("amazon").unwrap(),
+            strength: 20,
+            dexterity: 25,
+            vitality: 20,
+            energy: 15,
+        },
+    };
+    let amazon_life = RecordFact {
+        id: RecordId::parse("amazon.starting_life").unwrap(),
+        source_refs: vec![SourceId::parse("wiki.attributes").unwrap()],
+        data: RecordData::ClassStartingLife {
+            class_id: ClassId::parse("amazon").unwrap(),
+            max_life: 100,
+        },
+    };
+    let manifest = ContentManifest::assemble(
+        ReferencePin::pinned(),
+        vec![wiki_attributes],
+        vec![amazon_base, amazon_life],
+    )
+    .unwrap();
+    manifest.validate().unwrap();
+    let canonical = manifest.to_canonical_json_line().unwrap();
+    let parsed = ContentManifest::parse_json(&canonical).unwrap();
+    assert_eq!(parsed, manifest);
+    assert_eq!(
+        parsed
+            .record("amazon.base_attributes")
+            .unwrap()
+            .data()
+            .class_id()
+            .unwrap()
+            .as_str(),
+        "amazon"
+    );
+
+    // Crafted manifest JSON with valid recomputed hashes but wrong class/id
+    // binding must still fail validation (not just hash checking).
+    let mut value = expected_manifest().to_json_value();
+    value["records"][0]["data"]["class_id"] = serde_json::json!("amazon");
+    recompute_manifest_hashes(&mut value);
+    // The crafted content hash/hashes are internally consistent at this point.
+    let error = ContentManifest::from_json_value(&value).unwrap_err();
+    assert!(
+        matches!(error, ContentError::ClassContextInvalid { .. }),
+        "unexpected crafted-manifest error: {error:?}"
+    );
+
+    // Crafted manifest JSON with a recomputed wrong record id prefix.
+    let mut value = expected_manifest().to_json_value();
+    value["records"][0]["id"] = serde_json::json!("barbarian.extra");
+    recompute_manifest_hashes(&mut value);
+    // Keep records sorted after the id change (barbarian.extra still sorts
+    // before barbarian.starting_life, so order is canonical) and verify the
+    // class binding rejection is what fires.
+    let error = ContentManifest::from_json_value(&value).unwrap_err();
+    assert!(matches!(error, ContentError::ClassContextInvalid { .. }));
+}
+
+#[test]
+fn text_documents_match_node_decode_limits() {
+    // NUL bytes and binary/media signatures are rejected before parsing.
+    let with_nul = format!("{BARBARIAN_INPUT}\0");
+    assert_eq!(
+        parse_content_input(&with_nul).unwrap_err().code(),
+        "BINARY_SOURCE_REJECTED"
+    );
+    for rejected in [
+        "%PDF-1.7\n",
+        "GIF89a",
+        "RIFFxxxxWAVE",
+        "OggS....",
+        "ID3....",
+        "glTF....",
+        "MPQ....",
+        "\u{0000}{}",
+        "SQLite format 3\u{0000}",
+        "0000ftypisom",
+        "PK\u{0003}\u{0004}rest",
+    ] {
+        let text = if rejected.contains('\u{0000}') && rejected.starts_with('\u{0000}') {
+            format!("{rejected}{BARBARIAN_INPUT}")
+        } else {
+            rejected.to_owned()
+        };
+        let error = parse_content_input(&text).unwrap_err();
+        assert_eq!(
+            error.code(),
+            "BINARY_SOURCE_REJECTED",
+            "text {text:?}: {error:?}"
+        );
+    }
+    assert_eq!(
+        ContentManifest::parse_json("%PDF-1.7").unwrap_err().code(),
+        "BINARY_SOURCE_REJECTED"
+    );
+    assert_eq!(
+        SourceReport::parse_json("GIF89a").unwrap_err().code(),
+        "BINARY_SOURCE_REJECTED"
+    );
+
+    // 8 MiB document limit (bytes), matching Node decodeTextSource.
+    let at_limit = "a".repeat(MAX_SOURCE_BYTES);
+    assert!(crate::policy::validate_text_document(&at_limit, "test").is_ok());
+    let over_limit = "a".repeat(MAX_SOURCE_BYTES + 1);
+    let error = crate::policy::validate_text_document(&over_limit, "test").unwrap_err();
+    assert_eq!(error.code(), "SOURCE_TOO_LARGE");
+    assert_eq!(
+        parse_content_input(&over_limit).unwrap_err().code(),
+        "SOURCE_TOO_LARGE"
+    );
+
+    // Equivalent canonical trailing newline forms remain accepted for both
+    // manifest and source report text.
+    let manifest = expected_manifest();
+    let line = manifest.to_canonical_json_line().unwrap();
+    assert_eq!(ContentManifest::parse_json(&line).unwrap(), manifest);
+    assert_eq!(
+        ContentManifest::parse_json(&format!("{line}\n")).unwrap(),
+        manifest
     );
 }

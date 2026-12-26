@@ -60,6 +60,62 @@ impl RecordType {
     }
 }
 
+impl RecordType {
+    /// Required record-id suffix for class-scoped record types. Class-scoped
+    /// record ids are bound to validated class context as
+    /// `<class_id>.base_attributes` / `<class_id>.starting_life`.
+    pub fn class_scoped_id_suffix(&self) -> Option<&'static str> {
+        match self {
+            Self::ClassBaseAttributes => Some("base_attributes"),
+            Self::ClassStartingLife => Some("starting_life"),
+            Self::RunFirstHand | Self::RunInitialSkills => None,
+        }
+    }
+}
+
+/// Enforce the class-context/id binding for a record:
+///
+/// - Class-scoped record types must have data with a validated `class_id` and
+///   a record id exactly `<class_id>.<suffix>` (`base_attributes` or
+///   `starting_life`). This applies at every construction path, including
+///   caller-built `RecordFact`s and manifest JSON validation.
+/// - Class-generic `run.*` records must not carry `class_id`.
+pub(crate) fn validate_record_class_binding(
+    record_id: &str,
+    record_type: RecordType,
+    class_id: Option<&ClassId>,
+) -> Result<(), ContentError> {
+    match record_type.class_scoped_id_suffix() {
+        Some(suffix) => {
+            let Some(class_id) = class_id else {
+                return Err(ContentError::ClassContextInvalid {
+                    record_id: record_id.to_owned(),
+                    detail: "class-scoped record data lacks class_id".to_owned(),
+                });
+            };
+            let expected = format!("{}.{}", class_id.as_str(), suffix);
+            if record_id != expected {
+                return Err(ContentError::ClassContextInvalid {
+                    record_id: record_id.to_owned(),
+                    detail: format!(
+                        "class-scoped record id must be <class_id>.{suffix} for class_id {} (expected {expected:?})",
+                        class_id.as_str()
+                    ),
+                });
+            }
+        }
+        None => {
+            if class_id.is_some() {
+                return Err(ContentError::ClassGenericFieldForbidden {
+                    record_id: record_id.to_owned(),
+                    field: "class_id".to_owned(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Approved narrow Gate 0 extractors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Extractor {
@@ -504,6 +560,7 @@ impl RecordSpec {
                 field: "class_id".to_owned(),
             });
         }
+        validate_record_class_binding(self.id.as_str(), self.record_type, data.class_id())?;
         Ok(())
     }
 
@@ -536,6 +593,7 @@ impl ContentRecord {
     pub fn from_fact(fact: RecordFact) -> Result<Self, ContentError> {
         let record_type = fact.data.record_type();
         fact.data.validate(fact.id.as_str())?;
+        validate_record_class_binding(fact.id.as_str(), record_type, fact.data.class_id())?;
         if fact.source_refs.is_empty() {
             return Err(ContentError::RecordSourcesInvalid {
                 record_id: fact.id.to_string(),
@@ -588,6 +646,22 @@ impl ContentRecord {
             data,
             record_hash,
         }
+    }
+
+    /// Validate stored record type/data/class-context/id binding. This is
+    /// applied at manifest validation for records parsed from JSON so a
+    /// caller cannot bypass class scoping by supplying recomputed hashes.
+    pub fn validate(&self) -> Result<(), ContentError> {
+        if self.record_type != self.data.record_type() {
+            return Err(ContentError::RecordTypeMismatch {
+                record_id: self.id.to_string(),
+                expected: self.record_type.as_str(),
+                found: self.data.record_type().as_str().to_owned(),
+            });
+        }
+        self.data.validate(self.id.as_str())?;
+        validate_record_class_binding(self.id.as_str(), self.record_type, self.data.class_id())?;
+        Ok(())
     }
 
     pub fn id(&self) -> &RecordId {

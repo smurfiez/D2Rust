@@ -16,59 +16,68 @@ fn is_lower_alnum(c: u8, allow_dash: bool) -> bool {
 }
 
 /// `^[a-z][a-z0-9_-]*(?:\.[a-z0-9_-]+)+$`
+///
+/// Matches the current Node content tools' `SOURCE_ID_PATTERN` exactly: only
+/// the first character of the whole id must be a lowercase letter; later
+/// characters and later dotted segments may start with digits, `_` or `-`
+/// (e.g. `wiki.1source`, `wiki._source`, `wiki.source.2`).
 pub fn is_valid_source_id(value: &str) -> bool {
     let mut segments = value.split('.');
     let Some(first) = segments.next() else {
         return false;
     };
-    let Some(second) = segments.next() else {
+    let mut first_bytes = first.bytes();
+    let Some(head) = first_bytes.next() else {
         return false;
     };
-    if first.is_empty() || second.is_empty() {
+    if !head.is_ascii_lowercase() {
         return false;
     }
-    let check = |segment: &str| {
-        let mut bytes = segment.bytes();
-        let Some(first) = bytes.next() else {
-            return false;
-        };
-        if !first.is_ascii_lowercase() {
+    let is_source_tail = |byte: u8| is_lower_alnum(byte, true) || byte == b'_';
+    if !first_bytes.all(is_source_tail) {
+        return false;
+    }
+    let mut dot_segments = 0usize;
+    for segment in segments {
+        dot_segments += 1;
+        if segment.is_empty() || !segment.bytes().all(is_source_tail) {
             return false;
         }
-        bytes.all(|byte| is_lower_alnum(byte, true))
-    };
-    if !check(first) || !check(second) {
-        return false;
     }
-    segments.all(|segment| !segment.is_empty() && check(segment))
+    dot_segments >= 1
 }
 
 /// `^[a-z][a-z0-9_]*(?:\.[a-z0-9_]+)+$`
+///
+/// Matches the current Node content tools' `RECORD_ID_PATTERN` exactly: only
+/// the first character of the whole id must be a lowercase letter; later
+/// characters and later dotted segments may start with digits or `_`
+/// (e.g. `barbarian.1record`, `run._record`, `run.first_hand`). Hyphens are
+/// not permitted in record ids.
 pub fn is_valid_record_id(value: &str) -> bool {
     let mut segments = value.split('.');
     let Some(first) = segments.next() else {
         return false;
     };
-    let Some(second) = segments.next() else {
+    let mut first_bytes = first.bytes();
+    let Some(head) = first_bytes.next() else {
         return false;
     };
-    if first.is_empty() || second.is_empty() {
+    if !head.is_ascii_lowercase() {
         return false;
     }
-    let check = |segment: &str| {
-        let mut bytes = segment.bytes();
-        let Some(first) = bytes.next() else {
-            return false;
-        };
-        if !first.is_ascii_lowercase() {
+    let is_record_tail = |byte: u8| is_lower_alnum(byte, false) || byte == b'_';
+    if !first_bytes.all(is_record_tail) {
+        return false;
+    }
+    let mut dot_segments = 0usize;
+    for segment in segments {
+        dot_segments += 1;
+        if segment.is_empty() || !segment.bytes().all(is_record_tail) {
             return false;
         }
-        bytes.all(|byte| is_lower_alnum(byte, false) || byte == b'_')
-    };
-    if !check(first) || !check(second) {
-        return false;
     }
-    segments.all(|segment| !segment.is_empty() && check(segment))
+    dot_segments >= 1
 }
 
 /// `^[a-z][a-z0-9-]*$`

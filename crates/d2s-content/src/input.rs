@@ -198,12 +198,22 @@ impl ContentInput {
 }
 
 /// Parse and validate a `d2rust.content-input/1` JSON text.
+///
+/// Text documents are limited to 8 MiB and must not contain NUL bytes or
+/// forbidden binary/media signatures (matching Node `decodeTextSource`);
+/// duplicate JSON object keys are rejected while parsing.
 pub fn parse_content_input(text: &str) -> Result<ContentInput, ContentError> {
+    crate::policy::validate_text_document(text, "input spec")?;
     let value = parse_strict_json(text)?;
     content_input_from_value(&value)
 }
 
 /// Parse and validate an input spec from a strict JSON value.
+///
+/// A pre-built `serde_json::Value` has already collapsed duplicate object
+/// keys, so duplicate-key rejection is only available through
+/// `parse_content_input` on JSON text. This entry point still enforces exact
+/// fields, policy, provenance and class context.
 pub fn content_input_from_value(value: &Value) -> Result<ContentInput, ContentError> {
     let object = expect_object(value, "input spec")?;
     scan_forbidden_json(value, "input spec", is_source_bytes_path)?;
@@ -511,6 +521,10 @@ fn parse_record_spec(
     }
 
     let class_id = parse_record_args(object, &path, &record_id_text, extractor)?;
+    // Class-scoped record ids are bound to validated class context
+    // (`<class_id>.base_attributes` / `<class_id>.starting_life`); generic
+    // run records have no class id and reject class-scoped args.
+    crate::records::validate_record_class_binding(id.as_str(), record_type, class_id.as_ref())?;
 
     Ok(RecordSpec::new(
         id,

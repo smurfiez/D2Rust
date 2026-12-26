@@ -94,30 +94,58 @@ fn write_canonical(value: &Value, out: &mut String) -> Result<(), ContentError> 
     Ok(())
 }
 
-fn write_number(number: &Number, out: &mut String) -> Result<(), ContentError> {
-    if number.is_i64() || number.is_u64() {
-        out.push_str(&number.to_string());
-        return Ok(());
-    }
-    let Some(value) = number.as_f64() else {
-        return Err(ContentError::CanonicalJson {
-            detail: "unsupported JSON number representation".to_owned(),
-        });
-    };
+/// Format a finite `f64` as an ECMAScript `Number::toString` decimal (the
+/// representation used by Node/`JSON.stringify`), matching the Node
+/// canonical-JSON contract for valid JSON numbers.
+///
+/// Canonical policy:
+/// - non-finite values (`NaN`, `Infinity`, `-Infinity`) are invalid and
+///   return an explicit `CanonicalJson` error, never a guessed numeric text;
+/// - both signed zeros normalize to `0` (the Node canonicalizer maps `-0` to
+///   `0` before `JSON.stringify`);
+/// - fixed notation is used for `1e-6 <= |value| < 1e21` and exponent notation
+///   (`e+21`, `e-7`, no leading exponent zeros) outside that range;
+/// - output is the shortest decimal that round-trips to the same `f64`.
+///
+/// Backed by the ECMAScript-compliant `ryu-js` formatter rather than a
+/// hand-written multi-branch float algorithm.
+pub fn format_finite_json_number(value: f64) -> Result<String, ContentError> {
     if !value.is_finite() {
         return Err(ContentError::CanonicalJson {
             detail: "non-finite numbers are not valid canonical JSON".to_owned(),
         });
     }
-    if value == 0.0 && value.is_sign_negative() {
-        out.push('0');
-        return Ok(());
+    if value == 0.0 {
+        return Ok("0".to_owned());
     }
-    out.push_str(&number.to_string());
+    let mut buffer = ryu_js::Buffer::new();
+    Ok(buffer.format_finite(value).to_owned())
+}
+
+fn write_number(number: &Number, out: &mut String) -> Result<(), ContentError> {
+    // Treat every JSON number as an IEEE-754 double, matching Node/JS number
+    // semantics: a JSON integer literal is also a JS number, so large
+    // integers must print with the same shortest-round-trip digits that
+    // `JSON.stringify` produces (e.g. 12345678901234567890 ->
+    // 12345678901234567000). Values within the exact safe-integer range are
+    // unchanged, so existing manifest hashes and output stay identical.
+    let Some(value) = number.as_f64() else {
+        return Err(ContentError::CanonicalJson {
+            detail: "unsupported JSON number representation".to_owned(),
+        });
+    };
+    out.push_str(&format_finite_json_number(value)?);
     Ok(())
 }
 
 /// Parse strict JSON while rejecting duplicate object keys anywhere.
+///
+/// This text entry point is the only place duplicate-key provenance exists:
+/// it rejects duplicate object fields at every nesting level while parsing.
+/// Once a caller has a pre-built `serde_json::Value` (for example constructed
+/// or deserialized elsewhere), duplicate keys have already been collapsed and
+/// cannot be detected again by `from_json_value`-style validators; those
+/// validators still enforce exact keys, types, policy and hashes.
 pub fn parse_strict_json(text: &str) -> Result<Value, ContentError> {
     let mut deserializer = serde_json::Deserializer::from_str(text);
     let strict = StrictValue::deserialize(&mut deserializer).map_err(map_json_error)?;

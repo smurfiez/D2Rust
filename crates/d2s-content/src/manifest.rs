@@ -423,12 +423,23 @@ impl ContentManifest {
     }
 
     /// Parse and strictly validate a canonical content manifest JSON text.
+    ///
+    /// Text documents are limited to 8 MiB and must not contain NUL bytes or
+    /// forbidden binary/media signatures (matching Node `decodeTextSource`);
+    /// duplicate JSON object keys are rejected while parsing.
     pub fn parse_json(text: &str) -> Result<Self, ContentError> {
+        crate::policy::validate_text_document(text, "content manifest")?;
         let value = parse_strict_json(text)?;
         Self::from_json_value(&value)
     }
 
     /// Parse and strictly validate a content manifest from a JSON value.
+    ///
+    /// Note: a pre-built `serde_json::Value` has already collapsed duplicate
+    /// object keys, so this entry point cannot detect duplicate JSON fields
+    /// that were lost before it was called. Use `parse_json` for text input;
+    /// it rejects duplicate keys while parsing. This validator still enforces
+    /// exact fields, policy, provenance, class binding and hashes.
     pub fn from_json_value(value: &Value) -> Result<Self, ContentError> {
         let object = expect_object(value, "content manifest")?;
         scan_forbidden_json(value, "content manifest", is_source_bytes_path)?;
@@ -596,14 +607,7 @@ impl ContentManifest {
                 });
             }
             previous_record = Some(record.id().as_str());
-            if record.record_type() != record.data().record_type() {
-                return Err(ContentError::RecordTypeMismatch {
-                    record_id: record.id().to_string(),
-                    expected: record.record_type().as_str(),
-                    found: record.data().record_type().as_str().to_owned(),
-                });
-            }
-            record.data().validate(record.id().as_str())?;
+            record.validate()?;
             if record.source_refs().is_empty() {
                 return Err(ContentError::RecordSourcesInvalid {
                     record_id: record.id().to_string(),
@@ -908,7 +912,13 @@ impl SourceReport {
         Ok(report)
     }
 
+    /// Parse and strictly validate a source-report JSON text.
+    ///
+    /// Text documents are limited to 8 MiB and must not contain NUL bytes or
+    /// forbidden binary/media signatures; duplicate JSON object keys are
+    /// rejected while parsing.
     pub fn parse_json(text: &str) -> Result<Self, ContentError> {
+        crate::policy::validate_text_document(text, "source report")?;
         let value = parse_strict_json(text)?;
         let object = expect_object(&value, "source report")?;
         scan_forbidden_json(&value, "source report", is_source_bytes_path)?;
@@ -1080,5 +1090,13 @@ impl SourceReport {
     pub fn to_canonical_json(&self) -> Result<String, ContentError> {
         self.validate()?;
         canonical_json(&self.to_json_value())
+    }
+
+    /// Canonical source-report JSON plus the trailing newline used by output
+    /// files (equivalent to the manifest writer's output convention).
+    pub fn to_canonical_json_line(&self) -> Result<String, ContentError> {
+        let mut text = self.to_canonical_json()?;
+        text.push('\n');
+        Ok(text)
     }
 }
