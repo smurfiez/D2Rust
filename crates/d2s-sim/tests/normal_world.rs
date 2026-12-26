@@ -2485,6 +2485,1027 @@ fn read_only_view_reports_typed_actor_animation_and_mid_state() {
 }
 
 // ---------------------------------------------------------------------------
+// Restore validation: projectiles bound to verified SkillRules and actors
+// ---------------------------------------------------------------------------
+
+fn fire_midflight_world(fx: &Fixtures) -> (NormalCombatWorld, RngStreams) {
+    let mut world = build(
+        fx,
+        OpeningSkillSelection::Opening(OpeningSkill::FireBolt),
+        &[spawn(1, MonsterKind::Zombie1, 200, 0)],
+    );
+    let mut rng = rng_streams(7);
+    let outcome = step(&mut world, 1, 0, 0, &mut rng);
+    assert_eq!(outcome.skill_phase.created.len(), 1);
+    assert!(outcome.hits.is_empty());
+    assert_eq!(world.projectiles().len(), 1);
+    let projectile = world
+        .projectiles()
+        .get_required(ProjectileId::new(1))
+        .expect("fire projectile mid-flight");
+    assert_eq!(projectile.skill(), SkillKind::FireBolt);
+    assert_eq!(projectile.life_units(), 41_000);
+    assert_eq!(projectile.timer_units(), -1_000);
+    (world, rng)
+}
+
+#[test]
+fn restore_binds_inflight_projectiles_to_verified_skill_rules() {
+    let fx = fixtures();
+    let (mut world, rng) = fire_midflight_world(&fx);
+    let baseline = snapshot_value(&world);
+    assert_json_integer_only(&baseline);
+
+    // Valid mid-flight snapshot restores byte-identically.
+    let parsed: NormalWorldSnapshot =
+        serde_json::from_value(baseline.clone()).expect("valid snapshot parses");
+    let text_before = serde_json::to_string(&parsed).unwrap();
+    let restored =
+        NormalCombatWorld::restore(parsed, &fx.base, &fx.opening, &fx.encounter).expect("valid");
+    assert_eq!(restored, world);
+    assert_eq!(
+        serde_json::to_string(&restored.snapshot()).unwrap(),
+        text_before,
+        "valid round-trip preserves snapshot bytes"
+    );
+
+    // Reviewer reproductions: generic positives/ranges that contradict the verified rule.
+    for (field, value, expect_binding) in [
+        ("damage", json!(100u32), true),
+        ("speed_units_per_second", json!(1_000u32), true),
+        ("radius", json!(i64::from(30_i32) * 65_536), true),
+        ("life_units", json!(999_000_i64), false),
+        ("timer_units", json!(-500_i64), false),
+    ] {
+        let mut tampered = baseline.clone();
+        tampered["projectiles"]["projectiles"][0][field] = value;
+        let snap: NormalWorldSnapshot = serde_json::from_value(tampered).unwrap_or_else(|error| {
+            panic!("{field}: generic structure should still parse: {error}")
+        });
+        let error = NormalCombatWorld::restore(snap, &fx.base, &fx.opening, &fx.encounter)
+            .expect_err("tampered projectile must fail restore");
+        if expect_binding {
+            assert!(
+                matches!(error, NormalWorldError::ContentBindingMismatch { .. }),
+                "{field}: unexpected error {error:?}"
+            );
+        } else {
+            assert!(
+                matches!(error, NormalWorldError::InvalidSnapshot { .. }),
+                "{field}: unexpected error {error:?}"
+            );
+        }
+    }
+
+    // Cross-skill wiring: Fire with Charged jitter or an Ice/Fire chill value must fail at
+    // deserialization or restore, never be silently accepted.
+    for (field, value) in [
+        (
+            "jitter",
+            json!({"draws_per_tick": 1, "timer_reset_units": 2400, "veer_half_turn": 5215}),
+        ),
+        ("chill_units", json!(1_i64)),
+        ("hits_remaining", json!(2_u32)),
+        ("hit_ids", json!([1_u32])),
+    ] {
+        let mut tampered = baseline.clone();
+        tampered["projectiles"]["projectiles"][0][field] = value;
+        let accepted = serde_json::from_value::<NormalWorldSnapshot>(tampered)
+            .ok()
+            .and_then(|snap| {
+                NormalCombatWorld::restore(snap, &fx.base, &fx.opening, &fx.encounter).ok()
+            });
+        assert!(accepted.is_none(), "cross-skill {field} must be rejected");
+    }
+
+    // Charged mid-flight: generic-positive damage/speed/radius conflicts with its rule.
+    let mut charged = build(
+        &fx,
+        OpeningSkillSelection::Opening(OpeningSkill::ChargedBolt),
+        &[spawn(1, MonsterKind::Zombie1, 200, 0)],
+    );
+    let mut charged_rng = rng_streams(9);
+    let charged_outcome = step(&mut charged, 1, 0, 0, &mut charged_rng);
+    assert_eq!(charged_outcome.skill_phase.created.len(), 5);
+    assert!(!charged.projectiles().is_empty());
+    let charged_baseline = snapshot_value(&charged);
+    let charged_parsed: NormalWorldSnapshot =
+        serde_json::from_value(charged_baseline.clone()).expect("charged snapshot parses");
+    assert_eq!(
+        NormalCombatWorld::restore(charged_parsed, &fx.base, &fx.opening, &fx.encounter)
+            .expect("valid charged mid-flight restores"),
+        charged
+    );
+    for (field, value) in [
+        ("damage", json!(21_u32)),
+        ("speed_units_per_second", json!(420_u32)),
+        ("radius", json!(i64::from(5_i32) * 65_536)),
+        ("life_units", json!(82_320_i64)),
+        ("timer_units", json!(2_000_i64)),
+    ] {
+        let mut tampered = charged_baseline.clone();
+        tampered["projectiles"]["projectiles"][0][field] = value;
+        let accepted = serde_json::from_value::<NormalWorldSnapshot>(tampered)
+            .ok()
+            .and_then(|snap| {
+                NormalCombatWorld::restore(snap, &fx.base, &fx.opening, &fx.encounter).ok()
+            });
+        assert!(
+            accepted.is_none(),
+            "charged mid-flight {field} must be rejected"
+        );
+    }
+
+    // Failed restores did not mutate the original world, its projectile IDs or the RNG.
+    assert_eq!(snapshot_value(&world), baseline);
+    let mut baseline_world = world.clone();
+    let mut baseline_rng = rng.clone();
+    let mut continuation_rng = rng.clone();
+    let original_outcome = world
+        .step(tick(2), point_units(0, 0), &mut continuation_rng)
+        .expect("original continues");
+    let baseline_outcome = baseline_world
+        .step(tick(2), point_units(0, 0), &mut baseline_rng)
+        .expect("baseline continues");
+    assert_eq!(original_outcome, baseline_outcome);
+    assert_eq!(snapshot_value(&world), snapshot_value(&baseline_world));
+    assert_eq!(rng_value(&continuation_rng), rng_value(&baseline_rng));
+    assert_eq!(world.projectiles().next_id(), 2);
+}
+
+#[test]
+fn restore_requires_existing_actors_for_ice_hit_history_and_midflight_resume() {
+    let fx = fixtures();
+    let mut world = build(
+        &fx,
+        OpeningSkillSelection::Opening(OpeningSkill::IceBolt),
+        &[
+            spawn(1, MonsterKind::Fallen1, 30, 0),
+            spawn(2, MonsterKind::Zombie1, 60, 0),
+        ],
+    );
+    let mut rng = rng_streams(53);
+    let mut hit_tick = 1_u64;
+    let mut ice_snapshot = None;
+    while hit_tick <= 8 {
+        let outcome = step(&mut world, hit_tick, 0, 0, &mut rng);
+        if !outcome.hits.is_empty() {
+            assert_eq!(outcome.hits.len(), 1);
+            assert_eq!(outcome.hits[0].damage.target, FoeId::new(1));
+            let projectile = world
+                .projectiles()
+                .get_required(ProjectileId::new(1))
+                .expect("piercing Ice Bolt");
+            assert_eq!(projectile.hit_ids(), &[FoeId::new(1)]);
+            assert_eq!(projectile.hits_remaining(), 1);
+            ice_snapshot = Some((hit_tick, snapshot_value(&world), rng_value(&rng)));
+            break;
+        }
+        hit_tick += 1;
+    }
+    let (hit_tick, baseline, rng_before) = ice_snapshot.expect("first Ice hit tick");
+    assert_eq!(world.actors().len(), 2);
+    assert_eq!(world.actors()[0].identity(), MonsterId::new(1));
+
+    // Existing already-hit actor (Fallen 1, now dead) is legitimate and must resume exactly.
+    let parsed: NormalWorldSnapshot =
+        serde_json::from_value(baseline.clone()).expect("legit Ice pierce snapshot parses");
+    let text = serde_json::to_string(&parsed).unwrap();
+    let mut restored = NormalCombatWorld::restore(parsed, &fx.base, &fx.opening, &fx.encounter)
+        .expect("existing how-to hit actor is valid");
+    assert_eq!(
+        serde_json::to_string(&restored.snapshot()).unwrap(),
+        text,
+        "legit Ice pierce snapshot round-trips byte-identically"
+    );
+    let mut original = world.clone();
+    let mut original_rng = rng.clone();
+    let mut restored_rng = rng.clone();
+    let mut restored_hits = Vec::new();
+    let mut original_hits = Vec::new();
+    for continuation in hit_tick + 1..=hit_tick + 8 {
+        let original_outcome = original
+            .step(tick(continuation), point_units(0, 0), &mut original_rng)
+            .expect("original continuation");
+        let restored_outcome = restored
+            .step(tick(continuation), point_units(0, 0), &mut restored_rng)
+            .expect("restored continuation");
+        assert_eq!(original_outcome, restored_outcome);
+        assert_eq!(snapshot_value(&original), snapshot_value(&restored));
+        assert_eq!(rng_value(&original_rng), rng_value(&restored_rng));
+        original_hits.extend(original_outcome.hits.iter().cloned());
+        restored_hits.extend(restored_outcome.hits.iter().cloned());
+    }
+    assert_eq!(original_hits, restored_hits);
+    assert_eq!(restored_hits.len(), 1, "only the live Zombie 2 is hit next");
+    assert_eq!(restored_hits[0].damage.target, FoeId::new(2));
+    assert_eq!(restored_hits[0].actor, MonsterId::new(2));
+    assert_eq!(restored_hits[0].damage.projectile_id, ProjectileId::new(1));
+    assert_eq!(restored_hits[0].applied_half, 36);
+    assert!(!restored_hits[0].killed);
+    assert_eq!(restored.actors()[0].health().current(), 0);
+    assert_eq!(restored.actors()[1].health().current(), 40);
+    let chilled = restored.actors()[1].chilled_for_units();
+    assert!(chilled > 0 && chilled <= 36_000 && chilled % 1_000 == 0);
+    assert_eq!(
+        restored_hits[0]
+            .damage
+            .chill
+            .as_ref()
+            .expect("hit carries Ice chill metadata")
+            .duration_units,
+        36_000
+    );
+    assert!(restored.projectiles().is_empty());
+    // Only the original Fallen kill gem was ever minted (1 XP) and it was collected during the
+    // continuation; the piercing hit on the Zombie never re-killed or re-emitted Fallen 1.
+    assert_eq!(restored.gems().gem_count(), 0);
+    assert_eq!(restored.total_xp(), 1);
+    assert_eq!(restored.pending_level_ups(), 0);
+
+    // Fabricated already-hit identity 999: absent from authoritative actors -> reject. The
+    // snapshot still satisfies generic ordering/strike-count invariants at parse time.
+    let mut fabricated = baseline.clone();
+    fabricated["projectiles"]["projectiles"][0]["hit_ids"] = json!([999_u32]);
+    fabricated["projectiles"]["projectiles"][0]["hits_remaining"] = json!(1_u32);
+    let parsed: NormalWorldSnapshot =
+        serde_json::from_value(fabricated).expect("generic hit-history shape parses");
+    let error = NormalCombatWorld::restore(parsed, &fx.base, &fx.opening, &fx.encounter)
+        .expect_err("absent hit target must fail");
+    assert!(
+        matches!(error, NormalWorldError::InvalidSnapshot { .. }),
+        "unexpected error {error:?}"
+    );
+
+    // Ice with Fire chill (0) and Ice with Charged jitter reject at parse or restore.
+    for (field, value) in [
+        ("chill_units", json!(0_i64)),
+        (
+            "jitter",
+            json!({"draws_per_tick": 1, "timer_reset_units": 2400, "veer_half_turn": 5215}),
+        ),
+        ("hits_remaining", json!(2_u32)),
+        ("damage", json!(17_u32)),
+    ] {
+        let mut tampered = baseline.clone();
+        tampered["projectiles"]["projectiles"][0][field] = value;
+        let accepted = serde_json::from_value::<NormalWorldSnapshot>(tampered)
+            .ok()
+            .and_then(|snap| {
+                NormalCombatWorld::restore(snap, &fx.base, &fx.opening, &fx.encounter).ok()
+            });
+        assert!(accepted.is_none(), "Ice tamper {field} must be rejected");
+    }
+    assert_eq!(snapshot_value(&world), baseline);
+    assert_eq!(rng_value(&rng), rng_before);
+    assert_eq!(world.projectiles().next_id(), 2);
+}
+
+// ---------------------------------------------------------------------------
+// Restore validation: skill selection and cooldown reachability
+// ---------------------------------------------------------------------------
+
+fn restore_skill_state(
+    fx: &Fixtures,
+    known: [bool; 3],
+    cooldowns: [i64; 3],
+) -> Result<NormalCombatWorld, NormalWorldError> {
+    let empty = build(fx, OpeningSkillSelection::Empty, &[]);
+    let mut value = snapshot_value(&empty);
+    value["skills"]["known"] = json!(known);
+    value["skills"]["cooldowns"] = json!(cooldowns);
+    match serde_json::from_value::<NormalWorldSnapshot>(value) {
+        Ok(snapshot) => NormalCombatWorld::restore(snapshot, &fx.base, &fx.opening, &fx.encounter),
+        Err(error) => Err(NormalWorldError::InvalidSnapshot {
+            detail: error.to_string(),
+        }),
+    }
+}
+
+#[test]
+fn restore_validates_skill_selection_and_cooldown_reachability() {
+    let fx = fixtures();
+    let fresh_fire = build(
+        &fx,
+        OpeningSkillSelection::Opening(OpeningSkill::FireBolt),
+        &[],
+    );
+    let fresh_value = snapshot_value(&fresh_fire);
+
+    // Reviewer reproduction: Fire selected fresh snapshot with 10_000_000 cooldown parses but
+    // must not restore; it cannot suppress the first cast.
+    let mut tampered = fresh_value.clone();
+    tampered["skills"]["cooldowns"][0] = json!(10_000_000_i64);
+    let parsed: NormalWorldSnapshot =
+        serde_json::from_value(tampered).expect("generic cooldown range still parses");
+    let error = NormalCombatWorld::restore(parsed, &fx.base, &fx.opening, &fx.encounter)
+        .expect_err("unreachable selected cooldown must fail");
+    assert!(matches!(error, NormalWorldError::InvalidSnapshot { .. }));
+
+    // Reviewer reproduction: no known skill with forged nonzero Fire cooldown.
+    let mut tampered = fresh_value.clone();
+    tampered["skills"]["known"] = json!([false, false, false]);
+    tampered["skills"]["cooldowns"][0] = json!(10_000_000_i64);
+    let parsed: NormalWorldSnapshot =
+        serde_json::from_value(tampered).expect("generic cooldown range still parses");
+    let error = NormalCombatWorld::restore(parsed, &fx.base, &fx.opening, &fx.encounter)
+        .expect_err("unselected nonzero cooldown must fail");
+    assert!(matches!(error, NormalWorldError::InvalidSnapshot { .. }));
+
+    // Valid empty selection (no card) restores only with all-zero cooldowns.
+    assert!(restore_skill_state(&fx, [false, false, false], [0, 0, 0]).is_ok());
+
+    // Unselected skill cooldowns must stay exactly zero even with a valid selected skill.
+    assert!(restore_skill_state(&fx, [true, false, false], [0, 1_000, 0]).is_err());
+    assert!(restore_skill_state(&fx, [true, false, false], [0, 0, -1_000]).is_err());
+    assert!(restore_skill_state(&fx, [false, true, false], [1_000, 0, 0]).is_err());
+    assert!(restore_skill_state(&fx, [false, false, true], [0, 1_000, 0]).is_err());
+
+    // Exact reachable sets derived from verified recharge and 1000-unit tick decrement:
+    // Fire gcd(25_500, 1_000) = 500; Charged gcd(40_800, 1_000) = 200;
+    // Ice gcd(36_000, 1_000) = 1_000.
+    let fire_ok = [
+        0_i64,
+        500,
+        1_000,
+        24_500,
+        25_000,
+        25_500,
+        -500,
+        -1_000,
+        -9_007_199_254_740_500,
+    ];
+    let fire_bad = [
+        1_i64,
+        -1,
+        250,
+        1_001,
+        25_501,
+        26_000,
+        10_000_000,
+        MAX_SAFE_INTEGER as i64,
+    ];
+    let charged_ok = [
+        0_i64,
+        200,
+        39_800,
+        40_800,
+        -200,
+        -1_000,
+        -9_007_199_254_740_800,
+    ];
+    let charged_bad = [1_i64, 100, 39_801, 39_900, 41_000, 10_000_000, -100];
+    let ice_ok = [0_i64, 1_000, 35_000, 36_000, -1_000, -9_007_199_254_740_000];
+    let ice_bad = [500_i64, -500, 1, 35_500, 35_001, 37_000, 10_000_000];
+    for value in fire_ok {
+        assert!(
+            restore_skill_state(&fx, [true, false, false], [value, 0, 0]).is_ok(),
+            "Fire cooldown {value} must be accepted"
+        );
+    }
+    for value in fire_bad {
+        assert!(
+            restore_skill_state(&fx, [true, false, false], [value, 0, 0]).is_err(),
+            "Fire cooldown {value} must be rejected"
+        );
+    }
+    for value in charged_ok {
+        assert!(
+            restore_skill_state(&fx, [false, true, false], [0, value, 0]).is_ok(),
+            "Charged cooldown {value} must be accepted"
+        );
+    }
+    for value in charged_bad {
+        assert!(
+            restore_skill_state(&fx, [false, true, false], [0, value, 0]).is_err(),
+            "Charged cooldown {value} must be rejected"
+        );
+    }
+    for value in ice_ok {
+        assert!(
+            restore_skill_state(&fx, [false, false, true], [0, 0, value]).is_ok(),
+            "Ice cooldown {value} must be accepted"
+        );
+    }
+    for value in ice_bad {
+        assert!(
+            restore_skill_state(&fx, [false, false, true], [0, 0, value]).is_err(),
+            "Ice cooldown {value} must be rejected"
+        );
+    }
+    // i64::MIN and unsupported masks are rejected.
+    assert!(restore_skill_state(&fx, [true, false, false], [i64::MIN, 0, 0]).is_err());
+    let mut multiple = fresh_value.clone();
+    multiple["skills"]["known"] = json!([true, true, false]);
+    assert!(
+        serde_json::from_value::<NormalWorldSnapshot>(multiple)
+            .unwrap_err()
+            .to_string()
+            .contains("unsupported mechanism full_level_up_upgrades")
+    );
+
+    // Valid terminal reachable floor restores; the next decrement fails typed with full
+    // atomic rollback (not clamping or wrapping).
+    let mut terminal = fresh_value.clone();
+    terminal["skills"]["cooldowns"][0] = json!(-9_007_199_254_740_500_i64);
+    let restored_terminal = restore_value(&fx, terminal).expect("valid terminal floor restores");
+    let mut terminal_world = restored_terminal;
+    let mut rng = rng_streams(5);
+    let before_snapshot = snapshot_value(&terminal_world);
+    let before_rng = rng_value(&rng);
+    let error = terminal_world
+        .step(tick(1), point_units(0, 0), &mut rng)
+        .expect_err("terminal floor cannot decrement below MIN_COOLDOWN_UNITS");
+    assert!(matches!(
+        error,
+        NormalWorldError::SkillCast(d2s_sim::skill_casts::SkillCastError::Cooldown(
+            d2s_sim::cooldown::CooldownError::Overflow
+        ))
+    ));
+    assert_eq!(snapshot_value(&terminal_world), before_snapshot);
+    assert_eq!(rng_value(&rng), before_rng);
+}
+
+#[test]
+fn fresh_selected_skill_first_cast_uses_exact_verified_recharge_and_no_extra_rng() {
+    let fx = fixtures();
+    // (opening, canonical, first reset, first-tick draws, exact next cast tick)
+    let cases = [
+        (
+            OpeningSkill::FireBolt,
+            SkillKind::FireBolt,
+            24_500_i64,
+            0_u64,
+            26_u64,
+        ),
+        (
+            OpeningSkill::ChargedBolt,
+            SkillKind::ChargedBolt,
+            39_800_i64,
+            10_u64,
+            41_u64,
+        ),
+        (
+            OpeningSkill::IceBolt,
+            SkillKind::IceBolt,
+            35_000_i64,
+            0_u64,
+            36_u64,
+        ),
+    ];
+    for (opening, kind, expected_reset, first_draws, second_cast_tick) in cases {
+        let mut world = build(
+            &fx,
+            OpeningSkillSelection::Opening(opening),
+            &[spawn(1, MonsterKind::Zombie1, 400, 0)],
+        );
+        let mut rng = rng_streams(17);
+        let first = step(&mut world, 1, 0, 0, &mut rng);
+        assert_eq!(first.skill_phase.casts.len(), 1, "{kind:?} first cast");
+        let cast = &first.skill_phase.casts[0];
+        assert_eq!(cast.skill, kind);
+        assert_eq!(cast.target.id, FoeId::new(1));
+        assert_eq!(cast.cooldown_remaining_units, expected_reset);
+        assert_eq!(
+            world.skills().cooldown(kind).remaining_units(),
+            expected_reset
+        );
+        assert_eq!(
+            rng.gameplay().draw_count(),
+            first_draws,
+            "{kind:?} first-tick gameplay draws"
+        );
+        assert_eq!(rng.item_ids().draw_count(), 0);
+
+        // Restoring the just-cast mid-flight snapshot preserves bytes and adds no RNG draw.
+        let snapshot = world.snapshot();
+        let text = serde_json::to_string(&snapshot).unwrap();
+        let parsed: NormalWorldSnapshot = serde_json::from_str(&text).unwrap();
+        assert_eq!(serde_json::to_string(&parsed).unwrap(), text);
+        let mut restored = NormalCombatWorld::restore(parsed, &fx.base, &fx.opening, &fx.encounter)
+            .expect("mid-flight snapshot after cast restores");
+        assert_eq!(restored, world);
+        assert_eq!(rng.gameplay().draw_count(), first_draws);
+
+        let mut original = world.clone();
+        let mut original_rng = rng.clone();
+        let mut restored_rng = rng.clone();
+        let mut original_casts = Vec::new();
+        let mut restored_casts = Vec::new();
+        for raw_tick in 2..=second_cast_tick {
+            let original_outcome = original
+                .step(tick(raw_tick), point_units(0, 0), &mut original_rng)
+                .expect("original continuation");
+            let restored_outcome = restored
+                .step(tick(raw_tick), point_units(0, 0), &mut restored_rng)
+                .expect("restored continuation");
+            assert_eq!(original_outcome, restored_outcome);
+            assert_eq!(snapshot_value(&original), snapshot_value(&restored));
+            assert_eq!(rng_value(&original_rng), rng_value(&restored_rng));
+            for cast in &original_outcome.skill_phase.casts {
+                original_casts.push((raw_tick, cast.skill, cast.cooldown_remaining_units));
+            }
+            for cast in &restored_outcome.skill_phase.casts {
+                restored_casts.push((raw_tick, cast.skill, cast.cooldown_remaining_units));
+            }
+        }
+        assert_eq!(original_casts, restored_casts);
+        assert_eq!(original_casts.len(), 1, "{kind:?} second cast once");
+        assert_eq!(
+            original_casts[0].0, second_cast_tick,
+            "{kind:?} exact next cast tick"
+        );
+        assert_eq!(original_casts[0].1, kind);
+        match kind {
+            SkillKind::FireBolt => assert_eq!(original_casts[0].2, 25_000),
+            SkillKind::ChargedBolt => assert_eq!(original_casts[0].2, 40_600),
+            SkillKind::IceBolt => assert_eq!(original_casts[0].2, 36_000),
+        }
+        assert_eq!(
+            original_rng.gameplay().draw_count(),
+            restored_rng.gameplay().draw_count()
+        );
+        if kind != SkillKind::ChargedBolt {
+            assert_eq!(original_rng.gameplay().draw_count(), 0);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Restore validation: actor cooldown/chill/attack-clock reachability
+// ---------------------------------------------------------------------------
+
+fn find_pending_fallen_attack(fx: &Fixtures) -> (NormalCombatWorld, RngStreams, u32) {
+    for seed in 0..500u32 {
+        let mut world = build(
+            fx,
+            OpeningSkillSelection::Empty,
+            &[spawn(1, MonsterKind::Fallen1, 20, 0)],
+        );
+        let mut rng = rng_streams(seed);
+        let first = step(&mut world, 1, 20, 0, &mut rng);
+        if first.monster_events.iter().any(|event| {
+            matches!(
+                event,
+                MonsterTickEvent::AttackStarted { actor, .. } if *actor == MonsterId::new(1)
+            )
+        }) && matches!(
+            world.actor(MonsterId::new(1)).unwrap().mode(),
+            MonsterMode::Attack { .. }
+        ) {
+            return (world, rng, seed);
+        }
+    }
+    panic!("no seed started a Fallen attack at tick 1");
+}
+
+#[test]
+fn restore_tightens_actor_cooldown_chill_and_attack_clock_reachability() {
+    let fx = fixtures();
+
+    // Active attack, pending event (clock 1000, event_fired false), cooldown 0: valid and
+    // continuable from a restored copy.
+    let (attack_world, attack_rng, _seed) = find_pending_fallen_attack(&fx);
+    let mut pending = attack_world.clone();
+    let mut pending_rng = attack_rng.clone();
+    let _ = step(&mut pending, 2, 20, 0, &mut pending_rng);
+    let pending_actor = pending.actor(MonsterId::new(1)).unwrap();
+    assert_eq!(pending_actor.action_clock_units(), 1_000);
+    assert_eq!(pending_actor.cooldown_units(), 0);
+    assert_eq!(pending_actor.chilled_for_units(), 0);
+    assert_eq!(
+        pending_actor.mode(),
+        MonsterMode::Attack {
+            attack: match pending_actor.mode() {
+                MonsterMode::Attack { attack, .. } => attack,
+                MonsterMode::Normal => unreachable!(),
+            },
+            event_fired: false,
+        }
+    );
+    let pending_baseline = snapshot_value(&pending);
+    let parsed: NormalWorldSnapshot =
+        serde_json::from_value(pending_baseline.clone()).expect("valid pending attack parses");
+    let pending_text = serde_json::to_string(&parsed).unwrap();
+    let restored_pending = NormalCombatWorld::restore(parsed, &fx.base, &fx.opening, &fx.encounter)
+        .expect("valid pending attack restores");
+    assert_eq!(restored_pending, pending);
+    assert_eq!(
+        serde_json::to_string(&restored_pending.snapshot()).unwrap(),
+        pending_text
+    );
+    let mut original = pending.clone();
+    let mut original_rng = pending_rng.clone();
+    let mut restored_pending_mut = restored_pending;
+    let mut restored_rng = pending_rng.clone();
+    for raw_tick in 3..=25u64 {
+        let a = original
+            .step(tick(raw_tick), point_units(20, 0), &mut original_rng)
+            .expect("original pending-attack continuation");
+        let b = restored_pending_mut
+            .step(tick(raw_tick), point_units(20, 0), &mut restored_rng)
+            .expect("restored pending-attack continuation");
+        assert_eq!(a, b);
+        assert_eq!(
+            snapshot_value(&original),
+            snapshot_value(&restored_pending_mut)
+        );
+        assert_eq!(rng_value(&original_rng), rng_value(&restored_rng));
+    }
+    // Attack clock 0 + event_fired false (attack start) is a valid reachable state.
+    let mut clock_zero = pending_baseline.clone();
+    clock_zero["actors"][0]["action_clock_units"] = json!(0_i64);
+    let restored_zero = restore_value(&fx, clock_zero);
+    assert!(
+        restored_zero.is_ok(),
+        "zero attack clock with pending event is reachable: {restored_zero:?}"
+    );
+
+    // Non-multiple-of-500 attack clock that still passes generic monster validation rejects.
+    let mut bad_clock = pending_baseline.clone();
+    bad_clock["actors"][0]["action_clock_units"] = json!(1_001_i64);
+    let parsed: NormalWorldSnapshot =
+        serde_json::from_value(bad_clock).expect("generic monster clock validates");
+    let error = NormalCombatWorld::restore(parsed, &fx.base, &fx.opening, &fx.encounter)
+        .expect_err("non-reachable attack clock must fail");
+    assert!(matches!(error, NormalWorldError::InvalidSnapshot { .. }));
+
+    // Attacking actor with nonzero cooldown rejects although generic validation allows it.
+    let mut attack_cooldown = pending_baseline.clone();
+    attack_cooldown["actors"][0]["cooldown_units"] = json!(1_000_i64);
+    let parsed: NormalWorldSnapshot =
+        serde_json::from_value(attack_cooldown).expect("generic actor validates");
+    let error = NormalCombatWorld::restore(parsed, &fx.base, &fx.opening, &fx.encounter)
+        .expect_err("attacking actor nonzero cooldown must fail");
+    assert!(matches!(error, NormalWorldError::InvalidSnapshot { .. }));
+
+    // Raw-clock gross tamper is rejected at parse or restore.
+    let mut huge_clock = pending_baseline.clone();
+    huge_clock["actors"][0]["action_clock_units"] = json!(1_000_000_000_i64);
+    assert!(
+        serde_json::from_value::<NormalWorldSnapshot>(huge_clock)
+            .ok()
+            .and_then(|snap| {
+                NormalCombatWorld::restore(snap, &fx.base, &fx.opening, &fx.encounter).ok()
+            })
+            .is_none()
+    );
+
+    // Reachable Normal-mode 18_000 cooldown after attack completion.
+    let mut completed = attack_world;
+    let mut completed_rng = attack_rng;
+    let mut completion_tick = None;
+    for raw_tick in 2..=40u64 {
+        let _ = step(&mut completed, raw_tick, 20, 0, &mut completed_rng);
+        let actor = completed.actor(MonsterId::new(1)).unwrap();
+        if actor.mode() == MonsterMode::Normal
+            && actor.cooldown_units() == 18_000
+            && actor.action_clock_units() == 0
+        {
+            completion_tick = Some(raw_tick);
+            break;
+        }
+    }
+    assert!(
+        completion_tick.is_some(),
+        "attack must complete within 40 ticks"
+    );
+    let completed_actor = completed.actor(MonsterId::new(1)).unwrap();
+    assert_eq!(completed_actor.mode(), MonsterMode::Normal);
+    assert_eq!(completed_actor.cooldown_units(), 18_000);
+    assert_eq!(completed_actor.chilled_for_units(), 0);
+    let normal_baseline = snapshot_value(&completed);
+    let parsed: NormalWorldSnapshot =
+        serde_json::from_value(normal_baseline.clone()).expect("18_000 cooldown snapshot parses");
+    let restored_normal = NormalCombatWorld::restore(parsed, &fx.base, &fx.opening, &fx.encounter)
+        .expect("18_000 attack-rest cooldown restores");
+    assert_eq!(restored_normal, completed);
+
+    for (value, expect_ok) in [
+        (18_000_i64, true),
+        (17_000, true),
+        (1_000, true),
+        (0, true),
+        (18_001, false),
+        (19_000, false),
+        (500, false),
+        (3_600, false),
+        (1_000_000_000, false),
+        (MAX_SAFE_INTEGER as i64, false),
+    ] {
+        let mut tampered = normal_baseline.clone();
+        tampered["actors"][0]["cooldown_units"] = json!(value);
+        let restored = restore_value(&fx, tampered.clone());
+        assert_eq!(
+            restored.is_ok(),
+            expect_ok,
+            "normal actor cooldown {value} acceptance mismatch ({restored:?})"
+        );
+        if expect_ok {
+            // A valid cooldown above one tick drains exactly 1_000 without casting/attacking.
+            let mut world = restored.unwrap();
+            let mut rng = rng_streams(3);
+            let _ = world
+                .step(tick(100), point_units(20, 0), &mut rng)
+                .expect("valid cooldown continues");
+            let drained = world.actor(MonsterId::new(1)).unwrap().cooldown_units();
+            if value > 1_000 {
+                assert_eq!(drained, value - 1_000);
+            } else {
+                // At cooldown 0 after the decrement the actor is ready and may begin a swing
+                // (or a declined swing sets the normal attack rest); both are reachable.
+                assert!(drained == 0 || drained == 1_000 || drained == 18_000);
+            }
+        }
+    }
+
+    // Negative actor cooldown fails generic deserialization or restore.
+    let mut negative_cooldown = normal_baseline.clone();
+    negative_cooldown["actors"][0]["cooldown_units"] = json!(-1_i64);
+    assert!(serde_json::from_value::<NormalWorldSnapshot>(negative_cooldown).is_err());
+    let mut negative_cooldown_min = normal_baseline.clone();
+    negative_cooldown_min["actors"][0]["cooldown_units"] = json!(i64::MIN);
+    assert!(serde_json::from_value::<NormalWorldSnapshot>(negative_cooldown_min).is_err());
+
+    // Valid chilled alive actor at the verified 36_000-unit one-shot Ice chill.
+    let mut chilled_world = build(
+        &fx,
+        OpeningSkillSelection::Opening(OpeningSkill::IceBolt),
+        &[spawn(1, MonsterKind::Zombie1, 30, 0)],
+    );
+    let mut chilled_rng = rng_streams(29);
+    let mut chilled_tick = None;
+    for raw_tick in 1..=8u64 {
+        let _ = step(&mut chilled_world, raw_tick, 0, 0, &mut chilled_rng);
+        let actor = chilled_world.actor(MonsterId::new(1)).unwrap();
+        if actor.is_targetable() && actor.chilled_for_units() > 0 {
+            chilled_tick = Some(raw_tick);
+            break;
+        }
+    }
+    let chilled_tick = chilled_tick.expect("Ice hit must chill living Zombie");
+    let chilled_actor = chilled_world.actor(MonsterId::new(1)).unwrap();
+    assert_eq!(chilled_actor.chilled_for_units(), 36_000);
+    assert!(chilled_actor.health().current() > 0);
+    let chilled_baseline = snapshot_value(&chilled_world);
+    let parsed: NormalWorldSnapshot =
+        serde_json::from_value(chilled_baseline.clone()).expect("chilled snapshot parses");
+    let restored_chilled = NormalCombatWorld::restore(parsed, &fx.base, &fx.opening, &fx.encounter)
+        .expect("valid chilled snapshot restores");
+    assert_eq!(restored_chilled, chilled_world);
+    let mut original = chilled_world.clone();
+    let mut original_rng = chilled_rng.clone();
+    let mut restored_chilled_mut = restored_chilled;
+    let mut restored_rng = chilled_rng.clone();
+    let original_step = original
+        .step(tick(chilled_tick + 1), point_units(0, 0), &mut original_rng)
+        .expect("original chilled continuation");
+    let restored_step = restored_chilled_mut
+        .step(tick(chilled_tick + 1), point_units(0, 0), &mut restored_rng)
+        .expect("restored chilled continuation");
+    assert_eq!(original_step, restored_step);
+    assert_eq!(
+        restored_chilled_mut
+            .actor(MonsterId::new(1))
+            .unwrap()
+            .chilled_for_units(),
+        35_000,
+        "chill drains one tick"
+    );
+    for (value, expect_ok) in [
+        (36_000_i64, true),
+        (35_000, true),
+        (34_000, true),
+        (0, true),
+        (36_001, false),
+        (37_000, false),
+        (500, false),
+        (36_500, false),
+        (1_000_000_000, false),
+    ] {
+        let mut tampered = chilled_baseline.clone();
+        tampered["actors"][0]["chilled_for_units"] = json!(value);
+        let restored = restore_value(&fx, tampered);
+        assert_eq!(
+            restored.is_ok(),
+            expect_ok,
+            "actor chill {value} acceptance mismatch ({restored:?})"
+        );
+    }
+    let mut negative_chill = chilled_baseline.clone();
+    negative_chill["actors"][0]["chilled_for_units"] = json!(-1_i64);
+    assert!(serde_json::from_value::<NormalWorldSnapshot>(negative_chill).is_err());
+}
+
+// ---------------------------------------------------------------------------
+// Restore continuation: gem floor and skill phase after load
+// ---------------------------------------------------------------------------
+
+#[test]
+fn restored_gem_floor_and_skill_cooldown_resume_without_extra_rng() {
+    let fx = fixtures();
+    let mut world = build(
+        &fx,
+        OpeningSkillSelection::Opening(OpeningSkill::FireBolt),
+        &[
+            spawn(1, MonsterKind::Fallen1, 60, 0),
+            spawn(2, MonsterKind::Fallen1, 200, 0),
+        ],
+    );
+    let mut rng = rng_streams(13);
+    let mut snapshot_tick = None;
+    for raw_tick in 1..=12u64 {
+        let outcome = step(&mut world, raw_tick, 0, 0, &mut rng);
+        assert_eq!(outcome.hero_damage_half, 0);
+        if world.gems().gem_count() > 0 {
+            snapshot_tick = Some(raw_tick);
+            break;
+        }
+    }
+    let snapshot_tick = snapshot_tick.expect("first Fallen killed leaving a gem");
+    assert_eq!(world.gems().gem_count(), 1);
+    assert_eq!(world.total_xp(), 0, "kill has not been collected yet");
+    assert_eq!(world.actors()[0].health().current(), 0);
+    assert_eq!(world.actors()[1].health().current(), 20);
+    assert!(world.skills().is_known(SkillKind::FireBolt));
+    assert!(
+        world
+            .skills()
+            .cooldown(SkillKind::FireBolt)
+            .remaining_units()
+            > 0
+    );
+    assert_eq!(rng.gameplay().draw_count(), 0);
+
+    let baseline = snapshot_value(&world);
+    let text = serde_json::to_string(&world.snapshot()).unwrap();
+    let parsed: NormalWorldSnapshot =
+        serde_json::from_value(baseline.clone()).expect("snapshot with gem parses");
+    let mut restored = NormalCombatWorld::restore(parsed, &fx.base, &fx.opening, &fx.encounter)
+        .expect("snapshot with gem + cooldown restores");
+    assert_eq!(restored, world);
+    assert_eq!(
+        serde_json::to_string(&restored.snapshot()).unwrap(),
+        text,
+        "valid save bytes unchanged"
+    );
+    assert_eq!(restored.gems().gem_count(), 1);
+    assert_eq!(restored.gems().gems()[0].id().get(), 1);
+    assert_eq!(
+        restored
+            .skills()
+            .cooldown(SkillKind::FireBolt)
+            .remaining_units(),
+        world
+            .skills()
+            .cooldown(SkillKind::FireBolt)
+            .remaining_units()
+    );
+
+    let mut original = world.clone();
+    let mut original_rng = rng.clone();
+    let mut restored_rng = rng.clone();
+    let mut second_cast_tick = None;
+    let mut collected_gems = Vec::new();
+    for raw_tick in snapshot_tick + 1..=60u64 {
+        let original_outcome = original
+            .step(tick(raw_tick), point_units(0, 0), &mut original_rng)
+            .expect("original continuation with gem/skill");
+        let restored_outcome = restored
+            .step(tick(raw_tick), point_units(0, 0), &mut restored_rng)
+            .expect("restored continuation with gem/skill");
+        assert_eq!(original_outcome, restored_outcome);
+        assert_eq!(snapshot_value(&original), snapshot_value(&restored));
+        assert_eq!(rng_value(&original_rng), rng_value(&restored_rng));
+        collected_gems.extend(
+            restored_outcome
+                .pickup
+                .collected_gems
+                .iter()
+                .map(|gem| gem.get()),
+        );
+        for cast in &restored_outcome.skill_phase.casts {
+            assert_eq!(cast.skill, SkillKind::FireBolt);
+            second_cast_tick = Some((raw_tick, cast.cooldown_remaining_units));
+        }
+        if second_cast_tick.is_some() && !collected_gems.is_empty() {
+            break;
+        }
+    }
+    assert_eq!(
+        collected_gems.first().copied(),
+        Some(1),
+        "gem spawned before load is collected after load exactly once"
+    );
+    let (cast_tick, reset) = second_cast_tick.expect("second cast on remaining Fallen");
+    assert_eq!(
+        cast_tick, 26,
+        "first Fire cast tick1 -> next cast exactly tick 26"
+    );
+    assert_eq!(reset, 25_000, "second cast overshoot carry from -500");
+    assert!(original.gems().iter().all(|gem| gem.id().get() != 1));
+    assert_eq!(restored.total_xp(), original.total_xp());
+    assert!(restored.total_xp() >= 1);
+    assert_eq!(original_rng.gameplay().draw_count(), 0);
+    assert_eq!(restored_rng.gameplay().draw_count(), 0);
+    assert_eq!(rng_value(&original_rng), rng_value(&restored_rng));
+}
+
+#[test]
+fn every_production_snapshot_restores_across_active_scenarios() {
+    let fx = fixtures();
+    let cases: [(
+        &str,
+        OpeningSkillSelection,
+        Vec<StagedSpawnRequest>,
+        u32,
+        u64,
+    ); 5] = [
+        (
+            "fire-moving-actors",
+            OpeningSkillSelection::Opening(OpeningSkill::FireBolt),
+            vec![
+                spawn(1, MonsterKind::Fallen1, 60, 0),
+                spawn(2, MonsterKind::Zombie1, 140, 20),
+            ],
+            7,
+            70,
+        ),
+        (
+            "charged-jitter",
+            OpeningSkillSelection::Opening(OpeningSkill::ChargedBolt),
+            vec![
+                spawn(1, MonsterKind::Fallen1, 45, 0),
+                spawn(2, MonsterKind::Zombie1, 90, 15),
+            ],
+            999,
+            70,
+        ),
+        (
+            "ice-pierce-chill",
+            OpeningSkillSelection::Opening(OpeningSkill::IceBolt),
+            vec![
+                spawn(1, MonsterKind::Fallen1, 30, 0),
+                spawn(2, MonsterKind::Zombie1, 60, 0),
+            ],
+            53,
+            70,
+        ),
+        (
+            "empty-attacks",
+            OpeningSkillSelection::Empty,
+            vec![
+                spawn(1, MonsterKind::Fallen1, 20, 0),
+                spawn(2, MonsterKind::Zombie1, 70, 0),
+            ],
+            3,
+            60,
+        ),
+        (
+            "multi-actor-charged",
+            OpeningSkillSelection::Opening(OpeningSkill::ChargedBolt),
+            vec![
+                spawn(1, MonsterKind::Fallen1, 17, 0),
+                spawn(2, MonsterKind::Zombie1, 17, 0),
+            ],
+            0,
+            40,
+        ),
+    ];
+    for (name, selection, spawns, seed, ticks) in cases {
+        let mut world = build(&fx, selection, &spawns);
+        let mut rng = rng_streams(seed);
+        let mut alive_ticks = 0_u64;
+        for raw_tick in 1..=ticks {
+            let hero_x = (raw_tick as i32 % 5) - 2;
+            let outcome = world
+                .step(tick(raw_tick), point_units(hero_x, 0), &mut rng)
+                .unwrap_or_else(|error| panic!("{name} tick {raw_tick} step failed: {error}"));
+            if outcome.advanced {
+                alive_ticks += 1;
+            }
+            let value = snapshot_value(&world);
+            assert_json_integer_only(&value);
+            let text = serde_json::to_string(&value).unwrap();
+            let parsed: NormalWorldSnapshot = serde_json::from_str(&text).unwrap_or_else(|error| {
+                panic!("{name} tick {raw_tick} parse failed: {error}\n{text}")
+            });
+            let restored = NormalCombatWorld::restore(parsed, &fx.base, &fx.opening, &fx.encounter)
+                .unwrap_or_else(|error| {
+                    panic!("{name} tick {raw_tick} restore failed: {error}\n{text}")
+                });
+            assert_eq!(restored, world, "{name} tick {raw_tick}");
+            assert_eq!(
+                serde_json::to_string(&restored.snapshot()).unwrap(),
+                text,
+                "{name} tick {raw_tick} bytes"
+            );
+        }
+        assert!(alive_ticks > 0, "{name} must advance at least one tick");
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Deterministic native transcript golden (same in debug and release)
 // ---------------------------------------------------------------------------
 
