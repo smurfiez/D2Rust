@@ -7,6 +7,7 @@
 
 use std::fmt;
 
+use crate::gear_metadata::GearComponent;
 use crate::geometry::{FrameEvents, PixelSize, URect};
 use crate::path::{AssetPathError, AssetRelPath};
 
@@ -286,6 +287,18 @@ pub enum GearBinError {
         expected: usize,
         actual: usize,
     },
+    Decompress {
+        reason: String,
+    },
+    TrailingCompressedBytes {
+        count: usize,
+    },
+    FramePixelLimit {
+        index: usize,
+        width: u32,
+        height: u32,
+        limit: u64,
+    },
 }
 
 impl fmt::Display for GearBinError {
@@ -345,11 +358,317 @@ impl fmt::Display for GearBinError {
             Self::TrailingBytes { expected, actual } => {
                 write!(f, "gear bin has {actual} bytes, expected {expected}")
             }
+            Self::Decompress { reason } => {
+                write!(f, "gear bin zlib stream is invalid: {reason}")
+            }
+            Self::TrailingCompressedBytes { count } => {
+                write!(f, "gear bin zlib stream has {count} trailing bytes")
+            }
+            Self::FramePixelLimit {
+                index,
+                width,
+                height,
+                limit,
+            } => write!(
+                f,
+                "gear bin record {index} rect {width}x{height} exceeds per-frame pixel limit {limit}"
+            ),
         }
     }
 }
 
 impl std::error::Error for GearBinError {}
+
+/// Strict gear metadata parse/validation failures.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GearMetadataError {
+    Json {
+        reason: String,
+    },
+    Schema {
+        subject: &'static str,
+        reason: String,
+    },
+    MissingField {
+        subject: &'static str,
+        field: String,
+    },
+    InvalidField {
+        subject: &'static str,
+        field: String,
+        reason: String,
+    },
+    DuplicateJsonKey {
+        subject: &'static str,
+        key: String,
+    },
+    OrderLengthMismatch {
+        animation: String,
+        expected: usize,
+        actual: usize,
+    },
+    OrderLengthOverflow {
+        animation: String,
+    },
+    InvalidOrderToken {
+        animation: String,
+        offset: usize,
+        token: char,
+    },
+    OrderIndexOutOfBounds {
+        animation: String,
+        offset: usize,
+        index: u8,
+        layers: usize,
+    },
+    InvalidBase64 {
+        field: String,
+        reason: String,
+    },
+    WrongByteLength {
+        field: String,
+        expected: usize,
+        actual: usize,
+    },
+}
+
+impl fmt::Display for GearMetadataError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Json { reason } => write!(f, "gear metadata JSON is invalid: {reason}"),
+            Self::Schema { subject, reason } => {
+                write!(
+                    f,
+                    "{subject} does not match the gear metadata schema: {reason}"
+                )
+            }
+            Self::MissingField { subject, field } => {
+                write!(f, "{subject} is missing required field {field}")
+            }
+            Self::InvalidField {
+                subject,
+                field,
+                reason,
+            } => write!(f, "{subject}.{field} is invalid: {reason}"),
+            Self::DuplicateJsonKey { subject, key } => {
+                write!(f, "{subject} contains duplicate JSON key {key:?}")
+            }
+            Self::OrderLengthMismatch {
+                animation,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "animation {animation} order has {actual} hex digits, expected {expected}"
+            ),
+            Self::OrderLengthOverflow { animation } => {
+                write!(f, "animation {animation} order length overflows")
+            }
+            Self::InvalidOrderToken {
+                animation,
+                offset,
+                token,
+            } => write!(
+                f,
+                "animation {animation} order token {token:?} at offset {offset} is not a hex nibble"
+            ),
+            Self::OrderIndexOutOfBounds {
+                animation,
+                offset,
+                index,
+                layers,
+            } => write!(
+                f,
+                "animation {animation} order token at offset {offset} selects layer {index} of {layers}"
+            ),
+            Self::InvalidBase64 { field, reason } => {
+                write!(f, "{field} is not strict base64: {reason}")
+            }
+            Self::WrongByteLength {
+                field,
+                expected,
+                actual,
+            } => write!(f, "{field} decodes to {actual} bytes, expected {expected}"),
+        }
+    }
+}
+
+impl std::error::Error for GearMetadataError {}
+
+/// Typed failures in gear loadout resolution and layer composition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GearComposeError {
+    InvalidEquipment {
+        reason: String,
+    },
+    InvalidMode {
+        mode: String,
+    },
+    UnknownAnimation {
+        key: String,
+    },
+    UnknownItem {
+        name: String,
+    },
+    UnknownUnique {
+        name: String,
+    },
+    UnknownTransform {
+        transform: String,
+    },
+    MissingSheet {
+        key: String,
+    },
+    MissingLayerVariant {
+        component: GearComponent,
+        layer_weapon_class: String,
+        mode: String,
+        variant: String,
+    },
+    TransparentRemap {
+        component: GearComponent,
+        source_index: u8,
+        transform: String,
+        color_index: usize,
+    },
+    InvalidFrame {
+        reason: String,
+    },
+    BinDirectionMismatch {
+        component: GearComponent,
+        animation_directions: u32,
+        bin_directions: u8,
+    },
+    DirectionOutOfBounds {
+        direction: u32,
+        directions: u32,
+    },
+    FrameOutOfBounds {
+        frame: u32,
+        frames: u32,
+    },
+    InvalidFacing {
+        reason: String,
+    },
+    EmptyComposition,
+    LayerSheetCountMismatch {
+        layers: usize,
+        sheets: usize,
+    },
+    InvalidOrderTable {
+        reason: String,
+    },
+    ProfileMismatch {
+        reason: String,
+    },
+    MissingItemTransform {
+        item: String,
+    },
+    UnsupportedBlend {
+        component: GearComponent,
+        blend: i32,
+    },
+    UnsupportedShadowPass,
+    UnsupportedColorSource {
+        reason: String,
+    },
+}
+
+impl fmt::Display for GearComposeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidEquipment { reason } => write!(f, "invalid gear equipment: {reason}"),
+            Self::InvalidMode { mode } => write!(f, "invalid gear animation mode {mode:?}"),
+            Self::UnknownAnimation { key } => {
+                write!(
+                    f,
+                    "gear animation {key} is not present in the class manifest"
+                )
+            }
+            Self::UnknownItem { name } => {
+                write!(f, "gear item {name:?} is not present in gear.json")
+            }
+            Self::UnknownUnique { name } => {
+                write!(f, "unique color {name:?} is not present in gear.json")
+            }
+            Self::UnknownTransform { transform } => {
+                write!(
+                    f,
+                    "gear color transform {transform:?} is not present in gear.json"
+                )
+            }
+            Self::MissingSheet { key } => {
+                write!(f, "gear class manifest has no sheet for key {key}")
+            }
+            Self::MissingLayerVariant {
+                component,
+                layer_weapon_class,
+                mode,
+                variant,
+            } => write!(
+                f,
+                "no gear variant is available for component {component} in mode {mode} (layer weaponClass {layer_weapon_class}, variant {variant})"
+            ),
+            Self::TransparentRemap {
+                component,
+                source_index,
+                transform,
+                color_index,
+            } => write!(
+                f,
+                "component {component} source index {source_index} remapped to transparent 0 by {transform} color {color_index}"
+            ),
+            Self::InvalidFrame { reason } => write!(f, "invalid gear frame: {reason}"),
+            Self::BinDirectionMismatch {
+                component,
+                animation_directions,
+                bin_directions,
+            } => write!(
+                f,
+                "component {component} bin has {bin_directions} directions, animation needs {animation_directions}"
+            ),
+            Self::DirectionOutOfBounds {
+                direction,
+                directions,
+            } => write!(
+                f,
+                "gear direction {direction} out of bounds for {directions} directions"
+            ),
+            Self::FrameOutOfBounds { frame, frames } => {
+                write!(f, "gear frame {frame} out of bounds for {frames} frames")
+            }
+            Self::InvalidFacing { reason } => write!(f, "invalid gear facing vector: {reason}"),
+            Self::EmptyComposition => write!(f, "gear composition produced no opaque pixels"),
+            Self::LayerSheetCountMismatch { layers, sheets } => write!(
+                f,
+                "gear animation has {layers} layers but {sheets} sheets were supplied"
+            ),
+            Self::InvalidOrderTable { reason } => {
+                write!(f, "gear order table is invalid: {reason}")
+            }
+            Self::ProfileMismatch { reason } => {
+                write!(f, "gear class profile does not match manifest: {reason}")
+            }
+            Self::MissingItemTransform { item } => write!(
+                f,
+                "gear item {item:?} has no color transform for a requested tint"
+            ),
+            Self::UnsupportedBlend { component, blend } => write!(
+                f,
+                "layer {component} requests unsupported blend mode {blend}"
+            ),
+            Self::UnsupportedShadowPass => write!(
+                f,
+                "full gear shadow rendering pass is not implemented; shadow flags are preserved metadata"
+            ),
+            Self::UnsupportedColorSource { reason } => {
+                write!(f, "unsupported gear color source: {reason}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for GearComposeError {}
 
 /// Top-level typed failure at the classic asset boundary.
 #[derive(Debug)]
@@ -412,6 +731,8 @@ pub enum ClassicAssetError {
         reason: String,
     },
     GearBin(GearBinError),
+    GearMetadata(GearMetadataError),
+    GearCompose(GearComposeError),
     LimitExceeded {
         subject: String,
         limit: u64,
@@ -492,6 +813,8 @@ impl fmt::Display for ClassicAssetError {
                 write!(f, "unsupported gear bin operation: {reason}")
             }
             Self::GearBin(error) => write!(f, "gear bin layout error: {error}"),
+            Self::GearMetadata(error) => write!(f, "gear metadata error: {error}"),
+            Self::GearCompose(error) => write!(f, "gear composition error: {error}"),
             Self::LimitExceeded {
                 subject,
                 limit,
@@ -512,6 +835,8 @@ impl std::error::Error for ClassicAssetError {
             Self::Geometry(error) => Some(error),
             Self::Manifest(error) => Some(error),
             Self::GearBin(error) => Some(error),
+            Self::GearMetadata(error) => Some(error),
+            Self::GearCompose(error) => Some(error),
             Self::Io { source, .. } => Some(source),
             _ => None,
         }
@@ -539,5 +864,17 @@ impl From<ManifestError> for ClassicAssetError {
 impl From<GearBinError> for ClassicAssetError {
     fn from(value: GearBinError) -> Self {
         Self::GearBin(value)
+    }
+}
+
+impl From<GearMetadataError> for ClassicAssetError {
+    fn from(value: GearMetadataError) -> Self {
+        Self::GearMetadata(value)
+    }
+}
+
+impl From<GearComposeError> for ClassicAssetError {
+    fn from(value: GearComposeError) -> Self {
+        Self::GearCompose(value)
     }
 }

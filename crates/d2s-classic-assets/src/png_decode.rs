@@ -49,6 +49,20 @@ impl RgbaImage {
         &self.pixels
     }
 
+    /// Construct a checked RGBA8 image from an already-sized buffer. Crate
+    /// internal callers validate dimensions and buffer length before calling.
+    pub(crate) fn from_rgba8(width: u32, height: u32, pixels: Vec<u8>) -> Self {
+        debug_assert_eq!(
+            pixels.len(),
+            usize::try_from(u64::from(width) * u64::from(height) * 4).unwrap_or(usize::MAX)
+        );
+        Self {
+            width,
+            height,
+            pixels,
+        }
+    }
+
     pub fn pixel(&self, x: u32, y: u32) -> Option<[u8; 4]> {
         if x >= self.width || y >= self.height {
             return None;

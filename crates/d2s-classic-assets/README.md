@@ -72,16 +72,92 @@ direction tables; nothing here imports Bevy or gameplay code.
 - **Gear `.bin`** — `GearBinSheet::parse_decompressed` safely parses the
   evidenced version-1 layout (header, page sizes, 13-byte records, palette
   index payload) with checked bounds and typed `GearBinError`s. Shipped
-  zlib-compressed `.bin` files return `UnsupportedGearBin` (no approved zlib
-  dependency in this crate); hosts may decompress at their boundary and call
-  `parse_decompressed`. Palette remap/color transforms, COF `order` layer
-  packing, loadout resolution, tinting and composition are not implemented
-  and fail explicitly with `UnsupportedGearBin` through
-  `compose_gear_frame_rgba8` rather than silently rendering an unadorned hero.
-  Manifest aliases are not missing files: `gear/sorceress.json` has 1,289 sheet
-  keys for 1,256 unique `.bin` files (33 aliases), and across all seven class
-  manifests the 10,586 unique referenced `.bin` paths all exist in the local
-  snapshot (audit result; no missing gear files were found).
+  zlib-compressed `.bin` files are decompressed in-process through the
+  workspace `flate2 = "1.1.11"` pin by `parse_gear_bin_file` /
+  `decompress_gear_bin_zlib` with explicit `GearBinLimits` (defaults: 4 MiB
+  compressed input, 64 MiB decompressed payload, 1,000,000 records, 64M page
+  pixels, 4M pixels per frame rectangle). Input/decompressed/output/rect
+  limits are checked before allocation, malformed or truncated zlib streams
+  and trailing compressed bytes are typed errors, and already-decompressed
+  bytes can still be submitted to the same `parse_decompressed` parser.
+  `compose_gear_frame_rgba8` expands one validated single-layer frame
+  (palette index 0 transparent; nonzero indices map directly to palette RGB;
+  alpha 255). Manifest aliases are not missing files:
+  `gear/sorceress.json` has 1,289 sheet keys for 1,256 unique `.bin` files
+  (33 aliases), and across all seven class manifests the 10,586 unique
+  referenced `.bin` paths all exist in the local snapshot (audit result; no
+  missing gear files were found).
+- **Strict gear metadata** — `GearMetadata::from_json_bytes` parses `gear.json`
+  (classes, base64 768-byte RGB palette, 21 named color codes, 8 color maps of
+  `21 * 256` bytes, item base looks `layers`/`transform`/`weaponClass`/
+  `twoHandedClass`, unique/affix color names) and
+  `GearClassManifest::from_json_bytes` parses a class manifest
+  (`token`, ordered `loadouts`, `anims` with fps/events/layers/shadow/blend/`order`,
+  exact-case four-part `sheets` aliases). Duplicate JSON keys, unknown or
+  malformed fields, negative/overflow numbers, wrong base64/palette/color-map
+  lengths, zero color remaps for nonzero source indices, non-hex/out-of-range
+  `order` tokens, wrong order lengths and unsafe sheet stems are rejected with
+  typed `GearMetadata` errors. These parsers cover the bounded composition
+  path only; arbitrary item affix/set resolution, Items-metadata aliases and
+  full rendering effects remain explicitly unsupported.
+- **Gear loadout resolution and bounded composition API for `d2s-bevy` later**:
+  - `GearClassProfile::sorceress_evidenced()` carries the read-only evidenced
+    class definition defaults (`sorceress`/`SO`, default weaponClass `STF`,
+    idle mode `NU`); other classes/modes require an explicit typed profile.
+  - `GearEquipment` / `EquippedGearItem` / `GearItemTint` / `GearOffHand` are
+    typed equipment inputs for later game-metadata resolution. Tints are
+    `None`, `Unique { name }`, `Affix { name }` or `Set { name }`; unknown item
+    bases fail with `UnknownItem`, unknown uniques with `UnknownUnique`, and
+    affix/set colors fail explicitly with `UnsupportedGearBin` (they require
+    Items metadata beyond `gear.json`). Unique names use the evidenced
+    normalization (`normalize_unique_name`: lowercase ASCII, optional leading
+    `the` + whitespace stripped, non-alphanumerics removed).
+  - `resolve_idle_gear_animation` / `resolve_gear_animation` return
+    `ResolvedGearAnimation` with `ResolvedGearLayer`s preserving `shadow` and
+    `blend` metadata, resolved sheet key and **sheet stem value** (aliases use
+    the map value, never the lookup key) and optional `GearTint` (transform
+    plus color index). Empty equipment selects the class-default loadout
+    (Sorceress `STF` -> `RH: BST`; armor components default to literal `LIT`).
+    Head items override `HD`, body items override torso layers, weapons/shields
+    override hand layers. Armor components fall back to literal `LIT` when a
+    chosen variant has no sheet (clearing that layer's tint); hand variants
+    fail closed unless the manifest's evidenced `bareHands` rule supplies
+    missing `RH`/`LH` (`LIT`, never `SH`). A weapon with `twoHandedClass`
+    suppresses an equipped shield; two-handed main plus off-hand weapon and
+    unresolved dual-wield loadouts/sheets fail explicitly instead of drawing a
+    stand-in. Unknown animations/modes and invalid equipment slot layouts fail
+    closed. Two-hand flags that only exist in Items metadata are not guessed.
+  - `load_gear_bin_sheet` / `load_gear_bin_sheet_with_stats` /
+    `load_resolved_gear_sheets` / `load_resolved_gear_sheets_with_stats` build
+    `sprites/gear/<class>/<stem>.bin` from validated class/stem parts and read
+    through `LocalClassicPack::read_retained_file` (retained `sprites/gear`
+    root, canonical containment, symlink rejection, bounded read), then
+    bounded-decompress and parse with the same parser. `gear_bin_asset_path`
+    exposes the validated relative path.
+  - `compose_resolved_gear_frame(metadata, resolved, sheets_in_layer_order,
+    direction, frame, pass, limits)` composes a tight RGBA8 `GearComposedFrame`
+    (`bounds { x, y, width, height }`, `image`, `opaque_pixels`). Frame lookup
+    uses the direct sprite direction `d` for the bin table and clamps the
+    animation frame to `bin.framesPerDirection - 1`; COF `order` uses the
+    inverse direction LUT `q = INVERSE_LUT[d]` and offset
+    `(q * frames + frame) * layer_count`. A bin with a different direction
+    count fails `BinDirectionMismatch`. Palette source index 0 is skipped
+    before tinting; tinted nonzero pixels map through
+    `colorMap[transform][colorIndex * 256 + p]`, otherwise `q = p`, with final
+    alpha 255. Later layers in the COF chunk overwrite earlier opaque pixels.
+    Union bounds and every layer source rect/page/payload/conversion are
+    validated before allocation; `GearComposeLimits` defaults cap tight canvas
+    pixels (16M), RGBA output bytes (64 MiB) and per-layer pixels (4M).
+    `GearFacing::from_vector` / `from_sprite_direction` expose the direction
+    LUT mapping (`sprite_direction` for bin lookup, inverse-LUT `order_index`).
+  - Explicit unsupported boundaries: `GearCompositionPass::Shadow` returns
+    `UnsupportedGearBin` (shadow flags are preserved metadata; all Sorceress
+    layers record `shadow: 1` and are composed in the normal pass), nonzero
+    `blend` returns `GearCompose(UnsupportedBlend)`, and affix/set colors
+    return `UnsupportedGearBin`. This is a bounded preliminary empty Sorceress
+    (and typed subset) path; later first-class class/item metadata loaders must
+    match these evidenced archetypes without guessing, and no fallback ever
+    draws an unadorned hero.
 
 ## Tests and real-media opt-in
 
@@ -108,6 +184,38 @@ cargo run -p d2s-classic-assets --locked --example validate_slice -- \
   /path/to/classic-snapshot /path/to/provenance.json
 ```
 
+### Real bounded Sorceress gear composition opt-in
+
+Set `D2S_CLASSIC_ASSETS_ROOT` to the explicit validated Classic snapshot
+containing `gear.json` and `gear/sorceress.json` (the local retained copy is
+`/Users/smurf/games/D2Rust/.local/imports/classic-sorceress-a1-0-2m/snapshot`,
+not an alternate worktree path) and `D2S_CLASSIC_ASSETS_PROVENANCE` to its
+provenance file. The bounded test verifies the local `gear.json` provenance
+hash and the retained `gear/sorceress.json` hash, resolves the empty Sorceress
+`STF`/`NU` loadout, reads the 8 actual compressed `.bin` pages through
+`LocalClassicPack`, decompresses/parses them, and composes direction 4 frame 0
+to the exact tight bounds `at(-40, -68) 54x72`, 1,132 opaque pixels and SHA-256
+`17a71143f5acaefc515a2afc793ce4ec85d6304c5f497ba3222271ded8e5612c` (it prints
+manifest hashes, actual compressed/decompressed bytes and one measured timing
+sample; that sample is not a large-run FPS claim, and no image/archive/temp
+output file is written):
+
+```text
+D2S_CLASSIC_ASSETS_ROOT=/Users/smurf/games/D2Rust/.local/imports/classic-sorceress-a1-0-2m/snapshot \
+D2S_CLASSIC_ASSETS_PROVENANCE=/Users/smurf/games/D2Rust/.local/imports/classic-sorceress-a1-0-2m/provenance.json \
+  cargo test -p d2s-classic-assets --locked real_gear_sorceress_opt_in -- --nocapture
+```
+
+The read-only example runs the same bounded composition and prints the layer
+resolution, order chunk, bounds, bytes, SHA-256 and timing without writing
+files or using the network:
+
+```text
+cargo run -p d2s-classic-assets --locked --example compose_sorceress -- \
+  /Users/smurf/games/D2Rust/.local/imports/classic-sorceress-a1-0-2m/snapshot \
+  /Users/smurf/games/D2Rust/.local/imports/classic-sorceress-a1-0-2m/provenance.json
+```
+
 ## Evidence notes
 
 - Grid/packed layouts and tuple/empty conventions: read-only
@@ -119,6 +227,13 @@ cargo run -p d2s-classic-assets --locked --example validate_slice -- \
   used for gear packing (`d2-survivors-web/extracted/desktop/dist/web/assets/itemArt-B-9yAROa.js`),
   `extract-worker.cjs` (`clockwise`/`cofDirection`), and
   `.tools/d2rAI-toolkit` monster sheet study (`CLOCKWISE_8`, direction names).
+- Gear composition evidence: read-only
+  `d2-survivors-web/extracted/desktop/dist/web/assets/itemArt-B-9yAROa.js`
+  (`aT` loadout/equipment resolution, `dT` layer resolution, `zCe` bin
+  layout, `BCe` COF order, `LCe` tint string, `PCe` frame clamping, `kCe`
+  unique-name normalization, `T5` two-handed check, `xCe`/`CCe` layer groups)
+  plus the validated local `gear.json`, `gear/sorceress.json` and `.bin`
+  files. No game bundle is executed and no media bytes are committed.
 - Local classic snapshot contract: `docs/INTERFACES.md` §8 and
   `docs/CONTENT-SNAPSHOT.md`; fresh snapshot provenance is read-only and never
   copied into committed media.

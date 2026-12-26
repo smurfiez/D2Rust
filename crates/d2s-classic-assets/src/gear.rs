@@ -19,15 +19,27 @@
 //!   `width == 0` is the empty-frame sentinel.
 //!
 //! This module parses the decompressed layout safely with a checked cursor
-//! (no unchecked slicing) and exposes exact page-index payloads. Full gear
-//! composition (palette remap/color transforms, COF `order` layer packing,
-//! loadout resolution and tinting) is intentionally not implemented here:
-//! attempting composition or reading a zlib-compressed `.bin` returns the
-//! explicit typed [`ClassicAssetError::UnsupportedGearBin`] instead of silently
-//! rendering a naked hero.
+//! (no unchecked slicing) and exposes exact page-index payloads. Shipped
+//! zlib-compressed `.bin` files are decompressed in-process through the
+//! workspace `flate2` dependency with hard input and decompressed-size caps,
+//! then parsed through the same [`GearBinSheet::parse_decompressed`] path;
+//! hosts may also submit already-decompressed bytes directly.
+//!
+//! Single-layer palette expansion is implemented by
+//! [`compose_gear_frame_rgba8`]. Full loadout resolution, tint/color-map
+//! remapping, COF `order` layer composition and tight union composition live
+//! in [`crate::gear_compose`]. Unsupported full features (affix/set colors,
+//! shadow passes, nonzero blend modes, Items-metadata aliases and generic
+//! two-handed compatibility) return typed `UnsupportedGearBin` rather than
+//! silently rendering an unadorned hero.
+
+use std::io::Read;
+
+use flate2::bufread::ZlibDecoder;
 
 use crate::error::{ClassicAssetError, GearBinError};
 use crate::geometry::{PixelSize, URect};
+use crate::png_decode::RgbaImage;
 
 /// Layout version implemented for decompressed gear `.bin` payloads.
 ///
@@ -39,20 +51,29 @@ pub const GEAR_BIN_LAYOUT_VERSION: u32 = 1;
 /// Fixed size of one gear frame record.
 pub const GEAR_BIN_RECORD_BYTES: usize = 13;
 
-/// Bounds applied while parsing a decompressed gear sheet.
+/// Bounds applied while decompressing and parsing a gear sheet.
+///
+/// `max_bytes` is the decompressed payload cap, `max_compressed_bytes` is the
+/// zlib input cap, `max_records` caps the direction-major frame table,
+/// `max_pixels` caps the total palette-index payload across all pages, and
+/// `max_rect_pixels` caps one frame source rectangle (`width * height`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GearBinLimits {
     pub max_bytes: usize,
+    pub max_compressed_bytes: usize,
     pub max_records: usize,
     pub max_pixels: u64,
+    pub max_rect_pixels: u64,
 }
 
 impl Default for GearBinLimits {
     fn default() -> Self {
         Self {
             max_bytes: 64 * 1024 * 1024,
+            max_compressed_bytes: 4 * 1024 * 1024,
             max_records: 1_000_000,
             max_pixels: 64 * 1024 * 1024,
+            max_rect_pixels: 4 * 1024 * 1024,
         }
     }
 }
@@ -119,10 +140,13 @@ impl GearBinSheet {
         let mut pages = Vec::with_capacity(page_count);
         let mut total_pixels = 0u64;
         for page_index in 0..page_count {
+            let page_end = cursor
+                .checked_add(4)
+                .ok_or(GearBinError::TooManyRecords { count: usize::MAX })?;
             let raw = bytes
-                .get(cursor..cursor + 4)
+                .get(cursor..page_end)
                 .ok_or(GearBinError::TruncatedPages { page: page_index })?;
-            cursor += 4;
+            cursor = page_end;
             let width = u32::from(u16::from_le_bytes([raw[0], raw[1]]));
             let height = u32::from(u16::from_le_bytes([raw[2], raw[3]]));
             if width == 0 || height == 0 {
@@ -174,9 +198,19 @@ impl GearBinSheet {
 
         let mut frames = Vec::with_capacity(record_count);
         for index in 0..record_count {
-            let start = cursor + index * GEAR_BIN_RECORD_BYTES;
+            let record_offset = index
+                .checked_mul(GEAR_BIN_RECORD_BYTES)
+                .and_then(|offset| cursor.checked_add(offset))
+                .ok_or(GearBinError::TooManyRecords {
+                    count: record_count,
+                })?;
+            let record_end = record_offset.checked_add(GEAR_BIN_RECORD_BYTES).ok_or(
+                GearBinError::TooManyRecords {
+                    count: record_count,
+                },
+            )?;
             let record = bytes
-                .get(start..start + GEAR_BIN_RECORD_BYTES)
+                .get(record_offset..record_end)
                 .ok_or(GearBinError::TruncatedRecord { index })?;
             let page = record[0];
             let x = u16::from_le_bytes([record[1], record[2]]);
@@ -193,6 +227,16 @@ impl GearBinSheet {
                 return Err(GearBinError::ZeroRecordSize {
                     index,
                     page: u16::from(page),
+                }
+                .into());
+            }
+            let rect_pixels = u64::from(width) * u64::from(height);
+            if rect_pixels > limits.max_rect_pixels {
+                return Err(GearBinError::FramePixelLimit {
+                    index,
+                    width: u32::from(width),
+                    height: u32::from(height),
+                    limit: limits.max_rect_pixels,
                 }
                 .into());
             }
@@ -244,8 +288,24 @@ impl GearBinSheet {
         let mut payload_offset = 0usize;
         for page in &mut pages {
             page.payload_offset = payload_offset;
-            let page_bytes = (page.size.width as usize) * (page.size.height as usize);
-            payload_offset += page_bytes;
+            let page_bytes = usize::try_from(page.size.width)
+                .ok()
+                .and_then(|width| {
+                    usize::try_from(page.size.height)
+                        .ok()
+                        .and_then(|height| width.checked_mul(height))
+                })
+                .ok_or(GearBinError::TooManyPixels {
+                    limit: limits.max_pixels,
+                    actual: total_pixels,
+                })?;
+            payload_offset =
+                payload_offset
+                    .checked_add(page_bytes)
+                    .ok_or(GearBinError::TooManyPixels {
+                        limit: limits.max_pixels,
+                        actual: total_pixels,
+                    })?;
         }
         let pixels = bytes
             .get(payload_start..)
@@ -288,7 +348,9 @@ impl GearBinSheet {
     /// classic transparent remap slot once palette conversion is applied).
     pub fn page_indices(&self, page: usize) -> Option<&[u8]> {
         let page = self.pages.get(page)?;
-        let len = (page.size.width as usize).checked_mul(page.size.height as usize)?;
+        let len = usize::try_from(page.size.width)
+            .ok()?
+            .checked_mul(usize::try_from(page.size.height).ok()?)?;
         self.pixels
             .get(page.payload_offset..page.payload_offset.checked_add(len)?)
     }
@@ -301,46 +363,196 @@ impl GearBinSheet {
 
 /// Parse a `.bin` file as shipped (zlib-deflated).
 ///
-/// The workspace has no approved zlib dependency; compressed gear files
-/// return `UnsupportedGearBin` rather than an unchecked or guessed decode. A
-/// host may decompress explicitly and call
-/// [`GearBinSheet::parse_decompressed`].
+/// The compressed input is capped by `limits.max_compressed_bytes` before any
+/// decoder allocation, decompressed only up to `limits.max_bytes` (plus one
+/// byte to detect overflow), checked for a complete zlib stream with no
+/// trailing compressed bytes, and then passed through
+/// [`GearBinSheet::parse_decompressed`]. Decompression failures are typed
+/// [`GearBinError::Decompress`] errors; limits produce `LimitExceeded`.
 pub fn parse_gear_bin_file(
     bytes: &[u8],
-    _limits: GearBinLimits,
+    limits: GearBinLimits,
 ) -> Result<GearBinSheet, ClassicAssetError> {
-    if looks_like_zlib(bytes) {
-        return Err(ClassicAssetError::UnsupportedGearBin {
-            reason: "gear .bin files are zlib-deflated; no zlib dependency is approved in this crate; decompress at the host boundary and call GearBinSheet::parse_decompressed".to_string(),
+    if bytes.len() > limits.max_compressed_bytes {
+        return Err(ClassicAssetError::LimitExceeded {
+            subject: "gear bin compressed payload".to_string(),
+            limit: limits.max_compressed_bytes as u64,
+            actual: bytes.len() as u64,
         });
     }
-    Err(ClassicAssetError::UnsupportedGearBin {
-        reason:
-            "gear .bin is expected to be zlib-deflated and is not a decompressed layout payload"
-                .to_string(),
-    })
+    let decompressed = decompress_gear_bin_zlib(bytes, &limits)?;
+    GearBinSheet::parse_decompressed(&decompressed, limits)
 }
 
-/// Gear layer composition is not implemented; calling this fails explicitly
-/// so presentation cannot silently fall back to an unadorned hero.
+/// Bounded zlib decompression for a gear `.bin` payload using `flate2`.
+///
+/// The decoder is driven through a bounded `take(max_bytes + 1)` read so a
+/// compressed stream cannot allocate beyond the configured decompressed cap.
+/// Trailing compressed bytes after the first complete zlib member are rejected
+/// rather than ignored.
+pub fn decompress_gear_bin_zlib(
+    bytes: &[u8],
+    limits: &GearBinLimits,
+) -> Result<Vec<u8>, ClassicAssetError> {
+    if bytes.len() > limits.max_compressed_bytes {
+        return Err(ClassicAssetError::LimitExceeded {
+            subject: "gear bin compressed payload".to_string(),
+            limit: limits.max_compressed_bytes as u64,
+            actual: bytes.len() as u64,
+        });
+    }
+    let mut decoder = ZlibDecoder::new(bytes);
+    let max_bytes = u64::try_from(limits.max_bytes).unwrap_or(u64::MAX);
+    let mut out = Vec::new();
+    {
+        let mut bounded = (&mut decoder).take(max_bytes.saturating_add(1));
+        bounded
+            .read_to_end(&mut out)
+            .map_err(|error| GearBinError::Decompress {
+                reason: error.to_string(),
+            })?;
+    }
+    if out.len() > limits.max_bytes {
+        return Err(ClassicAssetError::LimitExceeded {
+            subject: "gear bin decompressed payload".to_string(),
+            limit: limits.max_bytes as u64,
+            actual: out.len() as u64,
+        });
+    }
+    let remaining = decoder.into_inner();
+    if !remaining.is_empty() {
+        return Err(GearBinError::TrailingCompressedBytes {
+            count: remaining.len(),
+        }
+        .into());
+    }
+    Ok(out)
+}
+
+/// Expand one validated single-layer gear frame into a tight RGBA8 buffer.
+///
+/// The returned image has the frame source rectangle's dimensions (anchored at
+/// `frame.offset_x`/`frame.offset_y` by the caller); palette index `0` is
+/// transparent, other indices map directly to `palette_rgb` with alpha 255.
+/// Color-map/tint transforms, multi-layer COF `order` overdraw and union
+/// bounds are handled by [`crate::gear_compose`]. Invalid page indices,
+/// rectangles or payload bounds fail with a typed error before allocation.
 pub fn compose_gear_frame_rgba8(
     sheet: &GearBinSheet,
     frame: &GearBinFrame,
-    _palette_rgb: &[[u8; 3]; 256],
-) -> Result<crate::png_decode::RgbaImage, ClassicAssetError> {
-    let _ = (sheet, frame);
-    Err(ClassicAssetError::UnsupportedGearBin {
-        reason: "gear composition (palette remap/color transforms, COF order layer packing, loadout resolution and tinting) is not implemented".to_string(),
-    })
-}
-
-fn looks_like_zlib(bytes: &[u8]) -> bool {
-    // zlib stream header: CMF lower nibble 8 (deflate), CMF/FLG checksum
-    // divisible by 31.
-    let Some([cmf, flg]) = bytes.get(0..2) else {
-        return false;
-    };
-    (cmf & 0x0f) == 8 && ((u16::from(*cmf) * 256 + u16::from(*flg)) % 31) == 0
+    palette_rgb: &[[u8; 3]; 256],
+) -> Result<RgbaImage, ClassicAssetError> {
+    let width = frame.source.width;
+    let height = frame.source.height;
+    if width == 0 || height == 0 {
+        return Err(crate::error::GearComposeError::InvalidFrame {
+            reason: "frame source rectangle has zero width or height".to_string(),
+        }
+        .into());
+    }
+    let page = sheet.pages.get(usize::from(frame.page)).ok_or_else(|| {
+        crate::error::GearComposeError::InvalidFrame {
+            reason: format!("page {} is out of bounds", frame.page),
+        }
+    })?;
+    if !frame.source.is_within(page.size) {
+        return Err(crate::error::GearComposeError::InvalidFrame {
+            reason: format!(
+                "source {}x{}+{},{} leaves page {}x{}",
+                width, height, frame.source.x, frame.source.y, page.size.width, page.size.height
+            ),
+        }
+        .into());
+    }
+    let limits = crate::gear_compose::GearComposeLimits::default();
+    let output_pixels = u64::from(width)
+        .checked_mul(u64::from(height))
+        .ok_or_else(|| ClassicAssetError::LimitExceeded {
+            subject: "single-layer output pixels".to_string(),
+            limit: limits.max_canvas_pixels,
+            actual: u64::MAX,
+        })?;
+    if output_pixels > limits.max_canvas_pixels {
+        return Err(ClassicAssetError::LimitExceeded {
+            subject: "single-layer gear frame pixels".to_string(),
+            limit: limits.max_canvas_pixels,
+            actual: output_pixels,
+        });
+    }
+    let output_bytes =
+        output_pixels
+            .checked_mul(4)
+            .ok_or_else(|| ClassicAssetError::LimitExceeded {
+                subject: "single-layer output bytes".to_string(),
+                limit: limits.max_output_bytes,
+                actual: u64::MAX,
+            })?;
+    if output_bytes > limits.max_output_bytes {
+        return Err(ClassicAssetError::LimitExceeded {
+            subject: "single-layer gear RGBA bytes".to_string(),
+            limit: limits.max_output_bytes,
+            actual: output_bytes,
+        });
+    }
+    let indices = sheet.page_indices(usize::from(frame.page)).ok_or_else(|| {
+        crate::error::GearComposeError::InvalidFrame {
+            reason: "page palette-index payload is out of bounds".to_string(),
+        }
+    })?;
+    let page_width = usize::try_from(page.size.width).map_err(|_| {
+        crate::error::GearComposeError::InvalidFrame {
+            reason: "page width does not fit usize".to_string(),
+        }
+    })?;
+    let out_pixels = usize::try_from(output_pixels).map_err(|_| {
+        crate::error::GearComposeError::InvalidFrame {
+            reason: "output pixel count does not fit usize".to_string(),
+        }
+    })?;
+    let mut pixels = vec![0u8; out_pixels.saturating_mul(4)];
+    let source_x = usize::try_from(frame.source.x).map_err(|_| {
+        crate::error::GearComposeError::InvalidFrame {
+            reason: "source x does not fit usize".to_string(),
+        }
+    })?;
+    let source_y = usize::try_from(frame.source.y).map_err(|_| {
+        crate::error::GearComposeError::InvalidFrame {
+            reason: "source y does not fit usize".to_string(),
+        }
+    })?;
+    let frame_width =
+        usize::try_from(width).map_err(|_| crate::error::GearComposeError::InvalidFrame {
+            reason: "frame width does not fit usize".to_string(),
+        })?;
+    let frame_height =
+        usize::try_from(height).map_err(|_| crate::error::GearComposeError::InvalidFrame {
+            reason: "frame height does not fit usize".to_string(),
+        })?;
+    for sy in 0..frame_height {
+        for sx in 0..frame_width {
+            let source_index = (source_y + sy)
+                .checked_mul(page_width)
+                .and_then(|row| row.checked_add(source_x + sx))
+                .ok_or_else(|| crate::error::GearComposeError::InvalidFrame {
+                    reason: "source pixel index overflows".to_string(),
+                })?;
+            let palette_index = *indices.get(source_index).ok_or_else(|| {
+                crate::error::GearComposeError::InvalidFrame {
+                    reason: "source pixel index leaves page payload".to_string(),
+                }
+            })?;
+            if palette_index == 0 {
+                continue;
+            }
+            let rgb = palette_rgb[usize::from(palette_index)];
+            let out_index = (sy * frame_width + sx) * 4;
+            pixels[out_index] = rgb[0];
+            pixels[out_index + 1] = rgb[1];
+            pixels[out_index + 2] = rgb[2];
+            pixels[out_index + 3] = 255;
+        }
+    }
+    Ok(RgbaImage::from_rgba8(width, height, pixels))
 }
 
 #[cfg(test)]
@@ -449,20 +661,63 @@ mod tests {
     }
 
     #[test]
-    fn compressed_gear_bin_and_composition_fail_as_unsupported_gear_bin() {
-        // zlib header for a deflate stream (0x78 0x9c).
+    fn compressed_gear_bin_decompresses_through_bounded_flate2_and_composes() {
+        use flate2::Compression;
+        use flate2::write::ZlibEncoder;
+        use std::io::Write;
+
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(&fixture_sheet()).unwrap();
+        let compressed = encoder.finish().unwrap();
+        let from_compressed = parse_gear_bin_file(&compressed, GearBinLimits::default()).unwrap();
+        let direct =
+            GearBinSheet::parse_decompressed(&fixture_sheet(), GearBinLimits::default()).unwrap();
+        assert_eq!(from_compressed, direct);
+
+        // Malformed zlib stream fails with a typed decompression error.
         let fake_zlib = [0x78u8, 0x9c, 0x00, 0x00];
         assert!(matches!(
             parse_gear_bin_file(&fake_zlib, GearBinLimits::default()),
-            Err(ClassicAssetError::UnsupportedGearBin { .. })
+            Err(ClassicAssetError::GearBin(GearBinError::Decompress { .. }))
         ));
-        let sheet =
-            GearBinSheet::parse_decompressed(&fixture_sheet(), GearBinLimits::default()).unwrap();
-        let frame = sheet.index_of(0, 0).unwrap().unwrap();
-        let palette = [[0u8; 3]; 256];
+
+        // Trailing bytes after a complete zlib member are rejected.
+        let mut trailing = compressed.clone();
+        trailing.extend_from_slice(b"junk");
         assert!(matches!(
-            compose_gear_frame_rgba8(&sheet, &frame, &palette),
-            Err(ClassicAssetError::UnsupportedGearBin { .. })
+            parse_gear_bin_file(&trailing, GearBinLimits::default()),
+            Err(ClassicAssetError::GearBin(
+                GearBinError::TrailingCompressedBytes { .. }
+            ))
         ));
+
+        // Input cap is enforced before any decompression allocation.
+        let tiny_compressed = GearBinLimits {
+            max_compressed_bytes: compressed.len() - 1,
+            ..GearBinLimits::default()
+        };
+        assert!(matches!(
+            parse_gear_bin_file(&compressed, tiny_compressed),
+            Err(ClassicAssetError::LimitExceeded { .. })
+        ));
+
+        // Decompressed cap stops a stream that expands past the limit.
+        let tiny_output = GearBinLimits {
+            max_bytes: fixture_sheet().len() - 1,
+            ..GearBinLimits::default()
+        };
+        assert!(matches!(
+            parse_gear_bin_file(&compressed, tiny_output),
+            Err(ClassicAssetError::LimitExceeded { .. })
+        ));
+
+        let sheet = direct;
+        let frame = sheet.index_of(0, 0).unwrap().unwrap();
+        let mut palette = [[0u8; 3]; 256];
+        palette[5] = [11, 22, 33];
+        palette[6] = [44, 55, 66];
+        let image = compose_gear_frame_rgba8(&sheet, &frame, &palette).unwrap();
+        assert_eq!(image.size(), PixelSize::new(2, 1));
+        assert_eq!(image.pixels(), &[11, 22, 33, 255, 44, 55, 66, 255]);
     }
 }
