@@ -69,6 +69,7 @@
       const CLASSIC_LABEL = "Classic presentation probe (not gameplay)";
       const DEMO_LABEL = "D2Rust Gate 1 demonstration shell failed to start";
       const MAX_ERROR_TEXT = 1024;
+      const MAX_ERROR_INPUT = 8192;
       const JS_BOOTSTRAP_FALLBACK_MS = 150000;
       const REDACTED_PATH = "<redacted-path>";
 
@@ -103,9 +104,33 @@
       }
       function embeddedPathStart(token) {
         for (let i = 1; i < token.length; i += 1) {
-          if (token[i] === "/" && "=,:;([{<".includes(token[i - 1])) return i;
+          if (token[i] === "/" && !/[A-Za-z0-9]/.test(token[i - 1])) return i;
         }
         return -1;
+      }
+      function leafHasKnownAssetExtension(leaf) {
+        const lower = leaf.toLowerCase();
+        return lower.endsWith(".json") || lower.endsWith(".png") || lower.endsWith(".bin");
+      }
+      function isSafeRelativeToken(value) {
+        if (!value.includes("/")) return false;
+        const segments = value.split("/");
+        const validSegment = (segment) =>
+          segment !== "" &&
+          segment !== "." &&
+          segment !== ".." &&
+          /^[A-Za-z0-9._+-]+$/.test(segment) &&
+          !segment.endsWith(".");
+        if (!segments.every(validSegment)) return false;
+        const leaf = segments[segments.length - 1];
+        const directories = segments.slice(0, -1);
+        if (directories.some((dir) => /[A-Z]/.test(dir))) {
+          return false;
+        }
+        return (
+          leafHasKnownAssetExtension(leaf) ||
+          segments.every((segment) => !/[A-Z]/.test(segment))
+        );
       }
       function isPathLikeToken(value) {
         if (value === "" || value === "/") return false;
@@ -115,7 +140,7 @@
           value.startsWith("~") ||
           value.startsWith("\\") ||
           /^[A-Za-z]:/.test(value) ||
-          value.startsWith("file:") ||
+          value.slice(0, 5).toLowerCase() === "file:" ||
           value.includes("://") ||
           value.startsWith("./") ||
           value.startsWith("../") ||
@@ -152,13 +177,25 @@
             return;
           }
         }
+        if (core === "/") {
+          out.push(token);
+          return;
+        }
         if (isPathLikeToken(core)) {
           out.push(REDACTED_PATH + trailing);
+          return;
+        }
+        if (isMimeLike(core) || isSafeRelativeToken(core)) {
+          out.push(token);
           return;
         }
         const embedded = embeddedPathStart(core);
         if (embedded > 0) {
           out.push(core.slice(0, embedded) + REDACTED_PATH + trailing);
+          return;
+        }
+        if (core.includes("/")) {
+          out.push(REDACTED_PATH + trailing);
           return;
         }
         out.push(token);
@@ -247,13 +284,20 @@
           text = "<unprintable error>";
         }
         if (typeof text !== "string") text = "<unprintable error>";
-        const clean = text.replace(/[\u0000-\u001f\u007f]/g, "?");
+        // Bound the input before redaction so a huge error cannot allocate
+        // large intermediate strings; any content beyond this window is
+        // dropped (the redactor never moves later text before earlier text).
+        const inputTruncated = text.length > MAX_ERROR_INPUT;
+        if (inputTruncated) text = text.slice(0, MAX_ERROR_INPUT);
+        // Match the Rust sanitizer: keep only printable ASCII and spaces
+        // (no control/C1/bidi/non-ASCII characters reach the status text).
+        const clean = text.replace(/[^\x20-\x7E]/g, "?");
         const redacted = redactPathLikeTokens(redactHexDigests(clean));
-        const scalars = Array.from(redacted);
-        if (scalars.length > MAX_ERROR_TEXT) {
-          return scalars.slice(0, MAX_ERROR_TEXT - 3).join("") + "...";
+        const limit = MAX_ERROR_TEXT - 3;
+        if (redacted.length > limit) {
+          return redacted.slice(0, limit) + "...";
         }
-        return redacted;
+        return inputTruncated ? redacted + "..." : redacted;
       }
 
       let activeRoute = null;

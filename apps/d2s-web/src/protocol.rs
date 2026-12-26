@@ -452,7 +452,7 @@ fn is_mime_essence(s: &str) -> bool {
 /// Explicit Windows drive prefix such as `C:\...`, `D:/...` or `C:relative`.
 fn has_windows_drive_prefix(value: &str) -> bool {
     let bytes = value.as_bytes();
-    bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
 }
 
 /// Whether an already-delimited token (quoted content or unquoted word core)
@@ -465,8 +465,7 @@ fn embedded_path_start(token: &str) -> Option<usize> {
     for (idx, ch) in token.char_indices() {
         if ch == '/' && idx > 0 {
             let previous = token[..idx].chars().next_back();
-            if previous.is_some_and(|c| matches!(c, '=' | ':' | ',' | ';' | '(' | '[' | '{' | '<'))
-            {
+            if previous.is_some_and(|c| !c.is_ascii_alphanumeric()) {
                 return Some(idx);
             }
         }
@@ -481,17 +480,65 @@ fn is_path_like_token(value: &str) -> bool {
     if is_mime_like(value) {
         return false;
     }
+    let file_scheme = value
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file:"));
     value.starts_with('/')
         || value.starts_with('~')
         || value.starts_with('\\')
         || has_windows_drive_prefix(value)
-        || value.starts_with("file:")
+        || file_scheme
         || value.contains("://")
         || value.starts_with("./")
         || value.starts_with("../")
         || value.contains("/../")
         || value.contains("/./")
         || value.contains('\\')
+}
+
+/// Whether an unquoted slash-bearing token is a safe relative asset-style
+/// reference (for example `sprites/monsters/fallen1.json`,
+/// `tiles/blood-moor.png`, `pack/gear.json`): every segment is ASCII
+/// word-ish, non-directory segments are lowercase and the leaf has a known
+/// asset extension when a segment carries uppercase characters. Anything
+/// else containing a slash is treated as path-shaped and redacted whole.
+fn is_safe_relative_token(value: &str) -> bool {
+    if !value.contains('/') {
+        return false;
+    }
+    let segments: Vec<&str> = value.split('/').collect();
+    let valid_segment = |segment: &str| {
+        !segment.is_empty()
+            && segment != "."
+            && segment != ".."
+            && segment
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+'))
+            && !segment.ends_with('.')
+    };
+    if !segments.iter().all(|segment| valid_segment(segment)) {
+        return false;
+    }
+    if segments
+        .iter()
+        .take(segments.len().saturating_sub(1))
+        .any(|dir| dir.chars().any(|c| c.is_ascii_uppercase()))
+    {
+        // Asset directory segments are lowercase; an uppercase directory
+        // (for example a `x1/Users/...` prefix even with a `.json` leaf) is
+        // treated as path-shaped and redacted.
+        return false;
+    }
+    let leaf = *segments.last().expect("non-empty token");
+    leaf_has_known_asset_extension(leaf)
+        || segments
+            .iter()
+            .all(|segment| !segment.chars().any(|c| c.is_ascii_uppercase()))
+}
+
+fn leaf_has_known_asset_extension(leaf: &str) -> bool {
+    let lower = leaf.to_ascii_lowercase();
+    lower.ends_with(".json") || lower.ends_with(".png") || lower.ends_with(".bin")
 }
 
 /// Redact the inner content of a quoted token when it is path-shaped,
@@ -596,10 +643,12 @@ fn redact_path_like_tokens(raw: &str) -> String {
                     }
                     out.push(quote);
                     out.push_str(content);
-                    out.push(quote);
                     if let Some(idx) = close_idx {
+                        out.push(quote);
                         rest = &after_open[idx + quote.len_utf8()..];
                     } else {
+                        // Unterminated quote: match the JS sanitizer, which
+                        // leaves the closing quote absent.
                         break;
                     }
                 }
@@ -650,16 +699,31 @@ fn push_unquoted_token(token: &str, out: &mut String) {
         out.push_str(trailing);
         return;
     }
+    if core == "/" {
+        out.push_str(token);
+        return;
+    }
     if is_path_like_token(core) {
         out.push_str(REDACTED_PATH);
         out.push_str(trailing);
-    } else if let Some(index) = embedded_path_start(core) {
+        return;
+    }
+    if is_mime_like(core) || is_safe_relative_token(core) {
+        out.push_str(token);
+        return;
+    }
+    if let Some(index) = embedded_path_start(core) {
         out.push_str(&core[..index]);
         out.push_str(REDACTED_PATH);
         out.push_str(trailing);
-    } else {
-        out.push_str(token);
+        return;
     }
+    if core.contains('/') {
+        out.push_str(REDACTED_PATH);
+        out.push_str(trailing);
+        return;
+    }
+    out.push_str(token);
 }
 
 /// Redact long hexadecimal digests from a diagnostic string so a displayed

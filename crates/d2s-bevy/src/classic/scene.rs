@@ -21,6 +21,7 @@
 //! startup or tests unless a capture config is supplied.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use bevy::app::AppExit;
@@ -32,7 +33,7 @@ use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use bevy::render::renderer::{RenderAdapterInfo, RenderDevice};
 #[cfg(not(target_arch = "wasm32"))]
 use bevy::render::view::window::screenshot::{Screenshot, ScreenshotCaptured, save_to_disk};
-use bevy::render::{GpuResourceAppExt, RenderApp};
+use bevy::render::{RenderApp, RenderStartup};
 
 use super::capture::CaptureArtifact;
 #[cfg(not(target_arch = "wasm32"))]
@@ -204,29 +205,37 @@ struct ClassicHostSignalState {
     failed: bool,
 }
 
-/// GPU resource inserted into the render world by [`ClassicHostReadinessPlugin`]
-/// during Bevy's `RenderStartup` schedule. `RenderStartup` runs only after the
-/// asynchronous `RenderDevice` has been acquired and unpacked into both worlds
-/// and `RenderState` transitions from `Initializing` to `Ready`. Its
-/// `FromWorld` sets a safe atomic latch; the main-world readiness system then
-/// treats that latch as proof that the real renderer startup ran.
-#[derive(Resource)]
-pub struct ClassicGpuStartupMarker;
+/// Per-app GPU startup latch inserted into the main world by
+/// [`ClassicHostReadinessPlugin`]. It becomes `true` only when this app's
+/// render world runs Bevy's `RenderStartup` schedule, which happens after the
+/// asynchronous `RenderDevice` has been acquired and unpacked into both
+/// worlds and `RenderState` transitions from `Initializing` to `Ready`.
+#[derive(Resource, Clone, Default)]
+pub struct ClassicGpuStartupState {
+    ran: Arc<AtomicBool>,
+}
 
-static CLASSIC_GPU_STARTUP_RAN: AtomicBool = AtomicBool::new(false);
+impl ClassicGpuStartupState {
+    /// Whether this app's render world has completed `RenderStartup`.
+    pub fn ran(&self) -> bool {
+        self.ran.load(Ordering::SeqCst)
+    }
 
-impl FromWorld for ClassicGpuStartupMarker {
-    fn from_world(_world: &mut World) -> Self {
-        CLASSIC_GPU_STARTUP_RAN.store(true, Ordering::SeqCst);
-        Self
+    #[cfg(test)]
+    fn mark_ran_for_test(&self) {
+        self.ran.store(true, Ordering::SeqCst);
     }
 }
 
-/// Whether the render world's `RenderStartup` schedule has run for this
-/// process (see [`ClassicGpuStartupMarker`]). Never true on a blocked or
-/// panicking GPU initialization.
-pub fn classic_gpu_startup_ran() -> bool {
-    CLASSIC_GPU_STARTUP_RAN.load(Ordering::SeqCst)
+/// Render-world resource holding the per-app latch; a `RenderStartup` system
+/// sets it once the real GPU resources for this app exist.
+#[derive(Resource)]
+struct ClassicGpuStartupMarker {
+    ran: Arc<AtomicBool>,
+}
+
+fn mark_classic_gpu_startup(marker: Res<ClassicGpuStartupMarker>) {
+    marker.ran.store(true, Ordering::SeqCst);
 }
 
 /// Pure readiness decision used by [`classic_host_signal_system`]: readiness
@@ -262,13 +271,19 @@ pub struct ClassicHostReadinessPlugin;
 
 impl Plugin for ClassicHostReadinessPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<ClassicHostSignalState>()
+        let gpu_startup = ClassicGpuStartupState::default();
+        app.insert_resource(gpu_startup.clone())
+            .init_resource::<ClassicHostSignalState>()
             .add_systems(Update, classic_host_signal_system);
-        // Late in plugin registration: require the render world's own
-        // RenderStartup schedule to have initialized GPU resources before
-        // readiness can be signalled.
+        // Late in plugin registration: require this app's render world to run
+        // its RenderStartup schedule before readiness can be signalled. The
+        // latch is per app instance, so a second app in the same process can
+        // never observe the first app's startup.
         if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
-            render_app.init_gpu_resource::<ClassicGpuStartupMarker>();
+            render_app.insert_resource(ClassicGpuStartupMarker {
+                ran: gpu_startup.ran.clone(),
+            });
+            render_app.add_systems(RenderStartup, mark_classic_gpu_startup);
         }
     }
 }
@@ -276,6 +291,7 @@ impl Plugin for ClassicHostReadinessPlugin {
 fn classic_host_signal_system(
     hooks: Option<Res<ClassicHostHooks>>,
     mut signal_state: ResMut<ClassicHostSignalState>,
+    gpu_startup: Option<Res<ClassicGpuStartupState>>,
     scene_state: Option<Res<ClassicSceneState>>,
     render_device: Option<Res<RenderDevice>>,
     adapter_info: Option<Res<RenderAdapterInfo>>,
@@ -296,9 +312,12 @@ fn classic_host_signal_system(
     let classic_scene_loaded = scene_state
         .as_deref()
         .is_some_and(|state| state.loaded && state.camera_spawned && state.sprite_count > 0);
+    let gpu_startup_ran = gpu_startup
+        .as_deref()
+        .is_some_and(ClassicGpuStartupState::ran);
     if classic_host_readiness(
         renderer_resources_ready,
-        classic_gpu_startup_ran(),
+        gpu_startup_ran,
         hooks.require_classic_scene,
         classic_scene_loaded,
     ) == ClassicHostReadiness::Ready
@@ -1052,6 +1071,23 @@ mod tests {
         inert.add_plugins(ClassicHostReadinessPlugin);
         inert.update();
         assert_eq!(ready_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn gpu_startup_latch_is_per_app_instance() {
+        let first = ClassicGpuStartupState::default();
+        let second = ClassicGpuStartupState::default();
+        assert!(!first.ran());
+        assert!(!second.ran());
+        first.mark_ran_for_test();
+        assert!(first.ran());
+        assert!(
+            !second.ran(),
+            "second app must not observe first app's startup"
+        );
+        // Clone shares the same app latch (main/render worlds).
+        let first_clone = first.clone();
+        assert!(first_clone.ran());
     }
 
     #[test]

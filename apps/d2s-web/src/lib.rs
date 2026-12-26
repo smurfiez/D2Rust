@@ -619,6 +619,100 @@ mod tests {
             browser_diagnostic("\"/(private)/file.json\""),
             "\"<redacted-path>\""
         );
+        // Arbitrary delimiter characters before a slash and alphanumeric
+        // prefixes are all treated as path-shaped.
+        for (input, expected) in [
+            (
+                "CONTROLLED?/Users/smurf/secret",
+                "CONTROLLED?<redacted-path>",
+            ),
+            (
+                "CONTROLLED#/Users/smurf/secret",
+                "CONTROLLED#<redacted-path>",
+            ),
+            (
+                "CONTROLLED`/Users/smurf/secret`",
+                "CONTROLLED`<redacted-path>",
+            ),
+            (
+                "CONTROLLED~/Users/smurf/secret",
+                "CONTROLLED~<redacted-path>",
+            ),
+            (
+                "CONTROLLED}/Users/smurf/secret",
+                "CONTROLLED}<redacted-path>",
+            ),
+            (
+                "\"prefix?/Users/smurf/secret\"",
+                "\"prefix?<redacted-path>\"",
+            ),
+            ("x1/Users/smurf/secret", "<redacted-path>"),
+            ("x1/Users/smurf/secret.json", "<redacted-path>"),
+            ("\"unterminated safe text", "\"unterminated safe text"),
+        ] {
+            assert_eq!(
+                browser_diagnostic(input),
+                expected,
+                "unexpected delimiter redaction for {input:?}"
+            );
+        }
+        assert_eq!(
+            browser_diagnostic("\"prefix:/Users/smurf/games/d2-survivors-web/secret.json\""),
+            "\"prefix:<redacted-path>\""
+        );
+        assert_eq!(
+            browser_diagnostic("\"key=/Users/smurf/games/d2-survivors-web/secret.json\""),
+            "\"key=<redacted-path>\""
+        );
+        assert_eq!(
+            browser_diagnostic("\"FILE:/Users/smurf/games/d2-survivors-web/secret\""),
+            "\"<redacted-path>\""
+        );
+        // Arbitrary non-alphanumeric delimiters (reachable via untrusted
+        // manifest keys such as `foo|/Users/...`) introduce a path.
+        assert_eq!(
+            browser_diagnostic(
+                "gear metadata field foo|/Users/smurf/games/d2-survivors-web/secret is invalid"
+            ),
+            "gear metadata field foo|<redacted-path> is invalid"
+        );
+        assert_eq!(
+            browser_diagnostic("\"gear key foo|/Users/smurf/games/d2-survivors-web/secret\""),
+            "\"<redacted-path>\""
+        );
+        for (input, expected) in [
+            ("x>/Users/smurf/secret", "x><redacted-path>"),
+            ("x@/Users/smurf/secret", "x@<redacted-path>"),
+            ("x-/Users/smurf/secret", "x-<redacted-path>"),
+            ("x)/Users/smurf/secret", "x)<redacted-path>"),
+            ("x1/Users/smurf/secret", "<redacted-path>"),
+            ("x1/Users/smurf/secret.json", "<redacted-path>"),
+            ("a\u{1}b", "a?b"),
+            ("caf\u{e9}", "caf?"),
+            ("\u{202e}abc", "?abc"),
+            ("FILE:/Users/smurf/secret", "<redacted-path>"),
+        ] {
+            assert_eq!(
+                browser_diagnostic(input),
+                expected,
+                "unexpected redaction for {input:?}"
+            );
+        }
+        // Safe relative asset references and lone '/' survive.
+        for preserved_slash in [
+            "/",
+            "sprites/monsters/fallen1.json",
+            "sprites/gear/sorceress/HD-LIT-NU-HTH.bin",
+            "tiles/blood-moor.png",
+            "pack/gear.json",
+            "pack-provenance.json",
+        ] {
+            assert_eq!(
+                browser_diagnostic(preserved_slash),
+                preserved_slash,
+                "safe slash text must be preserved: {preserved_slash:?}"
+            );
+        }
 
         // Nested Classic scene errors route through the lib.rs scene_error()
         // export and the typed ClassicBootstrapError::Scene display.
@@ -701,15 +795,19 @@ mod tests {
         // sanitized, bounded by Unicode scalar values with explicit "..."
         // truncation, and never logs raw failure objects or stacks.
         assert!(INDEX_HTML.contains("const MAX_ERROR_TEXT = 1024;"));
+        assert!(INDEX_HTML.contains("const MAX_ERROR_INPUT = 8192;"));
         assert!(INDEX_HTML.contains("function describeError(error)"));
         assert!(INDEX_HTML.contains("function redactPathLikeTokens(raw)"));
         assert!(INDEX_HTML.contains("function redactedQuotedContent(content)"));
         assert!(INDEX_HTML.contains("function embeddedPathStart(token)"));
+        assert!(INDEX_HTML.contains("function isSafeRelativeToken(value)"));
         assert!(INDEX_HTML.contains("function redactHexDigests(raw)"));
         // No context-free /pack/ exemption trusts attacker-controlled paths.
         assert!(!INDEX_HTML.contains("isSafePackUrlPath"));
-        assert!(INDEX_HTML.contains("const scalars = Array.from(redacted);"));
-        assert!(INDEX_HTML.contains("MAX_ERROR_TEXT - 3).join(\"\") + \"...\""));
+        // Printable-ASCII-only sanitization matching the Rust sanitizer.
+        assert!(INDEX_HTML.contains("text.replace(/[^\\x20-\\x7E]/g, \"?\")"));
+        assert!(INDEX_HTML.contains("const limit = MAX_ERROR_TEXT - 3;"));
+        assert!(INDEX_HTML.contains("return redacted.slice(0, limit) + \"...\";"));
         assert!(INDEX_HTML.contains("showError(message)"));
         assert!(INDEX_HTML.contains("status.textContent = describeError(message);"));
         assert!(

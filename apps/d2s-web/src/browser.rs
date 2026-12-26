@@ -286,9 +286,16 @@ fn preflight_webgl2() -> Result<(), ClassicBootstrapError> {
         .map_err(|_| ClassicBootstrapError::BrowserEnvironment {
             reason: "canvas element #bevy is not an HTMLCanvasElement",
         })?;
-    // Creating the WebGL2 context on the real canvas preflights the exact
-    // canvas wgpu will use; wgpu's backend later receives the same context.
-    match canvas.get_context("webgl2") {
+    // Preflight the exact canvas wgpu will use with the same context
+    // attributes as wgpu-hal's web GL backend (`antialias: false`); the first
+    // getContext call fixes the attributes, so they must match.
+    let options = js_sys::Object::new();
+    Reflect::set(&options, &JsValue::from_str("antialias"), &JsValue::FALSE).map_err(|_| {
+        ClassicBootstrapError::BrowserEnvironment {
+            reason: "WebGL2 context options could not be constructed",
+        }
+    })?;
+    match canvas.get_context_with_context_options("webgl2", &options) {
         Ok(Some(_)) => Ok(()),
         _ => Err(ClassicBootstrapError::GraphicsUnavailable),
     }
