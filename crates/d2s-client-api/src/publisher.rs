@@ -12,7 +12,7 @@ use crate::digest::PayloadDigest;
 use crate::entity::PresentationEntity;
 use crate::frame::{
     Delta, FRAME_SCHEMA_VERSION, Frame, FrameBody, FrameHeader, Keyframe, ProtocolError,
-    PublishedFrame, validate_keyframe_shape,
+    PublishedFrame, validate_header_shape, validate_keyframe_shape,
 };
 use crate::ids::{CANONICAL_TICK_DURATION, GenerationId, SessionId, SnapshotId, Tick};
 use crate::state::{PresentationState, accept_keyframe, apply_validated_delta, validate_delta};
@@ -92,6 +92,154 @@ pub struct FramePublisher {
     routine_next_tick: Option<u64>,
 }
 
+/// Normalized publication baseline shared by publisher checkpoints, reader
+/// resume boundaries and cursor resume validation. Every field has already
+/// passed structural, identity, ordering, animation, UI-schema and
+/// tombstone-ledger validation.
+#[derive(Clone, Debug)]
+pub(crate) struct ValidatedPublicationBaseline {
+    pub(crate) session: SessionId,
+    pub(crate) generation: GenerationId,
+    pub(crate) snapshot: SnapshotId,
+    pub(crate) tick: Tick,
+    pub(crate) ui: UiSnapshot,
+    pub(crate) entities: BTreeMap<u32, PresentationEntity>,
+    pub(crate) used_slots: BTreeSet<u32>,
+    pub(crate) max_used_slot: Option<u32>,
+}
+
+/// Validated publisher checkpoint including its routine cadence anchor.
+#[derive(Clone, Debug)]
+pub(crate) struct ValidatedPublisherCheckpoint {
+    pub(crate) baseline: ValidatedPublicationBaseline,
+    pub(crate) routine_next_tick: u64,
+}
+
+/// Input to the shared publication-baseline validator.
+pub(crate) struct PublicationBaselineInput<'a> {
+    pub(crate) session: SessionId,
+    pub(crate) generation: GenerationId,
+    pub(crate) snapshot: SnapshotId,
+    pub(crate) tick: Tick,
+    pub(crate) ui: UiSnapshot,
+    pub(crate) entities: &'a [PresentationEntity],
+    pub(crate) used_slots: &'a [u32],
+    pub(crate) max_used_slot: Option<u32>,
+}
+
+/// Validate the complete publication baseline used by publisher restoration,
+/// reader resume boundaries and cursor resume. Nothing here mutates state.
+///
+/// Live entities may be empty even when `used_slots` is non-empty (all entities
+/// retired, leaving tombstones), and an empty initial keyframe with no used
+/// slots is valid. Slot gaps are preserved as produced by the source; no
+/// contiguity of `used_slots` below `max_used_slot` is required. What is
+/// required is exact identity, non-zero sequence, sorted unique entity slots,
+/// sorted unique tombstone ledger entries, `max_used_slot == last(used_slots)`,
+/// every live entity slot present in the ledger, valid UI schema and valid
+/// entity animation/generation values.
+pub(crate) fn validate_publication_baseline(
+    input: PublicationBaselineInput<'_>,
+) -> Result<ValidatedPublicationBaseline, PublishError> {
+    let PublicationBaselineInput {
+        session,
+        generation,
+        snapshot,
+        tick,
+        ui,
+        entities,
+        used_slots,
+        max_used_slot,
+    } = input;
+    if snapshot.session != session || snapshot.generation != generation {
+        return Err(PublishError::InvalidCheckpoint {
+            reason: "snapshot session/generation does not match checkpoint identity",
+        });
+    }
+    if snapshot.seq == 0 {
+        return Err(PublishError::InvalidCheckpoint {
+            reason: "checkpoint snapshot sequence must be at least 1",
+        });
+    }
+
+    let header = FrameHeader {
+        schema: FRAME_SCHEMA_VERSION,
+        snapshot,
+        base: None,
+        tick,
+        tick_duration: CANONICAL_TICK_DURATION,
+    };
+    validate_header_shape(&header, true).map_err(PublishError::Protocol)?;
+    let keyframe = Keyframe::new(entities.to_vec(), ui.clone());
+    validate_keyframe_shape(&header, &keyframe).map_err(PublishError::Protocol)?;
+
+    if !used_slots.windows(2).all(|pair| pair[0] < pair[1]) {
+        return Err(PublishError::InvalidCheckpoint {
+            reason: "used_slots must be strictly sorted and unique",
+        });
+    }
+    let used: BTreeSet<u32> = used_slots.iter().copied().collect();
+    let expected_max = used.last().copied();
+    if max_used_slot != expected_max {
+        return Err(PublishError::InvalidCheckpoint {
+            reason: "max_used_slot must equal the greatest used slot",
+        });
+    }
+    if used.is_empty() && !entities.is_empty() {
+        return Err(PublishError::InvalidCheckpoint {
+            reason: "entities exist without used-slot ledger entries",
+        });
+    }
+    let mut entity_map = BTreeMap::new();
+    for entity in entities {
+        if !used.contains(&entity.id.slot) {
+            return Err(PublishError::InvalidCheckpoint {
+                reason: "live entity slot is missing from used-slot ledger",
+            });
+        }
+        if entity_map.insert(entity.id.slot, entity.clone()).is_some() {
+            return Err(PublishError::InvalidCheckpoint {
+                reason: "duplicate live entity slot",
+            });
+        }
+    }
+
+    Ok(ValidatedPublicationBaseline {
+        session,
+        generation,
+        snapshot,
+        tick,
+        ui,
+        entities: entity_map,
+        used_slots: used,
+        max_used_slot,
+    })
+}
+
+/// Validate a routine keyframe cadence anchor against the checkpoint tick.
+///
+/// A cadence anchor is mandatory (`None` is refused rather than silently
+/// re-anchoring). Normally it must satisfy `tick < due <= tick + 300`. The
+/// saturated endpoint `tick == due == Tick(u64::MAX)` is accepted explicitly as
+/// the final mandatory checkpoint where adding the interval saturates; no
+/// larger tick can be published, and sequence exhaustion remains a typed
+/// error when no next frame exists.
+fn validate_routine_cadence(tick: Tick, due: Option<Tick>) -> Result<u64, PublishError> {
+    let due = due.ok_or(PublishError::InvalidCheckpoint {
+        reason: "routine keyframe cadence anchor is required",
+    })?;
+    let max_due = tick.0.saturating_add(KEYFRAME_INTERVAL_TICKS);
+    let normal = due.0 > tick.0 && due.0 <= max_due;
+    let saturated_end = tick.0 == u64::MAX && due.0 == u64::MAX;
+    if normal || saturated_end {
+        Ok(due.0)
+    } else {
+        Err(PublishError::InvalidCheckpoint {
+            reason: "routine keyframe cadence anchor must satisfy tick < due <= tick + 300 (or tick == due == u64::MAX saturation)",
+        })
+    }
+}
+
 /// Verifiable presentation publication checkpoint for resumable loads.
 ///
 /// A resumable save preserves the authoritative `SessionId` and
@@ -129,9 +277,40 @@ impl PublisherCheckpoint {
         self.snapshot.seq.checked_add(1)
     }
 
-    /// Reader resume boundary corresponding to this checkpoint.
-    pub fn resume_boundary(&self) -> crate::cursor::ResumeBoundary {
-        crate::cursor::ResumeBoundary::new(self.snapshot, self.tick, self.ui.clone())
+    /// Validate every checkpoint invariant without mutating anything. This is
+    /// the same validator used by [`FramePublisher::restore`], cursor resume
+    /// and combined presentation resume construction.
+    pub fn validate(&self) -> Result<(), PublishError> {
+        self.validated().map(|_| ())
+    }
+
+    pub(crate) fn validated(&self) -> Result<ValidatedPublisherCheckpoint, PublishError> {
+        let baseline = validate_publication_baseline(PublicationBaselineInput {
+            session: self.session,
+            generation: self.generation,
+            snapshot: self.snapshot,
+            tick: self.tick,
+            ui: self.ui.clone(),
+            entities: &self.entities,
+            used_slots: &self.used_slots,
+            max_used_slot: self.max_used_slot,
+        })?;
+        let routine_next_tick =
+            validate_routine_cadence(self.tick, self.routine_next_keyframe_tick)?;
+        Ok(ValidatedPublisherCheckpoint {
+            baseline,
+            routine_next_tick,
+        })
+    }
+
+    /// Reader resume boundary corresponding to this validated checkpoint. It
+    /// carries the complete live entities, tombstone ledger and high-water
+    /// mark, not just tick/UI, so the cursor enforces retired-slot and
+    /// non-monotonic-allocation rejection before accepting a resumed keyframe.
+    /// The checkpoint validator runs first and errors propagate to the caller.
+    pub fn resume_boundary(&self) -> Result<crate::cursor::ResumeBoundary, PublishError> {
+        let validated = self.validated()?;
+        crate::cursor::ResumeBoundary::from_validated_baseline(validated.baseline)
     }
 }
 
@@ -191,101 +370,32 @@ impl FramePublisher {
                 max: MAX_RETAINED_FRAMES,
             });
         }
-        if checkpoint.snapshot.session != checkpoint.session
-            || checkpoint.snapshot.generation != checkpoint.generation
-        {
-            return Err(PublishError::InvalidCheckpoint {
-                reason: "snapshot session/generation does not match checkpoint identity",
-            });
-        }
-        if checkpoint.snapshot.seq == 0 {
-            return Err(PublishError::InvalidCheckpoint {
-                reason: "checkpoint snapshot sequence must be at least 1",
-            });
-        }
-        let mut header = FrameHeader {
-            schema: FRAME_SCHEMA_VERSION,
-            snapshot: checkpoint.snapshot,
-            base: None,
-            tick: checkpoint.tick,
-            tick_duration: CANONICAL_TICK_DURATION,
-        };
-        // Header shape validates schema-independent fields; checkpoint schema
-        // is always the current schema by construction of this type.
-        header.schema = FRAME_SCHEMA_VERSION;
-        let keyframe = Keyframe::new(checkpoint.entities.clone(), checkpoint.ui.clone());
-        validate_keyframe_shape(&header, &keyframe).map_err(PublishError::Protocol)?;
-        checkpoint.ui.validate().map_err(|error| {
-            PublishError::Protocol(ProtocolError::UnsupportedUiSchema {
-                found: error.found,
-                expected: error.expected,
-            })
-        })?;
-
-        if !checkpoint
-            .used_slots
-            .windows(2)
-            .all(|pair| pair[0] < pair[1])
-        {
-            return Err(PublishError::InvalidCheckpoint {
-                reason: "used_slots must be strictly sorted and unique",
-            });
-        }
-        let used_slots: BTreeSet<u32> = checkpoint.used_slots.iter().copied().collect();
-        let expected_max = used_slots.last().copied();
-        if checkpoint.max_used_slot != expected_max {
-            return Err(PublishError::InvalidCheckpoint {
-                reason: "max_used_slot must equal the greatest used slot",
-            });
-        }
-        if used_slots.is_empty() && !checkpoint.entities.is_empty() {
-            return Err(PublishError::InvalidCheckpoint {
-                reason: "entities exist without used-slot ledger entries",
-            });
-        }
-        for entity in &checkpoint.entities {
-            if !used_slots.contains(&entity.id.slot) {
-                return Err(PublishError::InvalidCheckpoint {
-                    reason: "live entity slot is missing from used-slot ledger",
-                });
-            }
-        }
-        if let Some(due) = checkpoint.routine_next_keyframe_tick
-            && due.0 <= checkpoint.tick.0
-        {
-            return Err(PublishError::InvalidCheckpoint {
-                reason: "routine keyframe cadence anchor must be after checkpoint tick",
-            });
-        }
-        let entities = checkpoint
-            .entities
-            .iter()
-            .map(|entity| (entity.id.slot, entity.clone()))
-            .collect::<BTreeMap<_, _>>();
+        let validated = checkpoint.validated()?;
+        let baseline = validated.baseline;
         let state = PresentationState {
-            entities,
-            ui: checkpoint.ui,
-            used_slots,
-            max_used_slot: checkpoint.max_used_slot,
-            snapshot: checkpoint.snapshot,
-            tick: checkpoint.tick,
+            entities: baseline.entities,
+            ui: baseline.ui,
+            used_slots: baseline.used_slots,
+            max_used_slot: baseline.max_used_slot,
+            snapshot: baseline.snapshot,
+            tick: baseline.tick,
             digest: PayloadDigest::from_bytes([0u8; 32]),
         };
-        let (next_seq, sequence_exhausted) = if checkpoint.snapshot.seq == u64::MAX {
+        let (next_seq, sequence_exhausted) = if baseline.snapshot.seq == u64::MAX {
             (u64::MAX, true)
         } else {
-            (checkpoint.snapshot.seq + 1, false)
+            (baseline.snapshot.seq + 1, false)
         };
         Ok(Self {
-            session: checkpoint.session,
-            generation: checkpoint.generation,
+            session: baseline.session,
+            generation: baseline.generation,
             capacity,
             history: VecDeque::with_capacity(capacity),
             current: Some(state),
             next_seq,
             sequence_exhausted,
             requires_keyframe: true,
-            routine_next_tick: checkpoint.routine_next_keyframe_tick.map(Tick::get),
+            routine_next_tick: Some(validated.routine_next_tick),
         })
     }
 

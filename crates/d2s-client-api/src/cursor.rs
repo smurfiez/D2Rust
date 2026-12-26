@@ -25,6 +25,10 @@ use crate::frame::{
     FrameBody, FrameHeader, Keyframe, ProtocolError, PublishedFrame, validate_header_shape,
 };
 use crate::ids::{GenerationId, PresentationEntityId, SessionId, SnapshotId, Tick};
+use crate::publisher::{
+    PublicationBaselineInput, PublishError, ValidatedPublicationBaseline,
+    validate_publication_baseline,
+};
 use crate::state::{PresentationState, accept_keyframe, apply_validated_delta, validate_delta};
 use crate::ui::UiSnapshot;
 
@@ -129,6 +133,10 @@ pub enum CursorError {
         active: SessionId,
         requested: SessionId,
     },
+    /// A resume boundary/checkpoint failed complete validation before any cursor
+    /// mutation. This is explicit rather than silently resetting to a fresh
+    /// sequence/slot ledger.
+    UnsupportedBoundary(PublishError),
 }
 
 impl fmt::Display for CursorError {
@@ -176,6 +184,9 @@ impl fmt::Display for CursorError {
                 "cursor is already bound to session {}; host must reset_session explicitly instead of binding {}",
                 active.0, requested.0
             ),
+            Self::UnsupportedBoundary(error) => {
+                write!(f, "unsupported resume boundary/checkpoint: {error}")
+            }
         }
     }
 }
@@ -193,11 +204,90 @@ pub struct ResumeBoundary {
     pub snapshot: SnapshotId,
     pub tick: Tick,
     pub ui: UiSnapshot,
+    /// Live presentation entities at the saved state, sorted by slot.
+    pub entities: Vec<PresentationEntity>,
+    /// Sorted, unique slots ever used in this generation (live + tombstones).
+    pub used_slots: Vec<u32>,
+    /// Greatest used slot in this generation (`None` only when no slot was ever
+    /// used, e.g. an empty initial keyframe).
+    pub max_used_slot: Option<u32>,
 }
 
 impl ResumeBoundary {
-    pub fn new(snapshot: SnapshotId, tick: Tick, ui: UiSnapshot) -> Self {
-        Self { snapshot, tick, ui }
+    /// Construct a complete resume boundary. The full baseline (live entities,
+    /// tombstone ledger and high-water mark, plus snapshot/tick/UI) is
+    /// validated immediately; in particular a zero snapshot sequence, wrong
+    /// generation/entity slots, unsorted ledger/entities, invalid UI or invalid
+    /// animation is rejected with a typed error rather than accepted later.
+    ///
+    /// A host with no saved complete checkpoint must fail the load explicitly;
+    /// do not fabricate an empty boundary for a resumed session. An empty
+    /// baseline at sequence 1 is valid only when it genuinely represents a
+    /// saved empty initial keyframe.
+    pub fn new(
+        snapshot: SnapshotId,
+        tick: Tick,
+        ui: UiSnapshot,
+        entities: Vec<PresentationEntity>,
+        used_slots: Vec<u32>,
+        max_used_slot: Option<u32>,
+    ) -> Result<Self, PublishError> {
+        let boundary = Self {
+            snapshot,
+            tick,
+            ui,
+            entities,
+            used_slots,
+            max_used_slot,
+        };
+        boundary.validate()?;
+        Ok(boundary)
+    }
+
+    /// Build a boundary from a complete publisher checkpoint, running the full
+    /// checkpoint validator including cadence before returning.
+    pub fn from_checkpoint(
+        checkpoint: &crate::publisher::PublisherCheckpoint,
+    ) -> Result<Self, PublishError> {
+        checkpoint.resume_boundary()
+    }
+
+    pub(crate) fn from_validated_baseline(
+        baseline: ValidatedPublicationBaseline,
+    ) -> Result<Self, PublishError> {
+        Ok(Self {
+            snapshot: baseline.snapshot,
+            tick: baseline.tick,
+            ui: baseline.ui,
+            entities: baseline.entities.into_values().collect(),
+            used_slots: baseline.used_slots.into_iter().collect(),
+            max_used_slot: baseline.max_used_slot,
+        })
+    }
+
+    /// Validate the complete baseline without mutating any cursor.
+    pub fn validate(&self) -> Result<(), PublishError> {
+        self.validated().map(|_| ())
+    }
+
+    pub(crate) fn validated(&self) -> Result<ValidatedPublicationBaseline, PublishError> {
+        validate_publication_baseline(PublicationBaselineInput {
+            session: self.snapshot.session,
+            generation: self.snapshot.generation,
+            snapshot: self.snapshot,
+            tick: self.tick,
+            ui: self.ui.clone(),
+            entities: &self.entities,
+            used_slots: &self.used_slots,
+            max_used_slot: self.max_used_slot,
+        })
+    }
+}
+
+fn resume_error(error: PublishError) -> CursorError {
+    match error {
+        PublishError::Protocol(protocol) => CursorError::Protocol(protocol),
+        other => CursorError::UnsupportedBoundary(other),
     }
 }
 
@@ -303,34 +393,46 @@ impl FrameCursor {
     /// changes authoritative generation (the controller owns that). Invalid UI
     /// schema leaves the cursor unchanged.
     pub fn resume_session(&mut self, boundary: ResumeBoundary) -> Result<(), CursorError> {
-        boundary.ui.validate().map_err(|error| {
-            CursorError::Protocol(ProtocolError::UnsupportedUiSchema {
-                found: error.found,
-                expected: error.expected,
-            })
-        })?;
-        self.active_session = Some(boundary.snapshot.session);
-        self.fence = Some(AcceptedFence {
-            snapshot: boundary.snapshot,
+        // Complete validation (identity, non-zero sequence, keyframe shape,
+        // UI/animations, sorted entities/ledger, high-water, live membership)
+        // happens before any cursor field is mutated.
+        let baseline = boundary.validated().map_err(resume_error)?;
+        let state = PresentationState {
+            entities: baseline.entities,
+            ui: baseline.ui.clone(),
+            used_slots: baseline.used_slots,
+            max_used_slot: baseline.max_used_slot,
+            snapshot: baseline.snapshot,
+            tick: baseline.tick,
             digest: PayloadDigest::from_bytes([0u8; 32]),
-            ui: boundary.ui,
-            tick: boundary.tick,
+        };
+        self.active_session = Some(baseline.snapshot.session);
+        self.fence = Some(AcceptedFence {
+            snapshot: baseline.snapshot,
+            digest: PayloadDigest::from_bytes([0u8; 32]),
+            ui: baseline.ui,
+            tick: baseline.tick,
             restored_boundary: true,
         });
         self.state = None;
-        self.local_baseline = None;
+        // Seed the complete live/tombstone/high-water baseline so the first
+        // resumed keyframe is validated against it rather than starting a
+        // fresh slot ledger.
+        self.local_baseline = Some(state);
         self.last_frame = None;
         self.needs_keyframe = true;
         Ok(())
     }
 
-    /// Resume from a publisher checkpoint produced before saving. Convenience
-    /// wrapper around [`Self::resume_session`].
+    /// Resume from a complete publisher checkpoint produced before saving. The
+    /// checkpoint validator (including cadence) runs before any cursor
+    /// mutation, and the full baseline is installed in the cursor.
     pub fn resume_from_checkpoint(
         &mut self,
         checkpoint: &crate::publisher::PublisherCheckpoint,
     ) -> Result<(), CursorError> {
-        self.resume_session(checkpoint.resume_boundary())
+        let boundary = checkpoint.resume_boundary().map_err(resume_error)?;
+        self.resume_session(boundary)
     }
 
     /// Renderer-local reset/context loss. It discards local projection caches

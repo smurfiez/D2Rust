@@ -56,14 +56,17 @@
 //!    rewind to 0). Renderer-local resets never do this.
 //! 5. Resumable load preserving saved `SessionId`/`GenerationId`: save
 //!    [`FramePublisher::checkpoint`] and [`ProjectionAdapter::checkpoint`]
-//!    bundled through [`PresentationResumeCheckpoint::new`] (cross-validated;
-//!    mismatches are explicit errors). On load
-//!    [`PresentationResumeCheckpoint::restore`] returns paired publisher and
-//!    adapter continuing at saved sequence + 1, requiring a fresh keyframe
-//!    before deltas, with the saved tick/UI revision, live mappings and
-//!    tombstone/high-water ledger intact (no sequence-1 collision, no slot
-//!    reuse). If no valid checkpoint is available, fail explicitly rather than
-//!    constructing a generic fresh publisher for a resumed session.
+//!    bundled through [`PresentationResumeCheckpoint::new`], which runs the
+//!    complete shared `PublisherCheckpoint` and `ProjectionCheckpoint`
+//!    validators plus cross validation (mismatches/malformed fields, including
+//!    zero sequence or missing/duplicate mappings, are explicit errors). On
+//!    load [`PresentationResumeCheckpoint::restore`] returns paired publisher
+//!    and adapter continuing at saved sequence + 1, requiring a fresh keyframe
+//!    before deltas, with the saved tick/UI revision, routine cadence anchor,
+//!    live mappings and tombstone/high-water ledger intact (no sequence-1
+//!    collision, no slot reuse). If no complete valid checkpoint is available,
+//!    fail explicitly rather than constructing a generic fresh publisher for a
+//!    resumed session.
 //!
 //! Bevy/presentation side:
 //! 1. Hold a [`FrameCursor`]. Bind the host-chosen active session explicitly
@@ -71,13 +74,19 @@
 //!    bind it once; a cursor is then locked to that session). For a new game
 //!    or other deliberate replacement, the host calls
 //!    [`FrameCursor::reset_session`]. For a saved compatible resume, call
-//!    [`FrameCursor::resume_session`] with the saved [`ResumeBoundary`] (or
-//!    [`FrameCursor::resume_from_checkpoint`]): pre-save/older frames are
-//!    rejected and the next complete keyframe must be at saved sequence + 1
-//!    (or after an authoritative generation increase). Every frame from
-//!    another session, including older keyframes/deltas or a later foreign
-//!    session, is rejected without mutation; opaque session IDs are never
-//!    compared for ordering.
+//!    [`FrameCursor::resume_session`] with the validated complete
+//!    [`ResumeBoundary`] (or [`FrameCursor::resume_from_checkpoint`], or
+//!    [`PresentationResumeCheckpoint::resume_cursor`]). The boundary carries
+//!    live entities, tombstone ledger and high-water mark in addition to
+//!    tick/UI; full identity/shape/ledger validation runs before any cursor
+//!    mutation, and an incomplete/invalid checkpoint is refused explicitly
+//!    ([`CursorError::UnsupportedBoundary`]) rather than resetting to a fresh
+//!    ledger. Pre-save/older frames are rejected, resumed keyframes cannot
+//!    resurrect retired slots or allocate below high-water marks, and the next
+//!    complete keyframe must be at saved sequence + 1 (or after an authoritative
+//!    generation increase). Every frame from another session, including older
+//!    keyframes/deltas or a later foreign session, is rejected without
+//!    mutation; opaque session IDs are never compared for ordering.
 //! 2. For each frame handle received from the host, call
 //!    [`FrameCursor::apply`]. On success read the immutable accepted frame
 //!    through [`ApplyReceipt::frame`], the read-only current projection via

@@ -504,7 +504,11 @@ fn resumed_publisher_and_adapter_preserve_sequence_tombstones_ui_and_tick() {
     let adapter_cp = adapter.checkpoint();
     assert_eq!(publisher_cp.snapshot, snap(s, g, 2));
     assert_eq!(publisher_cp.next_sequence(), Some(3));
-    assert_eq!(publisher_cp.resume_boundary().snapshot, snap(s, g, 2));
+    let saved_boundary = publisher_cp.resume_boundary().unwrap();
+    assert_eq!(saved_boundary.snapshot, snap(s, g, 2));
+    assert_eq!(saved_boundary.entities.len(), 2);
+    assert_eq!(saved_boundary.used_slots, vec![0, 1, 2]);
+    assert_eq!(saved_boundary.max_used_slot, Some(2));
     assert_eq!(publisher_cp.used_slots, vec![0, 1, 2]);
     assert_eq!(publisher_cp.ui, UiSnapshot::new(4, UiScreen::Pause));
     let combined =
@@ -536,13 +540,7 @@ fn resumed_publisher_and_adapter_preserve_sequence_tombstones_ui_and_tick() {
 
     // Resume a fresh cursor at the saved max boundary.
     let mut cursor = FrameCursor::new();
-    cursor
-        .resume_session(ResumeBoundary::new(
-            publisher_cp.snapshot,
-            publisher_cp.tick,
-            publisher_cp.ui.clone(),
-        ))
-        .unwrap();
+    cursor.resume_session(saved_boundary).unwrap();
     assert_eq!(cursor.active_session(), Some(s));
     assert_eq!(cursor.fence_snapshot(), Some(snap(s, g, 2)));
     assert!(cursor.needs_keyframe());
@@ -822,9 +820,26 @@ fn restore_rejects_inconsistent_checkpoints_explicitly() {
         ProjectionAdapter::<u64>::restore(bad_ui).unwrap_err(),
         ProjectionError::UiSchema(_)
     ));
-    // Restore boundary rejects invalid UI schema too.
+    // Restore boundary constructor rejects invalid UI schema, and a tampered
+    // boundary passed to resume_session is rejected before mutation.
+    let mut bad_ui = UiSnapshot::none(0);
+    bad_ui.schema = 77;
+    assert!(matches!(
+        ResumeBoundary::new(snap(s, g, 1), Tick(1), bad_ui, vec![], vec![], None).unwrap_err(),
+        d2s_client_api::PublishError::Protocol(
+            d2s_client_api::ProtocolError::UnsupportedUiSchema { .. }
+        )
+    ));
     let mut cursor = FrameCursor::new();
-    let mut bad_boundary = ResumeBoundary::new(snap(s, g, 1), Tick(1), UiSnapshot::none(0));
+    let mut bad_boundary = ResumeBoundary::new(
+        snap(s, g, 1),
+        Tick(1),
+        UiSnapshot::none(0),
+        vec![],
+        vec![],
+        None,
+    )
+    .unwrap();
     bad_boundary.ui.schema = 77;
     assert!(matches!(
         cursor.resume_session(bad_boundary).unwrap_err(),
@@ -866,13 +881,17 @@ fn restore_rejects_inconsistent_checkpoints_explicitly() {
     ));
     let mut mismatched_generation = adapter_cp.clone();
     mismatched_generation.generation = generation(9);
+    // Full projection validation rejects IDs whose generation no longer
+    // matches the checkpoint generation before cross validation.
     assert!(matches!(
         d2s_client_api::PresentationResumeCheckpoint::new(
             publisher_cp.clone(),
             mismatched_generation
         )
         .unwrap_err(),
-        d2s_client_api::PresentationResumeError::Mismatch { .. }
+        d2s_client_api::PresentationResumeError::Projection(
+            ProjectionError::InvalidCheckpoint { .. }
+        )
     ));
     // Restored checkpoint itself is valid and usable.
     assert!(FramePublisher::restore(publisher_cp, 8).is_ok());

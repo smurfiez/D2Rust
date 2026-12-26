@@ -14,7 +14,7 @@
 //! "reconcile only" step that could advance the baseline before acceptance.
 
 use core::fmt;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use crate::entity::{
@@ -196,11 +196,164 @@ pub struct ProjectionCheckpoint<K: Copy + Ord> {
     pub initialized: bool,
     /// Next presentation slot high-water mark (must exceed every used slot).
     pub next_slot: u64,
-    /// Stable live authoritative key mappings.
+    /// Stable live authoritative key mappings, sorted by key.
     pub live: Vec<(K, PresentationEntityId)>,
-    /// Current presentation entity values for every live id.
+    /// Current presentation entity values for every live id, sorted by slot.
     pub presentation: Vec<PresentationEntity>,
     pub last_ui: Option<UiSnapshot>,
+}
+
+/// Normalized projection checkpoint after complete validation. Shared by
+/// [`ProjectionAdapter::restore`], combined resume construction and cursor
+/// resume validation.
+#[derive(Clone, Debug)]
+pub(crate) struct ValidatedProjectionCheckpoint<K: Copy + Ord> {
+    pub(crate) generation: GenerationId,
+    pub(crate) initialized: bool,
+    pub(crate) next_slot: u64,
+    pub(crate) live: BTreeMap<K, PresentationEntityId>,
+    pub(crate) presentation: BTreeMap<u32, PresentationEntity>,
+    pub(crate) last_ui: Option<UiSnapshot>,
+}
+
+impl<K: Copy + Ord> ProjectionCheckpoint<K> {
+    /// Validate every mapping, slot, UI, animation and ordering invariant.
+    /// Nothing is mutated; every restore/resume consumer shares this validator.
+    pub fn validate(&self) -> Result<(), ProjectionError> {
+        self.validated().map(|_| ())
+    }
+
+    pub(crate) fn validated(&self) -> Result<ValidatedProjectionCheckpoint<K>, ProjectionError> {
+        const MAX_NEXT_SLOT: u64 = u32::MAX as u64 + 1;
+        if self.next_slot > MAX_NEXT_SLOT {
+            return Err(ProjectionError::InvalidCheckpoint {
+                reason: "next_slot exceeds the addressable slot space",
+            });
+        }
+        let mut live = BTreeMap::new();
+        let mut previous_key: Option<K> = None;
+        for (key, id) in &self.live {
+            let key = *key;
+            let id = *id;
+            if let Some(previous) = previous_key {
+                if key == previous {
+                    return Err(ProjectionError::InvalidCheckpoint {
+                        reason: "duplicate live authoritative key",
+                    });
+                }
+                if key < previous {
+                    return Err(ProjectionError::InvalidCheckpoint {
+                        reason: "live mappings must be strictly sorted by authoritative key",
+                    });
+                }
+            }
+            previous_key = Some(key);
+            if id.generation != self.generation {
+                return Err(ProjectionError::InvalidCheckpoint {
+                    reason: "live presentation id generation does not match checkpoint",
+                });
+            }
+            if u64::from(id.slot) >= self.next_slot {
+                return Err(ProjectionError::InvalidCheckpoint {
+                    reason: "live slot is not below allocator high-water mark",
+                });
+            }
+            live.insert(key, id);
+        }
+
+        let mut presentation = BTreeMap::new();
+        let mut previous_slot: Option<u32> = None;
+        for entity in &self.presentation {
+            let slot = entity.id.slot;
+            if let Some(previous) = previous_slot {
+                if slot == previous {
+                    return Err(ProjectionError::InvalidCheckpoint {
+                        reason: "duplicate presentation entity slot",
+                    });
+                }
+                if slot < previous {
+                    return Err(ProjectionError::InvalidCheckpoint {
+                        reason: "presentation entities must be strictly sorted by slot",
+                    });
+                }
+            }
+            previous_slot = Some(slot);
+            if entity.id.generation != self.generation {
+                return Err(ProjectionError::InvalidCheckpoint {
+                    reason: "presentation entity generation does not match checkpoint",
+                });
+            }
+            if u64::from(slot) >= self.next_slot {
+                return Err(ProjectionError::InvalidCheckpoint {
+                    reason: "presentation slot is not below allocator high-water mark",
+                });
+            }
+            entity
+                .validate()
+                .map_err(|_| ProjectionError::InvalidAnimation)?;
+            presentation.insert(slot, entity.clone());
+        }
+
+        let live_slots: BTreeSet<u32> = live.values().map(|id| id.slot).collect();
+        if live_slots.len() != live.len() {
+            return Err(ProjectionError::InvalidCheckpoint {
+                reason: "two live keys map to the same presentation slot",
+            });
+        }
+        if live_slots != presentation.keys().copied().collect::<BTreeSet<u32>>() {
+            return Err(ProjectionError::InvalidCheckpoint {
+                reason: "live mappings and presentation entities disagree",
+            });
+        }
+        // The live id must name the exact presentation entity it maps to
+        // (including its generation), not just a matching slot.
+        for id in live.values() {
+            match presentation.get(&id.slot) {
+                Some(entity) if entity.id == *id => {}
+                Some(_) => {
+                    return Err(ProjectionError::InvalidCheckpoint {
+                        reason: "live mapping id does not match presentation entity id",
+                    });
+                }
+                None => {
+                    return Err(ProjectionError::InvalidCheckpoint {
+                        reason: "live mappings and presentation entities disagree",
+                    });
+                }
+            }
+        }
+
+        if self.initialized {
+            let Some(ui) = self.last_ui.clone() else {
+                return Err(ProjectionError::InvalidCheckpoint {
+                    reason: "initialized checkpoint requires last UI snapshot",
+                });
+            };
+            ui.validate().map_err(ProjectionError::UiSchema)?;
+            Ok(ValidatedProjectionCheckpoint {
+                generation: self.generation,
+                initialized: true,
+                next_slot: self.next_slot,
+                live,
+                presentation,
+                last_ui: Some(ui),
+            })
+        } else {
+            if !live.is_empty() || !presentation.is_empty() || self.last_ui.is_some() {
+                return Err(ProjectionError::InvalidCheckpoint {
+                    reason: "uninitialized checkpoint must have no live state, UI or entities",
+                });
+            }
+            Ok(ValidatedProjectionCheckpoint {
+                generation: self.generation,
+                initialized: false,
+                next_slot: self.next_slot,
+                live,
+                presentation,
+                last_ui: None,
+            })
+        }
+    }
 }
 
 /// Errors constructing or restoring a combined presentation resume checkpoint.
@@ -208,6 +361,9 @@ pub struct ProjectionCheckpoint<K: Copy + Ord> {
 pub enum PresentationResumeError {
     Publisher(PublishError),
     Projection(ProjectionError),
+    /// Applying a validated combined checkpoint to a cursor failed before any
+    /// cursor mutation.
+    Cursor(crate::cursor::CursorError),
     /// Publisher and projection checkpoints do not describe the same last
     /// accepted presentation state; restore is explicitly refused.
     Mismatch {
@@ -220,6 +376,7 @@ impl fmt::Display for PresentationResumeError {
         match self {
             Self::Publisher(error) => write!(f, "{error}"),
             Self::Projection(error) => write!(f, "{error}"),
+            Self::Cursor(error) => write!(f, "{error}"),
             Self::Mismatch { reason } => write!(f, "presentation checkpoints disagree: {reason}"),
         }
     }
@@ -236,6 +393,12 @@ impl From<PublishError> for PresentationResumeError {
 impl From<ProjectionError> for PresentationResumeError {
     fn from(error: ProjectionError) -> Self {
         Self::Projection(error)
+    }
+}
+
+impl From<crate::cursor::CursorError> for PresentationResumeError {
+    fn from(error: crate::cursor::CursorError) -> Self {
+        Self::Cursor(error)
     }
 }
 
@@ -259,56 +422,62 @@ pub struct PresentationResumeCheckpoint<K: Copy + Ord> {
 impl<K: Copy + Ord> PresentationResumeCheckpoint<K> {
     /// Cross-validate and bundle checkpoints captured from a publisher and its
     /// paired projection adapter after the same successful publication.
+    ///
+    /// Both full validators run first (identity, non-zero sequence, keyframe
+    /// shape, UI/animations, sorted live/entity/ledger fields, allocator high
+    /// water, live-presentation agreement), then cross validation. Tampered or
+    /// malformed checkpoints are rejected explicitly rather than partially
+    /// applied. A legitimate empty initial keyframe (initialized projection with
+    /// empty live/presentation maps, empty publisher entity/used ledgers and
+    /// `next_slot == 0`) is valid.
     pub fn new(
         publisher: PublisherCheckpoint,
         projection: ProjectionCheckpoint<K>,
     ) -> Result<Self, PresentationResumeError> {
-        if projection.generation != publisher.generation {
+        let validated_publisher = publisher
+            .validated()
+            .map_err(PresentationResumeError::Publisher)?;
+        let validated_projection = projection
+            .validated()
+            .map_err(PresentationResumeError::Projection)?;
+        let baseline = &validated_publisher.baseline;
+
+        if validated_projection.generation != baseline.generation {
             return Err(PresentationResumeError::Mismatch {
                 reason: "generation differs between publisher and projection checkpoints",
             });
         }
-        if !projection.initialized {
+        if !validated_projection.initialized {
             return Err(PresentationResumeError::Mismatch {
                 reason: "resume checkpoint requires an initialized projection",
             });
         }
-        if projection.last_ui.as_ref() != Some(&publisher.ui) {
+        if validated_projection.last_ui.as_ref() != Some(&baseline.ui) {
             return Err(PresentationResumeError::Mismatch {
                 reason: "projection UI does not match publisher UI",
             });
         }
-        let expected_next_slot = publisher
-            .max_used_slot
-            .map_or(0, |slot| u64::from(slot) + 1);
-        if projection.next_slot != expected_next_slot {
+        let expected_next_slot = baseline.max_used_slot.map_or(0, |slot| u64::from(slot) + 1);
+        if validated_projection.next_slot != expected_next_slot {
             return Err(PresentationResumeError::Mismatch {
                 reason: "projection slot high-water mark does not match publisher tombstone ledger",
             });
         }
-        let publisher_entities: BTreeMap<u32, &PresentationEntity> = publisher
-            .entities
-            .iter()
-            .map(|entity| (entity.id.slot, entity))
-            .collect();
-        let projection_entities: BTreeMap<u32, &PresentationEntity> = projection
-            .presentation
-            .iter()
-            .map(|entity| (entity.id.slot, entity))
-            .collect();
-        if publisher_entities != projection_entities {
+        if validated_projection.presentation != baseline.entities {
             return Err(PresentationResumeError::Mismatch {
                 reason: "projection presentation entities do not match publisher entities",
             });
         }
-        // Check live slots are represented in the publisher tombstone ledger.
-        let used: std::collections::BTreeSet<u32> = publisher.used_slots.iter().copied().collect();
-        for (_, id) in &projection.live {
-            if !used.contains(&id.slot) {
-                return Err(PresentationResumeError::Mismatch {
-                    reason: "live projection slot is missing from publisher tombstone ledger",
-                });
-            }
+        let live_slots: BTreeSet<u32> = validated_projection
+            .live
+            .values()
+            .map(|id| id.slot)
+            .collect();
+        let publisher_live_slots: BTreeSet<u32> = baseline.entities.keys().copied().collect();
+        if live_slots != publisher_live_slots {
+            return Err(PresentationResumeError::Mismatch {
+                reason: "projection live mappings do not match publisher live entities",
+            });
         }
         Ok(Self {
             publisher,
@@ -316,12 +485,27 @@ impl<K: Copy + Ord> PresentationResumeCheckpoint<K> {
         })
     }
 
-    /// Resume a fresh/rebound cursor from the saved publication boundary.
+    /// Re-run the complete publisher, projection and cross validation on this
+    /// checkpoint pair without mutating anything.
+    pub fn validate(&self) -> Result<(), PresentationResumeError> {
+        Self::new(self.publisher.clone(), self.projection.clone()).map(|_| ())
+    }
+
+    /// Resume a cursor from the saved publication boundary after re-running
+    /// complete combined validation. Validation and cursor-boundary application
+    /// errors propagate before any cursor state/session/baseline mutation.
     pub fn resume_cursor(
         &self,
         cursor: &mut crate::cursor::FrameCursor,
-    ) -> Result<(), crate::CursorError> {
-        cursor.resume_from_checkpoint(&self.publisher)
+    ) -> Result<(), PresentationResumeError> {
+        let validated = Self::new(self.publisher.clone(), self.projection.clone())?;
+        let boundary = validated
+            .publisher
+            .resume_boundary()
+            .map_err(PresentationResumeError::Publisher)?;
+        cursor
+            .resume_session(boundary)
+            .map_err(PresentationResumeError::Cursor)
     }
 
     /// Restore the paired publisher and projection adapter at the saved
@@ -330,8 +514,8 @@ impl<K: Copy + Ord> PresentationResumeCheckpoint<K> {
         self,
         capacity: usize,
     ) -> Result<(FramePublisher, ProjectionAdapter<K>), PresentationResumeError> {
-        // Re-run cross validation defensively in case fields were changed
-        // after construction.
+        // Re-run complete validation in case public fields were changed after
+        // construction.
         let check = Self::new(self.publisher.clone(), self.projection.clone())?;
         let publisher = FramePublisher::restore(check.publisher, capacity)?;
         let adapter = ProjectionAdapter::restore(check.projection)?;
@@ -408,101 +592,28 @@ impl<K: Copy + Ord> ProjectionAdapter<K> {
 
     /// Restore an adapter from a validated checkpoint, continuing the same
     /// generation and stable live mappings. Inconsistent checkpoints are
-    /// refused explicitly instead of guessing or resetting slots/UI.
+    /// refused explicitly by the shared full validator instead of guessing or
+    /// resetting slots/UI.
     pub fn restore(checkpoint: ProjectionCheckpoint<K>) -> Result<Self, ProjectionError> {
-        const MAX_NEXT_SLOT: u64 = u32::MAX as u64 + 1;
-        if checkpoint.next_slot > MAX_NEXT_SLOT {
-            return Err(ProjectionError::InvalidCheckpoint {
-                reason: "next_slot exceeds the addressable slot space",
-            });
-        }
-        let mut live = BTreeMap::new();
-        for (key, id) in checkpoint.live {
-            if id.generation != checkpoint.generation {
-                return Err(ProjectionError::InvalidCheckpoint {
-                    reason: "live presentation id generation does not match checkpoint",
-                });
-            }
-            if u64::from(id.slot) >= checkpoint.next_slot {
-                return Err(ProjectionError::InvalidCheckpoint {
-                    reason: "live slot is not below allocator high-water mark",
-                });
-            }
-            if live.insert(key, id).is_some() {
-                return Err(ProjectionError::InvalidCheckpoint {
-                    reason: "duplicate live authoritative key",
-                });
-            }
-        }
-        let mut presentation = BTreeMap::new();
-        for entity in checkpoint.presentation {
-            if entity.id.generation != checkpoint.generation {
-                return Err(ProjectionError::InvalidCheckpoint {
-                    reason: "presentation entity generation does not match checkpoint",
-                });
-            }
-            if u64::from(entity.id.slot) >= checkpoint.next_slot {
-                return Err(ProjectionError::InvalidCheckpoint {
-                    reason: "presentation slot is not below allocator high-water mark",
-                });
-            }
-            entity
-                .validate()
-                .map_err(|_| ProjectionError::InvalidAnimation)?;
-            if presentation.insert(entity.id.slot, entity).is_some() {
-                return Err(ProjectionError::InvalidCheckpoint {
-                    reason: "duplicate presentation entity slot",
-                });
-            }
-        }
-        let live_slots: std::collections::BTreeSet<u32> = live.values().map(|id| id.slot).collect();
-        if live_slots.len() != live.len() {
-            return Err(ProjectionError::InvalidCheckpoint {
-                reason: "two live keys map to the same presentation slot",
-            });
-        }
-        if live_slots
-            != presentation
-                .keys()
-                .copied()
-                .collect::<std::collections::BTreeSet<u32>>()
-        {
-            return Err(ProjectionError::InvalidCheckpoint {
-                reason: "live mappings and presentation entities disagree",
-            });
-        }
-        if checkpoint.initialized {
-            let Some(ui) = checkpoint.last_ui else {
-                return Err(ProjectionError::InvalidCheckpoint {
-                    reason: "initialized checkpoint requires last UI snapshot",
-                });
-            };
-            ui.validate().map_err(ProjectionError::UiSchema)?;
+        let validated = checkpoint.validated()?;
+        if validated.initialized {
+            let ui = validated
+                .last_ui
+                .expect("validated initialized checkpoint always carries UI");
             Ok(Self {
-                generation: checkpoint.generation,
-                allocator: SlotAllocator::from_next_slot(
-                    checkpoint.generation,
-                    checkpoint.next_slot,
-                ),
-                live,
-                presentation,
+                generation: validated.generation,
+                allocator: SlotAllocator::from_next_slot(validated.generation, validated.next_slot),
+                live: validated.live,
+                presentation: validated.presentation,
                 last_ui: Some(ui),
                 initialized: true,
             })
         } else {
-            if !live.is_empty() || !presentation.is_empty() || checkpoint.last_ui.is_some() {
-                return Err(ProjectionError::InvalidCheckpoint {
-                    reason: "uninitialized checkpoint must have no live state, UI or entities",
-                });
-            }
             Ok(Self {
-                generation: checkpoint.generation,
-                allocator: SlotAllocator::from_next_slot(
-                    checkpoint.generation,
-                    checkpoint.next_slot,
-                ),
-                live,
-                presentation,
+                generation: validated.generation,
+                allocator: SlotAllocator::from_next_slot(validated.generation, validated.next_slot),
+                live: validated.live,
+                presentation: validated.presentation,
                 last_ui: None,
                 initialized: false,
             })
