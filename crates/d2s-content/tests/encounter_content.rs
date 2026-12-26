@@ -30,8 +30,8 @@ use encounter::{
     ENCOUNTER_RECORD_TYPE, ENCOUNTER_SCOPE, EncounterSliceManifest, ExactRational,
     MemoryEncounterProvider, MonsterOpeningRow, NormalOpeningEncounterData, SOURCE_HEROES,
     SOURCE_KIT_DESCRIPTOR, SOURCE_MONSTER_CATALOG, SOURCE_TIMINGS, TimingMode, URI_HEROES,
-    URI_KIT_DESCRIPTOR, URI_MONSTER_CATALOG, URI_TIMINGS, UnsupportedMechanism,
-    import_normal_opening_encounter_text, parse_encounter_input,
+    URI_KIT_DESCRIPTOR, URI_MONSTER_CATALOG, URI_TIMINGS, UnsupportedMechanism, derive_chase_speed,
+    derive_radius, derive_walk_speed, import_normal_opening_encounter_text, parse_encounter_input,
 };
 
 const COMMITTED_FIXTURE: &str =
@@ -542,8 +542,10 @@ fn synthetic_memory_import_matches_required_opening_slice() {
     assert_eq!(fallen.level_normal, 1);
     assert_eq!(fallen.hp_raw, [1, 4]);
     assert_eq!(fallen.life, 10);
-    assert_eq!(fallen.radius, 11);
+    assert_eq!(fallen.radius.as_str(), "11");
+    assert_eq!(fallen.radius.fraction_string(), "11");
     assert_eq!(fallen.size, 2);
+    assert!(!fallen.stationary);
     assert_eq!(fallen.exp_raw, 18);
     assert_eq!(fallen.xp, 1);
     assert_eq!(fallen.cold_effect_percent, -50);
@@ -603,8 +605,9 @@ fn synthetic_memory_import_matches_required_opening_slice() {
     assert_eq!(zombie.level_normal, 1);
     assert_eq!(zombie.hp_raw, [7, 12]);
     assert_eq!(zombie.life, 38);
-    assert_eq!(zombie.radius, 11);
+    assert_eq!(zombie.radius.as_str(), "11");
     assert_eq!(zombie.size, 2);
+    assert!(!zombie.stationary);
     assert_eq!(zombie.exp_raw, 33);
     assert_eq!(zombie.xp, 2);
     assert_eq!(zombie.cold_effect_percent, -50);
@@ -726,7 +729,7 @@ fn synthetic_import_derives_formulas_from_changed_raw_rows() {
             [2, 5], // walk 20+28=48, chase 20+70=90
             [3, 4], // lone override still [1,1]
             Some([1, 1]),
-            3, // radius = round(3*11/2) = round(16.5) = 17
+            3, // radius = max(8, 3 * 5.5) = 16.5 = 33/2 (exact, no rounding)
             [30, 10, 75, 20, 0, 0, 0, 0],
             -40,
             None,
@@ -763,7 +766,10 @@ fn synthetic_import_derives_formulas_from_changed_raw_rows() {
     assert_eq!(fallen.xp, 2);
     assert_eq!(fallen.walk_speed, 48);
     assert_eq!(fallen.chase_speed, 90);
-    assert_eq!(fallen.radius, 17);
+    assert_eq!(fallen.radius.as_str(), "16.5");
+    assert_eq!(fallen.radius.fraction_string(), "33/2");
+    assert_eq!(fallen.radius.numerator(), 33);
+    assert_eq!(fallen.radius.denominator(), 2);
     assert_eq!(fallen.melee_chance_percent, 75);
     assert_eq!(fallen.cold_effect_percent, -40);
     assert_eq!(fallen.group, [1, 1]);
@@ -776,11 +782,148 @@ fn synthetic_import_derives_formulas_from_changed_raw_rows() {
     assert_eq!(zombie.xp, 3);
     assert_eq!(zombie.walk_speed, 20);
     assert_eq!(zombie.chase_speed, 76);
-    assert_eq!(zombie.radius, 22);
+    assert_eq!(zombie.radius.as_str(), "22");
+    assert_eq!(zombie.radius.fraction_string(), "22");
     assert_eq!(zombie.poison_resist_percent, 25);
     assert_eq!(zombie.group, [1, 1]);
     assert_eq!(zombie.raw_group, [0, 0]);
     assert_eq!(zombie.melee_chance_percent, 100);
+
+    // Odd-size rational radius codec: canonical JSON writes the exact
+    // rational string and parses/reverses without rounding.
+    let canonical = manifest.to_canonical_json_line().unwrap();
+    let reparsed = EncounterSliceManifest::parse_json(&canonical).unwrap();
+    assert_eq!(reparsed, manifest);
+    let value = manifest.to_json_value();
+    assert_eq!(
+        value["records"][0]["data"]["monsters"][0]["radius"],
+        Value::String("16.5".to_owned())
+    );
+    assert_eq!(
+        EncounterSliceManifest::from_json_value(&value).unwrap(),
+        manifest
+    );
+
+    let mut malformed_radius = value.clone();
+    malformed_radius["records"][0]["data"]["monsters"][0]["radius"] =
+        Value::String("17".to_owned());
+    let error = EncounterSliceManifest::from_json_value(&malformed_radius).unwrap_err();
+    assert_eq!(error.code(), "FIELD_INVALID");
+    let mut numeric_radius = value;
+    numeric_radius["records"][0]["data"]["monsters"][0]["radius"] = json!(16.5);
+    let error = EncounterSliceManifest::from_json_value(&numeric_radius).unwrap_err();
+    assert_eq!(error.code(), "FIELD_INVALID");
+}
+
+#[test]
+fn radius_formula_preserves_fraction_without_rounding() {
+    let one = derive_radius(1).unwrap();
+    assert_eq!(one.as_str(), "8");
+    assert_eq!(one.fraction_string(), "8");
+    let two = derive_radius(2).unwrap();
+    assert_eq!(two.as_str(), "11");
+    assert_eq!(two.fraction_string(), "11");
+    let three = derive_radius(3).unwrap();
+    assert_eq!(three.as_str(), "16.5");
+    assert_eq!(three.fraction_string(), "33/2");
+    assert_eq!(three.numerator(), 33);
+    assert_eq!(three.denominator(), 2);
+    // A later Q16 conversion can represent the half exactly.
+    let q16 = three.numerator() * (1_i64 << 16);
+    assert_eq!(q16 % three.denominator() as i64, 0);
+    assert_eq!(q16 / three.denominator() as i64, 1_081_344);
+    assert_eq!(derive_radius(4).unwrap().as_str(), "22");
+    assert_eq!(derive_radius(32).unwrap().as_str(), "176");
+    assert!(derive_radius(0).is_err());
+}
+
+#[test]
+fn stationary_flag_normalizes_both_speeds_without_changing_other_facts() {
+    let baseline = Synthetic::new().import().unwrap();
+    let baseline_data = baseline.records()[0].data();
+    let baseline_fallen = sample_row(baseline_data, "fallen1");
+    let baseline_zombie = sample_row(baseline_data, "zombie1");
+    assert!(!baseline_fallen.stationary);
+    assert!(!baseline_zombie.stationary);
+
+    let mut synthetic = Synthetic::new();
+    synthetic.catalog["monsters"]["fallen1"]["flags"] = json!(["melee", "demon", "stationary"]);
+    synthetic.catalog["monsters"]["zombie1"]["flags"] = json!(["melee", "undead", "stationary"]);
+    let manifest = synthetic.import().unwrap();
+    let data = manifest.records()[0].data();
+    for (key, baseline) in [("fallen1", baseline_fallen), ("zombie1", baseline_zombie)] {
+        let row = sample_row(data, key);
+        assert!(row.stationary);
+        assert_eq!(row.walk_speed, 0);
+        assert_eq!(row.chase_speed, 0);
+        assert_eq!(row.speed_raw, baseline.speed_raw);
+        assert_eq!(row.hp_raw, baseline.hp_raw);
+        assert_eq!(row.life, baseline.life);
+        assert_eq!(row.radius, baseline.radius);
+        assert_eq!(row.size, baseline.size);
+        assert_eq!(row.exp_raw, baseline.exp_raw);
+        assert_eq!(row.xp, baseline.xp);
+        assert_eq!(row.cold_effect_percent, baseline.cold_effect_percent);
+        assert_eq!(row.poison_resist_percent, baseline.poison_resist_percent);
+        assert_eq!(row.aip, baseline.aip);
+        assert_eq!(row.melee_aip_index, baseline.melee_aip_index);
+        assert_eq!(row.melee_chance_percent, baseline.melee_chance_percent);
+        assert_eq!(row.damage_raw, baseline.damage_raw);
+        assert_eq!(row.damage_units, baseline.damage_units);
+        assert_eq!(row.raw_group, baseline.raw_group);
+        assert_eq!(row.group, baseline.group);
+        assert_eq!(row.party, baseline.party);
+        assert_eq!(row.group_lone_override, baseline.group_lone_override);
+        assert_eq!(row.timings, baseline.timings);
+    }
+    assert_eq!(derive_walk_speed(true, 5).unwrap(), 0);
+    assert_eq!(derive_chase_speed(true, 1, 3).unwrap(), 0);
+    assert_eq!(derive_walk_speed(false, 5).unwrap(), 90);
+    assert_eq!(derive_chase_speed(false, 1, 3).unwrap(), 62);
+}
+
+#[test]
+fn fps_bounds_compare_without_i64_overflow_and_preserve_exact_decimals() {
+    let mut high = Synthetic::new();
+    high.timings["looks"]["fallen1"]["NU"]["fps"] = json!(0.1234567890123457);
+    high.timings["looks"]["fallen1"]["S1"]["fps"] = json!(0.1234567890123457);
+    let manifest = high.import().unwrap();
+    let fallen = sample_row(manifest.records()[0].data(), "fallen1");
+    let fps = &fallen.timings.nu.as_ref().unwrap().fps;
+    assert_eq!(fps.as_str(), "0.1234567890123457");
+    assert_eq!(fps.fraction_string(), "1234567890123457/10000000000000000");
+
+    let mut invalid = Synthetic::new();
+    invalid.timings["looks"]["zombie1"]["NU"]["fps"] = json!(1000.0000000000001);
+    let error = invalid.import().unwrap_err();
+    assert_eq!(error.code(), "FIELD_INVALID");
+
+    let mut invalid_extra = Synthetic::new();
+    invalid_extra.timings["looks"]["fallen1"]["S1"]["fps"] = json!(1000.0000000000001);
+    let error = invalid_extra.import().unwrap_err();
+    assert_eq!(error.code(), "FIELD_INVALID");
+}
+
+#[test]
+fn rejects_nested_nightmare_duplicate_and_malformed_source_json() {
+    let mut synthetic = Synthetic::new();
+    let catalog_text = synthetic.catalog.to_string();
+    let nested = catalog_text.replacen(
+        "\"sprite\":\"zombie1\"",
+        "\"sprite\":\"zombie1\",\"nightmare\":{\"hp\":[1,2],\"hp\":[3,4]}",
+        1,
+    );
+    assert_ne!(nested, catalog_text);
+    synthetic
+        .source_mutations
+        .insert(SOURCE_MONSTER_CATALOG, nested.into_bytes());
+    assert_eq!(error_code(synthetic.import()), "DUPLICATE");
+
+    let mut malformed = Synthetic::new();
+    malformed
+        .source_mutations
+        .insert(SOURCE_MONSTER_CATALOG, b"{\"acts\":[".to_vec());
+    assert_eq!(error_code(malformed.import()), "SOURCE_JSON_INVALID");
 }
 
 #[test]
@@ -1149,7 +1292,9 @@ fn opt_in_real_snapshot_matches_committed_fixture() {
     let data = manifest.records()[0].data();
     let fallen = sample_row(data, "fallen1");
     assert_eq!(fallen.life, 10);
-    assert_eq!(fallen.radius, 11);
+    assert_eq!(fallen.radius.as_str(), "11");
+    assert_eq!(fallen.radius.fraction_string(), "11");
+    assert!(!fallen.stationary);
     assert_eq!(fallen.xp, 1);
     assert_eq!(fallen.walk_speed, 90);
     assert_eq!(fallen.damage_units.a1.as_str(), "4.5");
@@ -1174,7 +1319,9 @@ fn opt_in_real_snapshot_matches_committed_fixture() {
 
     let zombie = sample_row(data, "zombie1");
     assert_eq!(zombie.life, 38);
-    assert_eq!(zombie.radius, 11);
+    assert_eq!(zombie.radius.as_str(), "11");
+    assert_eq!(zombie.radius.fraction_string(), "11");
+    assert!(!zombie.stationary);
     assert_eq!(zombie.xp, 2);
     assert_eq!(zombie.walk_speed, 34);
     assert_eq!(zombie.chase_speed, 62);
@@ -1215,11 +1362,11 @@ fn opt_in_real_snapshot_matches_committed_fixture() {
     );
     assert_eq!(
         manifest.content_hash().as_str(),
-        "cc358ada8a1137ed01d33bca90a5a7cbebb7987be9f8b5b1c802245d48791367"
+        "cba947c1c9299ca839cdf888438cd57b9ed02ecc2ad2687aea37a79bbc0d0a63"
     );
     assert_eq!(
         manifest.records()[0].record_hash().as_str(),
-        "e06cb53f793bc390e01e979103821ad25ce0ce3e3ba7c7370d7e4a943c140d3c"
+        "22a18790940df446175a46008cd9e292f8725ca59c6436f9e063f4ced18582ae"
     );
 
     // If the sibling provenance.json exists, verify the declared parts and

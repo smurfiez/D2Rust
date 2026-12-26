@@ -53,8 +53,11 @@
 //! `/src/game/bestiary.ts` (`LIFE_PER_HP = 4`, `DAMAGE_PER_D2 = 3`,
 //! `RADIUS_PER_SIZE = 5.5`, `EXP_PER_XP = 18`, `SPEED_BASE = 20`,
 //! `SPEED_PER_VELOCITY = 14`, `FIELD_LONE = {fallen1, scarab1}`,
-//! `MELEE_ODDS.Fallen = 3` (third `aip` entry, a percentage),
-//! `approachVelocity` walk/run rule); `/src/game/player.ts` (`radius: 12`,
+//! `MELEE_ODDS.Fallen = 3` (one-based `monstats` aip parameter index 3,
+//! read at zero-based `aip[2]`; 50% for the pinned Fallen, while the Zombie
+//! has no `MELEE_ODDS` entry and uses 100%), `approachVelocity` walk/run
+//! rule, and `still ? 0` for `stationary`-flagged actors);
+//! `/src/game/player.ts` (`radius: 12`,
 //! `pickupRadius: 70`, `facingX: 1`, `facingY: 0`, `speed: BASE_SPEED`);
 //! `/src/game/config.ts` (`BASE_SPEED = 150`);
 //! `/src/game/heroView.ts` (`RUN_STRIDE.sorceress = 12.7`);
@@ -70,14 +73,20 @@
 //! - damage units = `max(0, 3 * average(min, max))`, stored as an exact
 //!   rational decimal string: fallen1 A1/A2 `9/2` (`4.5`), zombie1 A1 `6`,
 //!   A2 `15/2` (`7.5`).
-//! - radius = `max(8, size * 11/2)` rounded to the nearest integer (half up;
-//!   for `size = 2` it is exactly `11`).
+//! - radius = `max(8, size * 5.5)` = `max(8, size * 11/2)` with no
+//!   rounding step: stored as an exact rational (`size = 1 -> 8`,
+//!   `size = 2 -> 11`, `size = 3 -> 33/2 = 16.5`). Any later fixed-point
+//!   coordinate conversion must preserve halves (Q16 represents 16.5
+//!   exactly); no invented integer-rounding game decision is applied here.
 //! - XP = `max(1, round_nearest(exp / 18))`: `18/18 -> 1`, `33/18 -> 2`.
-//! - speed = `20 + 14 * velocity`: fallen1 walk/chase `5 -> 90`;
-//!   zombie1 walk `1 -> 34`, chase `3 -> 62`.
-//! - melee weight percent = `min(100, aip[index - 1])` for an AI with a
-//!   configured `MELEE_ODDS` index (`Fallen`, index 3 -> 50), otherwise
-//!   `100` (`Zombie`).
+//! - speed = `still ? 0 : 20 + 14 * velocity`: for the accepted ordinary
+//!   melee actors `still` is true exactly when `flags` contains
+//!   `stationary`, normalizing both walk and chase speed to `0`. Unflagged
+//!   fallen1 walk/chase `5 -> 90`; zombie1 walk `1 -> 34`, chase `3 -> 62`.
+//! - melee weight percent = `min(100, aip[melee_aip_index - 1])` where
+//!   `melee_aip_index` is a one-based `monstats` aip parameter index
+//!   (`MELEE_ODDS.Fallen = 3`, looked up at zero-based `aip[2]` -> 50), or
+//!   `100` when the AI has no `MELEE_ODDS` entry (`Zombie`).
 //! - group = `[1,1]` for the `fallen1` lone override, else the raw group when
 //!   its max is non-zero; party defaults to `[0,0]`.
 //!
@@ -86,6 +95,12 @@
 //! formatted as exact finite decimal strings.
 //!
 //! ## Input / manifest pipeline
+//!
+//! Crate registration is integration-owned: this module imports
+//! `d2s_content::...` directly, so the parent crate root must expose
+//! `extern crate self as d2s_content;` and `pub mod encounter;` when
+//! registering it in `crates/d2s-content/src/lib.rs`. The module itself has
+//! no other shared-file dependency.
 //!
 //! The fixture `fixtures/content/normal-act1-opening.input.json` uses the
 //! declarative schema `d2rust.encounter-input/1`. The parser rejects
@@ -98,6 +113,7 @@
 //! `{reference, sources, records}` with source URIs excluded.
 
 use std::cell::Cell;
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -190,11 +206,11 @@ pub const HERO_CAST_TIME_DENOMINATOR: u64 = 5;
 pub const LIFE_PER_HP: u32 = 4;
 /// Survivor-scaled damage per raw D2 damage unit (`3 * average(damage)`).
 pub const DAMAGE_PER_D2: u32 = 3;
-/// Minimum derived monster radius.
+/// Minimum derived monster radius (`max(8, size * 5.5)`).
 pub const MIN_MONSTER_RADIUS: u32 = 8;
-/// Numerator of radius per raw size (`size * 11/2`).
+/// Numerator of `RADIUS_PER_SIZE = 5.5` (`size * 11/2`, exact, no rounding).
 pub const RADIUS_PER_SIZE_NUMERATOR: u32 = 11;
-/// Denominator of radius per raw size.
+/// Denominator of `RADIUS_PER_SIZE = 5.5` (`size * 11/2`, exact, no rounding).
 pub const RADIUS_PER_SIZE_DENOMINATOR: u32 = 2;
 /// Raw experience per derived XP point.
 pub const EXP_PER_XP: u32 = 18;
@@ -228,7 +244,10 @@ const MAX_AIP_ENTRIES: usize = 8;
 const MAX_GROUP_VALUE: u32 = 1024;
 const MAX_SIZE: u32 = 32;
 
+/// `MELEE_ODDS.Fallen = 3`: one-based `monstats` aip parameter index
+/// (aip3), looked up at zero-based `aip[2]` (50% for the pinned Fallen).
 const FALLEN_MELEE_AIP_INDEX: u32 = 3;
+/// `MELEE_ODDS` has no `Zombie` entry: default 100% swing odds.
 const ZOMBIE_MELEE_AIP_INDEX: Option<u32> = None;
 
 /// Canonical encounter source kinds.
@@ -260,7 +279,7 @@ impl EncounterSourceKind {
 /// Exact rational value stored as reduced `numerator/denominator` and an
 /// exact finite decimal string (never an `f64`). All derived values in this
 /// slice are exact terminating decimals.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ExactRational {
     numerator: i64,
     denominator: u64,
@@ -465,6 +484,22 @@ impl ExactRational {
 
     fn to_json_value(&self) -> Value {
         Value::String(self.decimal.clone())
+    }
+}
+
+impl PartialOrd for ExactRational {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for ExactRational {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // Exact magnitude comparison by cross-multiplication; denominators
+        // are always positive.
+        let left = i128::from(self.numerator) * i128::from(other.denominator);
+        let right = i128::from(other.numerator) * i128::from(self.denominator);
+        left.cmp(&right)
     }
 }
 
@@ -2089,13 +2124,18 @@ pub struct MonsterOpeningRow {
     pub level_normal: u32,
     pub hp_raw: [u32; 2],
     pub life: u32,
-    pub radius: u32,
+    /// Exact `max(8, size * 5.5)` radius, preserved as a rational (no round).
+    pub radius: ExactRational,
     pub size: u32,
+    /// `flags` contains `stationary`; pinned `still ? 0` speed rule applies.
+    pub stationary: bool,
     pub exp_raw: u32,
     pub xp: u32,
     pub cold_effect_percent: i32,
     pub poison_resist_percent: u32,
     pub aip: [u32; MAX_AIP_ENTRIES],
+    /// One-based `monstats` aip parameter index (`MELEE_ODDS` value), or
+    /// `None` when the AI has no `MELEE_ODDS` entry (default 100%).
     pub melee_aip_index: Option<u32>,
     pub melee_chance_percent: u32,
     pub speed_raw: [u32; 2],
@@ -2201,6 +2241,8 @@ impl MonsterOpeningRow {
             });
         }
         let expected_melee = match expected_index {
+            // `melee_aip_index` is the one-based monstats aip parameter
+            // number, so the JSON `aip` array element is `index - 1`.
             Some(index) => self.aip[(index - 1) as usize].min(100),
             None => 100,
         };
@@ -2216,14 +2258,15 @@ impl MonsterOpeningRow {
                 detail: "speed velocities exceed bound".to_owned(),
             });
         }
-        let expected_walk = derive_walk_speed(self.speed_raw[0])?;
+        let expected_walk = derive_walk_speed(self.stationary, self.speed_raw[0])?;
         if self.walk_speed != expected_walk {
             return Err(ContentError::FieldInvalid {
                 path: format!("{path}.walk_speed"),
                 detail: format!("expected derived walk speed {expected_walk}"),
             });
         }
-        let expected_chase = derive_chase_speed(self.speed_raw[0], self.speed_raw[1])?;
+        let expected_chase =
+            derive_chase_speed(self.stationary, self.speed_raw[0], self.speed_raw[1])?;
         if self.chase_speed != expected_chase {
             return Err(ContentError::FieldInvalid {
                 path: format!("{path}.chase_speed"),
@@ -2297,8 +2340,9 @@ impl MonsterOpeningRow {
         object.insert("level_normal".to_owned(), Value::from(self.level_normal));
         object.insert("hp_raw".to_owned(), pair_value(self.hp_raw));
         object.insert("life".to_owned(), Value::from(self.life));
-        object.insert("radius".to_owned(), Value::from(self.radius));
+        object.insert("radius".to_owned(), self.radius.to_json_value());
         object.insert("size".to_owned(), Value::from(self.size));
+        object.insert("stationary".to_owned(), Value::Bool(self.stationary));
         object.insert("exp_raw".to_owned(), Value::from(self.exp_raw));
         object.insert("xp".to_owned(), Value::from(self.xp));
         object.insert(
@@ -2352,6 +2396,7 @@ impl MonsterOpeningRow {
                 "life",
                 "radius",
                 "size",
+                "stationary",
                 "exp_raw",
                 "xp",
                 "cold_effect_percent",
@@ -2378,6 +2423,7 @@ impl MonsterOpeningRow {
                 "life",
                 "radius",
                 "size",
+                "stationary",
                 "exp_raw",
                 "xp",
                 "cold_effect_percent",
@@ -2450,13 +2496,17 @@ impl MonsterOpeningRow {
                 require_field(object, "life", path)?,
                 &format!("{path}.life"),
             )?,
-            radius: expect_u32(
+            radius: ExactRational::parse_json_string(
                 require_field(object, "radius", path)?,
                 &format!("{path}.radius"),
             )?,
             size: expect_u32(
                 require_field(object, "size", path)?,
                 &format!("{path}.size"),
+            )?,
+            stationary: expect_bool(
+                require_field(object, "stationary", path)?,
+                &format!("{path}.stationary"),
             )?,
             exp_raw: expect_u32(
                 require_field(object, "exp_raw", path)?,
@@ -3373,22 +3423,26 @@ pub fn derive_life(hp_raw: [u32; 2]) -> Result<u32, ContentError> {
     })
 }
 
-/// `max(8, round_nearest_half_up(size * 11 / 2))`.
-pub fn derive_radius(size: u32) -> Result<u32, ContentError> {
+/// Pinned `Math.max(8, m.size * 5.5)` = `max(8, size * 11/2)`, preserved
+/// exactly as a rational with no rounding step. `size = 1 -> 8`,
+/// `size = 2 -> 11`, `size = 3 -> 33/2` (`16.5`).
+pub fn derive_radius(size: u32) -> Result<ExactRational, ContentError> {
     if size == 0 || size > MAX_SIZE {
         return Err(ContentError::FieldInvalid {
             path: "size".to_owned(),
             detail: "size out of range".to_owned(),
         });
     }
-    let numerator = u64::from(size) * u64::from(RADIUS_PER_SIZE_NUMERATOR);
-    let rounded = (numerator + u64::from(RADIUS_PER_SIZE_DENOMINATOR) / 2)
-        / u64::from(RADIUS_PER_SIZE_DENOMINATOR);
-    let radius = rounded.max(u64::from(MIN_MONSTER_RADIUS));
-    u32::try_from(radius).map_err(|_| ContentError::FieldInvalid {
-        path: "size".to_owned(),
-        detail: "derived radius out of range".to_owned(),
-    })
+    let scaled = ExactRational::from_ratio(
+        i64::from(size) * i64::from(RADIUS_PER_SIZE_NUMERATOR),
+        u64::from(RADIUS_PER_SIZE_DENOMINATOR),
+    )?;
+    let minimum = ExactRational::from_ratio(i64::from(MIN_MONSTER_RADIUS), 1)?;
+    if scaled < minimum {
+        Ok(minimum)
+    } else {
+        Ok(scaled)
+    }
 }
 
 /// `max(1, round_nearest_half_up(exp / 18))`.
@@ -3426,8 +3480,13 @@ pub fn derive_damage_units(range: [u32; 2]) -> Result<ExactRational, ContentErro
     ExactRational::from_ratio(numerator, 2)
 }
 
-/// `20 + 14 * walk_velocity`.
-pub fn derive_walk_speed(walk_velocity: u32) -> Result<u32, ContentError> {
+/// Pinned `still ? 0 : 20 + 14 * walk_velocity`. For the accepted ordinary
+/// melee actors `still` holds exactly when `flags` contains `stationary`
+/// (nest/egg/tentacle behaviours are outside this opening contract).
+pub fn derive_walk_speed(stationary: bool, walk_velocity: u32) -> Result<u32, ContentError> {
+    if stationary {
+        return Ok(0);
+    }
     let value = u64::from(SPEED_BASE) + u64::from(SPEED_PER_VELOCITY) * u64::from(walk_velocity);
     u32::try_from(value).map_err(|_| ContentError::FieldInvalid {
         path: "speed".to_owned(),
@@ -3435,15 +3494,23 @@ pub fn derive_walk_speed(walk_velocity: u32) -> Result<u32, ContentError> {
     })
 }
 
-/// `20 + 14 * chase_velocity`, where the chase velocity is Raw Run when
-/// strictly greater than Raw walk, else Raw walk (Fallen/Zombie approach).
-pub fn derive_chase_speed(walk_velocity: u32, run_velocity: u32) -> Result<u32, ContentError> {
+/// Pinned `still ? 0 : 20 + 14 * chase_velocity`, where the chase velocity
+/// is Raw Run when strictly greater than Raw walk, else Raw walk
+/// (Fallen/Zombie approach). Stationary actors normalize both speeds to 0.
+pub fn derive_chase_speed(
+    stationary: bool,
+    walk_velocity: u32,
+    run_velocity: u32,
+) -> Result<u32, ContentError> {
+    if stationary {
+        return Ok(0);
+    }
     let chase_velocity = if run_velocity > walk_velocity {
         run_velocity
     } else {
         walk_velocity
     };
-    derive_walk_speed(chase_velocity)
+    derive_walk_speed(false, chase_velocity)
 }
 
 // ---------------------------------------------------------------------------
@@ -3656,6 +3723,7 @@ fn extract_monster_row(
             detail: "too many monster flags".to_owned(),
         });
     }
+    let mut stationary = false;
     for (index, item) in flags_array.iter().enumerate() {
         let flag = expect_string(item, &format!("{path}.flags[{index}]"))?;
         if flag == "boss" || flag == "primeEvil" {
@@ -3669,6 +3737,9 @@ fn extract_monster_row(
                 "ENCOUNTER_FLAG_UNSUPPORTED",
                 format!("{path}.flags[{index}] has unexpected flag {flag:?}"),
             ));
+        }
+        if flag == "stationary" {
+            stationary = true;
         }
     }
     let skills_array = expect_array(
@@ -3735,6 +3806,7 @@ fn extract_monster_row(
         _ => ZOMBIE_MELEE_AIP_INDEX,
     };
     let melee_chance_percent = match melee_aip_index {
+        // One-based monstats aip parameter index -> zero-based array slot.
         Some(index) => aip[(index - 1) as usize].min(100),
         None => 100,
     };
@@ -3769,8 +3841,8 @@ fn extract_monster_row(
         0,
         MAX_SPEED_VELOCITY,
     )?;
-    let walk_speed = derive_walk_speed(speed_raw[0])?;
-    let chase_speed = derive_chase_speed(speed_raw[0], speed_raw[1])?;
+    let walk_speed = derive_walk_speed(stationary, speed_raw[0])?;
+    let chase_speed = derive_chase_speed(stationary, speed_raw[0], speed_raw[1])?;
     let group_raw = parse_u32_pair(
         require_field(object, "group", &path)?,
         &format!("{path}.group"),
@@ -3863,6 +3935,7 @@ fn extract_monster_row(
         life,
         radius,
         size,
+        stationary,
         exp_raw,
         xp,
         cold_effect_percent,
@@ -3918,7 +3991,7 @@ fn parse_source_mode_timing(
         require_field(object, "fps", path)?,
         &format!("{path}.fps"),
     )?;
-    if !fps.is_positive() || fps.numerator() > 1000 * fps.denominator() as i64 {
+    if !fps.is_positive() || i128::from(fps.numerator()) > 1000 * i128::from(fps.denominator()) {
         return Err(ContentError::FieldInvalid {
             path: format!("{path}.fps"),
             detail: "fps must be positive and <= 1000".to_owned(),
@@ -4002,7 +4075,7 @@ fn validate_extra_timing_mode(value: &Value, path: &str) -> Result<(), ContentEr
         require_field(object, "fps", path)?,
         &format!("{path}.fps"),
     )?;
-    if !fps.is_positive() || fps.numerator() > 1000 * fps.denominator() as i64 {
+    if !fps.is_positive() || i128::from(fps.numerator()) > 1000 * i128::from(fps.denominator()) {
         return Err(ContentError::FieldInvalid {
             path: format!("{path}.fps"),
             detail: "fps must be positive and <= 1000".to_owned(),
