@@ -18,7 +18,12 @@
 //!   explicit [`NormalActorBoundary::NoActorProjection`] boundary (never
 //!   fabricated `FoeState` ids or synthetic distances);
 //! - a synthetic-mode controller is rejected with a typed wrong-mode error and
-//!   is never silently converted through the Normal flow.
+//!   is never silently converted through the Normal flow;
+//! - resumable saves are exported/loaded as a [`NormalSaveBundle`] pairing the
+//!   unchanged direct `Game` save with its validated publication/projection
+//!   checkpoint, so a resumed same-session stream continues at the saved
+//!   sequence plus one with a required fresh keyframe instead of resetting to
+//!   a generic sequence-1 publisher.
 //!
 //! `d2s-sim` never imports `d2s-client-api` or Bevy; `d2s-host` imports both
 //! `d2s-sim` and `d2s-client-api` (and `d2s-content` for the manifests the sim
@@ -29,7 +34,7 @@
 mod host;
 mod normal_projection;
 
-pub use crate::host::{NormalController, NormalHostError};
+pub use crate::host::{NormalController, NormalHostError, NormalSaveBundle};
 pub use crate::normal_projection::{
     HERO_VARIANT, HERO_VISUAL_ID, NORMAL_SLICE_SCOPE, NormalActorBoundary, NormalAnimationFacts,
     NormalEntityView, NormalFrameMeta, NormalInspection, NormalProjectionError,

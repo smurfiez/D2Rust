@@ -8,18 +8,32 @@
 //! `FramePublisher`, which commit only after validation, so a failed projection
 //! (for example unavailable animation facts) leaves publisher history,
 //! projection baseline and authoritative controller state untouched.
+//!
+//! Resumable saves use [`NormalSaveBundle`]: the unchanged direct `Game` save
+//! paired with the validated [`PresentationResumeCheckpoint`] exported from
+//! the publisher and adapter. [`NormalController::load_normal_save`] requires
+//! that bundle, restores the publication boundary (saved sequence + 1 with a
+//! required fresh keyframe, preserved tick/UI/live entities/tombstones/
+//! high-water/cadence) and never resets a resumed stream to a generic
+//! sequence-1 publisher. [`NormalController::from_game`] is only explicit
+//! fresh-stream adoption for a brand-new controller.
 
 use std::fmt;
 use std::sync::Arc;
 
-use d2s_client_api::{FramePublisher, ProjectionAdapter, ProjectionPublishError, PublishedFrame};
+use d2s_client_api::{
+    FrameCursor, FramePublisher, MAX_RETAINED_FRAMES, PresentationResumeCheckpoint,
+    PresentationResumeError, ProjectionAdapter, ProjectionPublishError, PublishedFrame,
+    PublisherCheckpoint,
+};
 use d2s_content::ContentManifest;
 use d2s_sim::game::{GameModeKind, NormalGameInit};
 use d2s_sim::movement::MovementModifier;
 use d2s_sim::{
     BetweenTickOutcome, ClientCommand, CommandEnvelope, CommandId, CommandReceipt,
-    CommandRejection, Game, GameInitError, GameView, HostFrameAccumulator, HostFrameOutcome,
-    NumericError, SaveError, SaveState, SimError, SimSavePayload, StateTransition, TickOutcome,
+    CommandRejection, DomainEntityKey, Game, GameInitError, GameView, HostFrameAccumulator,
+    HostFrameOutcome, NumericError, SaveError, SaveState, SimError, SimSavePayload,
+    StateTransition, TickOutcome,
 };
 
 use crate::normal_projection::{
@@ -32,13 +46,35 @@ use crate::normal_projection::{
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NormalHostError {
     Init(GameInitError),
-    WrongMode { found: GameModeKind },
+    WrongMode {
+        found: GameModeKind,
+    },
     Projection(NormalProjectionError),
     Publish(ProjectionPublishError),
+    /// Paired presentation checkpoint validation, restore or cursor-resume
+    /// failure. Nothing is adopted or mutated on this error.
+    Resume(PresentationResumeError),
+    /// The presentation checkpoint does not describe a compatible boundary of
+    /// the saved authoritative stream (session/generation/tick/UI mismatch).
+    IncompatibleCheckpoint {
+        reason: &'static str,
+    },
+    /// No publication checkpoint exists yet; a resumable save bundle cannot be
+    /// produced from a brand-new presentation stream before its first frame.
+    PresentationNotPublished,
+    /// `from_game` only adopts a brand-new controller; resuming a saved stream
+    /// requires [`NormalController::load_normal_save`] with its paired
+    /// presentation checkpoint.
+    NotFreshController {
+        tick: u64,
+        ui_revision: u64,
+    },
     Save(SaveError),
     TickOverflow,
     Envelope(NumericError),
-    MetaMismatch { reason: &'static str },
+    MetaMismatch {
+        reason: &'static str,
+    },
 }
 
 impl fmt::Display for NormalHostError {
@@ -52,6 +88,17 @@ impl fmt::Display for NormalHostError {
             ),
             Self::Projection(error) => write!(f, "{error}"),
             Self::Publish(error) => write!(f, "{error}"),
+            Self::Resume(error) => write!(f, "presentation resume error: {error}"),
+            Self::IncompatibleCheckpoint { reason } => {
+                write!(f, "incompatible presentation checkpoint: {reason}")
+            }
+            Self::PresentationNotPublished => f.write_str(
+                "no presentation publication checkpoint exists yet; publish a frame before exporting a resumable save bundle",
+            ),
+            Self::NotFreshController { tick, ui_revision } => write!(
+                f,
+                "from_game requires a brand-new controller at tick 0 with UI revision 1, found tick {tick} UI revision {ui_revision}; use load_normal_save with a paired presentation checkpoint to resume a saved stream"
+            ),
             Self::Save(error) => write!(f, "{error}"),
             Self::TickOverflow => f.write_str("authoritative next tick overflows"),
             Self::Envelope(error) => write!(f, "invalid command envelope: {error}"),
@@ -71,6 +118,84 @@ impl From<NormalProjectionError> for NormalHostError {
 impl From<ProjectionPublishError> for NormalHostError {
     fn from(error: ProjectionPublishError) -> Self {
         Self::Publish(error)
+    }
+}
+
+impl From<PresentationResumeError> for NormalHostError {
+    fn from(error: PresentationResumeError) -> Self {
+        Self::Resume(error)
+    }
+}
+
+/// Resumable Normal save bundle: the exact authoritative `Game` save paired
+/// with the validated publication/projection checkpoint for the same stream.
+///
+/// The authoritative save value is stored unchanged (direct `Game::export_save`
+/// bytes); the paired checkpoint preserves session/generation/sequence/tick/UI,
+/// live presentation entities, the tombstone/high-water ledger, live
+/// key-to-slot mappings and the routine keyframe cadence anchor. Both halves
+/// must describe the same last accepted publication and a boundary compatible
+/// with the authoritative save header; mismatches are typed errors.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NormalSaveBundle {
+    save: SaveState<SimSavePayload>,
+    presentation: PresentationResumeCheckpoint<DomainEntityKey>,
+}
+
+impl NormalSaveBundle {
+    /// Pair an authoritative save with its publication/projection checkpoint.
+    ///
+    /// Runs full paired validation (which cross-checks publisher and projection
+    /// identities/entities/tombstones/UI) and rejects session, generation,
+    /// tick or UI revision mismatches against the saved header explicitly.
+    /// Exact UI-screen compatibility at an equal revision is additionally
+    /// enforced when the bundle is loaded against the restored controller.
+    pub fn new(
+        save: SaveState<SimSavePayload>,
+        presentation: PresentationResumeCheckpoint<DomainEntityKey>,
+    ) -> Result<Self, NormalHostError> {
+        let bundle = Self { save, presentation };
+        bundle.validate()?;
+        Ok(bundle)
+    }
+
+    /// Re-run paired checkpoint validation and save-header compatibility
+    /// without mutating anything.
+    pub fn validate(&self) -> Result<(), NormalHostError> {
+        self.presentation
+            .validate()
+            .map_err(NormalHostError::Resume)?;
+        validate_checkpoint_metadata(&self.save, &self.presentation.publisher)
+    }
+
+    /// The unchanged direct authoritative `Game` save (serializes to the same
+    /// canonical bytes as `Game::export_save`).
+    pub fn save(&self) -> &SaveState<SimSavePayload> {
+        &self.save
+    }
+
+    /// The paired publication/projection resume checkpoint.
+    pub fn presentation(&self) -> &PresentationResumeCheckpoint<DomainEntityKey> {
+        &self.presentation
+    }
+
+    pub fn into_parts(
+        self,
+    ) -> (
+        SaveState<SimSavePayload>,
+        PresentationResumeCheckpoint<DomainEntityKey>,
+    ) {
+        (self.save, self.presentation)
+    }
+
+    /// Resume a consumer cursor at the saved publication boundary through the
+    /// client-api resume path. Complete validation runs before any cursor
+    /// mutation; a pre-save frame or stale delta cannot be accepted against the
+    /// resumed boundary.
+    pub fn resume_cursor(&self, cursor: &mut FrameCursor) -> Result<(), NormalHostError> {
+        self.presentation
+            .resume_cursor(cursor)
+            .map_err(NormalHostError::Resume)
     }
 }
 
@@ -105,20 +230,29 @@ impl NormalController {
         Self::from_game(game)
     }
 
-    /// Adopt an already constructed controller after explicit mode/metadata
-    /// validation. Only verified Normal mode is accepted; a synthetic-mode
-    /// controller fails with [`NormalHostError::WrongMode`] rather than being
-    /// silently converted through the Normal presentation flow.
+    /// Explicitly adopt a brand-new verified Normal controller, starting a
+    /// fresh presentation stream for its session/generation (publisher history
+    /// empty, sequence 1, fresh slot allocator).
     ///
-    /// Presentation state starts as a fresh stream for the controller's
-    /// session/generation (publisher history empty, sequence 1, fresh slot
-    /// allocator).
+    /// This is **not** a resume loader: only a controller at tick 0 with the
+    /// initial UI revision is accepted, and any progressed controller fails
+    /// with [`NormalHostError::NotFreshController`]. A saved stream must be
+    /// resumed through [`Self::load_normal_save`] with its paired publication
+    /// checkpoint. Synthetic-mode controllers fail with
+    /// [`NormalHostError::WrongMode`] rather than being converted through the
+    /// Normal flow.
     pub fn from_game(game: Game) -> Result<Self, NormalHostError> {
         let inspection = inspect_view(&game.view()).map_err(|error| match error {
             NormalProjectionError::WrongMode { found } => NormalHostError::WrongMode { found },
             other => NormalHostError::Projection(other),
         })?;
         let meta = inspection.meta;
+        if meta.tick.get() != 0 || inspection.ui.revision != 1 {
+            return Err(NormalHostError::NotFreshController {
+                tick: meta.tick.get(),
+                ui_revision: inspection.ui.revision,
+            });
+        }
         Ok(Self {
             game,
             publisher: FramePublisher::new(meta.session, meta.generation),
@@ -128,26 +262,86 @@ impl NormalController {
         })
     }
 
-    /// Load a verified Normal save through `Game::load_normal_save` and return
-    /// a host with an explicitly fresh presentation history.
+    /// Resume a verified Normal save from its paired save bundle.
     ///
-    /// The loaded authoritative session/generation/tick/UI revision and pending
-    /// commands are preserved by `Game`, but all in-memory presentation state
-    /// is reset: the previous publisher/adapter/sequence history and slot/live
-    /// mappings are abandoned (publisher history length 0, next snapshot
-    /// sequence 1, fresh projection slot allocator). The first publication is
-    /// therefore a self-contained keyframe derived from the loaded controller,
-    /// never a delta referencing stale pre-load entity slots. Consumers holding
-    /// a pre-load cursor must explicitly reset/replace it (a same-session
-    /// sequence-1 frame is rejected by an already-accepted cursor).
+    /// Full paired checkpoint validation, save-header compatibility and paired
+    /// publisher/adapter restore run before the authoritative save is adopted;
+    /// any failure (missing/invalid checkpoint, cross-identity mismatch,
+    /// session/generation/tick/UI incompatibility, corrupt save) returns a
+    /// typed error without a host and without mutating any consumer cursor.
+    ///
+    /// The restored publisher preserves the saved sequence/tick/UI, live
+    /// presentation entities, tombstone ledger, high-water mark and cadence
+    /// anchor; it starts with empty producer history and requires a complete
+    /// fresh keyframe at saved sequence + 1 on first publication. The restored
+    /// adapter preserves live key-to-slot mappings and the slot allocator
+    /// high-water mark, so retired slots cannot be reused. Authoritative
+    /// generation, seed and the direct `Game` save are never modified.
     pub fn load_normal_save(
-        save: SaveState<SimSavePayload>,
+        bundle: NormalSaveBundle,
         base_manifest: &ContentManifest,
         opening_manifest: &ContentManifest,
     ) -> Result<Self, NormalHostError> {
+        bundle.validate()?;
+        let checkpoint_publisher = bundle.presentation.publisher.clone();
+        let save_session = bundle.save.session();
+        let save_generation = bundle.save.generation();
+        let save_tick = bundle.save.tick();
+        let save_ui_revision = bundle.save.ui_revision();
+        let (save, presentation) = bundle.into_parts();
+        // Restore the paired publication stream only after both checkpoint
+        // halves validate; this cannot succeed with a missing/partial pair.
+        let (publisher, adapter) = presentation
+            .restore(MAX_RETAINED_FRAMES)
+            .map_err(NormalHostError::Resume)?;
         let game = Game::load_normal_save(save, base_manifest, opening_manifest)
             .map_err(NormalHostError::Save)?;
-        Self::from_game(game)
+        let inspection = inspect_view(&game.view()).map_err(|error| match error {
+            NormalProjectionError::WrongMode { found } => NormalHostError::WrongMode { found },
+            other => NormalHostError::Projection(other),
+        })?;
+        if inspection.meta.session != checkpoint_publisher.session
+            || inspection.meta.generation != checkpoint_publisher.generation
+            || inspection.meta.tick.get() != save_tick.get()
+            || inspection.ui.revision != save_ui_revision
+            || inspection.meta.session.get() != save_session.get()
+            || inspection.meta.generation.get() != save_generation.get()
+        {
+            return Err(NormalHostError::IncompatibleCheckpoint {
+                reason: "loaded controller metadata does not match the saved header and presentation checkpoint",
+            });
+        }
+        validate_checkpoint_inspection(&inspection, &checkpoint_publisher)?;
+        Ok(Self {
+            game,
+            publisher,
+            adapter,
+            keyframe_requested: false,
+            presentation_epoch: 0,
+        })
+    }
+
+    /// Atomically resume a saved Normal stream into a host and resume `cursor`
+    /// at the same saved publication boundary.
+    ///
+    /// Complete bundle/checkpoint validation, paired restore, authoritative
+    /// save load and view compatibility all run before the cursor is touched;
+    /// only then does the client-api resume path install the saved fence and
+    /// latch the cursor for the required fresh keyframe. On any error no host
+    /// is returned and the cursor is unchanged.
+    pub fn load_normal_save_resuming_cursor(
+        bundle: NormalSaveBundle,
+        cursor: &mut FrameCursor,
+        base_manifest: &ContentManifest,
+        opening_manifest: &ContentManifest,
+    ) -> Result<Self, NormalHostError> {
+        bundle.validate()?;
+        let presentation = bundle.presentation.clone();
+        let host = Self::load_normal_save(bundle, base_manifest, opening_manifest)?;
+        presentation
+            .resume_cursor(cursor)
+            .map_err(NormalHostError::Resume)?;
+        Ok(host)
     }
 
     /// Read-only borrowed authoritative view. Never exposes mutable `Game`.
@@ -284,9 +478,42 @@ impl NormalController {
     }
 
     /// Export the exact canonical `Game` save. This is a direct delegation with
-    /// no host tee path, runtime writer or extra presentation fields.
+    /// no host tee path, runtime writer or extra presentation fields; the
+    /// returned bytes are unchanged by the presence of host presentation state.
     pub fn export_save(&self) -> Result<SaveState<SimSavePayload>, SaveError> {
         self.game.export_save()
+    }
+
+    /// Export the paired publication/projection checkpoint for the current
+    /// stream boundary. Fails typed with
+    /// [`NormalHostError::PresentationNotPublished`] before the first frame is
+    /// published (no valid publication checkpoint exists yet).
+    pub fn export_presentation_checkpoint(
+        &self,
+    ) -> Result<PresentationResumeCheckpoint<DomainEntityKey>, NormalHostError> {
+        let publisher = self
+            .publisher
+            .checkpoint()
+            .ok_or(NormalHostError::PresentationNotPublished)?;
+        let projection = self.adapter.checkpoint();
+        PresentationResumeCheckpoint::new(publisher, projection).map_err(NormalHostError::Resume)
+    }
+
+    /// Export a resumable save bundle: the unchanged direct `Game` save paired
+    /// with the validated publication/projection checkpoint for this stream.
+    ///
+    /// Requires a published presentation boundary; a brand-new host with no
+    /// published frame fails typed with
+    /// [`NormalHostError::PresentationNotPublished`] instead of inventing a
+    /// checkpoint. Metadata compatibility (session/generation/tick/UI) is
+    /// validated against the current authoritative view before returning.
+    pub fn export_save_bundle(&self) -> Result<NormalSaveBundle, NormalHostError> {
+        let save = self.game.export_save().map_err(NormalHostError::Save)?;
+        let presentation = self.export_presentation_checkpoint()?;
+        let inspection = self.inspect()?;
+        validate_checkpoint_metadata(&save, &presentation.publisher)?;
+        validate_checkpoint_inspection(&inspection, &presentation.publisher)?;
+        NormalSaveBundle::new(save, presentation)
     }
 
     /// Transactionally publish the current authoritative view as the next
@@ -350,4 +577,72 @@ impl NormalController {
             Err(error) => Err(NormalHostError::Publish(error)),
         }
     }
+}
+
+fn validate_checkpoint_metadata(
+    save: &SaveState<SimSavePayload>,
+    publisher: &PublisherCheckpoint,
+) -> Result<(), NormalHostError> {
+    if publisher.session.get() != save.session().get() {
+        return Err(NormalHostError::IncompatibleCheckpoint {
+            reason: "presentation checkpoint session does not match save session",
+        });
+    }
+    if publisher.generation.get() != save.generation().get() {
+        return Err(NormalHostError::IncompatibleCheckpoint {
+            reason: "presentation checkpoint generation does not match save generation",
+        });
+    }
+    if publisher.tick.get() > save.tick().get() {
+        return Err(NormalHostError::IncompatibleCheckpoint {
+            reason: "presentation checkpoint tick is after the saved game tick",
+        });
+    }
+    if publisher.ui.revision > save.ui_revision() {
+        return Err(NormalHostError::IncompatibleCheckpoint {
+            reason: "presentation checkpoint UI revision is newer than the saved game UI revision",
+        });
+    }
+    Ok(())
+}
+
+fn validate_checkpoint_inspection(
+    inspection: &NormalInspection,
+    publisher: &PublisherCheckpoint,
+) -> Result<(), NormalHostError> {
+    if publisher.session != inspection.meta.session {
+        return Err(NormalHostError::IncompatibleCheckpoint {
+            reason: "presentation checkpoint session does not match authoritative view",
+        });
+    }
+    if publisher.generation != inspection.meta.generation {
+        return Err(NormalHostError::IncompatibleCheckpoint {
+            reason: "presentation checkpoint generation does not match authoritative view",
+        });
+    }
+    if publisher.tick > inspection.meta.tick {
+        return Err(NormalHostError::IncompatibleCheckpoint {
+            reason: "presentation checkpoint tick is after the authoritative game tick",
+        });
+    }
+    if publisher.ui.revision > inspection.ui.revision {
+        return Err(NormalHostError::IncompatibleCheckpoint {
+            reason: "presentation checkpoint UI revision is newer than the authoritative UI revision",
+        });
+    }
+    // The first resumed keyframe must be a valid presentation transition from
+    // the saved baseline: same screen requires the same revision; a different
+    // screen requires a strictly newer revision.
+    if inspection.ui.screen == publisher.ui.screen {
+        if inspection.ui.revision != publisher.ui.revision {
+            return Err(NormalHostError::IncompatibleCheckpoint {
+                reason: "authoritative UI revision changed without a screen change relative to the presentation checkpoint",
+            });
+        }
+    } else if inspection.ui.revision <= publisher.ui.revision {
+        return Err(NormalHostError::IncompatibleCheckpoint {
+            reason: "authoritative UI screen changed without a newer revision relative to the presentation checkpoint",
+        });
+    }
+    Ok(())
 }

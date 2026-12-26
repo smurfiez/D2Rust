@@ -15,9 +15,9 @@ use d2s_content::{
 };
 use d2s_host::{
     HERO_VARIANT, HERO_VISUAL_ID, NORMAL_SLICE_SCOPE, NormalActorBoundary, NormalAnimationFacts,
-    NormalController, NormalHostError, NormalProjectionError, NormalProjectionView, frame_meta,
-    hero_appearance as _hero_appearance, inspect_view, opening_skill_description_text_id,
-    opening_skill_title_text_id, opening_skill_visual_id,
+    NormalController, NormalHostError, NormalProjectionError, NormalProjectionView,
+    NormalSaveBundle, frame_meta, hero_appearance as _hero_appearance, inspect_view,
+    opening_skill_description_text_id, opening_skill_title_text_id, opening_skill_visual_id,
 };
 use d2s_sim as sim;
 use d2s_sim::game::{GameInit, GameModeKind, NormalGameInit, NormalUnsupportedMechanism};
@@ -1112,7 +1112,7 @@ fn direct_normal_save_script() -> sim::SaveState<sim::SimSavePayload> {
 }
 
 #[test]
-fn save_export_matches_game_and_load_resets_history_and_resumes_movement_once() {
+fn save_bundle_preserves_game_export_and_resumes_stream_from_checkpoint() {
     let mut source = host(0);
     let facts = hero_facts(&source);
     let mut frames = Vec::new();
@@ -1163,11 +1163,62 @@ fn save_export_matches_game_and_load_resets_history_and_resumes_movement_once() 
     }
     assert_eq!(old_cursor.snapshot().unwrap().seq, 3);
 
+    // Export the resumable bundle: unchanged direct Game save paired with the
+    // validated publication/projection checkpoint at sequence 3.
+    let bundle = source.export_save_bundle().unwrap();
+    assert_same_save(bundle.save(), &save);
+    assert_eq!(bundle.presentation().publisher.snapshot.seq, 3);
+    assert_eq!(
+        bundle.presentation().publisher.snapshot.session,
+        client_session(42)
+    );
+    assert_eq!(bundle.presentation().publisher.tick, client_tick(1));
+    assert_eq!(
+        bundle.presentation().publisher.ui.revision,
+        save.ui_revision()
+    );
+    assert_eq!(bundle.presentation().publisher.used_slots, vec![0]);
+    assert_eq!(bundle.presentation().publisher.max_used_slot, Some(0));
+    assert_eq!(
+        bundle.presentation().projection.next_slot,
+        1,
+        "one live slot was allocated in this generation"
+    );
+    assert_eq!(bundle.presentation().projection.live.len(), 1);
+    assert_eq!(bundle.presentation().projection.presentation.len(), 1);
+    assert_eq!(
+        bundle.presentation().publisher.routine_next_keyframe_tick,
+        Some(client_tick(300))
+    );
+    bundle.validate().unwrap();
+
+    let mut resumed_cursor = api::FrameCursor::new();
+    bundle.resume_cursor(&mut resumed_cursor).unwrap();
+    assert_eq!(resumed_cursor.active_session(), Some(client_session(42)));
+    assert_eq!(
+        resumed_cursor.fence_snapshot().unwrap().seq,
+        3,
+        "resumed boundary is the saved publication, not sequence 1"
+    );
+    assert!(resumed_cursor.needs_keyframe());
+    assert!(resumed_cursor.snapshot().is_none());
+    // A pre-save frame is refused against the resumed boundary.
+    let stale_pre_save = resumed_cursor.apply(frames[0].clone()).unwrap_err();
+    assert!(matches!(
+        stale_pre_save,
+        api::CursorError::StaleFrame { .. }
+    ));
+    assert!(resumed_cursor.needs_keyframe());
+    assert!(resumed_cursor.snapshot().is_none());
+
     let (base, opening) = manifests();
-    let mut loaded = NormalController::load_normal_save(save.clone(), base, opening).unwrap();
-    // Explicit fresh presentation history: no pre-load frames, sequence 1.
+    let mut loaded = NormalController::load_normal_save(bundle.clone(), base, opening).unwrap();
+    // Restored publication stream: producer history empty but sequence/tick/UI
+    // and slot ledger preserved; the next publication must be a fresh keyframe
+    // at saved sequence + 1, never a generic sequence-1 publisher.
     assert_eq!(loaded.publisher().history_len(), 0);
-    assert_eq!(loaded.publisher().next_sequence().unwrap(), 1);
+    assert!(loaded.publisher().requires_keyframe());
+    assert_eq!(loaded.publisher().next_sequence().unwrap(), 4);
     assert!(loaded.latest_frame().is_none());
     assert_eq!(loaded.frame_meta().unwrap().session, client_session(42));
     assert_eq!(
@@ -1195,7 +1246,7 @@ fn save_export_matches_game_and_load_resets_history_and_resumes_movement_once() 
     assert_eq!(loaded_keyframe.header().base, None);
     assert_eq!(
         loaded_keyframe.snapshot(),
-        api::SnapshotId::new(client_session(42), client_generation(0), 1)
+        api::SnapshotId::new(client_session(42), client_generation(0), 4)
     );
     assert_eq!(loaded_keyframe.header().tick, client_tick(1));
     let api::FrameBody::Keyframe(loaded_kf) = loaded_keyframe.body() else {
@@ -1204,26 +1255,18 @@ fn save_export_matches_game_and_load_resets_history_and_resumes_movement_once() 
     assert_eq!(loaded_kf.entities.len(), 1);
     assert_eq!(
         loaded_kf.entities[0].id,
-        api::PresentationEntityId::new(0, client_generation(0))
+        api::PresentationEntityId::new(0, client_generation(0)),
+        "live slot identity is preserved across resume"
     );
     assert_eq!(
         loaded_kf.entities[0].position,
         api::Position::from_raw(HERO_SPEED_PER_TICK_RAW, 0)
     );
     assert_eq!(loaded_kf.ui.revision, save.ui_revision());
-
-    // A pre-load cursor cannot accept the fresh stream's sequence 1 frame; no
-    // authoritative state changes. A replaced/fresh cursor accepts the keyframe.
-    let save_before_stale_apply = loaded.export_save().unwrap();
-    let stale = old_cursor.apply(loaded_keyframe.clone()).unwrap_err();
-    assert!(matches!(stale, api::CursorError::StaleFrame { .. }));
-    assert!(old_cursor.needs_keyframe());
-    assert_eq!(old_cursor.snapshot().unwrap().seq, 3);
-    assert_same_save(&loaded.export_save().unwrap(), &save_before_stale_apply);
-    let mut fresh_cursor = api::FrameCursor::new();
-    let receipt = fresh_cursor.apply(loaded_keyframe).unwrap();
+    let receipt = resumed_cursor.apply(loaded_keyframe).unwrap();
     assert_eq!(receipt.outcome, api::ApplyOutcome::KeyframeApplied);
-    assert_eq!(fresh_cursor.snapshot().unwrap().seq, 1);
+    assert!(!resumed_cursor.needs_keyframe());
+    assert_eq!(resumed_cursor.snapshot().unwrap().seq, 4);
 
     // The saved pending movement executes exactly once after load.
     let draws_before = loaded.view().gameplay_draws();
@@ -1238,8 +1281,8 @@ fn save_export_matches_game_and_load_resets_history_and_resumes_movement_once() 
     assert_eq!(loaded.view().pending_command_count(), 0);
     let delta = loaded.publish_frame(&loaded_facts).unwrap();
     assert!(!delta.is_keyframe());
-    assert_eq!(delta.header().base.unwrap().seq, 1);
-    assert_eq!(delta.snapshot().seq, 2);
+    assert_eq!(delta.header().base.unwrap().seq, 4);
+    assert_eq!(delta.snapshot().seq, 5);
     let api::FrameBody::Delta(loaded_delta) = delta.body() else {
         panic!("expected delta after loaded movement");
     };
@@ -1250,9 +1293,9 @@ fn save_export_matches_game_and_load_resets_history_and_resumes_movement_once() 
         loaded_delta.updates[0].position,
         Some(api::Position::from_raw(2 * HERO_SPEED_PER_TICK_RAW, 0))
     );
-    let receipt = fresh_cursor.apply(delta).unwrap();
+    let receipt = resumed_cursor.apply(delta).unwrap();
     assert_eq!(receipt.outcome, api::ApplyOutcome::DeltaApplied);
-    assert_eq!(fresh_cursor.snapshot().unwrap().seq, 2);
+    assert_eq!(resumed_cursor.snapshot().unwrap().seq, 5);
 }
 
 #[test]
@@ -1450,7 +1493,21 @@ fn wrong_mode_and_unavailable_inputs_are_denied_typed() {
     );
     let synthetic_save = synthetic.export_save().unwrap();
     let synthetic_before = synthetic_save.clone();
-    let error = NormalController::load_normal_save(synthetic_save, base, opening).unwrap_err();
+    // Pair the synthetic save with a valid Normal presentation checkpoint for
+    // the same session/generation/tick/UI header so the loader reaches the
+    // authoritative Normal payload check instead of a header mismatch.
+    let mut normal_same_session =
+        NormalController::new(NormalGameInit::fresh_start(0, session(7)), base, opening).unwrap();
+    let normal_facts = hero_facts(&normal_same_session);
+    normal_same_session.publish_frame(&normal_facts).unwrap();
+    let synthetic_bundle = NormalSaveBundle::new(
+        synthetic_save,
+        normal_same_session
+            .export_presentation_checkpoint()
+            .unwrap(),
+    )
+    .unwrap();
+    let error = NormalController::load_normal_save(synthetic_bundle, base, opening).unwrap_err();
     assert_eq!(
         error,
         NormalHostError::Save(sim::SaveError::InvalidPayload {
@@ -1460,6 +1517,26 @@ fn wrong_mode_and_unavailable_inputs_are_denied_typed() {
     // Rejected load did not mutate the synthetic controller.
     assert_same_save(&synthetic.export_save().unwrap(), &synthetic_before);
     assert_eq!(synthetic.view().mode(), GameModeKind::Synthetic);
+
+    // `from_game` is explicit fresh-stream adoption only; a progressed
+    // controller (tick 1 / UI revision 2 after the opening offer) is refused
+    // rather than silently resetting its publication stream to sequence 1.
+    let mut progressed =
+        sim::Game::new_normal(NormalGameInit::fresh_start(0, session(42)), base, opening).unwrap();
+    let report = match progressed.step_tick().unwrap() {
+        sim::TickOutcome::Stepped(report) => report,
+        sim::TickOutcome::NoAdvance(_) => panic!("fresh Normal controller must advance"),
+    };
+    assert_eq!(report.tick, tick(1));
+    assert_eq!(progressed.view().ui_revision().get(), 2);
+    let error = NormalController::from_game(progressed).unwrap_err();
+    assert_eq!(
+        error,
+        NormalHostError::NotFreshController {
+            tick: 1,
+            ui_revision: 2
+        }
+    );
 
     // Swapped/unverified manifest pair fails construction typed, not silently.
     let error =
@@ -1560,7 +1637,11 @@ fn paused_and_dead_normal_controllers_accept_no_advance_and_still_publish() {
     assert_eq!(dead_health.current(), 0);
     payload.hero.health = dead_health;
     let dead_save = sim::SaveState::new(header, payload);
-    let mut dead_host = NormalController::load_normal_save(dead_save, base, opening).unwrap();
+    // The dead state is constructed through the validated save path; the host
+    // adopts it explicitly as a fresh presentation stream (`from_game`), not
+    // through the resumable-save loader.
+    let dead_game = sim::Game::load_normal_save(dead_save, base, opening).unwrap();
+    let mut dead_host = NormalController::from_game(dead_game).unwrap();
     let inspection = dead_host.inspect().unwrap();
     let api::UiScreen::Hud(hud) = inspection.ui.screen else {
         panic!("dead Normal hero still reports HUD");
@@ -1592,6 +1673,508 @@ fn paused_and_dead_normal_controllers_accept_no_advance_and_still_publish() {
         panic!("expected HUD screen");
     };
     assert_eq!(dead_hud.life, 0);
+}
+
+fn level_up_bundle(seed: u32) -> (NormalController, NormalAnimationFacts, NormalSaveBundle) {
+    let mut host = host(seed);
+    let facts = hero_facts(&host);
+    let report = step_stepped(&mut host);
+    assert_eq!(report.tick, tick(1));
+    assert!(matches!(report.post_state, sim::PlayState::LevelUp(_)));
+    let frame = host.publish_frame(&facts).unwrap();
+    assert!(frame.is_keyframe());
+    assert_eq!(frame.snapshot().seq, 1);
+    let bundle = host.export_save_bundle().unwrap();
+    (host, facts, bundle)
+}
+
+#[test]
+fn resumed_stream_rejects_stale_post_save_delta_and_keeps_loaded_ui() {
+    // Reproduce the lifecycle race: save at LevelUp seq1, let the original
+    // stream pick a card and publish seq2 (HUD UI rev3) based on seq1, then
+    // resume from the saved bundle. The stale post-save delta must never be
+    // applied to the loaded stream or show HUD rev3 before the loaded stream
+    // legitimately advances there.
+    let mut old_host = host(0);
+    let facts = hero_facts(&old_host);
+    let report = step_stepped(&mut old_host);
+    assert_eq!(report.tick, tick(1));
+    assert!(matches!(report.post_state, sim::PlayState::LevelUp(_)));
+    let level_ui_revision = old_host.view().ui_revision().get();
+    assert_eq!(level_ui_revision, 2);
+    let level_frame = old_host.publish_frame(&facts).unwrap();
+    assert!(level_frame.is_keyframe());
+    assert_eq!(
+        level_frame.snapshot(),
+        api::SnapshotId::new(client_session(42), client_generation(0), 1)
+    );
+    assert_eq!(level_frame.header().tick, client_tick(1));
+    let api::FrameBody::Keyframe(level_kf) = level_frame.body() else {
+        panic!("expected LevelUp keyframe");
+    };
+    assert_eq!(level_kf.ui.revision, 2);
+    assert!(matches!(level_kf.ui.screen, api::UiScreen::LevelUp(_)));
+
+    let bundle = old_host.export_save_bundle().unwrap();
+    let saved_save = old_host.export_save().unwrap();
+    assert_same_save(bundle.save(), &saved_save);
+    assert_eq!(bundle.presentation().publisher.snapshot.seq, 1);
+    assert_eq!(
+        bundle.presentation().publisher.snapshot.session,
+        client_session(42)
+    );
+    assert_eq!(
+        bundle.presentation().publisher.snapshot.generation,
+        client_generation(0)
+    );
+    assert_eq!(bundle.presentation().publisher.tick, client_tick(1));
+    assert_eq!(bundle.presentation().publisher.ui.revision, 2);
+    assert_eq!(bundle.presentation().publisher.used_slots, vec![0]);
+    assert_eq!(bundle.presentation().publisher.max_used_slot, Some(0));
+    assert_eq!(bundle.presentation().projection.next_slot, 1);
+    assert_eq!(bundle.presentation().projection.live.len(), 1);
+    assert_eq!(bundle.presentation().projection.presentation.len(), 1);
+    bundle.validate().unwrap();
+
+    // Original stream continues after the save: pick a card -> HUD UI rev3 at
+    // the same tick, publish seq2 as a delta based on seq1.
+    let between = admit_pick(&mut old_host, 2, 1);
+    assert!(matches!(between.state, sim::PlayState::Playing));
+    assert_eq!(old_host.view().tick(), tick(1));
+    assert_eq!(old_host.view().ui_revision().get(), 3);
+    let old_delta = old_host.publish_frame(&facts).unwrap();
+    assert!(!old_delta.is_keyframe());
+    assert_eq!(old_delta.snapshot().seq, 2);
+    assert_eq!(old_delta.header().base.unwrap().seq, 1);
+    let api::FrameBody::Delta(old_delta_body) = old_delta.body() else {
+        panic!("expected post-save delta");
+    };
+    let old_ui = old_delta_body.ui.as_ref().unwrap();
+    assert_eq!(old_ui.revision, 3);
+    assert!(matches!(old_ui.screen, api::UiScreen::Hud(_)));
+
+    // The old consumer legitimately consumed seq1 then the old delta seq2.
+    let mut old_cursor = api::FrameCursor::new();
+    old_cursor.apply(level_frame.clone()).unwrap();
+    let receipt = old_cursor.apply(old_delta.clone()).unwrap();
+    assert_eq!(receipt.outcome, api::ApplyOutcome::DeltaApplied);
+    assert_eq!(old_cursor.snapshot().unwrap().seq, 2);
+    assert_eq!(old_cursor.ui().unwrap().revision, 3);
+
+    let (base, opening) = manifests();
+    // Recover a new consumer cursor from the saved paired checkpoint.
+    let mut resumed_cursor = api::FrameCursor::new();
+    bundle.resume_cursor(&mut resumed_cursor).unwrap();
+    assert_eq!(resumed_cursor.active_session(), Some(client_session(42)));
+    assert_eq!(
+        resumed_cursor.fence_snapshot().unwrap(),
+        bundle.presentation().publisher.snapshot
+    );
+    assert!(resumed_cursor.needs_keyframe());
+    assert!(resumed_cursor.snapshot().is_none());
+    assert!(resumed_cursor.ui().is_none());
+
+    // Stale post-save delta (seq2 base seq1) is rejected by the resumed cursor
+    // and never applied; the HUD stays absent/rev2, not old rev3.
+    let stale = resumed_cursor.apply(old_delta.clone()).unwrap_err();
+    assert!(matches!(stale, api::CursorError::NeedsKeyframe));
+    assert!(resumed_cursor.needs_keyframe());
+    assert!(resumed_cursor.snapshot().is_none());
+    assert!(resumed_cursor.ui().is_none());
+    // The pre-save keyframe cannot be replayed against the resumed fence.
+    let stale_keyframe = resumed_cursor.apply(level_frame.clone()).unwrap_err();
+    assert!(matches!(
+        stale_keyframe,
+        api::CursorError::StaleFrame { .. }
+    ));
+    assert!(resumed_cursor.snapshot().is_none());
+
+    // Load the original save from its bundle: restored stream continues at
+    // saved sequence + 1 and requires a complete fresh keyframe.
+    let mut loaded = NormalController::load_normal_save(bundle.clone(), base, opening).unwrap();
+    assert_eq!(loaded.view().tick(), tick(1));
+    assert_eq!(loaded.view().ui_revision().get(), 2);
+    assert!(matches!(loaded.view().state(), sim::PlayState::LevelUp(_)));
+    assert_eq!(loaded.publisher().history_len(), 0);
+    assert!(loaded.publisher().requires_keyframe());
+    assert_eq!(loaded.publisher().next_sequence().unwrap(), 2);
+    assert_eq!(loaded.publisher().session(), client_session(42));
+    assert_eq!(loaded.publisher().generation(), client_generation(0));
+    assert!(loaded.latest_frame().is_none());
+    let loaded_inspection = loaded.inspect().unwrap();
+    assert_eq!(loaded_inspection.ui.revision, 2);
+    assert!(matches!(
+        loaded_inspection.ui.screen,
+        api::UiScreen::LevelUp(_)
+    ));
+
+    let loaded_facts = hero_facts(&loaded);
+    let resumed_keyframe = loaded.publish_frame(&loaded_facts).unwrap();
+    assert!(resumed_keyframe.is_keyframe());
+    assert_eq!(resumed_keyframe.header().base, None);
+    assert_eq!(
+        resumed_keyframe.snapshot(),
+        api::SnapshotId::new(client_session(42), client_generation(0), 2)
+    );
+    assert_eq!(resumed_keyframe.header().tick, client_tick(1));
+    let api::FrameBody::Keyframe(resumed_kf) = resumed_keyframe.body() else {
+        panic!("expected resumed keyframe");
+    };
+    assert_eq!(resumed_kf.entities.len(), 1);
+    assert_eq!(
+        resumed_kf.entities[0].id,
+        api::PresentationEntityId::new(0, client_generation(0))
+    );
+    assert_eq!(resumed_kf.ui.revision, 2);
+    assert!(matches!(resumed_kf.ui.screen, api::UiScreen::LevelUp(_)));
+    assert_ne!(resumed_keyframe.digest(), old_delta.digest());
+
+    let receipt = resumed_cursor.apply(resumed_keyframe.clone()).unwrap();
+    assert_eq!(receipt.outcome, api::ApplyOutcome::KeyframeApplied);
+    assert!(!resumed_cursor.needs_keyframe());
+    assert_eq!(resumed_cursor.snapshot().unwrap().seq, 2);
+    // Loaded consumer state is the loaded controller's rev2 LevelUp; it never
+    // receives the old stream's rev3 HUD from the stale delta.
+    assert_eq!(resumed_cursor.ui().unwrap().revision, 2);
+    assert!(matches!(
+        resumed_cursor.ui().unwrap().screen,
+        api::UiScreen::LevelUp(_)
+    ));
+    assert_eq!(loaded.view().ui_revision().get(), 2);
+
+    // The old delta at the same sequence is now a conflicting replay, still
+    // denied without mutating cursor or loaded authoritative state.
+    let save_before_conflict = loaded.export_save().unwrap();
+    let conflict = resumed_cursor.apply(old_delta.clone()).unwrap_err();
+    assert!(matches!(
+        conflict,
+        api::CursorError::ConflictingReplay { .. }
+    ));
+    assert_eq!(resumed_cursor.snapshot().unwrap().seq, 2);
+    assert_eq!(resumed_cursor.ui().unwrap().revision, 2);
+    assert!(matches!(
+        resumed_cursor.ui().unwrap().screen,
+        api::UiScreen::LevelUp(_)
+    ));
+    assert!(resumed_cursor.needs_keyframe());
+    assert_same_save(&loaded.export_save().unwrap(), &save_before_conflict);
+    assert_eq!(loaded.view().ui_revision().get(), 2);
+
+    // Host resync keyframe (seq3) clears the latch; only the loaded
+    // controller's own between-tick pick advances the loaded UI to rev3 HUD.
+    loaded.request_keyframe();
+    let recovery = loaded.publish_frame(&loaded_facts).unwrap();
+    assert!(recovery.is_keyframe());
+    assert_eq!(recovery.snapshot().seq, 3);
+    assert_eq!(recovery.header().tick, client_tick(1));
+    let receipt = resumed_cursor.apply(recovery).unwrap();
+    assert_eq!(receipt.outcome, api::ApplyOutcome::KeyframeApplied);
+    assert!(!resumed_cursor.needs_keyframe());
+    assert_eq!(resumed_cursor.snapshot().unwrap().seq, 3);
+    assert_eq!(resumed_cursor.ui().unwrap().revision, 2);
+
+    let between = admit_pick(&mut loaded, 3, 1);
+    assert!(matches!(between.state, sim::PlayState::Playing));
+    assert_eq!(loaded.view().tick(), tick(1));
+    assert_eq!(loaded.view().ui_revision().get(), 3);
+    let next = loaded.publish_frame(&loaded_facts).unwrap();
+    assert!(!next.is_keyframe());
+    assert_eq!(next.header().base.unwrap().seq, 3);
+    assert_eq!(next.snapshot().seq, 4);
+    let receipt = resumed_cursor.apply(next).unwrap();
+    assert_eq!(receipt.outcome, api::ApplyOutcome::DeltaApplied);
+    assert_eq!(resumed_cursor.snapshot().unwrap().seq, 4);
+    assert_eq!(
+        resumed_cursor.ui().unwrap().revision,
+        loaded.view().ui_revision().get()
+    );
+    assert!(matches!(
+        resumed_cursor.ui().unwrap().screen,
+        api::UiScreen::Hud(_)
+    ));
+    // Stale pre-load delta stays rejected forever after the sequence advances.
+    let late = resumed_cursor.apply(old_delta).unwrap_err();
+    assert!(matches!(late, api::CursorError::StaleFrame { .. }));
+    assert_eq!(resumed_cursor.snapshot().unwrap().seq, 4);
+    assert_eq!(resumed_cursor.ui().unwrap().revision, 3);
+}
+
+#[test]
+fn save_bundle_requires_publication_and_rejects_incompatible_checkpoints() {
+    let (base, opening) = manifests();
+    // Brand-new host has no publication checkpoint: typed error, no invented
+    // sequence-1 checkpoint and no reset of the authoritative stream.
+    let fresh = host(0);
+    assert_eq!(
+        fresh.export_presentation_checkpoint().unwrap_err(),
+        NormalHostError::PresentationNotPublished
+    );
+    assert_eq!(
+        fresh.export_save_bundle().unwrap_err(),
+        NormalHostError::PresentationNotPublished
+    );
+    let fresh_save = fresh.export_save().unwrap();
+    assert_eq!(fresh_save.header().tick(), tick(0));
+    assert_eq!(fresh_save.ui_revision(), 1);
+
+    let (mut level_host, facts, level_bundle) = level_up_bundle(0);
+    let level_save = level_bundle.save().clone();
+    let level_pair = level_bundle.presentation().clone();
+    let level_frame_ui = match level_host.latest_frame().unwrap().body() {
+        api::FrameBody::Keyframe(keyframe) => keyframe.ui.clone(),
+        _ => panic!("expected LevelUp keyframe"),
+    };
+    assert_eq!(level_pair.validate(), Ok(()));
+
+    // Session mismatch: valid pair whose publisher/snapshot session differs.
+    let mut wrong_session = level_pair.clone();
+    wrong_session.publisher.session = client_session(43);
+    wrong_session.publisher.snapshot.session = client_session(43);
+    assert_eq!(wrong_session.validate(), Ok(()));
+    assert_eq!(
+        NormalSaveBundle::new(level_save.clone(), wrong_session).unwrap_err(),
+        NormalHostError::IncompatibleCheckpoint {
+            reason: "presentation checkpoint session does not match save session"
+        }
+    );
+
+    // Generation mismatch: real generation-8 presentation pair vs gen-0 save.
+    let mut gen8_host = host_with_generation(0, 8);
+    let gen8_facts = hero_facts(&gen8_host);
+    let _ = gen8_host.publish_frame(&gen8_facts).unwrap();
+    let gen8_pair = gen8_host.export_presentation_checkpoint().unwrap();
+    assert_eq!(
+        NormalSaveBundle::new(level_save.clone(), gen8_pair).unwrap_err(),
+        NormalHostError::IncompatibleCheckpoint {
+            reason: "presentation checkpoint generation does not match save generation"
+        }
+    );
+
+    // Tick mismatch: checkpoint tick 1 vs a genuine tick-0 save.
+    assert_eq!(
+        NormalSaveBundle::new(fresh_save.clone(), level_pair.clone()).unwrap_err(),
+        NormalHostError::IncompatibleCheckpoint {
+            reason: "presentation checkpoint tick is after the saved game tick"
+        }
+    );
+
+    // UI revision mismatch: post-pick HUD rev3 checkpoint vs LevelUp rev2 save.
+    let between = admit_pick(&mut level_host, 2, 1);
+    assert!(matches!(between.state, sim::PlayState::Playing));
+    assert_eq!(level_host.view().ui_revision().get(), 3);
+    let _ = level_host.publish_frame(&facts).unwrap();
+    let post_pick_pair = level_host.export_presentation_checkpoint().unwrap();
+    assert_eq!(post_pick_pair.publisher.ui.revision, 3);
+    assert_eq!(
+        NormalSaveBundle::new(level_save.clone(), post_pick_pair).unwrap_err(),
+        NormalHostError::IncompatibleCheckpoint {
+            reason: "presentation checkpoint UI revision is newer than the saved game UI revision"
+        }
+    );
+
+    // Paired validation failure: projection entity disagrees with publisher.
+    let mut broken_entity_pair = level_pair.clone();
+    broken_entity_pair.projection.presentation[0].position = api::Position::from_raw(7, 0);
+    assert_eq!(
+        NormalSaveBundle::new(level_save.clone(), broken_entity_pair).unwrap_err(),
+        NormalHostError::Resume(api::PresentationResumeError::Mismatch {
+            reason: "projection presentation entities do not match publisher entities"
+        })
+    );
+    // Paired validation failure: high-water mark disagrees with tombstones.
+    let mut broken_highwater_pair = level_pair.clone();
+    broken_highwater_pair.projection.next_slot = 2;
+    assert_eq!(
+        NormalSaveBundle::new(level_save.clone(), broken_highwater_pair).unwrap_err(),
+        NormalHostError::Resume(api::PresentationResumeError::Mismatch {
+            reason: "projection slot high-water mark does not match publisher tombstone ledger"
+        })
+    );
+
+    // Equal revision but different UI screen: header metadata alone passes, so
+    // the loader must reject it against the restored authoritative view before
+    // adopting a host or touching a consumer cursor.
+    let pause_ui = api::UiSnapshot::new(2, api::UiScreen::Pause);
+    let mut pause_pair = level_pair.clone();
+    pause_pair.publisher.ui = pause_ui.clone();
+    pause_pair.projection.last_ui = Some(pause_ui);
+    assert_eq!(pause_pair.validate(), Ok(()));
+    let pause_bundle = NormalSaveBundle::new(level_save.clone(), pause_pair).unwrap();
+    pause_bundle.validate().unwrap();
+    let mut untouched_cursor = api::FrameCursor::new();
+    untouched_cursor.bind_session(client_session(42)).unwrap();
+    let error = NormalController::load_normal_save_resuming_cursor(
+        pause_bundle,
+        &mut untouched_cursor,
+        base,
+        opening,
+    )
+    .unwrap_err();
+    assert_eq!(
+        error,
+        NormalHostError::IncompatibleCheckpoint {
+            reason: "authoritative UI screen changed without a newer revision relative to the presentation checkpoint"
+        }
+    );
+    assert_eq!(untouched_cursor.active_session(), Some(client_session(42)));
+    assert_eq!(untouched_cursor.fence_snapshot(), None);
+    assert!(untouched_cursor.snapshot().is_none());
+    assert!(untouched_cursor.needs_keyframe());
+
+    // Same screen but an earlier revision than the authoritative view is also
+    // rejected explicitly (the next keyframe would violate the UI contract).
+    let mut earlier_screen = level_frame_ui.clone();
+    earlier_screen.revision = 1;
+    let mut earlier_pair = level_pair.clone();
+    earlier_pair.publisher.ui = earlier_screen.clone();
+    earlier_pair.projection.last_ui = Some(earlier_screen);
+    assert_eq!(earlier_pair.validate(), Ok(()));
+    let earlier_bundle = NormalSaveBundle::new(level_save.clone(), earlier_pair).unwrap();
+    let mut untouched_cursor = api::FrameCursor::new();
+    let error = NormalController::load_normal_save_resuming_cursor(
+        earlier_bundle,
+        &mut untouched_cursor,
+        base,
+        opening,
+    )
+    .unwrap_err();
+    assert_eq!(
+        error,
+        NormalHostError::IncompatibleCheckpoint {
+            reason: "authoritative UI revision changed without a screen change relative to the presentation checkpoint"
+        }
+    );
+    assert_eq!(untouched_cursor.active_session(), None);
+    assert!(untouched_cursor.snapshot().is_none());
+    assert!(untouched_cursor.needs_keyframe());
+
+    // Valid bundle loads normally and leaves authoritative save metadata intact.
+    let loaded = NormalController::load_normal_save(level_bundle, base, opening).unwrap();
+    assert_same_save(&loaded.export_save().unwrap(), &level_save);
+}
+
+#[test]
+fn save_bundle_preserves_tombstones_and_highwater_without_slot_alias() {
+    let mut host = host(0);
+    let facts = hero_facts(&host);
+    let first = host.publish_frame(&facts).unwrap();
+    assert!(first.is_keyframe());
+    assert_eq!(
+        first.snapshot(),
+        api::SnapshotId::new(client_session(42), client_generation(0), 1)
+    );
+    let save = host.export_save().unwrap();
+    let base_pair = host.export_presentation_checkpoint().unwrap();
+    assert_eq!(base_pair.publisher.used_slots, vec![0]);
+    assert_eq!(base_pair.publisher.max_used_slot, Some(0));
+    assert_eq!(base_pair.projection.next_slot, 1);
+    assert_eq!(base_pair.projection.live.len(), 1);
+
+    // Model a valid saved checkpoint whose ledger also contains a retired slot
+    // 1 (as future actor retirement will produce): live hero stays slot 0,
+    // high-water is 2, and tombstone 1 must never be resurrected or reallocated.
+    let mut publisher = base_pair.publisher.clone();
+    publisher.used_slots = vec![0, 1];
+    publisher.max_used_slot = Some(1);
+    let mut projection = base_pair.projection.clone();
+    projection.next_slot = 2;
+    let tombstone_pair = api::PresentationResumeCheckpoint::new(publisher, projection).unwrap();
+    assert_eq!(tombstone_pair.publisher.used_slots, vec![0, 1]);
+    assert_eq!(tombstone_pair.publisher.max_used_slot, Some(1));
+    assert_eq!(tombstone_pair.projection.next_slot, 2);
+
+    let saved_tombstone_snapshot = tombstone_pair.publisher.snapshot;
+    let bundle = NormalSaveBundle::new(save.clone(), tombstone_pair).unwrap();
+    let mut cursor = api::FrameCursor::new();
+    let (base, opening) = manifests();
+    let mut loaded =
+        NormalController::load_normal_save_resuming_cursor(bundle, &mut cursor, base, opening)
+            .unwrap();
+    assert_eq!(cursor.fence_snapshot().unwrap(), saved_tombstone_snapshot);
+    assert!(cursor.needs_keyframe());
+    assert_eq!(loaded.publisher().next_sequence().unwrap(), 2);
+    assert!(loaded.publisher().requires_keyframe());
+    // Checkpoint exported before the first resumed keyframe preserves the full
+    // saved ledger/high-water and snapshot boundary.
+    let restored_pair = loaded.export_presentation_checkpoint().unwrap();
+    assert_eq!(restored_pair.publisher.used_slots, vec![0, 1]);
+    assert_eq!(restored_pair.publisher.max_used_slot, Some(1));
+    assert_eq!(restored_pair.projection.next_slot, 2);
+    assert_eq!(
+        restored_pair.publisher.snapshot,
+        base_pair.publisher.snapshot
+    );
+    assert_eq!(
+        restored_pair.publisher.routine_next_keyframe_tick,
+        Some(client_tick(300))
+    );
+
+    let loaded_facts = hero_facts(&loaded);
+    let resumed_keyframe = loaded.publish_frame(&loaded_facts).unwrap();
+    assert!(resumed_keyframe.is_keyframe());
+    assert_eq!(resumed_keyframe.snapshot().seq, 2);
+    let api::FrameBody::Keyframe(resumed_kf) = resumed_keyframe.body() else {
+        panic!("expected resumed keyframe");
+    };
+    assert_eq!(resumed_kf.entities.len(), 1);
+    assert_eq!(
+        resumed_kf.entities[0].id,
+        api::PresentationEntityId::new(0, client_generation(0)),
+        "live hero keeps its saved slot; tombstone is not resurrected"
+    );
+    let live_entity = resumed_kf.entities[0].clone();
+    let resumed_ui = resumed_kf.ui.clone();
+    let receipt = cursor.apply(resumed_keyframe).unwrap();
+    assert_eq!(receipt.outcome, api::ApplyOutcome::KeyframeApplied);
+    assert_eq!(cursor.entity_count(), 1);
+
+    // After the fresh keyframe the ledger/high-water are still preserved, so a
+    // future new actor allocation would start at slot 2, never alias 0 or 1.
+    let after_pair = loaded.export_presentation_checkpoint().unwrap();
+    assert_eq!(after_pair.publisher.used_slots, vec![0, 1]);
+    assert_eq!(after_pair.publisher.max_used_slot, Some(1));
+    assert_eq!(after_pair.projection.next_slot, 2);
+    assert_eq!(after_pair.publisher.snapshot.seq, 2);
+
+    // A forged keyframe resurrecting retired slot 1 is rejected by the resumed
+    // cursor and changes nothing.
+    let mut resurrected = vec![live_entity.clone()];
+    let mut ghost = live_entity;
+    ghost.id = api::PresentationEntityId::new(1, client_generation(0));
+    resurrected.push(ghost);
+    let forged = api::Frame {
+        header: api::FrameHeader {
+            schema: api::FRAME_SCHEMA_VERSION,
+            snapshot: api::SnapshotId::new(client_session(42), client_generation(0), 3),
+            base: None,
+            tick: client_tick(0),
+            tick_duration: api::CANONICAL_TICK_DURATION,
+        },
+        body: api::FrameBody::Keyframe(api::Keyframe::with_cosmetic_events(
+            resurrected,
+            resumed_ui,
+            Vec::new(),
+        )),
+    }
+    .seal();
+    let error = cursor.apply(forged).unwrap_err();
+    assert!(matches!(
+        error,
+        api::CursorError::Protocol(api::ProtocolError::RetiredSlotResurrected { slot: 1 })
+    ));
+    assert!(cursor.needs_keyframe());
+    assert_eq!(cursor.snapshot().unwrap().seq, 2);
+    assert_eq!(cursor.entity_count(), 1);
+    assert!(
+        cursor
+            .entity(api::PresentationEntityId::new(0, client_generation(0)))
+            .is_some()
+    );
+    assert!(
+        cursor
+            .entity(api::PresentationEntityId::new(1, client_generation(0)))
+            .is_none()
+    );
 }
 
 // Keep the documented semantic hero appearance helper exercised without
