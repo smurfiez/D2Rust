@@ -37,10 +37,11 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 
-use d2s_content::{ContentError, ContentManifest};
+use d2s_content::{CONTENT_SCHEMA, ContentError, ContentManifest};
+use d2s_model::geometry::WorldPoint;
 use d2s_model::{
     CommandEnvelope, CommandLedger, ContentVersion, GenerationId, NumericError,
-    PresentationSlotAllocator,
+    PresentationSlotAllocator, SupportedAct, SupportedClass,
 };
 use serde::{Deserialize, Serialize};
 
@@ -54,6 +55,10 @@ use crate::host::{FrameTicks, FrameTimeError, HostFrameAccumulator, Interpolatio
 use crate::ids::{
     CommandId, FoeId, INITIAL_GENERATION, PickupId, RunSeed, SessionId, TICK_DURATION,
     TIME_UNITS_PER_TICK, Tick, TickDuration, TimerId, tick_checked_add,
+};
+use crate::movement::{
+    HeroMovement, MotionEligibility, MoveIntent, MovementError, MovementModifier,
+    base_step_with_modifiers, check_supported_modifiers,
 };
 use crate::opening::{Card, OpeningSkill, roll_opening_cards};
 use crate::projection::{
@@ -278,6 +283,292 @@ impl GameInit {
     }
 }
 
+/// Schema version of the serialized normal-mode controller substate.
+pub const NORMAL_MODE_SCHEMA_VERSION: u32 = 1;
+
+/// Construction input for the bounded Normal-mode controller slice.
+///
+/// Deliberately separate from [`GameInit`]: normal mode has no synthetic
+/// encounter scenario, synthetic hero health/currency or synthetic rules.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NormalGameInit {
+    pub session: SessionId,
+    pub generation: GenerationId,
+    pub seed: RunSeed,
+}
+
+impl NormalGameInit {
+    /// Explicit session/generation/run-seed construction input.
+    pub const fn new(session: SessionId, generation: GenerationId, seed: RunSeed) -> Self {
+        Self {
+            session,
+            generation,
+            seed,
+        }
+    }
+
+    /// Fresh Normal run: documented initial generation (zero) and run seed.
+    pub fn fresh_start(seed: u32, session: SessionId) -> Self {
+        Self {
+            session,
+            generation: INITIAL_GENERATION,
+            seed: RunSeed::new(seed),
+        }
+    }
+}
+
+/// Coarse controller mode for honest inspection (never inferred from saved fields).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum GameModeKind {
+    /// Explicit synthetic Gate 1 prototype encounter.
+    Synthetic,
+    /// Verified Normal Act I Sorceress movement slice.
+    Normal,
+}
+
+impl GameModeKind {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Synthetic => "synthetic",
+            Self::Normal => "normal",
+        }
+    }
+}
+
+/// Typed Normal-slice mechanisms that are intentionally unsupported until
+/// their own modules connect. They are never filled with guessed defaults.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum NormalUnsupportedMechanism {
+    /// Enemy/actor update phases (no actors are spawned in this slice).
+    ActorUpdate,
+    /// Full spawn director and RNG sequence.
+    SpawnDirector,
+    /// Combat/damage/armor calculations.
+    Combat,
+    /// Projectile creation/movement/collision.
+    Projectiles,
+    /// Monster/potion/gold/item drops.
+    Drops,
+    /// Full level-up/upgrade/skill tree progression beyond the opening pick.
+    FullUpgrades,
+    /// Semantic animation clip/frame selection (projection stays typed unavailable).
+    AnimationProfile,
+}
+
+impl NormalUnsupportedMechanism {
+    pub const ALL: [Self; 7] = [
+        Self::ActorUpdate,
+        Self::SpawnDirector,
+        Self::Combat,
+        Self::Projectiles,
+        Self::Drops,
+        Self::FullUpgrades,
+        Self::AnimationProfile,
+    ];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::ActorUpdate => "actor_update",
+            Self::SpawnDirector => "spawn_director",
+            Self::Combat => "combat",
+            Self::Projectiles => "projectiles",
+            Self::Drops => "drops",
+            Self::FullUpgrades => "full_upgrades",
+            Self::AnimationProfile => "animation_profile",
+        }
+    }
+}
+
+/// Verified content identity and source proof for the bounded Normal profile.
+///
+/// Built only from a verified four-record Sorceress/Act I manifest plus the
+/// verified Sorceress opening-evidence manifest; persisted with normal saves
+/// and revalidated on load.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NormalProfileIdentity {
+    pub class: SupportedClass,
+    pub act: SupportedAct,
+    pub base_content_version: ContentVersion,
+    pub opening_content_version: ContentVersion,
+    pub attributes: HeroAttributes,
+    pub max_life: u32,
+    pub max_mana: u32,
+    pub regular_cast_mana_cost: u32,
+    pub starting_energy: u32,
+}
+
+impl NormalProfileIdentity {
+    /// Validate both manifests and extract the verified, gearless level-1
+    /// Sorceress Normal facts (80 life, Str 10/Dex 25/Vit 10/Energy 35,
+    /// 35 mana with zero ordinary cast mana cost, empty initial hands).
+    pub fn from_content(
+        base_manifest: &ContentManifest,
+        opening_manifest: &ContentManifest,
+    ) -> Result<Self, ContentError> {
+        let verified = VerifiedContent::sorceress_act_i(base_manifest)?;
+        verified.validate_game_initial()?;
+        let opening = opening_manifest.sorceress_opening()?;
+        let attributes = verified.attributes();
+        if attributes != HeroAttributes::new(10, 25, 10, 35) || verified.max_life() != 80 {
+            return Err(ContentError::Unsupported {
+                code: "NORMAL_PROFILE_MISMATCH",
+                detail: format!(
+                    "Normal Sorceress slice requires verified level-1 attributes 10/25/10/35 and 80 life; got {:?} and {} life",
+                    attributes,
+                    verified.max_life()
+                ),
+            });
+        }
+        let u32_from = |value: u64, field: &str| {
+            u32::try_from(value).map_err(|_| ContentError::FieldInvalid {
+                path: format!("sorceress.initial_mana.{field}"),
+                detail: format!("value {value} does not fit u32"),
+            })
+        };
+        let max_mana = u32_from(opening.mana().mana_at_level_1(), "mana_at_level_1")?;
+        let regular_cast_mana_cost = u32_from(
+            opening.mana().regular_cast_mana_cost(),
+            "regular_cast_mana_cost",
+        )?;
+        let starting_energy = u32_from(opening.mana().starting_energy(), "starting_energy")?;
+        if max_mana != 35 || regular_cast_mana_cost != 0 || starting_energy != 35 {
+            return Err(ContentError::Unsupported {
+                code: "NORMAL_PROFILE_MISMATCH",
+                detail: format!(
+                    "Normal Sorceress slice requires level-1 mana 35 with zero ordinary cast cost and starting Energy 35; got mana {max_mana}, cost {regular_cast_mana_cost}, energy {starting_energy}"
+                ),
+            });
+        }
+        let opening_content_version = ContentVersion::new(format!(
+            "{CONTENT_SCHEMA}:{}",
+            opening_manifest.content_hash()
+        ))
+        .map_err(|_| ContentError::FieldInvalid {
+            path: "normal.opening_content_version".to_owned(),
+            detail: "opening content version token must be non-empty".to_owned(),
+        })?;
+        let profile = Self {
+            class: SupportedClass::Sorceress,
+            act: SupportedAct::ActI,
+            base_content_version: verified.content_version().clone(),
+            opening_content_version,
+            attributes,
+            max_life: verified.max_life(),
+            max_mana,
+            regular_cast_mana_cost,
+            starting_energy,
+        };
+        profile
+            .validate_canonical()
+            .map_err(|detail| ContentError::Unsupported {
+                code: "NORMAL_PROFILE_MISMATCH",
+                detail: detail.to_owned(),
+            })?;
+        Ok(profile)
+    }
+
+    /// Canonical bounded Normal Sorceress profile validation (used on
+    /// construction and save restore).
+    pub fn validate_canonical(&self) -> Result<(), &'static str> {
+        if self.class != SupportedClass::Sorceress {
+            return Err("normal profile class must be sorceress");
+        }
+        if self.act != SupportedAct::ActI {
+            return Err("normal profile act must be act_i");
+        }
+        if self.attributes != HeroAttributes::new(10, 25, 10, 35) {
+            return Err("normal profile attributes must be Sorceress 10/25/10/35");
+        }
+        if self.max_life != 80 {
+            return Err("normal profile maximum life must be 80");
+        }
+        if self.max_mana != 35 {
+            return Err("normal profile maximum mana must be 35");
+        }
+        if self.regular_cast_mana_cost != 0 {
+            return Err("normal profile ordinary cast mana cost must be 0");
+        }
+        if self.starting_energy != 35 {
+            return Err("normal profile starting energy must be 35");
+        }
+        Ok(())
+    }
+}
+
+/// Authoritative Normal-mode substate stored in `Game` and saved verbatim.
+///
+/// Holds the real hero movement state (position/facing/active motion stage),
+/// verified profile identity, bounded mana/level/gold/kills fields and schema
+/// version. XP and pending level-ups remain in the canonical [`HeroState`].
+/// No source status/modifier field is stored: unmodelled afflictions are
+/// rejected through the movement modifier guard instead of being serialized.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NormalModeState {
+    pub schema_version: u32,
+    pub profile: NormalProfileIdentity,
+    pub movement: HeroMovement,
+    pub mana_current: u32,
+    pub mana_max: u32,
+    pub level: u32,
+    pub run_gold: u64,
+    pub kills: u32,
+}
+
+impl NormalModeState {
+    fn initial(profile: NormalProfileIdentity) -> Self {
+        let max_mana = profile.max_mana;
+        Self {
+            schema_version: NORMAL_MODE_SCHEMA_VERSION,
+            profile,
+            movement: HeroMovement::INITIAL,
+            mana_current: max_mana,
+            mana_max: max_mana,
+            level: 1,
+            run_gold: 0,
+            kills: 0,
+        }
+    }
+
+    /// Validate the bounded Normal slice invariants.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.schema_version != NORMAL_MODE_SCHEMA_VERSION {
+            return Err("unsupported normal mode schema version");
+        }
+        self.profile.validate_canonical()?;
+        if self.mana_max != self.profile.max_mana {
+            return Err("normal saved mana maximum does not match profile");
+        }
+        if self.mana_current > self.mana_max {
+            return Err("normal saved mana current exceeds maximum");
+        }
+        if self.mana_current != self.mana_max {
+            return Err("normal slice keeps full mana (no ordinary cast spend)");
+        }
+        if self.level != 1 {
+            return Err("normal saved level must be 1 for this slice");
+        }
+        if self.run_gold != 0 {
+            return Err("normal saved run gold must be 0 for this slice");
+        }
+        if self.kills != 0 {
+            return Err("normal saved kill count must be 0 for this slice");
+        }
+        self.movement
+            .validate()
+            .map_err(|_| "normal saved hero movement state is invalid")?;
+        Ok(())
+    }
+}
+
+/// Internal mode discriminator: cleared synthetic prototype or Normal slice.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum GameMode {
+    Synthetic,
+    Normal(NormalModeState),
+}
+
 /// Typed construction errors (host must surface, never silently fall back).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GameInitError {
@@ -350,6 +641,8 @@ pub enum SimError {
         from: &'static str,
         action: &'static str,
     },
+    /// Typed hero movement failure (modifier guard, bounds, geometry or eligibility).
+    Movement(MovementError),
 }
 
 impl From<NumericError> for SimError {
@@ -382,6 +675,12 @@ impl From<FrameTimeError> for SimError {
     }
 }
 
+impl From<MovementError> for SimError {
+    fn from(value: MovementError) -> SimError {
+        SimError::Movement(value)
+    }
+}
+
 impl fmt::Display for SimError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -399,6 +698,7 @@ impl fmt::Display for SimError {
             SimError::InvalidStateTransition { from, action } => {
                 write!(f, "cannot {action} from state {from}")
             }
+            SimError::Movement(err) => write!(f, "hero movement error: {err}"),
         }
     }
 }
@@ -431,6 +731,37 @@ impl GameView<'_> {
         matches!(self.game.state, PlayState::Playing)
     }
 
+    /// Coarse mode of this controller (synthetic prototype or verified Normal slice).
+    pub fn mode(&self) -> GameModeKind {
+        match &self.game.mode {
+            GameMode::Synthetic => GameModeKind::Synthetic,
+            GameMode::Normal(_) => GameModeKind::Normal,
+        }
+    }
+
+    /// Whether this is the verified Normal-mode controller slice.
+    pub fn is_normal(&self) -> bool {
+        matches!(self.game.mode, GameMode::Normal(_))
+    }
+
+    /// Authoritative Normal-mode substate when in normal mode. Synthetic games return `None`
+    /// rather than inventing a normal hero pose/profile.
+    pub fn normal(&self) -> Option<&NormalModeState> {
+        match &self.game.mode {
+            GameMode::Normal(normal) => Some(normal),
+            GameMode::Synthetic => None,
+        }
+    }
+
+    /// Typed Normal-slice mechanisms that are intentionally not implemented yet.
+    /// Empty for the synthetic prototype (which has its own explicitly synthetic rules).
+    pub fn unsupported_normal_mechanisms(&self) -> &'static [NormalUnsupportedMechanism] {
+        match self.game.mode {
+            GameMode::Normal(_) => &NormalUnsupportedMechanism::ALL,
+            GameMode::Synthetic => &[],
+        }
+    }
+
     pub fn hero(&self) -> &HeroState {
         &self.game.hero
     }
@@ -443,8 +774,26 @@ impl GameView<'_> {
         self.game.foes.get(&id)
     }
 
-    pub fn rules(&self) -> &SyntheticRules {
-        &self.game.rules
+    /// Synthetic prototype rules when this controller is the synthetic prototype;
+    /// `None` for Normal mode.
+    ///
+    /// Normal mode has no synthetic combat/cooldown/XP rules: returning a fabricated
+    /// [`SyntheticRules`] default here would let a Normal host consume invented
+    /// mechanics (cast range 60/damage 7/etc.). Normal hosts must use `mode()`/`normal()`
+    /// and the typed [`NormalUnsupportedMechanism`] boundary instead. The internal
+    /// `Game::rules` storage remains only as an unexposed placeholder for the shared
+    /// controller layout and is never read on any Normal path.
+    pub fn rules(&self) -> Option<&SyntheticRules> {
+        self.synthetic_rules()
+    }
+
+    /// Explicit alias of [`GameView::rules`]: synthetic rules for the synthetic
+    /// prototype, `None` in Normal mode.
+    pub fn synthetic_rules(&self) -> Option<&SyntheticRules> {
+        match &self.game.mode {
+            GameMode::Synthetic => Some(&self.game.rules),
+            GameMode::Normal(_) => None,
+        }
     }
 
     pub fn pending_pickups(&self) -> usize {
@@ -543,6 +892,16 @@ impl GameView<'_> {
 
     /// Read-only projection input for the hero.
     pub fn hero_projection(&self) -> HeroProjectionInput {
+        let (position, facing) = match &self.game.mode {
+            GameMode::Normal(normal) => (
+                ProjectionField::Available(normal.movement.position()),
+                ProjectionField::Available(normal.movement.facing()),
+            ),
+            GameMode::Synthetic => (
+                ProjectionField::Unavailable(ProjectionUnavailable::PositionNotModelled),
+                ProjectionField::Unavailable(ProjectionUnavailable::FacingNotModelled),
+            ),
+        };
         HeroProjectionInput {
             key: self.hero_key(),
             class: d2s_model::SupportedClass::Sorceress,
@@ -554,22 +913,29 @@ impl GameView<'_> {
             synthetic_xp: self.game.hero.xp,
             pending_level_ups: self.game.hero.pending_level_ups,
             action: self.game.hero.action.clone(),
-            position: ProjectionField::Unavailable(ProjectionUnavailable::PositionNotModelled),
-            facing: ProjectionField::Unavailable(ProjectionUnavailable::FacingNotModelled),
+            position,
+            facing,
             animation: ProjectionField::Unavailable(
                 ProjectionUnavailable::AnimationStateNotModelled,
             ),
         }
     }
 
-    /// Read-only projection input for one foe (already-present foe id).
+    /// Read-only projection input for one synthetic foe (already-present foe id).
+    ///
+    /// Normal mode has no actor/combat rules; target eligibility is explicitly false
+    /// there instead of reading the unexposed synthetic rules placeholder.
     pub fn foe_projection(&self, foe: &FoeState) -> FoeProjectionInput {
+        let target_eligible = match &self.game.mode {
+            GameMode::Synthetic => foe.is_target_eligible(self.game.rules.cast_range()),
+            GameMode::Normal(_) => false,
+        };
         FoeProjectionInput {
             key: self.foe_key(foe.id),
             id: foe.id,
             health: foe.health,
             distance: foe.distance,
-            target_eligible: foe.is_target_eligible(self.game.rules.cast_range()),
+            target_eligible,
             position: ProjectionField::Unavailable(ProjectionUnavailable::PositionNotModelled),
             facing: ProjectionField::Unavailable(ProjectionUnavailable::FacingNotModelled),
             animation: ProjectionField::Unavailable(
@@ -598,7 +964,11 @@ impl GameView<'_> {
     /// authoritative screen data/typed unavailable fields. The adapter maps this into the
     /// client-api `UiSnapshot`; it must not substitute a fabricated valid mana/hud counter.
     pub fn ui_projection(&self) -> UiProjectionInput {
-        UiProjectionInput::from_parts(
+        let normal = match &self.game.mode {
+            GameMode::Normal(normal) => Some(normal),
+            GameMode::Synthetic => None,
+        };
+        UiProjectionInput::from_parts_with_normal(
             self.game.ui_revision,
             self.game.tick,
             &self.game.state,
@@ -606,6 +976,7 @@ impl GameView<'_> {
             &self.game.rules,
             self.game.hero.xp,
             self.game.hero.pending_level_ups,
+            normal,
         )
     }
 }
@@ -625,6 +996,7 @@ pub struct Game {
     pub(crate) generation_id: GenerationId,
     pub(crate) tick: Tick,
     pub(crate) state: PlayState,
+    /// Synthetic prototype rules (unexposed placeholder in Normal mode; no Normal path reads it).
     pub(crate) rules: SyntheticRules,
     pub(crate) hero: HeroState,
     pub(crate) foes: BTreeMap<FoeId, FoeState>,
@@ -637,6 +1009,7 @@ pub struct Game {
     pub(crate) ledger: CommandLedger,
     pub(crate) presentation_slots: PresentationSlotAllocator,
     pub(crate) content: ContentIdentity,
+    pub(crate) mode: GameMode,
 }
 
 impl Game {
@@ -685,6 +1058,61 @@ impl Game {
                 verified.max_life(),
             ),
         )
+    }
+
+    /// Construct the verified Normal-mode controller slice (Sorceress, Act I,
+    /// fresh gearless level-1 run) with a real open-field hero movement state.
+    ///
+    /// Both manifests must be verified: `base_manifest` supplies the four
+    /// accepted Sorceress/Act I records (80 life, Str 10/Dex 25/Vit 10/Energy
+    /// 35, no initial skills) and `opening_manifest` supplies the evidenced
+    /// level-1 Sorceress mana rule (35/35, regular cast cost 0) and opening
+    /// skill facts. There are no synthetic foes, pickups, timers, cast
+    /// currency or synthetic rules in this mode; spawn director, actors,
+    /// combat, projectiles, drops and full upgrades remain explicitly
+    /// unsupported until their modules connect.
+    pub fn new_normal(
+        init: NormalGameInit,
+        base_manifest: &ContentManifest,
+        opening_manifest: &ContentManifest,
+    ) -> Result<Game, GameInitError> {
+        let profile = NormalProfileIdentity::from_content(base_manifest, opening_manifest)
+            .map_err(GameInitError::Content)?;
+        let hero_health = Health::full(profile.max_life)?;
+        let normal = NormalModeState::initial(profile.clone());
+        let rng = RngStreams::new(init.seed.get()).map_err(GameInitError::Rng)?;
+        let content = ContentIdentity::verified(
+            profile.base_content_version.clone(),
+            profile.attributes,
+            profile.max_life,
+        );
+        Ok(Game {
+            session_id: init.session,
+            generation_id: init.generation,
+            tick: Tick::INITIAL,
+            state: PlayState::Playing,
+            // Not consulted in normal mode; see GameView::synthetic_rules (None).
+            rules: SyntheticRules::default(),
+            hero: HeroState {
+                health: hero_health,
+                attributes: Some(profile.attributes),
+                currency: 0,
+                xp: 0,
+                pending_level_ups: 0,
+                action: None,
+            },
+            foes: BTreeMap::new(),
+            pickups: BTreeMap::new(),
+            timers: TimerQueue::new(),
+            rng,
+            ui_revision: UiRevision::INITIAL,
+            opening_pick_pending: true,
+            commands: VecDeque::new(),
+            ledger: CommandLedger::new(init.session),
+            presentation_slots: PresentationSlotAllocator::new(init.generation),
+            content,
+            mode: GameMode::Normal(normal),
+        })
     }
 
     fn build(
@@ -745,6 +1173,7 @@ impl Game {
             ledger: CommandLedger::new(init.session),
             presentation_slots: PresentationSlotAllocator::new(init.generation),
             content,
+            mode: GameMode::Synthetic,
         })
     }
 
@@ -768,6 +1197,10 @@ impl Game {
     }
 
     fn projected_ui_screen(&self) -> UiProjectionScreen {
+        let normal = match &self.mode {
+            GameMode::Normal(normal) => Some(normal),
+            GameMode::Synthetic => None,
+        };
         project_ui_screen(
             self.tick,
             &self.state,
@@ -775,6 +1208,7 @@ impl Game {
             &self.rules,
             self.hero.xp,
             self.hero.pending_level_ups,
+            normal,
         )
     }
 
@@ -800,6 +1234,14 @@ impl Game {
     /// admitted yet), while earlier ticks' cursors and the complete seen-id history remain in
     /// the ledger and are preserved in saves. Pending envelopes are recorded here at admission
     /// and are never re-recorded on resume.
+    ///
+    /// `expected_ui_revision` is an admission-time guard: when present it must equal the
+    /// current authoritative `ui_revision` at admission (stale or future guards are typed
+    /// `StaleUiRevision`). A pending Normal movement command keeps that guard as immutable
+    /// admission history while pause/resume may legitimately bump the UI revision before
+    /// its target tick; save/load validate `1 <= expected <= saved ui_revision` rather than
+    /// equality, never rewriting or dropping the envelope. Execution does not recheck the
+    /// admission-time guard.
     pub fn apply_commands(
         &mut self,
         batch: Vec<CommandEnvelope>,
@@ -912,6 +1354,33 @@ impl Game {
                     return check(CommandRejectKind::UnsupportedCommand {
                         command: command_name(env.payload()),
                     });
+                }
+                ClientCommand::MoveDirection { .. }
+                | ClientCommand::MoveAnalog { .. }
+                | ClientCommand::WalkTo { .. }
+                | ClientCommand::StopMovement => {
+                    let command = command_name(env.payload());
+                    if !matches!(self.mode, GameMode::Normal(_)) {
+                        return check(CommandRejectKind::StateInconsistent {
+                            command,
+                            state: "synthetic",
+                        });
+                    }
+                    if !matches!(self.state, PlayState::Playing) {
+                        return check(CommandRejectKind::StateInconsistent {
+                            command,
+                            state: self.state.name(),
+                        });
+                    }
+                    if !self.hero.health.is_alive() {
+                        return check(CommandRejectKind::StateInconsistent {
+                            command,
+                            state: "dead",
+                        });
+                    }
+                    if let Some(Err(error)) = movement_intent_from_command(env.payload()) {
+                        return check(CommandRejectKind::InvalidMovement { command, error });
+                    }
                 }
             }
             local_ids.insert(env.id());
@@ -1094,7 +1563,26 @@ impl Game {
     /// queued command is altered. The cloning cost and replacement requirement are documented on
     /// [`Game`].
     pub fn step_tick(&mut self) -> Result<TickOutcome, SimError> {
-        if !matches!(self.state, PlayState::Playing) {
+        self.step_tick_with_movement_modifiers(&[])
+    }
+
+    /// Execute at most one authoritative tick with an explicit list of active source
+    /// hero speed modifiers (see [`MovementModifier`]: chill, frozen, webbed,
+    /// decrepify, holy freeze).
+    ///
+    /// Only the base profile (`&[]`) is supported in this increment. In Normal mode
+    /// any present modifier is rejected through [`crate::movement::check_supported_modifiers`]
+    /// / [`crate::movement::base_step_with_modifiers`] with
+    /// `SimError::Movement(MovementError::Unsupported(UnsupportedMovement::MovementModifier(_)))`
+    /// before any position/facing/geometry change; the complete controller transaction
+    /// rolls back (RNG, commands/ledger, timers, UI). Normal mode stores no status
+    /// fields and never serializes unmodelled modifiers. Synthetic mode ignores this
+    /// list (no hero world movement exists there), preserving existing behavior.
+    pub fn step_tick_with_movement_modifiers(
+        &mut self,
+        modifiers: &[MovementModifier],
+    ) -> Result<TickOutcome, SimError> {
+        if !self.advances_ticks() {
             return Ok(TickOutcome::NoAdvance(NoAdvance {
                 state: self.state.clone(),
                 tick: self.tick,
@@ -1103,41 +1591,119 @@ impl Game {
             }));
         }
         let mut staged = self.clone();
-        let report = staged.step_tick_in_place()?;
+        let report = staged.step_tick_in_place(modifiers)?;
         *self = staged;
         Ok(TickOutcome::Stepped(report))
     }
 
+    /// Whether a direct step (and therefore a host-frame tick) can advance from the current
+    /// authoritative state. `Playing` is the only advancing play state; a dead Normal hero is
+    /// also a stopped world (`NoAdvance`), matching the source death stop without mutating
+    /// `PlayState` or health. Synthetic hero death is not modelled and keeps its prior
+    /// behavior.
+    fn advances_ticks(&self) -> bool {
+        match self.state {
+            PlayState::Playing => match &self.mode {
+                GameMode::Normal(_) => self.hero.health.is_alive(),
+                GameMode::Synthetic => true,
+            },
+            PlayState::Paused | PlayState::LevelUp(_) => false,
+        }
+    }
+
     /// Execute one tick on a controller already cloned/staged by `step_tick` or
     /// `advance_host_frame`. Private: any error is rolled back by the owning transaction.
-    fn step_tick_in_place(&mut self) -> Result<StepReport, SimError> {
+    fn step_tick_in_place(
+        &mut self,
+        modifiers: &[MovementModifier],
+    ) -> Result<StepReport, SimError> {
         let next_tick = self.tick.checked_next()?;
         let before_screen = self.projected_ui_screen();
         let mut events = Vec::new();
 
-        // Commands targeting the next tick would be applied immediately before the step. The only
-        // prototype payload is a modal card pick, which must have been resolved while in LevelUp;
-        // reaching tick execution in Playing is a typed error rather than a silent skip.
-        if let Some(front) = self.commands.front() {
-            if front.target_tick() != next_tick {
+        if matches!(self.mode, GameMode::Normal(_)) {
+            // Ordered play-step pipeline for the bounded Normal slice:
+            // 1. command intent admission for this target tick, then hero movement/facing.
+            // Synthetic action/timer/pickup phases are not normal mechanics and are not run.
+            // 2. opening card offer phase at end of tick (first hand: 3 gameplay draws at tick 1).
+            if let Some(front) = self.commands.front()
+                && front.target_tick() != next_tick
+            {
                 return Err(SimError::CommandExecution {
                     reason: "queued command target does not match next tick",
                 });
             }
-            return Err(SimError::CommandExecution {
-                reason: format_command_in_playing(front.payload()),
-            });
-        }
+            let mut intent: Option<MoveIntent> = None;
+            while let Some(front) = self.commands.front() {
+                if front.target_tick() != next_tick {
+                    break;
+                }
+                match front.payload() {
+                    ClientCommand::MoveDirection { .. }
+                    | ClientCommand::MoveAnalog { .. }
+                    | ClientCommand::WalkTo { .. }
+                    | ClientCommand::StopMovement => {
+                        let payload = front.payload().clone();
+                        let env = self.commands.pop_front().expect("front exists");
+                        debug_assert_eq!(env.payload(), &payload);
+                        let next = movement_intent_from_command(&payload)
+                            .expect("movement payload maps to an intent")
+                            .map_err(SimError::Movement)?;
+                        // Per-tick sequence ordering: later admitted movement intents
+                        // replace earlier ones (e.g. keyboard clears a click target).
+                        intent = Some(next);
+                    }
+                    other => {
+                        return Err(SimError::CommandExecution {
+                            reason: format_command_in_playing(other),
+                        });
+                    }
+                }
+            }
+            let intent = intent.unwrap_or(MoveIntent::KeepCurrent);
+            // Base-profile modifier guard runs before any eligibility/geometry/movement
+            // change: a present source modifier is typed unsupported, never a silent
+            // fallback to 150 units/s or an invented slow fraction.
+            check_supported_modifiers(modifiers)?;
+            let eligibility = self.motion_eligibility();
+            let movement = match &self.mode {
+                GameMode::Normal(normal) => normal.movement,
+                GameMode::Synthetic => unreachable!("normal branch requires normal mode"),
+            };
+            let step = base_step_with_modifiers(&movement, intent, eligibility, modifiers)?;
+            match &mut self.mode {
+                GameMode::Normal(normal) => normal.movement = step.state,
+                GameMode::Synthetic => unreachable!("normal branch requires normal mode"),
+            }
+            // Offer phase: opening first-pick hand at end of tick 1 (one gameplay RNG
+            // draw per tree, 3 total), or explicit unsupported later level-up.
+            self.offer_phase(next_tick, &mut events)?;
+        } else {
+            // Commands targeting the next tick would be applied immediately before the step.
+            // The only prototype payload is a modal card pick, which must have been resolved
+            // while in LevelUp; reaching tick execution in Playing is a typed error rather
+            // than a silent skip.
+            if let Some(front) = self.commands.front() {
+                if front.target_tick() != next_tick {
+                    return Err(SimError::CommandExecution {
+                        reason: "queued command target does not match next tick",
+                    });
+                }
+                return Err(SimError::CommandExecution {
+                    reason: format_command_in_playing(front.payload()),
+                });
+            }
 
-        // Explicit system order:
-        // 1. named action/cooldown phase (auto-cast when ready, target/currency eligible)
-        self.step_action(&mut events)?;
-        // 2. timer phase (due timers in insertion order; insertion during this phase deferred)
-        self.run_timer_phase(next_tick, &mut events)?;
-        // 3. pickup phase (pickups resolved before the offer phase)
-        self.collect_pickups(next_tick, &mut events)?;
-        // 4. offer phase (opening card offer or explicit unsupported later-level offer)
-        self.offer_phase(next_tick, &mut events)?;
+            // Explicit system order:
+            // 1. named action/cooldown phase (auto-cast when ready, target/currency eligible)
+            self.step_action(&mut events)?;
+            // 2. timer phase (due timers in insertion order; insertion during this phase deferred)
+            self.run_timer_phase(next_tick, &mut events)?;
+            // 3. pickup phase (pickups resolved before the offer phase)
+            self.collect_pickups(next_tick, &mut events)?;
+            // 4. offer phase (opening card offer or explicit unsupported later-level offer)
+            self.offer_phase(next_tick, &mut events)?;
+        }
 
         self.tick = next_tick;
         // The projected UI content changed (HUD elapsed_ticks/life on an ordinary step, or an
@@ -1153,6 +1719,17 @@ impl Game {
             post_state: self.state.clone(),
             events,
         })
+    }
+
+    fn motion_eligibility(&self) -> MotionEligibility {
+        if !self.hero.health.is_alive() {
+            return MotionEligibility::Dead;
+        }
+        match self.state {
+            PlayState::Playing => MotionEligibility::Allowed,
+            PlayState::Paused => MotionEligibility::Paused,
+            PlayState::LevelUp(_) => MotionEligibility::LevelUp,
+        }
     }
 
     fn select_eligible_target(&self) -> Option<FoeId> {
@@ -1345,16 +1922,25 @@ impl Game {
         frame_seconds: f64,
     ) -> Result<HostFrameOutcome, SimError> {
         let frame_start = self.clone();
-        let planned: FrameTicks = accumulator.begin_frame(self.is_playing(), frame_seconds)?;
+        // A dead Normal world is still `PlayState::Playing` (no resurrection/state rewrite),
+        // but it is stopped like pause/level-up: the accumulator sees a non-playing frame,
+        // emits no ticks, discards carry and resets interpolation instead of repeatedly
+        // failing `MotionBlocked(Dead)`.
+        let planned: FrameTicks = accumulator.begin_frame(self.advances_ticks(), frame_seconds)?;
         let mut ticks_executed = 0u32;
         let mut events = Vec::new();
         let mut interrupted = false;
         for _ in 0..planned.ticks {
-            match self.step_tick_in_place() {
+            if !self.advances_ticks() {
+                accumulator.interrupt_catch_up();
+                interrupted = true;
+                break;
+            }
+            match self.step_tick_in_place(&[]) {
                 Ok(report) => {
                     ticks_executed += 1;
                     events.extend(report.events);
-                    if !self.is_playing() {
+                    if !self.advances_ticks() {
                         accumulator.interrupt_catch_up();
                         interrupted = true;
                         break;
@@ -1393,6 +1979,35 @@ impl Game {
     }
 }
 
+/// Map a validated movement payload to a typed [`MoveIntent`].
+///
+/// Raw-bound construction happened in `d2s-model` (and save/deserialize validation);
+/// this revalidates semantic movement values through the typed geometry API:
+/// keyboard vectors must be full-deflection/zero-checked (`MoveIntent::direction_from_raw_vector`
+/// rejects partial vectors instead of normalizing to full speed), analog vectors preserve
+/// conditioned magnitude (`analog_from_raw_vector`), click targets are bounded world points
+/// and stop clears active motion. Non-movement payloads return `None`.
+pub(crate) fn movement_intent_from_command(
+    payload: &ClientCommand,
+) -> Option<Result<MoveIntent, MovementError>> {
+    match payload {
+        ClientCommand::MoveDirection { x, y } => {
+            Some(MoveIntent::direction_from_raw_vector(*x, *y))
+        }
+        ClientCommand::MoveAnalog { x, y } => Some(MoveIntent::analog_from_raw_vector(*x, *y)),
+        ClientCommand::WalkTo { x, y } => Some(
+            WorldPoint::from_raw(*x, *y)
+                .map(MoveIntent::WalkTo)
+                .map_err(MovementError::Geometry),
+        ),
+        ClientCommand::StopMovement => Some(Ok(MoveIntent::Stop)),
+        ClientCommand::PickCard { .. }
+        | ClientCommand::RerollCards
+        | ClientCommand::SkipCards
+        | ClientCommand::BanishCard { .. } => None,
+    }
+}
+
 fn format_command_in_playing(payload: &ClientCommand) -> &'static str {
     match payload {
         ClientCommand::PickCard { .. } => {
@@ -1402,6 +2017,12 @@ fn format_command_in_playing(payload: &ClientCommand) -> &'static str {
         | ClientCommand::SkipCards
         | ClientCommand::BanishCard { .. } => {
             "unsupported card command must not reach tick execution"
+        }
+        ClientCommand::MoveDirection { .. }
+        | ClientCommand::MoveAnalog { .. }
+        | ClientCommand::WalkTo { .. }
+        | ClientCommand::StopMovement => {
+            "movement commands are only valid in the Normal-mode movement slice"
         }
     }
 }
@@ -1569,9 +2190,15 @@ mod tests {
         let cmd = pick_command(&game, 1, 0); // Fire Bolt
         game.apply_commands(vec![cmd]).unwrap();
         let _ = game.apply_between_tick_commands().unwrap();
-        let base_cooldown = game.view().rules().base_cooldown_units();
-        let cost = game.view().rules().cast_currency_cost();
-        let damage = game.view().rules().cast_damage();
+        let (base_cooldown, cost, damage) = {
+            let view = game.view();
+            let rules = view.rules().expect("synthetic rules");
+            (
+                rules.base_cooldown_units(),
+                rules.cast_currency_cost(),
+                rules.cast_damage(),
+            )
+        };
         let currency_before = game.view().hero().currency;
         let foe_before = game.view().foe(FoeId::new(1)).unwrap().health.current();
 
@@ -1712,7 +2339,11 @@ mod tests {
             cast,
             Some((
                 FoeId::new(2),
-                game.view().rules().base_cooldown_units() - TIME_UNITS_PER_TICK
+                game.view()
+                    .rules()
+                    .expect("synthetic rules")
+                    .base_cooldown_units()
+                    - TIME_UNITS_PER_TICK
             ))
         );
         assert_eq!(game.view().foe(FoeId::new(2)).unwrap().health.current(), 23);
