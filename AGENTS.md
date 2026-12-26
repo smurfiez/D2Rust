@@ -41,6 +41,15 @@ Run `node tools/asset-check/check-assets.mjs` after changes to policy tooling or
 
 Use workspace unit tests and portable semantic fixtures. Run debug and release checks when behavior may differ. Test deterministic results on native and WASM where relevant. Long jobs use River Pilot asynchronous completion; never use a `pgrep -f` polling expression that matches the current polling shell.
 
+Every integrated delivery must receive independent reviews from both `river/moonshotai/Kimi-K3.1-Pro` and `river/deepseek-ai/DeepSeek-V4.1-Flash-1214`, each with 1,000,000-token context and max effort. Kimi is the decision-making/integration model. Reviewers stay read-only.
+
+## Repository boundaries
+
+- `D2Rust` is the public client-only repository.
+- Replay verification belongs in a separate private `/Users/smurf/games/D2RustReplay` project, introduced after the core stabilizes.
+- Server integration belongs in a separate private `/Users/smurf/games/D2RustServer` project. Do not add playback/verification workers here.
+- Fresh D2/D2R re-imports are permitted into ignored local staging only. Do not modify source installs or existing saves.
+
 ## Review
 
 Every implementation delivery needs independent review before integration. Keep findings in the assigned child thread until requested by the parent; do not create competing integration branches or merge others' work. Report exact changed files, tests, remaining unsupported behavior and known deviations.

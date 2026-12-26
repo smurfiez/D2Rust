@@ -19,10 +19,12 @@ d2s-content ───────────────┐
 d2s-model → d2s-sim → d2s-client-api
                            ├→ d2s-classic-assets
                            ├→ d2s-bevy → apps/d2s-desktop + apps/d2s-web
-                           └→ d2s-replay (later)
+                           └→ /Users/smurf/games/D2RustReplay (separate private repo, later)
                
 d2s-enhanced-d2r (optional) may depend on client-api and D2R asset adapters.
 Simulation crates never depend on Bevy, web-host, a renderer or replay I/O.
+Replay/server code belongs in sibling private repos, never in this public client repo.
+The public repo can expose versioned client simulation interfaces for a private replay repo to consume.
 ```
 
 The raw crate skeletons are not all created in Gate 0. Each owner creates its assigned crate and does not touch shared registrations; the integration parent updates root manifests/lockfile while merging accepted branches.

@@ -26,9 +26,10 @@ The current game is a semantic/mechanic reference. JavaScript runtime quirks, JS
 - `/Users/smurf/games/d2`
 - `/Users/smurf/games/d2-survivors-web`
 - `/Users/smurf/games/d2rs`
-- `/Users/smurf/games/d2-private-server`
+- `/Users/smurf/games/D2RustReplay` (private replay project created only at the replay track)
+- `/Users/smurf/games/D2RustServer` (private server-integration project)
 
-Do not write to these roots. D2R asset sources are optional later work and are not Classic dependencies.
+The public D2Rust repository is client-only. Simulation code needed by the client may be public; replay workers, queue/server logic and verification-specific private integration live in those sibling projects. Fresh D2/D2R re-imports may be staged locally for provenance, but existing installs and saves must remain untouched.
 
 ## Redistribution gate
 

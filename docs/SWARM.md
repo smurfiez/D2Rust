@@ -2,8 +2,9 @@
 
 ## Required model assignments
 
+- Decision-making/integration: `river/moonshotai/Kimi-K3.1-Pro`, max effort, 1,000,000-token context.
 - Implementation: `river/deepseek-ai/DeepSeek-V4.1-Flash-1214`, **high effort**, **1,000,000-token context**.
-- Independent review: `river/moonshotai/Kimi-K3.1-Pro`, **max effort**, **1,000,000-token context**, reviewer role, read-only scope.
+- Independent reviews: BOTH Kimi and DeepSeek, each at **max effort** and **1,000,000-token context**. Each reviewer is a separate read-only worker and catches a different class of issues. Do not count a lane accepted until both reviews pass.
 
 Do not silently replace models or reduce their configured effort/context. Check quotas before large waves.
 
@@ -31,6 +32,8 @@ Each worker receives:
 
 ## Acceptance
 
-A module is accepted only when its targeted tests and fixtures pass, its ownership boundary is respected and a Kimi review finds no blocker/high correctness issue. Reviews alone do not prove implementation completeness, and passing microbenchmarks do not prove end-to-end behavior.
+Every independent review uses max effort. Keep decision-making with Kimi; do not ask DeepSeek to make final product decisions.
+
+Both independent reviews must have no blocker/high correctness issue for acceptance. Review evidence alone does not prove implementation completeness, and passing microbenchmarks do not prove end-to-end behavior.
 
 The parent records milestones per accepted gate rather than per agent or generated file. Use asynchronous completions for long jobs; do not self-match a polling shell's command line when checking processes.

@@ -14,6 +14,10 @@ A clean, ground-up Rust/Bevy implementation of D2 Survivors.
 - New replay verification will be derived later from the new stable Rust core.
 - D2R characters and D2R-style UI are optional later enhancements and never block Classic.
 
+- Review decision-making/orchestration: Kimi 3.1 Pro, max effort. Every integrated delivery requires independent reviews from both Kimi and DeepSeek, each at 1M context and max effort.
+- Repository boundaries: `D2Rust` is the public client-only repo. `/Users/smurf/games/D2RustReplay` and `/Users/smurf/games/D2RustServer` are separate private replay/server projects created when those tracks start; no replay verifier or server code belongs in this client repo.
+- Fresh D2/D2R re-imports are allowed into ignored local staging for provenance; existing installs/saves remain untouched and no third-party media is committed.
+
 ## Workspace rules
 
 Read [AGENTS.md](AGENTS.md) and [docs/OWNERSHIP.md](docs/OWNERSHIP.md) before editing. Only write within your assigned scope. Do not modify the legacy `d2`, `d2-survivors-web`, `d2rs` or private-server repositories.
