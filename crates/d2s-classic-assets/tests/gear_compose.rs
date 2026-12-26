@@ -4,11 +4,11 @@
 use std::io::Write;
 
 use d2s_classic_assets::{
-    AssetRelPath, ClassicAssetError, EquippedGearItem, GearBinLimits, GearBinSheet,
-    GearClassManifest, GearClassProfile, GearComposeError, GearComposeLimits, GearCompositionPass,
-    GearEquipment, GearItemTint, GearMetadata, GearMetadataError, PixelSize,
-    compose_resolved_gear_frame, gear_bin_asset_path, load_gear_bin_sheet, resolve_gear_animation,
-    resolve_idle_gear_animation,
+    AssetRelPath, ClassicAssetError, EquippedGearItem, GearBinError, GearBinLimits, GearBinSheet,
+    GearClassManifest, GearClassProfile, GearComponent, GearComposeError, GearComposeLimits,
+    GearCompositionPass, GearEquipment, GearItemTint, GearMetadata, GearMetadataError,
+    GearUnloadedReason, PixelSize, compose_resolved_gear_frame, gear_bin_asset_path,
+    load_gear_bin_sheet, resolve_gear_animation, resolve_idle_gear_animation,
 };
 use serde_json::{Map, Value, json};
 
@@ -82,7 +82,7 @@ fn base_metadata_value() -> Value {
     }
     let colors: Vec<String> = (0..21).map(|index| format!("c{index:02}")).collect();
     json!({
-        "classes": ["sorceress", "amazon"],
+        "classes": ["sorceress", "amazon", "assassin", "barbarian", "necromancer"],
         "palette": encode_base64(&base_palette()),
         "colors": colors,
         "colorMaps": Value::Object(maps),
@@ -119,6 +119,17 @@ fn base_metadata_value() -> Value {
                 "weaponClass": "BOW",
                 "transform": "grey"
             },
+            "Test Katar": {
+                "layers": {"RH": "KTR"},
+                "weaponClass": "HT1",
+                "transform": "grey"
+            },
+            "Test Hand Axe": {
+                "layers": {"RH": "HAX"},
+                "weaponClass": "1HS",
+                "transform": "grey2"
+            },
+            "Test Head": {"layers": {"S3": "NE1"}, "transform": "grey"},
             "Test NoTransform Shield": {"layers": {"SH": "NOT"}}
         },
         "uniques": {"gnasher": "c01", "thetest": "c02"},
@@ -248,7 +259,7 @@ fn two_layer_sheets() -> (
     GearMetadata,
     GearClassManifest,
     d2s_classic_assets::ResolvedGearAnimation,
-    Vec<GearBinSheet>,
+    Vec<Option<GearBinSheet>>,
 ) {
     let metadata = parse_metadata(&base_metadata_value());
     let manifest = parse_manifest(&manifest_value(
@@ -275,7 +286,7 @@ fn two_layer_sheets() -> (
     let ra_bin = decompressed_bin(8, 1, 4, 1, &ra_records, &[1, 2, 0, 9]);
     let hd_records = vec![(0, 1, 0, 1, 2, 1, 0); 8];
     let hd_bin = decompressed_bin(8, 1, 2, 2, &hd_records, &[0, 3, 0, 4]);
-    let sheets = vec![parsed_sheet(&ra_bin), parsed_sheet(&hd_bin)];
+    let sheets = vec![Some(parsed_sheet(&ra_bin)), Some(parsed_sheet(&hd_bin))];
     (metadata, manifest, resolved, sheets)
 }
 
@@ -283,8 +294,8 @@ fn two_layer_sheets() -> (
 fn directional_order_overdraw_union_bounds_and_crop_offset_are_exact() {
     let (metadata, _manifest, resolved, sheets) = two_layer_sheets();
     assert_eq!(resolved.layers().len(), 2);
-    assert_eq!(resolved.layers()[0].sheet_stem(), "RA-LIT-NU-HTH");
-    assert_eq!(resolved.layers()[1].sheet_stem(), "HD-LIT-NU-HTH");
+    assert_eq!(resolved.layers()[0].sheet_stem().unwrap(), "RA-LIT-NU-HTH");
+    assert_eq!(resolved.layers()[1].sheet_stem().unwrap(), "HD-LIT-NU-HTH");
     // Sprite direction 4 (down) has inverse LUT index 0 -> chunk [0,1]
     // (RA then HD); sprite direction 5 has inverse index 2 -> [1,0].
     assert_eq!(resolved.draw_order(4, 0).unwrap(), &[0, 1]);
@@ -386,7 +397,7 @@ fn zero_palette_index_is_skipped_and_does_not_erase_previous_layer() {
     let frame = compose_resolved_gear_frame(
         &metadata,
         &resolved,
-        &[ra, hd],
+        &[Some(ra), Some(hd)],
         4,
         0,
         GearCompositionPass::Normal,
@@ -425,11 +436,14 @@ fn tint_replacement_uses_normalized_unique_color_and_sheet_map_value() {
         resolve_idle_gear_animation(&metadata, &manifest, &profile("HTH"), &equipment).unwrap();
     assert_eq!(resolved.layers().len(), 2);
     assert_eq!(resolved.layers()[0].component().code(), "TR");
-    assert_eq!(resolved.layers()[0].sheet_stem(), "TR-MED-STEMM");
+    assert_eq!(resolved.layers()[0].sheet_stem().unwrap(), "TR-MED-STEMM");
     assert_eq!(resolved.layers()[1].component().code(), "RA");
     // Alias key RA-T1-NU-HTH resolves through its map value ALIAS-RA.
-    assert_eq!(resolved.layers()[1].sheet_stem(), "ALIAS-RA");
-    assert_eq!(resolved.layers()[1].sheet_key().as_string(), "RA-T1-NU-HTH");
+    assert_eq!(resolved.layers()[1].sheet_stem().unwrap(), "ALIAS-RA");
+    assert_eq!(
+        resolved.layers()[1].sheet_key().unwrap().as_string(),
+        "RA-T1-NU-HTH"
+    );
     for resolved_layer in resolved.layers() {
         let tint = resolved_layer.tint().expect("unique tint applied");
         assert_eq!(tint.transform(), "grey");
@@ -454,7 +468,7 @@ fn tint_replacement_uses_normalized_unique_color_and_sheet_map_value() {
     let frame = compose_resolved_gear_frame(
         &metadata,
         &resolved,
-        &[tr_bin, ra_bin],
+        &[Some(tr_bin), Some(ra_bin)],
         4,
         0,
         GearCompositionPass::Normal,
@@ -470,7 +484,7 @@ fn tint_replacement_uses_normalized_unique_color_and_sheet_map_value() {
     assert_eq!(frame.image().pixel(0, 0), Some(palette_rgba(&metadata, 5)));
     assert_eq!(frame.image().pixel(1, 0), Some(palette_rgba(&metadata, 5)));
     assert_eq!(
-        gear_bin_asset_path("sorceress", resolved.layers()[1].sheet_stem())
+        gear_bin_asset_path("sorceress", resolved.layers()[1].sheet_stem().unwrap())
             .unwrap()
             .as_str(),
         "sprites/gear/sorceress/ALIAS-RA.bin"
@@ -509,16 +523,16 @@ fn head_and_body_maps_and_lit_fallback_rules() {
     let resolved =
         resolve_idle_gear_animation(&metadata, &manifest, &profile("HTH"), &equipment).unwrap();
     assert_eq!(resolved.layers()[0].component().code(), "HD");
-    assert_eq!(resolved.layers()[0].sheet_stem(), "HELM-STEMM");
+    assert_eq!(resolved.layers()[0].sheet_stem().unwrap(), "HELM-STEMM");
     assert_eq!(resolved.layers()[0].tint().unwrap().color_index(), 1);
     // Body item requests variant ALT with a tint, but no ALT sheet exists:
     // armor components fall back to literal LIT and drop the tint.
     for layer in &resolved.layers()[1..] {
-        assert_eq!(layer.sheet_key().variant(), "LIT");
+        assert_eq!(layer.sheet_key().unwrap().variant(), "LIT");
         assert!(layer.tint().is_none());
     }
-    assert_eq!(resolved.layers()[1].sheet_stem(), "TORSO-LIT");
-    assert_eq!(resolved.layers()[2].sheet_stem(), "ARM-LIT");
+    assert_eq!(resolved.layers()[1].sheet_stem().unwrap(), "TORSO-LIT");
+    assert_eq!(resolved.layers()[2].sheet_stem().unwrap(), "ARM-LIT");
 
     // Without a LIT sheet for an armor component the resolver fails closed.
     let broken_manifest = parse_manifest(&manifest_value(
@@ -580,8 +594,8 @@ fn class_defaults_sort_loadouts_stably_and_select_matching_weapon_class() {
         assert_eq!(resolved.animation_key(), "STF-NU");
         assert_eq!(resolved.layers().len(), 1);
         assert_eq!(resolved.layers()[0].component().code(), "RH");
-        assert_eq!(resolved.layers()[0].sheet_key().variant(), "BST");
-        assert_eq!(resolved.layers()[0].sheet_stem(), "RH-BST-NU-STF");
+        assert_eq!(resolved.layers()[0].sheet_key().unwrap().variant(), "BST");
+        assert_eq!(resolved.layers()[0].sheet_stem().unwrap(), "RH-BST-NU-STF");
 
         // A profile whose default weapon class matches no loadout keeps
         // manifest order (stable sort), so the first entry is selected.
@@ -638,7 +652,6 @@ fn primary_weapon_shield_and_dual_wield_hand_resolution() {
             "RH-SWD-NU-1SS": "DUAL-MAIN",
             "LH-SWD-NU-1SS": "DUAL-OFF",
             "LH-OFF-NU-1SS": "DUAL-OFF",
-            "LH-LIT-NU-1SS": "DUAL-LOADOUT-CHECK",
             "LH-BOW-NU-BOW": "BOW-LH"
         }),
         false,
@@ -652,8 +665,8 @@ fn primary_weapon_shield_and_dual_wield_hand_resolution() {
         resolve_idle_gear_animation(&metadata, &manifest, &profile("STF"), &sword_shield).unwrap();
     assert_eq!(resolved.weapon_class(), "1HS");
     assert_eq!(resolved.layers().len(), 2);
-    assert_eq!(resolved.layers()[0].sheet_stem(), "SWORD-STEMM");
-    assert_eq!(resolved.layers()[1].sheet_stem(), "SHIELD-STEMM");
+    assert_eq!(resolved.layers()[0].sheet_stem().unwrap(), "SWORD-STEMM");
+    assert_eq!(resolved.layers()[1].sheet_stem().unwrap(), "SHIELD-STEMM");
 
     // Two weapons resolve the dual-wield loadout and both hand sheets.
     let dual = GearEquipment::new()
@@ -662,8 +675,8 @@ fn primary_weapon_shield_and_dual_wield_hand_resolution() {
     let resolved =
         resolve_gear_animation(&metadata, &manifest, &profile("STF"), &dual, "NU").unwrap();
     assert_eq!(resolved.weapon_class(), "1SS");
-    assert_eq!(resolved.layers()[0].sheet_stem(), "DUAL-MAIN");
-    assert_eq!(resolved.layers()[1].sheet_stem(), "DUAL-OFF");
+    assert_eq!(resolved.layers()[0].sheet_stem().unwrap(), "DUAL-MAIN");
+    assert_eq!(resolved.layers()[1].sheet_stem().unwrap(), "DUAL-OFF");
 
     // Shield without a weapon selects the first loadout with an SH layer;
     // here the 1HS loadout has SH and is chosen over the earlier... wait the
@@ -690,7 +703,7 @@ fn primary_weapon_shield_and_dual_wield_hand_resolution() {
         resolve_idle_gear_animation(&metadata, &shielded_manifest, &profile("HTH"), &shield_only)
             .unwrap();
     assert_eq!(resolved.weapon_class(), "1HS");
-    assert_eq!(resolved.layers()[0].sheet_stem(), "SHIELD-ONLY");
+    assert_eq!(resolved.layers()[0].sheet_stem().unwrap(), "SHIELD-ONLY");
 
     // Secondary hand as the primary weapon's layer (bows draw on LH) resolves
     // through the weapon item's own RH/LH layer data.
@@ -700,7 +713,7 @@ fn primary_weapon_shield_and_dual_wield_hand_resolution() {
     assert_eq!(resolved.weapon_class(), "BOW");
     assert_eq!(resolved.layers().len(), 1);
     assert_eq!(resolved.layers()[0].component().code(), "LH");
-    assert_eq!(resolved.layers()[0].sheet_stem(), "BOW-LH");
+    assert_eq!(resolved.layers()[0].sheet_stem().unwrap(), "BOW-LH");
 
     // A class without a dual loadout fails closed instead of dropping a hand.
     let single_manifest = parse_manifest(&manifest_value(
@@ -752,7 +765,7 @@ fn two_handed_class_suppresses_shield_and_rejects_offhand_weapon() {
     assert_eq!(resolved.weapon_class(), "2HS");
     assert_eq!(resolved.layers().len(), 1);
     assert_eq!(resolved.layers()[0].component().code(), "RH");
-    assert_eq!(resolved.layers()[0].sheet_stem(), "TWOHAND-STEM");
+    assert_eq!(resolved.layers()[0].sheet_stem().unwrap(), "TWOHAND-STEM");
 
     // Two-handed main plus off-hand weapon is an invalid state, not a silent
     // fallback.
@@ -795,7 +808,7 @@ fn frame_clamping_empty_frames_and_direction_mismatch_are_typed() {
     let frame = compose_resolved_gear_frame(
         &metadata,
         &resolved,
-        std::slice::from_ref(&sheet),
+        &[Some(sheet.clone())],
         4,
         1,
         GearCompositionPass::Normal,
@@ -811,7 +824,7 @@ fn frame_clamping_empty_frames_and_direction_mismatch_are_typed() {
         compose_resolved_gear_frame(
             &metadata,
             &resolved,
-            std::slice::from_ref(&empty_sheet),
+            &[Some(empty_sheet.clone())],
             4,
             0,
             GearCompositionPass::Normal,
@@ -859,7 +872,7 @@ fn frame_clamping_empty_frames_and_direction_mismatch_are_typed() {
     let frame = compose_resolved_gear_frame(
         &metadata,
         &two_resolved,
-        &[ra, empty_hd],
+        &[Some(ra), Some(empty_hd)],
         4,
         0,
         GearCompositionPass::Normal,
@@ -890,7 +903,7 @@ fn frame_clamping_empty_frames_and_direction_mismatch_are_typed() {
         compose_resolved_gear_frame(
             &metadata,
             &resolved,
-            &[wrong_directions],
+            &[Some(wrong_directions)],
             4,
             0,
             GearCompositionPass::Normal,
@@ -920,7 +933,7 @@ fn frame_clamping_empty_frames_and_direction_mismatch_are_typed() {
         compose_resolved_gear_frame(
             &metadata,
             &resolved,
-            &[bad_page_sheet],
+            &[Some(bad_page_sheet)],
             4,
             0,
             GearCompositionPass::Normal,
@@ -947,7 +960,7 @@ fn frame_clamping_empty_frames_and_direction_mismatch_are_typed() {
         compose_resolved_gear_frame(
             &metadata,
             &resolved,
-            &[bad_rect_sheet],
+            &[Some(bad_rect_sheet)],
             4,
             0,
             GearCompositionPass::Normal,
@@ -970,7 +983,7 @@ fn frame_clamping_empty_frames_and_direction_mismatch_are_typed() {
         compose_resolved_gear_frame(
             &metadata,
             &resolved,
-            &[bad_payload_sheet],
+            &[Some(bad_payload_sheet)],
             4,
             0,
             GearCompositionPass::Normal,
@@ -980,13 +993,36 @@ fn frame_clamping_empty_frames_and_direction_mismatch_are_typed() {
             GearComposeError::InvalidFrame { .. }
         ))
     ));
+    let mut bad_frames_sheet = parsed_sheet(&decompressed_bin(
+        8,
+        1,
+        1,
+        1,
+        &[(0, 0, 0, 1, 1, 0, 0); 8],
+        &[1],
+    ));
+    bad_frames_sheet.frames.clear();
+    assert!(matches!(
+        compose_resolved_gear_frame(
+            &metadata,
+            &resolved,
+            &[Some(bad_frames_sheet)],
+            4,
+            0,
+            GearCompositionPass::Normal,
+            GearComposeLimits::default(),
+        ),
+        Err(ClassicAssetError::GearBin(
+            GearBinError::InvalidFrameTable { .. }
+        ))
+    ));
 
     // Direction/frame bounds are checked before composition.
     assert!(matches!(
         compose_resolved_gear_frame(
             &metadata,
             &resolved,
-            &[sheet],
+            &[Some(sheet.clone())],
             8,
             0,
             GearCompositionPass::Normal,
@@ -1000,14 +1036,14 @@ fn frame_clamping_empty_frames_and_direction_mismatch_are_typed() {
         compose_resolved_gear_frame(
             &metadata,
             &resolved,
-            &[parsed_sheet(&decompressed_bin(
+            &[Some(parsed_sheet(&decompressed_bin(
                 8,
                 1,
                 1,
                 1,
                 &[(0, 0, 0, 1, 1, 0, 0); 8],
                 &[1]
-            ))],
+            )))],
             4,
             2,
             GearCompositionPass::Normal,
@@ -1020,7 +1056,7 @@ fn frame_clamping_empty_frames_and_direction_mismatch_are_typed() {
 }
 
 #[test]
-fn shadow_pass_and_nonzero_blend_are_explicitly_unsupported() {
+fn shadow_pass_and_any_blend_presence_are_explicitly_unsupported() {
     let metadata = parse_metadata(&base_metadata_value());
     let manifest = parse_manifest(&manifest_value(
         "SO",
@@ -1048,7 +1084,7 @@ fn shadow_pass_and_nonzero_blend_are_explicitly_unsupported() {
         compose_resolved_gear_frame(
             &metadata,
             &resolved,
-            std::slice::from_ref(&sheet),
+            &[Some(sheet.clone())],
             4,
             0,
             GearCompositionPass::Shadow,
@@ -1079,7 +1115,7 @@ fn shadow_pass_and_nonzero_blend_are_explicitly_unsupported() {
         compose_resolved_gear_frame(
             &metadata,
             &blend_resolved,
-            &[sheet],
+            &[Some(sheet.clone())],
             4,
             0,
             GearCompositionPass::Normal,
@@ -1089,6 +1125,117 @@ fn shadow_pass_and_nonzero_blend_are_explicitly_unsupported() {
             GearComposeError::UnsupportedBlend { blend: 2, .. }
         ))
     ));
+
+    // `blend: 0` is reference alpha 0.75, not opaque; reject any presence.
+    let mut blend_zero_layer = layer("RA", "HTH");
+    blend_zero_layer["blend"] = json!(0);
+    let blend_zero_manifest = parse_manifest(&manifest_value(
+        "SO",
+        vec![json!({"weaponClass": "HTH", "layers": {}})],
+        json!({
+            "HTH-NU": animation(8, 1, vec![blend_zero_layer], &[])
+        }),
+        json!({"RA-LIT-NU-HTH": "RA-LIT-NU-HTH"}),
+        false,
+    ));
+    let blend_zero_resolved = resolve_idle_gear_animation(
+        &metadata,
+        &blend_zero_manifest,
+        &profile("HTH"),
+        &GearEquipment::new(),
+    )
+    .unwrap();
+    assert_eq!(blend_zero_resolved.layers()[0].blend(), Some(0));
+    assert!(matches!(
+        compose_resolved_gear_frame(
+            &metadata,
+            &blend_zero_resolved,
+            &[Some(sheet.clone())],
+            4,
+            0,
+            GearCompositionPass::Normal,
+            GearComposeLimits::default(),
+        ),
+        Err(ClassicAssetError::GearCompose(
+            GearComposeError::UnsupportedBlend { blend: 0, .. }
+        ))
+    ));
+
+    // Normal no-blend layers still compose fully opaque with alpha 255.
+    let normal = compose_resolved_gear_frame(
+        &metadata,
+        &resolved,
+        &[Some(sheet)],
+        4,
+        0,
+        GearCompositionPass::Normal,
+        GearComposeLimits::default(),
+    )
+    .unwrap();
+    assert_eq!(normal.image().pixel(0, 0), Some(palette_rgba(&metadata, 1)));
+    assert_eq!(normal.image().pixel(0, 0).unwrap()[3], 255);
+}
+
+#[test]
+fn missing_shadow_defaults_to_source_false_and_explicit_values_validate() {
+    let metadata = parse_metadata(&base_metadata_value());
+    let omitted = json!({"component": "RA", "weaponClass": "HTH"});
+    let manifest = parse_manifest(&manifest_value(
+        "SO",
+        vec![json!({"weaponClass": "HTH", "layers": {}})],
+        json!({
+            "HTH-NU": animation(8, 1, vec![omitted], &[])
+        }),
+        json!({"RA-LIT-NU-HTH": "RA-LIT-NU-HTH"}),
+        false,
+    ));
+    let resolved =
+        resolve_idle_gear_animation(&metadata, &manifest, &profile("HTH"), &GearEquipment::new())
+            .unwrap();
+    assert_eq!(resolved.layers()[0].shadow(), 0);
+
+    for (value, expected) in [(0, 0), (1, 1)] {
+        let explicit = json!({
+            "component": "RA",
+            "weaponClass": "HTH",
+            "shadow": value
+        });
+        let manifest = parse_manifest(&manifest_value(
+            "SO",
+            vec![json!({"weaponClass": "HTH", "layers": {}})],
+            json!({
+                "HTH-NU": animation(8, 1, vec![explicit], &[])
+            }),
+            json!({"RA-LIT-NU-HTH": "RA-LIT-NU-HTH"}),
+            false,
+        ));
+        let resolved = resolve_idle_gear_animation(
+            &metadata,
+            &manifest,
+            &profile("HTH"),
+            &GearEquipment::new(),
+        )
+        .unwrap();
+        assert_eq!(resolved.layers()[0].shadow(), expected);
+    }
+    for invalid in [json!(2), json!(-1), json!("1")] {
+        let bad = json!({
+            "component": "RA",
+            "weaponClass": "HTH",
+            "shadow": invalid
+        });
+        let value = manifest_value(
+            "SO",
+            vec![json!({"weaponClass": "HTH", "layers": {}})],
+            json!({"HTH-NU": animation(8, 1, vec![bad], &[])}),
+            json!({"RA-LIT-NU-HTH": "RA-LIT-NU-HTH"}),
+            false,
+        );
+        assert!(matches!(
+            GearClassManifest::from_value(&value),
+            Err(GearMetadataError::InvalidField { .. })
+        ));
+    }
 }
 
 #[test]
@@ -1348,18 +1495,55 @@ fn invalid_equipment_color_source_and_unique_states_fail_closed() {
             GearComposeError::UnknownAnimation { .. }
         ))
     ));
-    // Missing hand variant fails closed (no bareHands fallback on this class).
+    // A hand layer with no equipment/loadout variant is explicitly unloaded
+    // (reference null frame array), even when some similarly named sheet exists;
+    // no LIT fallback applies to it on a non-bareHands class.
     let hand_manifest = parse_manifest(&manifest_value(
         "SO",
         vec![json!({"weaponClass": "HTH", "layers": {}})],
         json!({
-            "HTH-NU": animation(8, 1, vec![layer("RH", "HTH")], &[])
+            "HTH-NU": animation(8, 1, vec![layer("RH", "HTH"), layer("SH", "HTH")], &[])
         }),
-        json!({"RH-BST-NU-HTH": "RH-BST-NU-HTH"}),
+        json!({
+            "RH-BST-NU-HTH": "RH-BST-NU-HTH",
+            "RH-LIT-NU-HTH": "RH-LIT-NU-HTH",
+            "SH-LIT-NU-HTH": "SH-LIT-NU-HTH"
+        }),
+        false,
+    ));
+    let resolved =
+        resolve_idle_gear_animation(&metadata, &hand_manifest, &profile, &empty).unwrap();
+    for layer in resolved.layers() {
+        assert!(layer.is_unloaded());
+        assert_eq!(layer.sheet_key(), None);
+        assert_eq!(layer.sheet_stem(), None);
+        assert_eq!(
+            layer.unloaded_reason(),
+            Some(d2s_classic_assets::GearUnloadedReason::HandEquipmentAbsent)
+        );
+        assert!(layer.tint().is_none());
+    }
+
+    // A hand variant assigned from equipped gear but lacking a sheet still
+    // fails closed; absent-hand handling does not hide malformed hand state.
+    let shield_missing_sheet = parse_manifest(&manifest_value(
+        "SO",
+        vec![json!({"weaponClass": "HTH", "layers": {}})],
+        json!({
+            "HTH-NU": animation(8, 1, vec![layer("SH", "HTH")], &[])
+        }),
+        json!({"SH-OTHER-NU-HTH": "UNRELATED"}),
         false,
     ));
     assert!(matches!(
-        resolve_idle_gear_animation(&metadata, &hand_manifest, &profile, &empty),
+        resolve_idle_gear_animation(
+            &metadata,
+            &shield_missing_sheet,
+            &profile,
+            &empty
+                .clone()
+                .with_shield(EquippedGearItem::new("Test Shield")),
+        ),
         Err(ClassicAssetError::GearCompose(
             GearComposeError::MissingLayerVariant { .. }
         ))
@@ -1384,10 +1568,11 @@ fn invalid_equipment_color_source_and_unique_states_fail_closed() {
     ));
     let resolved =
         resolve_idle_gear_animation(&metadata, &bare_manifest, &profile, &empty).unwrap();
-    assert_eq!(resolved.layers()[0].sheet_key().variant(), "LIT");
-    assert_eq!(resolved.layers()[1].sheet_key().variant(), "LIT");
+    assert_eq!(resolved.layers()[0].sheet_key().unwrap().variant(), "LIT");
+    assert_eq!(resolved.layers()[1].sheet_key().unwrap().variant(), "LIT");
 
-    // A bareHands class still fails closed for a missing SH sheet.
+    // A bareHands class supplies LIT only for missing RH/LH; SH has no LIT
+    // fallback (even if an SH-LIT sheet is present) and stays unloaded/null.
     let bare_with_shield_manifest = parse_manifest(&manifest_value(
         "SO",
         vec![json!({"weaponClass": "HTH", "layers": {}})],
@@ -1401,16 +1586,19 @@ fn invalid_equipment_color_source_and_unique_states_fail_closed() {
         }),
         json!({
             "RH-LIT-NU-HTH": "RH-LIT-NU-HTH",
-            "LH-LIT-NU-HTH": "LH-LIT-NU-HTH"
+            "LH-LIT-NU-HTH": "LH-LIT-NU-HTH",
+            "SH-LIT-NU-HTH": "SH-LIT-NU-HTH"
         }),
         true,
     ));
-    assert!(matches!(
-        resolve_idle_gear_animation(&metadata, &bare_with_shield_manifest, &profile, &empty),
-        Err(ClassicAssetError::GearCompose(
-            GearComposeError::MissingLayerVariant { .. }
-        ))
-    ));
+    let bare = resolve_idle_gear_animation(&metadata, &bare_with_shield_manifest, &profile, &empty)
+        .unwrap();
+    assert_eq!(bare.layers().len(), 3);
+    assert_eq!(bare.layers()[0].sheet_stem(), Some("RH-LIT-NU-HTH"));
+    assert_eq!(bare.layers()[1].sheet_stem(), Some("LH-LIT-NU-HTH"));
+    assert!(bare.layers()[2].is_unloaded());
+    assert_eq!(bare.layers()[2].component().code(), "SH");
+    assert_eq!(bare.layers()[2].sheet_stem(), None);
 }
 
 #[test]
@@ -1757,4 +1945,345 @@ fn pack_loader_uses_retained_containment_and_map_value_not_alias_key() {
             Err(ClassicAssetError::SymlinkNotAllowed { .. })
         ));
     }
+}
+
+#[test]
+fn unloaded_hand_layer_preserves_order_skips_draw_and_validates_sheet_slots() {
+    let metadata = parse_metadata(&base_metadata_value());
+    let manifest = parse_manifest(&manifest_value(
+        "SO",
+        vec![json!({"weaponClass": "HTH", "layers": {}})],
+        json!({
+            "1HS-NU": animation(
+                8,
+                1,
+                vec![layer("RA", "1HS"), layer("SH", "HTH"), layer("RH", "1HS")],
+                &[(0, vec![2, 1, 0])]
+            )
+        }),
+        json!({
+            "RA-LIT-NU-1HS": "RA-LIT-NU-1HS",
+            "SH-LIT-NU-HTH": "SH-LIT-NU-HTH",
+            "RH-SWD-NU-1HS": "RH-SWD-NU-1HS"
+        }),
+        false,
+    ));
+    // One-handed weapon with no shield: SH has no equipment variant. Even
+    // though an SH-LIT sheet exists, SH has no LIT fallback and stays unloaded.
+    let equipment = GearEquipment::new().with_weapon(EquippedGearItem::new("Test Sword"));
+    let resolved =
+        resolve_idle_gear_animation(&metadata, &manifest, &profile("1HS"), &equipment).unwrap();
+    assert_eq!(resolved.weapon_class(), "1HS");
+    assert_eq!(resolved.layers().len(), 3);
+    assert_eq!(resolved.loaded_layer_count(), 2);
+    assert_eq!(resolved.layers()[0].component(), GearComponent::Ra);
+    assert_eq!(resolved.layers()[0].sheet_stem(), Some("RA-LIT-NU-1HS"));
+    assert_eq!(resolved.layers()[1].component(), GearComponent::Sh);
+    assert!(resolved.layers()[1].is_unloaded());
+    assert_eq!(
+        resolved.layers()[1].unloaded_reason(),
+        Some(GearUnloadedReason::HandEquipmentAbsent)
+    );
+    assert_eq!(resolved.layers()[1].sheet_key(), None);
+    assert_eq!(resolved.layers()[1].sheet_stem(), None);
+    assert_eq!(resolved.layers()[1].tint(), None);
+    assert_eq!(resolved.layers()[2].component(), GearComponent::Rh);
+    assert_eq!(resolved.layers()[2].sheet_stem(), Some("RH-SWD-NU-1HS"));
+    assert_eq!(
+        resolved.sheet_stems().collect::<Vec<_>>(),
+        vec![Some("RA-LIT-NU-1HS"), None, Some("RH-SWD-NU-1HS")]
+    );
+    assert_eq!(resolved.draw_order(4, 0).unwrap(), &[2, 1, 0]);
+    assert_eq!(resolved.draw_order(0, 0).unwrap(), &[0, 1, 2]);
+
+    let ra = parsed_sheet(&decompressed_bin(
+        8,
+        1,
+        3,
+        1,
+        &[(0, 0, 0, 3, 1, 0, 0); 8],
+        &[1, 2, 9],
+    ));
+    let rh = parsed_sheet(&decompressed_bin(
+        8,
+        1,
+        2,
+        1,
+        &[(0, 0, 0, 2, 1, 1, 1); 8],
+        &[3, 4],
+    ));
+    let sheets = vec![Some(ra.clone()), None, Some(rh.clone())];
+    // Direction 4 is inverse-order q0 -> [2,1,0]: RH drawn first, unloaded
+    // SH skipped, RA drawn last; union bounds exclude SH.
+    let frame = compose_resolved_gear_frame(
+        &metadata,
+        &resolved,
+        &sheets,
+        4,
+        0,
+        GearCompositionPass::Normal,
+        GearComposeLimits::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        frame.bounds(),
+        d2s_classic_assets::GearBounds {
+            x: 0,
+            y: 0,
+            width: 3,
+            height: 2
+        }
+    );
+    assert_eq!(frame.opaque_pixels(), 5);
+    let image = frame.image();
+    assert_eq!(image.pixel(0, 0), Some(palette_rgba(&metadata, 1)));
+    assert_eq!(image.pixel(1, 0), Some(palette_rgba(&metadata, 2)));
+    assert_eq!(image.pixel(2, 0), Some(palette_rgba(&metadata, 9)));
+    assert_eq!(image.pixel(0, 1), Some(TRANSPARENT));
+    assert_eq!(image.pixel(1, 1), Some(palette_rgba(&metadata, 3)));
+    assert_eq!(image.pixel(2, 1), Some(palette_rgba(&metadata, 4)));
+
+    // Sheet slot alignment is strict: unloaded layer must receive None, and a
+    // loaded layer must receive Some.
+    assert!(matches!(
+        compose_resolved_gear_frame(
+            &metadata,
+            &resolved,
+            &[Some(ra.clone()), Some(ra.clone()), Some(rh.clone())],
+            4,
+            0,
+            GearCompositionPass::Normal,
+            GearComposeLimits::default(),
+        ),
+        Err(ClassicAssetError::GearCompose(
+            GearComposeError::UnloadedLayerHasSheet {
+                component: GearComponent::Sh
+            }
+        ))
+    ));
+    assert!(matches!(
+        compose_resolved_gear_frame(
+            &metadata,
+            &resolved,
+            &[None, None, Some(rh.clone())],
+            4,
+            0,
+            GearCompositionPass::Normal,
+            GearComposeLimits::default(),
+        ),
+        Err(ClassicAssetError::GearCompose(
+            GearComposeError::MissingSheet { key }
+        )) if key == "RA-LIT-NU-1HS"
+    ));
+    assert!(matches!(
+        compose_resolved_gear_frame(
+            &metadata,
+            &resolved,
+            &[Some(ra), None, None],
+            4,
+            0,
+            GearCompositionPass::Normal,
+            GearComposeLimits::default(),
+        ),
+        Err(ClassicAssetError::GearCompose(
+            GearComposeError::MissingSheet { key }
+        )) if key == "RH-SWD-NU-1HS"
+    ));
+}
+
+#[test]
+fn dual_wield_uses_animation_lh_layer_and_actual_loadout_variants() {
+    let metadata = parse_metadata(&base_metadata_value());
+
+    // Assassin HT2: loadout and animations use HT2 with actual KTR variants;
+    // there is intentionally no synthetic LH-LIT-NU-HT2 or RH-KTR-NU-HT2.
+    let assassin = parse_manifest(&manifest_value(
+        "AI",
+        vec![
+            json!({"weaponClass": "HT1", "layers": {"RH": "KTR"}}),
+            json!({"weaponClass": "HT2", "layers": {"RH": "KTR", "LH": "KTR"}}),
+        ],
+        json!({
+            "HT2-NU": animation(
+                8,
+                1,
+                vec![layer("HD", "HTH"), layer("LH", "HT2"), layer("RH", "HT1")],
+                &[]
+            )
+        }),
+        json!({
+            "HD-LIT-NU-HTH": "HD-LIT-NU-HTH",
+            "LH-KTR-NU-HT2": "LH-KTR-NU-HT2",
+            "RH-KTR-NU-HT1": "RH-KTR-NU-HT1"
+        }),
+        true,
+    ));
+    let assassin_profile = GearClassProfile::new("assassin", "AI", "HT1", "NU").unwrap();
+    let two_katars = GearEquipment::new()
+        .with_weapon(EquippedGearItem::new("Test Katar"))
+        .with_off_hand_weapon(EquippedGearItem::new("Test Katar"));
+    let resolved =
+        resolve_idle_gear_animation(&metadata, &assassin, &assassin_profile, &two_katars).unwrap();
+    assert_eq!(resolved.weapon_class(), "HT2");
+    assert_eq!(resolved.layers().len(), 3);
+    assert_eq!(resolved.loaded_layer_count(), 3);
+    assert!(resolved.layers().iter().all(|layer| !layer.is_unloaded()));
+    let lh = resolved
+        .layers()
+        .iter()
+        .find(|layer| layer.component() == GearComponent::Lh)
+        .unwrap();
+    assert_eq!(lh.sheet_stem(), Some("LH-KTR-NU-HT2"));
+    assert_eq!(lh.sheet_key().unwrap().variant(), "KTR");
+    assert_eq!(lh.sheet_key().unwrap().weapon_class(), "HT2");
+    let rh = resolved
+        .layers()
+        .iter()
+        .find(|layer| layer.component() == GearComponent::Rh)
+        .unwrap();
+    assert_eq!(rh.sheet_stem(), Some("RH-KTR-NU-HT1"));
+    assert_eq!(rh.sheet_key().unwrap().variant(), "KTR");
+    // bareHands=true does not replace actual dual-wield hand variants with LIT.
+    assert!(
+        resolved
+            .layers()
+            .iter()
+            .filter(|layer| layer.component().is_hand_slot())
+            .all(|layer| layer.sheet_key().unwrap().variant() == "KTR")
+    );
+
+    // If the off-hand weapon definition has no RH layer (a bow definition has
+    // LH only), the reference keeps the chosen loadout's actual LH variant.
+    let mixed_off = GearEquipment::new()
+        .with_weapon(EquippedGearItem::new("Test Katar"))
+        .with_off_hand_weapon(EquippedGearItem::new("Test Bow"));
+    let resolved =
+        resolve_idle_gear_animation(&metadata, &assassin, &assassin_profile, &mixed_off).unwrap();
+    let lh = resolved
+        .layers()
+        .iter()
+        .find(|layer| layer.component() == GearComponent::Lh)
+        .unwrap();
+    assert_eq!(lh.sheet_stem(), Some("LH-KTR-NU-HT2"));
+    assert_eq!(lh.sheet_key().unwrap().variant(), "KTR");
+
+    // Barbarian 1SS: actual HAX variants with layer weapon classes 1HS/1SS,
+    // no synthetic LH-LIT-NU-1SS or RH-HAX-NU-1SS sheets.
+    let barbarian = parse_manifest(&manifest_value(
+        "BA",
+        vec![
+            json!({"weaponClass": "1HS", "layers": {"RH": "HAX", "SH": "BUC"}}),
+            json!({"weaponClass": "2HS", "layers": {"RH": "GSD"}}),
+            json!({"weaponClass": "1SS", "layers": {"RH": "HAX", "LH": "HAX"}}),
+        ],
+        json!({
+            "1SS-NU": animation(
+                8,
+                1,
+                vec![layer("HD", "HTH"), layer("RH", "1HS"), layer("LH", "1SS")],
+                &[]
+            )
+        }),
+        json!({
+            "HD-LIT-NU-HTH": "HD-LIT-NU-HTH",
+            "RH-HAX-NU-1HS": "RH-HAX-NU-1HS",
+            "LH-HAX-NU-1SS": "LH-HAX-NU-1SS"
+        }),
+        false,
+    ));
+    let barbarian_profile = GearClassProfile::new("barbarian", "BA", "1SS", "NU").unwrap();
+    let two_axes = GearEquipment::new()
+        .with_weapon(EquippedGearItem::new("Test Hand Axe"))
+        .with_off_hand_weapon(EquippedGearItem::new("Test Hand Axe"));
+    let resolved =
+        resolve_idle_gear_animation(&metadata, &barbarian, &barbarian_profile, &two_axes).unwrap();
+    assert_eq!(resolved.weapon_class(), "1SS");
+    assert_eq!(resolved.layers().len(), 3);
+    assert_eq!(resolved.loaded_layer_count(), 3);
+    assert!(resolved.layers().iter().all(|layer| !layer.is_unloaded()));
+    let rh = resolved
+        .layers()
+        .iter()
+        .find(|layer| layer.component() == GearComponent::Rh)
+        .unwrap();
+    assert_eq!(rh.sheet_stem(), Some("RH-HAX-NU-1HS"));
+    assert_eq!(rh.sheet_key().unwrap().variant(), "HAX");
+    let lh = resolved
+        .layers()
+        .iter()
+        .find(|layer| layer.component() == GearComponent::Lh)
+        .unwrap();
+    assert_eq!(lh.sheet_stem(), Some("LH-HAX-NU-1SS"));
+    assert_eq!(lh.sheet_key().unwrap().variant(), "HAX");
+
+    // A loadout with RH/LH layers whose animation lacks an LH layer fails
+    // closed instead of treating the hand as unloaded.
+    let no_lh_animation = parse_manifest(&manifest_value(
+        "BA",
+        vec![json!({"weaponClass": "1SS", "layers": {"RH": "HAX", "LH": "HAX"}})],
+        json!({
+            "1SS-NU": animation(8, 1, vec![layer("RH", "1HS")], &[])
+        }),
+        json!({"RH-HAX-NU-1HS": "RH-HAX-NU-1HS"}),
+        false,
+    ));
+    assert!(matches!(
+        resolve_idle_gear_animation(&metadata, &no_lh_animation, &barbarian_profile, &two_axes),
+        Err(ClassicAssetError::GearCompose(
+            GearComposeError::InvalidEquipment { .. }
+        ))
+    ));
+}
+
+#[test]
+fn necromancer_s3_is_explicitly_unsupported_not_unloaded_or_fabricated() {
+    let metadata = parse_metadata(&base_metadata_value());
+    let profile = GearClassProfile::new("necromancer", "NE", "1HS", "NU").unwrap();
+    let manifest = parse_manifest(&manifest_value(
+        "NE",
+        vec![json!({"weaponClass": "1HS", "layers": {"RH": "WND"}})],
+        json!({
+            "1HS-NU": animation(
+                8,
+                1,
+                vec![layer("RA", "HTH"), layer("S3", "HTH")],
+                &[]
+            )
+        }),
+        json!({
+            "RA-LIT-NU-HTH": "RA-LIT-NU-HTH",
+            "S3-NE1-NU-HTH": "S3-NE1-NU-HTH"
+        }),
+        false,
+    ));
+    let error = resolve_idle_gear_animation(&metadata, &manifest, &profile, &GearEquipment::new())
+        .unwrap_err();
+    let ClassicAssetError::UnsupportedGearBin { reason } = error else {
+        panic!("expected typed UnsupportedGearBin, got {error:?}");
+    };
+    assert!(reason.contains("S3"), "reason: {reason}");
+    assert!(
+        reason.to_lowercase().contains("necromancer"),
+        "reason: {reason}"
+    );
+
+    // Equipping a Necromancer off-hand fetish item (layers.S3) is also typed
+    // UnsupportedGearBin, never treated as empty SH or a fabricated loadout.
+    let simple_manifest = parse_manifest(&manifest_value(
+        "NE",
+        vec![json!({"weaponClass": "HTH", "layers": {}})],
+        json!({
+            "HTH-NU": animation(8, 1, vec![layer("RA", "HTH")], &[])
+        }),
+        json!({"RA-LIT-NU-HTH": "RA-LIT-NU-HTH"}),
+        false,
+    ));
+    let hth_profile = GearClassProfile::new("necromancer", "NE", "HTH", "NU").unwrap();
+    let equipment = GearEquipment::new().with_shield(EquippedGearItem::new("Test Head"));
+    let error = resolve_idle_gear_animation(&metadata, &simple_manifest, &hth_profile, &equipment)
+        .unwrap_err();
+    let ClassicAssetError::UnsupportedGearBin { reason } = error else {
+        panic!("expected typed UnsupportedGearBin, got {error:?}");
+    };
+    assert!(reason.contains("S3"), "reason: {reason}");
 }

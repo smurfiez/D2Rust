@@ -16,9 +16,15 @@
 //! * A class manifest has `token`, ordered `loadouts`, `anims` and `sheets`.
 //!   `anims` keys are `<weaponClass>-<mode>`; each animation has `directions`,
 //!   `frames`, `fps`, optional `events`, `layers` (`component`,
-//!   `weaponClass`, `shadow`, optional `blend`) and an `order` hex string of
-//!   exactly `directions * frames * layer_count` nibbles. Each nibble selects
-//!   a layer index in that animation.
+//!   `weaponClass`, optional `shadow`, optional `blend`) and an `order` hex
+//!   string of exactly `directions * frames * layer_count` nibbles. Each
+//!   nibble selects a layer index in that animation. The reference constructs
+//!   `shadow: !!i.shadow`, so an omitted `shadow` field is the source default
+//!   `false`/`0` (15 real Barbarian layers omit it); an explicit field must be
+//!   integer `0` or `1`. `blend` is preserved as `Option<i32>`; the reference
+//!   maps any present value through `hSe` (for example `0` -> alpha 0.75), so
+//!   composition explicitly rejects any presence until typed blend support
+//!   exists.
 //! * `sheets` maps a four-part key
 //!   `<component>-<variant>-<mode>-<weaponClass>` to a `.bin` file stem
 //!   (without extension). Aliases are real: 33 Sorceress keys map to another
@@ -26,8 +32,14 @@
 //! * Layer source pixels are not media bytes here; no manifest string can
 //!   escape `sprites/gear/<class>/` because sheet values are validated stems.
 //!
+//! Structural parsing covers all seven retained class manifests, including
+//! real Barbarian missing-shadow defaults, Amazon `blend: 0` metadata and
+//! Necromancer `S3` off-hand fetish layers/sheets. Resolution support is
+//! profile-limited (see [`crate::gear_compose::GearClassProfile`]): only the
+//! Sorceress evidenced profile is curated here, and Necromancer `S3` layers
+//! remain explicitly unsupported rather than being rendered as absent hands.
 //! Scope boundary: arbitrary item affix/set color resolution, Items metadata
-//! aliases, nonzero blend modes and a full shadow rendering pass are not
+//! aliases, any layer `blend` value and a full shadow rendering pass are not
 //! guessed or emulated here; see [`crate::gear_compose`] for the explicit
 //! typed boundaries. Unknown/malformed fields, wrong palette/color-map
 //! lengths, duplicate JSON keys and non-hex or out-of-range order tokens are
@@ -657,15 +669,19 @@ impl GearAnimationLayer {
         &self.weapon_class
     }
 
-    /// Preserved shadow metadata (`0` or `1` in the snapshot; all Sorceress
-    /// layers are `1`). This is not a shadow pass; see
-    /// [`crate::gear_compose::GearCompositionPass`].
+    /// Preserved shadow metadata (`0` or `1`). The reference computes
+    /// `shadow: !!i.shadow`, so an omitted manifest field parses as `0`
+    /// (`false`); all Sorceress layers are explicitly `1`, while 15 real
+    /// Barbarian layers are omitted and therefore `0`. This is not a shadow
+    /// pass; see [`crate::gear_compose::GearCompositionPass`].
     pub fn shadow(&self) -> u8 {
         self.shadow
     }
 
-    /// Preserved blend metadata. Only `None`/`0` is supported by normal
-    /// composition; nonzero modes fail explicitly.
+    /// Preserved blend metadata. Any presence (including `Some(0)`, which the
+    /// reference maps to alpha 0.75 via `hSe`) is explicitly rejected by
+    /// composition until that typed alpha/blend mode is implemented; only
+    /// `None` composes opaque normally.
     pub fn blend(&self) -> Option<i32> {
         self.blend
     }
@@ -1535,23 +1551,22 @@ fn parse_animation(
                 reason: error.to_string(),
             },
         )?;
-        let shadow_raw = expect_u64(
-            layer_obj
-                .get("shadow")
-                .ok_or_else(|| GearMetadataError::MissingField {
-                    subject,
-                    field: format!("{layer_field}.shadow"),
-                })?,
-            subject,
-            format!("{layer_field}.shadow"),
-        )?;
-        if shadow_raw > 1 {
-            return Err(GearMetadataError::InvalidField {
-                subject,
-                field: format!("{layer_field}.shadow"),
-                reason: format!("shadow flag must be 0 or 1, got {shadow_raw}"),
-            });
-        }
+        // Reference layer construction uses `shadow: !!i.shadow`: an omitted
+        // field defaults to false/0 rather than being a parse failure.
+        let shadow_raw = match layer_obj.get("shadow") {
+            Some(shadow_value) => {
+                let raw = expect_u64(shadow_value, subject, format!("{layer_field}.shadow"))?;
+                if raw > 1 {
+                    return Err(GearMetadataError::InvalidField {
+                        subject,
+                        field: format!("{layer_field}.shadow"),
+                        reason: format!("shadow flag must be 0 or 1, got {raw}"),
+                    });
+                }
+                raw
+            }
+            None => 0,
+        };
         let blend = match layer_obj.get("blend") {
             Some(blend_value) => {
                 let raw = blend_value

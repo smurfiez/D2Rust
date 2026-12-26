@@ -29,9 +29,21 @@
 //! [`compose_gear_frame_rgba8`]. Full loadout resolution, tint/color-map
 //! remapping, COF `order` layer composition and tight union composition live
 //! in [`crate::gear_compose`]. Unsupported full features (affix/set colors,
-//! shadow passes, nonzero blend modes, Items-metadata aliases and generic
-//! two-handed compatibility) return typed `UnsupportedGearBin` rather than
-//! silently rendering an unadorned hero.
+//! the full shadow rendering pass, any layer `blend` presence, Items-metadata
+//! aliases and generic two-handed compatibility) return typed
+//! `UnsupportedGearBin`/`UnsupportedBlend` rather than silently rendering an
+//! unadorned hero.
+//!
+//! # Limit and memory semantics
+//!
+//! All `GearBinLimits` fields bound *logical* lengths, record counts and pixel
+//! counts checked before the corresponding parse/allocation step. They are not
+//! an exact process-RSS or allocator-capacity guarantee: `Vec` and
+//! `Read::read_to_end` may grow capacity geometrically beyond the final
+//! logical length (and allocators add overhead), so temporary allocated bytes
+//! can exceed a cap even though the retained output length cannot. Decompression
+//! uses `take(max_bytes + 1)` so the decoded length is capped; the byte input
+//! is already in memory and bounded by `max_compressed_bytes`.
 
 use std::io::Read;
 
@@ -57,6 +69,11 @@ pub const GEAR_BIN_RECORD_BYTES: usize = 13;
 /// zlib input cap, `max_records` caps the direction-major frame table,
 /// `max_pixels` caps the total palette-index payload across all pages, and
 /// `max_rect_pixels` caps one frame source rectangle (`width * height`).
+///
+/// These are logical-length/count caps checked before corresponding
+/// allocations, not an exact allocator-capacity or process-RSS promise: `Vec`
+/// growth (for example `read_to_end`) can temporarily allocate capacity above
+/// the final length, and allocator overhead is outside these values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GearBinLimits {
     pub max_bytes: usize,
@@ -109,6 +126,13 @@ pub struct GearBinSheet {
 
 impl GearBinSheet {
     /// Parse a decompressed gear `.bin` payload.
+    ///
+    /// The input byte length is capped by `limits.max_bytes` before parsing.
+    /// Page pixel totals, record counts, per-record source rectangles and
+    /// payload sizes are checked with typed errors before the payload copy and
+    /// frame-table allocation; the retained payload length equals the declared
+    /// page pixel total and is at most `limits.max_pixels`. Vec capacity may
+    /// exceed the logical length per the module limit/memory notes.
     pub fn parse_decompressed(
         bytes: &[u8],
         limits: GearBinLimits,
@@ -322,6 +346,11 @@ impl GearBinSheet {
     }
 
     /// Bounds-checked direction-major frame lookup.
+    ///
+    /// `frames` is a public vector and may have been mutated out of sync with
+    /// the header fields. This checks the table length and uses `get` so an
+    /// inconsistent sheet returns typed [`GearBinError::InvalidFrameTable`]
+    /// instead of panicking.
     pub fn index_of(
         &self,
         direction: u8,
@@ -339,9 +368,26 @@ impl GearBinSheet {
                 frames_per_direction: self.frames_per_direction,
             });
         }
-        let index =
-            usize::from(direction) * usize::from(self.frames_per_direction) + usize::from(frame);
-        Ok(self.frames[index])
+        let expected = usize::from(self.directions)
+            .checked_mul(usize::from(self.frames_per_direction))
+            .ok_or(GearBinError::TooManyRecords { count: usize::MAX })?;
+        if self.frames.len() != expected {
+            return Err(GearBinError::InvalidFrameTable {
+                expected,
+                actual: self.frames.len(),
+            });
+        }
+        let index = usize::from(direction)
+            .checked_mul(usize::from(self.frames_per_direction))
+            .and_then(|base| base.checked_add(usize::from(frame)))
+            .ok_or(GearBinError::TooManyRecords { count: usize::MAX })?;
+        self.frames
+            .get(index)
+            .copied()
+            .ok_or(GearBinError::InvalidFrameTable {
+                expected,
+                actual: self.frames.len(),
+            })
     }
 
     /// Palette-index bytes for one page (one byte per pixel; index 0 is the
@@ -363,12 +409,14 @@ impl GearBinSheet {
 
 /// Parse a `.bin` file as shipped (zlib-deflated).
 ///
-/// The compressed input is capped by `limits.max_compressed_bytes` before any
-/// decoder allocation, decompressed only up to `limits.max_bytes` (plus one
-/// byte to detect overflow), checked for a complete zlib stream with no
-/// trailing compressed bytes, and then passed through
-/// [`GearBinSheet::parse_decompressed`]. Decompression failures are typed
-/// [`GearBinError::Decompress`] errors; limits produce `LimitExceeded`.
+/// The compressed input length is capped by `limits.max_compressed_bytes`
+/// before constructing the decoder, decompressed only up to
+/// `limits.max_bytes` (plus one byte to detect overflow), checked for a
+/// complete zlib stream with no trailing compressed bytes, and then passed
+/// through [`GearBinSheet::parse_decompressed`]. Decompression failures are
+/// typed [`GearBinError::Decompress`] errors; logical-size limits produce
+/// `LimitExceeded`. Per the module notes, logical length caps do not bound
+/// allocator capacity/RSS exactly.
 pub fn parse_gear_bin_file(
     bytes: &[u8],
     limits: GearBinLimits,
@@ -386,10 +434,12 @@ pub fn parse_gear_bin_file(
 
 /// Bounded zlib decompression for a gear `.bin` payload using `flate2`.
 ///
-/// The decoder is driven through a bounded `take(max_bytes + 1)` read so a
-/// compressed stream cannot allocate beyond the configured decompressed cap.
-/// Trailing compressed bytes after the first complete zlib member are rejected
-/// rather than ignored.
+/// The decoder is driven through a bounded `take(max_bytes + 1)` read so the
+/// returned decompressed length cannot exceed `limits.max_bytes`; output is
+/// rejected with `LimitExceeded` when the cap is exceeded. `read_to_end` grows
+/// its `Vec` geometrically, so the logical length cap does not guarantee
+/// capacity or process bytes at or below the cap. Trailing compressed bytes
+/// after the first complete zlib member are rejected rather than ignored.
 pub fn decompress_gear_bin_zlib(
     bytes: &[u8],
     limits: &GearBinLimits,
@@ -605,6 +655,99 @@ mod tests {
         assert!(matches!(
             sheet.index_of(0, 2),
             Err(GearBinError::FrameOutOfBounds { .. })
+        ));
+    }
+
+    #[test]
+    fn index_of_reports_mutated_inconsistent_frames_table_instead_of_panicking() {
+        let mut sheet =
+            GearBinSheet::parse_decompressed(&fixture_sheet(), GearBinLimits::default()).unwrap();
+        sheet.frames.clear();
+        assert!(matches!(
+            sheet.index_of(0, 0),
+            Err(GearBinError::InvalidFrameTable {
+                expected: 2,
+                actual: 0
+            })
+        ));
+        sheet.frames.push(None);
+        assert!(matches!(
+            sheet.index_of(0, 1),
+            Err(GearBinError::InvalidFrameTable {
+                expected: 2,
+                actual: 1
+            })
+        ));
+        let mut sheet =
+            GearBinSheet::parse_decompressed(&fixture_sheet(), GearBinLimits::default()).unwrap();
+        sheet.frames.push(None);
+        assert!(matches!(
+            sheet.index_of(0, 0),
+            Err(GearBinError::InvalidFrameTable {
+                expected: 2,
+                actual: 3
+            })
+        ));
+    }
+
+    #[test]
+    fn record_pixel_page_and_count_limits_are_enforced_with_typed_errors() {
+        let valid = fixture_sheet();
+        let max_rect = GearBinLimits {
+            max_rect_pixels: 1,
+            ..GearBinLimits::default()
+        };
+        assert!(matches!(
+            GearBinSheet::parse_decompressed(&valid, max_rect),
+            Err(ClassicAssetError::GearBin(GearBinError::FramePixelLimit {
+                index: 0,
+                width: 2,
+                height: 1,
+                limit: 1
+            }))
+        ));
+        let max_records = GearBinLimits {
+            max_records: 1,
+            ..GearBinLimits::default()
+        };
+        assert!(matches!(
+            GearBinSheet::parse_decompressed(&valid, max_records),
+            Err(ClassicAssetError::GearBin(GearBinError::TooManyRecords {
+                count: 2
+            }))
+        ));
+        let max_pixels = GearBinLimits {
+            max_pixels: 11,
+            ..GearBinLimits::default()
+        };
+        assert!(matches!(
+            GearBinSheet::parse_decompressed(&valid, max_pixels),
+            Err(ClassicAssetError::GearBin(GearBinError::TooManyPixels {
+                limit: 11,
+                actual: 12
+            }))
+        ));
+        let max_bytes = GearBinLimits {
+            max_bytes: valid.len() - 1,
+            ..GearBinLimits::default()
+        };
+        assert!(matches!(
+            GearBinSheet::parse_decompressed(&valid, max_bytes),
+            Err(ClassicAssetError::LimitExceeded { .. })
+        ));
+        // Page pixel product overflow is rejected before allocation.
+        let mut huge_pages = vec![1u8, 1, 0, 1];
+        huge_pages.extend_from_slice(&u16::MAX.to_le_bytes());
+        huge_pages.extend_from_slice(&u16::MAX.to_le_bytes());
+        let max_pixels_zero = GearBinLimits {
+            max_pixels: 0,
+            ..GearBinLimits::default()
+        };
+        assert!(matches!(
+            GearBinSheet::parse_decompressed(&huge_pages, max_pixels_zero),
+            Err(ClassicAssetError::GearBin(
+                GearBinError::TooManyPixels { .. }
+            ))
         ));
     }
 

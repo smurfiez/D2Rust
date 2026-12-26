@@ -4,11 +4,15 @@
 //! sheet geometry, direction tables, provenance-gated local reads, bounded
 //! PNG page decoding, bounded zlib gear `.bin` decompression/parsing, strict
 //! gear metadata parsing, typed loadout/tint resolution and tight RGBA8
-//! multi-layer gear composition. It never substitutes unknown media, mutates
-//! snapshot contents, hardcodes a home directory or eagerly loads the whole
-//! monster media tree. Full feature boundaries (affix/set colors, shadow
-//! rendering pass, nonzero blend modes and Items-metadata aliases/two-hand
-//! flags) fail explicitly instead of guessing or drawing a stand-in.
+//! multi-layer gear composition (including explicitly unloaded/absent hand
+//! layers and retry-safe sheet-slot APIs). It never substitutes unknown media,
+//! mutates snapshot contents, hardcodes a home directory or eagerly loads the
+//! whole monster media tree. Full feature boundaries (affix/set colors, shadow
+//! rendering pass, any layer blend presence including 0, Necromancer S3 layers
+//! and Items-metadata aliases/two-hand flags) fail explicitly instead of
+//! guessing or drawing a stand-in. Only the Sorceress evidenced class profile
+//! is curated; other class manifests parse structurally but require explicit
+//! first-class metadata profiles.
 //!
 //! Selected pack roots are canonicalized at open and every nested read rejects
 //! symlink components, non-regular/non-directory types and canonical escapes
@@ -89,10 +93,10 @@ pub use gear::{
 pub use gear_compose::{
     EquippedGearItem, GearBounds, GearClassProfile, GearComposeLimits, GearComposedFrame,
     GearCompositionPass, GearEquipment, GearFacing, GearItemTint, GearOffHand, GearTint,
-    LoadedGearSheet, ResolvedGearAnimation, ResolvedGearLayer, compose_resolved_gear_frame,
-    gear_bin_asset_path, load_gear_bin_sheet, load_gear_bin_sheet_with_stats,
-    load_resolved_gear_sheets, load_resolved_gear_sheets_with_stats, resolve_gear_animation,
-    resolve_idle_gear_animation,
+    GearUnloadedReason, LoadedGearSheet, ResolvedGearAnimation, ResolvedGearLayer,
+    compose_resolved_gear_frame, gear_bin_asset_path, load_gear_bin_sheet,
+    load_gear_bin_sheet_with_stats, load_resolved_gear_sheets,
+    load_resolved_gear_sheets_with_stats, resolve_gear_animation, resolve_idle_gear_animation,
 };
 pub use gear_metadata::{
     DEFAULT_ARMOR_VARIANT, GEAR_COLOR_COUNT, GEAR_COLOR_MAP_BYTES, GEAR_COLOR_MAP_COUNT,

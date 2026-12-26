@@ -299,6 +299,10 @@ pub enum GearBinError {
         height: u32,
         limit: u64,
     },
+    InvalidFrameTable {
+        expected: usize,
+        actual: usize,
+    },
 }
 
 impl fmt::Display for GearBinError {
@@ -372,6 +376,10 @@ impl fmt::Display for GearBinError {
             } => write!(
                 f,
                 "gear bin record {index} rect {width}x{height} exceeds per-frame pixel limit {limit}"
+            ),
+            Self::InvalidFrameTable { expected, actual } => write!(
+                f,
+                "gear bin frame table has {actual} entries, expected {expected}; sheet state is inconsistent"
             ),
         }
     }
@@ -572,6 +580,13 @@ pub enum GearComposeError {
     UnsupportedColorSource {
         reason: String,
     },
+    UnloadedLayerHasSheet {
+        component: GearComponent,
+    },
+    UnsupportedComponent {
+        component: GearComponent,
+        reason: String,
+    },
 }
 
 impl fmt::Display for GearComposeError {
@@ -663,6 +678,13 @@ impl fmt::Display for GearComposeError {
             ),
             Self::UnsupportedColorSource { reason } => {
                 write!(f, "unsupported gear color source: {reason}")
+            }
+            Self::UnloadedLayerHasSheet { component } => write!(
+                f,
+                "resolved layer {component} is unloaded (genuinely absent hand equipment) but a sheet was supplied"
+            ),
+            Self::UnsupportedComponent { component, reason } => {
+                write!(f, "unsupported gear component {component}: {reason}")
             }
         }
     }

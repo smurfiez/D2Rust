@@ -102,15 +102,25 @@ fn main() -> ExitCode {
             GearBinLimits::default(),
         )
         .map_err(|e| format!("load gear sheets: {e}"))?;
-        let compressed_bytes: usize = loaded.iter().map(|page| page.compressed_bytes()).sum();
-        let decompressed_bytes: usize = loaded.iter().map(|page| page.decompressed_bytes()).sum();
+        let compressed_bytes: usize = loaded
+            .iter()
+            .flatten()
+            .map(|page| page.compressed_bytes())
+            .sum();
+        let decompressed_bytes: usize = loaded
+            .iter()
+            .flatten()
+            .map(|page| page.decompressed_bytes())
+            .sum();
         let payload_bytes: usize = loaded
             .iter()
+            .flatten()
             .map(|page| page.sheet().pixel_payload_len())
             .sum();
-        let sheets: Vec<_> = loaded
+        let loaded_count = loaded.iter().filter(|slot| slot.is_some()).count();
+        let sheets: Vec<Option<_>> = loaded
             .into_iter()
-            .map(|page| page.sheet().clone())
+            .map(|slot| slot.map(|page| page.sheet().clone()))
             .collect();
         let load_ms = load_started.elapsed().as_secs_f64() * 1000.0;
         let compose_started = Instant::now();
@@ -138,11 +148,15 @@ fn main() -> ExitCode {
         );
         for layer in resolved.layers() {
             println!(
-                "  layer {} {} key={} stem={} shadow={} blend={:?}",
+                "  layer {} {} key={} stem={} unloaded={:?} shadow={} blend={:?}",
                 layer.layer_index(),
                 layer.component(),
-                layer.sheet_key(),
-                layer.sheet_stem(),
+                layer
+                    .sheet_key()
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| "UNLOADED".to_string()),
+                layer.sheet_stem().unwrap_or("UNLOADED"),
+                layer.unloaded_reason(),
                 layer.shadow(),
                 layer.blend()
             );
@@ -159,8 +173,7 @@ fn main() -> ExitCode {
                 .map_err(|e| e.to_string())?
         );
         println!(
-            "loaded {} sheets: compressed {compressed_bytes} B, decompressed {decompressed_bytes} B, palette index payload {payload_bytes} B",
-            sheets.len()
+            "loaded {loaded_count} sheets: compressed {compressed_bytes} B, decompressed {decompressed_bytes} B, palette index payload {payload_bytes} B"
         );
         println!(
             "tight RGBA8 at({}, {}) {}x{}, {} opaque pixels, {} bytes, SHA-256 {output_sha}",

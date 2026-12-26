@@ -7,21 +7,35 @@
 //!   and idle mode (`NU`). With no equipment, the matching class loadout
 //!   (`STF` -> `RH: BST`) supplies the hand variant; armor components default
 //!   to literal `LIT`. This crate exposes [`GearClassProfile::sorceress_evidenced`]
-//!   for the evidenced Sorceress defaults; future first-class game content must
-//!   match these values, and other classes/modes require an explicit typed
-//!   profile rather than a guessed fallback.
+//!   as the only curated/validated built-in profile. The other six retained
+//!   class manifests parse structurally, but their loadout/item/class coverage
+//!   is not guessed here: callers must supply an explicit typed profile from
+//!   first-class game metadata (`GearClassProfile::new`) and no full catalog
+//!   coverage is claimed. Necromancer's off-hand fetish `S3` layers remain
+//!   explicitly unsupported (`UnsupportedGearBin`) until complete
+//!   evidence-backed support is added; they are never treated as absent hands.
 //! * Head items override `HD`; body items override the body armor layers;
 //!   primary/secondary weapon and shield items override hand layers. Armor
 //!   components fall back to literal `LIT` when the selected variant has no
-//!   sheet. Hand layers fail closed unless the class manifest's evidenced
-//!   `bareHands` rule supplies missing `RH`/`LH` (`LIT`); `SH` never uses that
-//!   fallback. Missing weapon/shield variants and unknown items/animations
-//!   fail explicitly instead of silently drawing an unadorned hero.
+//!   sheet. If a hand slot (`RH`/`LH`/`SH`) has no equipment/loadout variant
+//!   at all, its layer is represented as explicitly unloaded (the reference
+//!   yields null/empty frame arrays) and skipped while preserving layer order;
+//!   `SH` never uses the armor `LIT` fallback. `bareHands` supplies missing
+//!   `RH`/`LH` (`LIT`) only for manifests that declare it and never supplies
+//!   `SH`, and it is not applied in the dual-wield branch (which uses actual
+//!   loadout/weapon hand variants). Hand variants that are assigned from
+//!   equipment but lack a sheet, malformed items, unknown items/animations,
+//!   and missing armor sheets still fail closed instead of hiding failures or
+//!   drawing an unadorned hero.
 //! * A weapon with `twoHandedClass` in `gear.json` suppresses an equipped
 //!   shield (evidenced by the two-handed check and shield suppression). Generic
 //!   Items-metadata `twoHand` flags are beyond `gear.json` and are not
-//!   guessed; dual-wield is only accepted when a class dual loadout and hand
-//!   sheets resolve, otherwise it fails closed.
+//!   guessed. Dual-wield selects a loadout whose `layers` contain `RH` and
+//!   `LH` and whose animation has an `LH` layer (not a synthetic `LH-LIT`
+//!   sheet), prefers the combined weapon-class animation when its animation
+//!   has an `LH` layer, and resolves the actual hand variants from the loaded
+//!   loadout and equipped weapon definitions. Unresolved dual-wield setups
+//!   fail closed.
 //! * Sheet resolution uses the class manifest's map value (the `.bin` stem),
 //!   not the lookup key, so aliases resolve to the real file. Values are
 //!   validated stems; [`load_gear_bin_sheet`] reads through
@@ -38,11 +52,19 @@
 //!   then converted to `i32`/`u32` before a tight RGBA8 allocation. Later
 //!   layers in the COF chunk overwrite earlier opaque pixels.
 //!
+//! Shadow metadata follows the source default: `shadow: !!i.shadow`, so an
+//! omitted field parses as `0`/false (15 real Barbarian layers) and explicit
+//! `0`/`1` is preserved on [`ResolvedGearLayer`]. The normal pass draws loaded
+//! layers regardless of the flag; the full shadow pass remains explicitly
+//! unsupported (`UnsupportedGearBin`). Any `blend` field presence is also
+//! explicitly rejected, including `Some(0)` (the reference maps `0` to alpha
+//! 0.75 via `hSe`, not opaque), until typed blend handling exists.
+//!
 //! Explicit unsupported boundaries: affix/set color resolution (requires
-//! Items metadata), nonzero layer blend modes, the full shadow rendering pass
-//! (shadow metadata is preserved on [`ResolvedGearLayer`]), and complete
-//! arbitrary equipment/affix mapping. These return typed
-//! `UnsupportedGearBin`/`GearCompose` errors instead of guessing.
+//! Items metadata), any layer `blend` presence, the full shadow rendering
+//! pass, Necromancer `S3` off-hand fetish layers, and complete arbitrary
+//! equipment/affix mapping. These return typed `UnsupportedGearBin`/
+//! `GearCompose` errors instead of guessing.
 
 use std::collections::BTreeMap;
 
@@ -63,6 +85,14 @@ use crate::provenance::LocalClassicPack;
 /// selects the loadout preference exactly like the game's stable sort (matching
 /// loadout first, otherwise manifest order); `idle_mode` is the default mode
 /// for [`resolve_idle_gear_animation`].
+///
+/// **Class coverage is profile-limited:** only
+/// [`GearClassProfile::sorceress_evidenced`] is a curated, golden-validated
+/// profile in this crate. [`GearClassProfile::new`] exists for callers to pass
+/// evidence-backed defaults from later first-class game metadata (for example
+/// from class definitions), not to imply full catalog/loadout support. Real
+/// manifests for other classes parse structurally; Necromancer `S3` layers
+/// remain typed unsupported.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GearClassProfile {
     class_id: String,
@@ -255,6 +285,16 @@ impl GearEquipment {
     }
 }
 
+/// Why a resolved animation layer is intentionally unloaded/skipped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GearUnloadedReason {
+    /// No equipment or class loadout assigned a variant for this hand slot
+    /// (`RH`/`LH`/`SH`). The reference yields null/empty frames for genuinely
+    /// absent hand equipment and still draws other layers; no shield/weapon is
+    /// fabricated and no `LIT` fallback is applied (including to `SH`).
+    HandEquipmentAbsent,
+}
+
 /// Resolved item tint: transform name plus color index into the 21 color rows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GearTint {
@@ -273,6 +313,12 @@ impl GearTint {
 }
 
 /// One resolved animation layer in COF layer-index order.
+///
+/// A layer normally resolves to a sheet key/stem. A genuinely absent hand
+/// slot is represented with `sheet_key()`/`sheet_stem()` as `None` and
+/// [`Self::unloaded_reason`] `Some(GearUnloadedReason::HandEquipmentAbsent)`;
+/// its position in `layers()` and the `order` nibble indices are preserved and
+/// composition skips it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedGearLayer {
     component: GearComponent,
@@ -280,8 +326,8 @@ pub struct ResolvedGearLayer {
     layer_weapon_class: String,
     shadow: u8,
     blend: Option<i32>,
-    sheet_key: GearSheetKey,
-    sheet_stem: String,
+    sheet_key: Option<GearSheetKey>,
+    sheet_stem: Option<String>,
     tint: Option<GearTint>,
 }
 
@@ -300,25 +346,49 @@ impl ResolvedGearLayer {
         &self.layer_weapon_class
     }
 
-    /// Preserved shadow flag (all Sorceress layers are `1`). A full shadow
-    /// pass is not implemented; see [`GearCompositionPass`].
+    /// Preserved shadow flag (`0` when omitted in source; all Sorceress layers
+    /// are `1`). A full shadow pass is not implemented; see
+    /// [`GearCompositionPass`].
     pub fn shadow(&self) -> u8 {
         self.shadow
     }
 
-    /// Preserved blend mode; `None`/`Some(0)` is supported.
+    /// Preserved blend mode. Any presence, including `Some(0)`, is rejected by
+    /// composition as unsupported; only `None` composes opaque normally.
     pub fn blend(&self) -> Option<i32> {
         self.blend
     }
 
-    /// Resolved four-part sheet lookup key (what was looked up).
-    pub fn sheet_key(&self) -> &GearSheetKey {
-        &self.sheet_key
+    /// Resolved four-part sheet lookup key (what was looked up), or `None`
+    /// for a genuinely unloaded hand-slot layer.
+    pub fn sheet_key(&self) -> Option<&GearSheetKey> {
+        self.sheet_key.as_ref()
     }
 
-    /// Resolved `.bin` file stem (the manifest map value, never the alias key).
-    pub fn sheet_stem(&self) -> &str {
-        &self.sheet_stem
+    /// Resolved `.bin` file stem (the manifest map value, never the alias key),
+    /// or `None` for a genuinely unloaded hand-slot layer.
+    pub fn sheet_stem(&self) -> Option<&str> {
+        self.sheet_stem.as_deref()
+    }
+
+    /// Sheet key and stem together when this layer is loaded.
+    pub fn sheet(&self) -> Option<(&GearSheetKey, &str)> {
+        Some((self.sheet_key.as_ref()?, self.sheet_stem.as_deref()?))
+    }
+
+    /// Whether this layer is an explicitly unloaded/skipped hand layer.
+    pub fn is_unloaded(&self) -> bool {
+        self.sheet_key.is_none()
+    }
+
+    /// Typed reason when unloaded (currently only genuinely absent hand
+    /// equipment).
+    pub fn unloaded_reason(&self) -> Option<GearUnloadedReason> {
+        if self.is_unloaded() {
+            Some(GearUnloadedReason::HandEquipmentAbsent)
+        } else {
+            None
+        }
     }
 
     pub fn tint(&self) -> Option<&GearTint> {
@@ -387,10 +457,18 @@ impl ResolvedGearAnimation {
         )
     }
 
-    /// Resolved `.bin` stems in layer order (the order expected by
-    /// [`compose_resolved_gear_frame`]).
-    pub fn sheet_stems(&self) -> impl Iterator<Item = &str> {
-        self.layers.iter().map(|layer| layer.sheet_stem.as_str())
+    /// Resolved `.bin` stems in layer order, aligned with [`Self::layers`] and
+    /// the `order` nibbles; `None` marks an unloaded/skipped hand layer.
+    pub fn sheet_stems(&self) -> impl Iterator<Item = Option<&str>> {
+        self.layers.iter().map(|layer| layer.sheet_stem())
+    }
+
+    /// Number of layers that resolve to actual sheets to load.
+    pub fn loaded_layer_count(&self) -> usize {
+        self.layers
+            .iter()
+            .filter(|layer| layer.sheet_stem().is_some())
+            .count()
     }
 }
 
@@ -585,6 +663,11 @@ pub fn resolve_gear_animation(
         Err(GearComposeError::UnsupportedColorSource { reason }) => {
             Err(ClassicAssetError::UnsupportedGearBin { reason })
         }
+        Err(GearComposeError::UnsupportedComponent { component, reason }) => {
+            Err(ClassicAssetError::UnsupportedGearBin {
+                reason: format!("unsupported gear component {component}: {reason}"),
+            })
+        }
         Err(error) => Err(error.into()),
     }
 }
@@ -679,8 +762,13 @@ fn resolve_gear_animation_inner(
         }
     }
 
-    // Dual-wield branch: both hands hold weapons. This mirrors the evidenced
-    // dual loadout/sheet check and fails closed when no dual loadout resolves.
+    // Dual-wield branch: both hands hold weapons. The reference selects the
+    // first loadout (after stable default-class sorting) whose layers contain
+    // RH/LH and whose class animation has an LH layer: it checks the animation
+    // layer, not a synthetic `LH-LIT-NU-*` sheet. It then applies actual
+    // loadout hand variants and overrides each hand from the equipped weapon's
+    // `layers.RH` when that hand's sheet exists; `bareHands` is not applied in
+    // this branch (both hands are equipped).
     if let (Some(main_item), Some(GearOffHand::Weapon(off_item))) =
         (equipment.weapon(), equipment.off_hand())
     {
@@ -701,37 +789,16 @@ fn resolve_gear_animation_inner(
             .find(|loadout| {
                 loadout.layers().contains_key(&GearComponent::Rh)
                     && loadout.layers().contains_key(&GearComponent::Lh)
-                    && sheet_exists_for_anim(
+                    && anim_layer_exists(
                         manifest,
                         loadout.weapon_class(),
                         mode,
                         GearComponent::Lh,
-                        DEFAULT_ARMOR_VARIANT,
                     )
             })
             .copied()
             .ok_or_else(|| GearComposeError::InvalidEquipment {
-                reason: "two equipped weapons require a dual-wield loadout with RH/LH sheet support; unsupported for this class/mode".to_string(),
-            })?;
-        let main_variant = main_def
-            .layers()
-            .get(&GearComponent::Rh)
-            .cloned()
-            .ok_or_else(|| GearComposeError::InvalidEquipment {
-                reason: format!(
-                    "main-hand weapon {:?} has no RH layer for dual wield",
-                    main_item.base()
-                ),
-            })?;
-        let off_variant = off_def
-            .layers()
-            .get(&GearComponent::Rh)
-            .cloned()
-            .ok_or_else(|| GearComposeError::InvalidEquipment {
-                reason: format!(
-                    "off-hand weapon {:?} has no RH layer for dual wield",
-                    off_item.base()
-                ),
+                reason: "two equipped weapons require a loadout with RH/LH layers and a class animation with an LH layer; unsupported for this class/mode".to_string(),
             })?;
         let off_is_small = off_def.weapon_class() == Some("1HT");
         let main_is_small = main_def.weapon_class() == Some("1HT");
@@ -744,43 +811,33 @@ fn resolve_gear_animation_inner(
                 if main_is_small { "T" } else { "S" }
             )
         };
-        let candidate = if sheet_exists_for_anim(
-            manifest,
-            &combined,
-            mode,
-            GearComponent::Lh,
-            DEFAULT_ARMOR_VARIANT,
-        ) {
+        let candidate = if anim_layer_exists(manifest, &combined, mode, GearComponent::Lh) {
             combined
         } else {
             loadout.weapon_class().to_string()
         };
-        for (component, variant) in [
-            (GearComponent::Rh, main_variant.clone()),
-            (GearComponent::Lh, off_variant.clone()),
-        ] {
-            if !sheet_exists_for_anim(manifest, &candidate, mode, component, &variant) {
-                let layer_weapon_class =
-                    anim_layer_weapon_class(manifest, &candidate, mode, component)
-                        .unwrap_or_else(|| candidate.clone());
-                return Err(GearComposeError::MissingLayerVariant {
-                    component,
-                    layer_weapon_class,
-                    mode: mode.to_string(),
-                    variant,
-                });
-            }
-        }
+        // Apply the chosen loadout's actual hand variants first. For example,
+        // Assassin HT2 uses KTR/KTR and Barbarian 1SS uses HAX/HAX; neither
+        // relies on a synthetic LH-LIT sheet.
         for (component, variant) in loadout.layers() {
             variants.insert(*component, variant.clone());
         }
-        variants.insert(GearComponent::Rh, main_variant);
-        if let Some(tint) = &main_tint {
-            tints.insert(GearComponent::Rh, tint.clone());
-        }
-        variants.insert(GearComponent::Lh, off_variant);
-        if let Some(tint) = &off_tint {
-            tints.insert(GearComponent::Lh, tint.clone());
+        // The reference uses each equipped weapon definition's `layers.RH`
+        // entry for both RH and LH overrides, only replacing the loadout
+        // variant when the hand's sheet exists for the candidate animation.
+        for (component, item_def, tint) in [
+            (GearComponent::Rh, &main_def, &main_tint),
+            (GearComponent::Lh, &off_def, &off_tint),
+        ] {
+            let Some(variant) = item_def.layers().get(&GearComponent::Rh) else {
+                continue;
+            };
+            if sheet_exists_for_anim(manifest, &candidate, mode, component, variant) {
+                variants.insert(component, variant.clone());
+                if let Some(tint) = tint {
+                    tints.insert(component, tint.clone());
+                }
+            }
         }
         return finish_resolved(manifest, &candidate, mode, &variants, &tints);
     }
@@ -953,6 +1010,12 @@ fn finish_resolved(
     let mut layers = Vec::with_capacity(animation.layers().len());
     for (index, layer) in animation.layers().iter().enumerate() {
         let component = layer.component();
+        if component == GearComponent::S3 {
+            return Err(GearComposeError::UnsupportedComponent {
+                component,
+                reason: "Necromancer off-hand fetish S3 layers are not supported by bounded Classic gear composition; full evidence-backed S3 handling has not been added".to_string(),
+            });
+        }
         let mut tint = tints.get(&component).cloned();
         let selected_variant = variants.get(&component).cloned();
         let mut resolved = selected_variant.as_deref().and_then(|variant| {
@@ -971,13 +1034,23 @@ fn finish_resolved(
             resolved = Some(found);
             tint = None;
         }
-        let Some((sheet_key, sheet_stem)) = resolved else {
-            return Err(GearComposeError::MissingLayerVariant {
-                component,
-                layer_weapon_class: layer.weapon_class().to_string(),
-                mode: mode.to_string(),
-                variant: selected_variant.unwrap_or_default(),
-            });
+        let (sheet_key, sheet_stem, layer_tint) = match resolved {
+            Some((key, stem)) => (Some(key), Some(stem), tint),
+            None if component.is_hand_slot() && selected_variant.is_none() => {
+                // Genuinely absent hand equipment: the reference leaves null
+                // frames for this layer and still draws all other layers. Keep
+                // the layer slot/order with no sheet and no tint; do not
+                // fabricate a shield/weapon or apply the armor LIT fallback.
+                (None, None, None)
+            }
+            None => {
+                return Err(GearComposeError::MissingLayerVariant {
+                    component,
+                    layer_weapon_class: layer.weapon_class().to_string(),
+                    mode: mode.to_string(),
+                    variant: selected_variant.unwrap_or_default(),
+                });
+            }
         };
         layers.push(ResolvedGearLayer {
             component,
@@ -987,7 +1060,7 @@ fn finish_resolved(
             blend: layer.blend(),
             sheet_key,
             sheet_stem,
-            tint,
+            tint: layer_tint,
         });
     }
     Ok(ResolvedGearAnimation {
@@ -1012,6 +1085,15 @@ fn resolve_equipped(
             name: item.base().to_string(),
         })?
         .clone();
+    if definition.layers().contains_key(&GearComponent::S3) {
+        return Err(GearComposeError::UnsupportedComponent {
+            component: GearComponent::S3,
+            reason: format!(
+                "item {:?} uses unsupported Necromancer off-hand fetish S3 layer; full evidence-backed S3 handling has not been added",
+                item.base()
+            ),
+        });
+    }
     let tint = resolve_item_tint(metadata, item, &definition)?;
     Ok((definition, tint))
 }
@@ -1302,8 +1384,8 @@ pub fn load_gear_bin_sheet_with_stats(
 /// `LocalClassicPack::read_retained_file` enforces the provenance media root
 /// (`sprites/gear`), symlink rejection, regular-file and canonical
 /// containment, and a bounded read using `limits.max_compressed_bytes`.
-/// Bytes are zlib-decompressed in-process with bounded caps and parsed by
-/// [`parse_gear_bin_file`].
+/// Bytes are zlib-decompressed in-process with bounded logical caps and parsed
+/// by [`crate::gear::parse_gear_bin_file`].
 pub fn load_gear_bin_sheet(
     pack: &LocalClassicPack,
     class_id: &str,
@@ -1313,51 +1395,64 @@ pub fn load_gear_bin_sheet(
     Ok(load_gear_bin_sheet_with_stats(pack, class_id, sheet_stem, limits)?.sheet)
 }
 
-/// Load every resolved layer's `.bin` sheet in layer order, with byte stats.
+/// Load every resolved loaded layer's `.bin` sheet, returning one slot per
+/// resolved layer in layer order, with byte stats.
+///
+/// `None` marks an explicitly unloaded hand-slot layer (genuinely absent
+/// equipment); it is skipped and no file is read for it. `Some` entries are
+/// read with the same retained containment checks as [`load_gear_bin_sheet`].
 pub fn load_resolved_gear_sheets_with_stats(
     pack: &LocalClassicPack,
     class_id: &str,
     resolved: &ResolvedGearAnimation,
     limits: GearBinLimits,
-) -> Result<Vec<LoadedGearSheet>, ClassicAssetError> {
+) -> Result<Vec<Option<LoadedGearSheet>>, ClassicAssetError> {
     let mut sheets = Vec::with_capacity(resolved.layers().len());
     for layer in resolved.layers() {
-        sheets.push(load_gear_bin_sheet_with_stats(
-            pack,
-            class_id,
-            layer.sheet_stem(),
-            limits,
-        )?);
+        let Some(sheet_stem) = layer.sheet_stem() else {
+            sheets.push(None);
+            continue;
+        };
+        sheets.push(Some(load_gear_bin_sheet_with_stats(
+            pack, class_id, sheet_stem, limits,
+        )?));
     }
     Ok(sheets)
 }
 
 /// Load every resolved layer's `.bin` sheet in layer order from one local pack.
+///
+/// Returns one slot per resolved layer; `None` marks a genuinely unloaded
+/// hand layer and is aligned with [`crate::gear_compose::ResolvedGearAnimation::layers`]
+/// and the `order` nibble indices.
 pub fn load_resolved_gear_sheets(
     pack: &LocalClassicPack,
     class_id: &str,
     resolved: &ResolvedGearAnimation,
     limits: GearBinLimits,
-) -> Result<Vec<GearBinSheet>, ClassicAssetError> {
+) -> Result<Vec<Option<GearBinSheet>>, ClassicAssetError> {
     Ok(
         load_resolved_gear_sheets_with_stats(pack, class_id, resolved, limits)?
             .into_iter()
-            .map(|loaded| loaded.sheet)
+            .map(|loaded| loaded.map(|loaded| loaded.sheet))
             .collect(),
     )
 }
 
 /// Compose one resolved animation frame into a tight RGBA8 image.
 ///
-/// `sheets` must be in `resolved.layers()` order. All layer source rectangles,
-/// page indices, payload bounds, integer conversions and union bounds are
-/// validated before any output allocation. `pass` selects normal composition
-/// or the explicitly unsupported shadow pass.
-#[allow(clippy::too_many_arguments)]
+/// `sheets` must have one slot per `resolved.layers()` entry in layer order:
+/// `Some(sheet)` for every loaded layer and `None` for every explicitly
+/// unloaded hand-slot layer. A missing or unexpected sheet slot is a typed
+/// error (no silent fallback). All layer source rectangles, page indices,
+/// payload bounds, integer conversions and union bounds are validated before
+/// any output allocation. `pass` selects normal composition or the explicitly
+/// unsupported shadow pass. Any layer `blend` presence, including zero, is
+/// rejected as `UnsupportedBlend` until typed blend/alpha handling exists.
 pub fn compose_resolved_gear_frame(
     metadata: &GearMetadata,
     resolved: &ResolvedGearAnimation,
-    sheets: &[GearBinSheet],
+    sheets: &[Option<GearBinSheet>],
     direction: u32,
     frame: u32,
     pass: GearCompositionPass,
@@ -1378,9 +1473,7 @@ pub fn compose_resolved_gear_frame(
         });
     }
     for layer in resolved.layers() {
-        if let Some(blend) = layer.blend()
-            && blend != 0
-        {
+        if let Some(blend) = layer.blend() {
             return Err(GearComposeError::UnsupportedBlend {
                 component: layer.component(),
                 blend,
@@ -1389,13 +1482,36 @@ pub fn compose_resolved_gear_frame(
         }
     }
 
-    let mut prepared: Vec<Option<GearBinFrame>> = Vec::with_capacity(sheets.len());
+    let mut prepared: Vec<Option<GearBinFrame>> = Vec::with_capacity(resolved.layers().len());
     let mut min_x: Option<i32> = None;
     let mut max_x: Option<i32> = None;
     let mut min_y: Option<i32> = None;
     let mut max_y: Option<i32> = None;
     for (index, layer) in resolved.layers().iter().enumerate() {
-        let sheet = &sheets[index];
+        let sheet = match (layer.sheet_stem(), &sheets[index]) {
+            (Some(_), Some(sheet)) => sheet,
+            (Some(_), None) => {
+                return Err(GearComposeError::MissingSheet {
+                    key: layer
+                        .sheet_key()
+                        .map(ToString::to_string)
+                        .unwrap_or_default(),
+                }
+                .into());
+            }
+            (None, Some(_)) => {
+                return Err(GearComposeError::UnloadedLayerHasSheet {
+                    component: layer.component(),
+                }
+                .into());
+            }
+            (None, None) => {
+                // Explicitly unloaded hand layer: preserve its order slot but
+                // draw nothing for it.
+                prepared.push(None);
+                continue;
+            }
+        };
         if u32::from(sheet.directions) != resolved.directions() {
             return Err(GearComposeError::BinDirectionMismatch {
                 component: layer.component(),
@@ -1529,8 +1645,20 @@ pub fn compose_resolved_gear_frame(
         else {
             continue;
         };
-        let layer = &resolved.layers()[layer_index];
-        let sheet = &sheets[layer_index];
+        let layer = resolved.layers().get(layer_index).ok_or_else(|| {
+            GearComposeError::InvalidOrderTable {
+                reason: "order nibble references a missing resolved layer".to_string(),
+            }
+        })?;
+        let sheet = sheets
+            .get(layer_index)
+            .and_then(Option::as_ref)
+            .ok_or_else(|| GearComposeError::MissingSheet {
+                key: layer
+                    .sheet_key()
+                    .map(ToString::to_string)
+                    .unwrap_or_default(),
+            })?;
         let page = sheet
             .pages
             .get(usize::from(frame_record.page))
