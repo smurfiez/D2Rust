@@ -388,6 +388,12 @@ impl GameView<'_> {
         self.game.rng.gameplay_draws()
     }
 
+    /// Controller-owned authoritative model-level UI revision. It increments only when
+    /// authoritative modal/content state changes in this prototype (opening offer opened, card
+    /// picked, pause/resume) — never on host/renderer frames or presentation-only "breath"
+    /// counters. Future `expected_ui_revision` projection adapters must align with these
+    /// projected-content changes; the controller never reads Bevy/UI state. Reading this through
+    /// `GameView` is the only presentation access; there is no hidden mutable `Game` consumption.
     pub fn ui_revision(&self) -> u64 {
         self.game.ui_revision
     }
@@ -406,7 +412,18 @@ impl GameView<'_> {
 }
 
 /// Host-owned authoritative simulation controller.
-#[derive(Debug)]
+///
+/// Failure atomicity (prototype): a direct `step_tick` or a host frame clones the complete
+/// authoritative state before execution and commits only on success. On any typed `Err`, timers,
+/// pickups, hero/foe/action/currency/XP/cooldown state, RNG states/draw counts, UI revision,
+/// opening flag, sequence/dedup ledger and pending command queue all remain exactly as before.
+/// This clone-and-commit rollback is acceptable for this small Gate 1 synthetic prototype only;
+/// it must be replaced by validated staging/transactional mutation before large-state performance
+/// or production claims. The clone cost is acknowledged, not hidden: every tick/frame copies the
+/// whole controller state, and future real encounter state (missiles, zones, XP orbs, AI,
+/// temporary attack/proc history, scheduled commands and any other fields added to `Game`) must
+/// be included in the atomic snapshot/staging boundary or committed only after validation.
+#[derive(Clone, Debug)]
 pub struct Game {
     pub(crate) session_id: SessionId,
     pub(crate) generation_id: GenerationId,
@@ -469,7 +486,7 @@ impl Game {
             hero: HeroState {
                 health: hero_health,
                 currency: init.scenario.hero_currency,
-                xp: 0,
+                xp: init.scenario.hero_xp,
                 pending_level_ups: 0,
                 action: None,
             },
@@ -641,40 +658,55 @@ impl Game {
     /// Resolve admitted modal between-tick commands (currently a card pick in `LevelUp`).
     ///
     /// A valid pick returns the controller to `Playing` **without advancing time, timers or RNG**.
-    /// Commands not applicable here remain queued untouched.
+    /// Commands not applicable here remain queued untouched. This helper is the explicit typed
+    /// host-between-tick adapter: it does not change `step_tick`'s meaning (a direct `step_tick`
+    /// outside `Playing` is `NoAdvance`, and a direct `step_tick` in `Playing` with an unresolved
+    /// modal pick is a typed `CommandExecution` error while the queue stays intact).
+    ///
+    /// Failure atomicity: the complete controller is cloned before processing; if any admitted
+    /// pick fails (for example an impossible UI-revision overflow), the queue pop, action choice,
+    /// state change, UI revision and any events are all rolled back. The pending command is never
+    /// silently lost and the controller is not poisoned.
     pub fn apply_between_tick_commands(&mut self) -> Result<BetweenTickOutcome, SimError> {
         let next_tick = self.tick.checked_next()?;
-        let mut applied = Vec::new();
-        let mut events = Vec::new();
-        while let Some(front) = self.commands.front() {
-            if front.target_tick != next_tick {
-                break;
-            }
-            let (card, index) = match (&self.state, &front.payload) {
-                (PlayState::LevelUp(level), ClientCommand::PickCard { index })
-                    if level.offer == LevelUpOffer::OpeningFirstPick =>
-                {
-                    let idx = usize::from(*index);
-                    let Some(card) = level.cards.get(idx).copied() else {
-                        return Err(SimError::CommandExecution {
-                            reason: "admitted pick index is no longer valid",
-                        });
-                    };
-                    (card, *index)
+        let snapshot = self.clone();
+        let result = (|| -> Result<BetweenTickOutcome, SimError> {
+            let mut applied = Vec::new();
+            let mut events = Vec::new();
+            while let Some(front) = self.commands.front() {
+                if front.target_tick != next_tick {
+                    break;
                 }
-                _ => break,
-            };
-            let env = self.commands.pop_front().expect("front exists");
-            self.apply_pick(card, index, &mut events)?;
-            applied.push(env.id);
+                let (card, index) = match (&self.state, &front.payload) {
+                    (PlayState::LevelUp(level), ClientCommand::PickCard { index })
+                        if level.offer == LevelUpOffer::OpeningFirstPick =>
+                    {
+                        let idx = usize::from(*index);
+                        let Some(card) = level.cards.get(idx).copied() else {
+                            return Err(SimError::CommandExecution {
+                                reason: "admitted pick index is no longer valid",
+                            });
+                        };
+                        (card, *index)
+                    }
+                    _ => break,
+                };
+                let env = self.commands.pop_front().expect("front exists");
+                self.apply_pick(card, index, &mut events)?;
+                applied.push(env.id);
+            }
+            Ok(BetweenTickOutcome {
+                tick: self.tick,
+                state: self.state.clone(),
+                ui_revision: self.ui_revision,
+                applied,
+                events,
+            })
+        })();
+        if result.is_err() {
+            *self = snapshot;
         }
-        Ok(BetweenTickOutcome {
-            tick: self.tick,
-            state: self.state.clone(),
-            ui_revision: self.ui_revision,
-            applied,
-            events,
-        })
+        result
     }
 
     fn apply_pick(
@@ -752,7 +784,16 @@ impl Game {
     /// render/frame delta.
     ///
     /// Outside `Playing`, returns typed [`TickOutcome::NoAdvance`] with no state, timer, RNG or
-    /// queue changes (`NoAdvance` leaves admitted commands queued).
+    /// queue changes (`NoAdvance` leaves admitted commands queued). In `Playing`, a queued modal
+    /// card pick is a typed `CommandExecution` error and leaves the entire controller unchanged;
+    /// hosts resolve it between ticks via [`Game::apply_between_tick_commands`].
+    ///
+    /// Failure atomicity: this prototype clones the complete controller into a staged transaction,
+    /// runs the ordered phases there, and commits only on `Ok`. Any `Err` (timer/pickup/currency/XP
+    /// overflow, cooldown arithmetic error, tick/UI-revision overflow, command error, etc.) drops
+    /// the staged copy; no authoritative field, timer, pickup, RNG stream/draw count, event or
+    /// queued command is altered. The cloning cost and replacement requirement are documented on
+    /// [`Game`].
     pub fn step_tick(&mut self) -> Result<TickOutcome, SimError> {
         if !matches!(self.state, PlayState::Playing) {
             return Ok(TickOutcome::NoAdvance(NoAdvance {
@@ -762,6 +803,15 @@ impl Game {
                 pending_commands: self.commands.len(),
             }));
         }
+        let mut staged = self.clone();
+        let report = staged.step_tick_in_place()?;
+        *self = staged;
+        Ok(TickOutcome::Stepped(report))
+    }
+
+    /// Execute one tick on a controller already cloned/staged by `step_tick` or
+    /// `advance_host_frame`. Private: any error is rolled back by the owning transaction.
+    fn step_tick_in_place(&mut self) -> Result<StepReport, SimError> {
         let next_tick = self.tick.checked_next()?;
         let mut events = Vec::new();
 
@@ -782,7 +832,7 @@ impl Game {
         // Explicit system order:
         // 1. named action/cooldown phase (auto-cast when ready, target/currency eligible)
         self.step_action(&mut events)?;
-        // 2. timer phase (due timers FIFO; insertion during this phase deferred)
+        // 2. timer phase (due timers in insertion order; insertion during this phase deferred)
         self.run_timer_phase(next_tick, &mut events)?;
         // 3. pickup phase (pickups resolved before the offer phase)
         self.collect_pickups(next_tick, &mut events)?;
@@ -792,11 +842,11 @@ impl Game {
         self.tick = next_tick;
         // A new target tick starts a fresh sequence space.
         self.expected_seq = Some(0);
-        Ok(TickOutcome::Stepped(StepReport {
+        Ok(StepReport {
             tick: next_tick,
             post_state: self.state.clone(),
             events,
-        }))
+        })
     }
 
     fn select_eligible_target(&self) -> Option<FoeId> {
@@ -978,25 +1028,25 @@ impl Game {
 
     /// Drive one host frame: cap frame time, emit complete ticks, stop catch-up immediately when a
     /// tick leaves `Playing`, and reset interpolation metadata/carry for re-entry.
+    ///
+    /// Frame atomicity (prototype): the complete controller is cloned before the frame's ticks.
+    /// If any tick returns `Err`, the earlier successful ticks of this frame are rolled back too,
+    /// host catch-up carry/interpolation are interrupted, and `Err` is returned with no partial
+    /// state/events exposed. On success the aggregate outcome carries all executed ticks/events.
+    /// The per-frame/per-tick clone cost is acknowledged; see [`Game`].
     pub fn advance_host_frame(
         &mut self,
         accumulator: &mut HostFrameAccumulator,
         frame_seconds: f64,
     ) -> Result<HostFrameOutcome, SimError> {
+        let frame_start = self.clone();
         let planned: FrameTicks = accumulator.begin_frame(self.is_playing(), frame_seconds)?;
         let mut ticks_executed = 0u32;
         let mut events = Vec::new();
         let mut interrupted = false;
         for _ in 0..planned.ticks {
-            let step = match self.step_tick() {
-                Ok(outcome) => outcome,
-                Err(err) => {
-                    accumulator.interrupt_catch_up();
-                    return Err(err);
-                }
-            };
-            match step {
-                TickOutcome::Stepped(report) => {
+            match self.step_tick_in_place() {
+                Ok(report) => {
                     ticks_executed += 1;
                     events.extend(report.events);
                     if !self.is_playing() {
@@ -1005,15 +1055,16 @@ impl Game {
                         break;
                     }
                 }
-                TickOutcome::NoAdvance(_) => {
+                Err(err) => {
+                    *self = frame_start;
                     accumulator.interrupt_catch_up();
-                    interrupted = true;
-                    break;
+                    return Err(err);
                 }
             }
         }
         if !interrupted && ticks_executed < planned.ticks {
             // Defensive: if something ended the loop early, never let unplayed ticks carry.
+            *self = frame_start;
             accumulator.interrupt_catch_up();
             interrupted = true;
         }
@@ -1059,7 +1110,7 @@ mod tests {
     use crate::opening::OpeningSkill;
     use crate::synthetic::GameTimer;
     use crate::synthetic::PickupEffect;
-    use crate::synthetic::{SyntheticFoe, SyntheticPickup, SyntheticTimer};
+    use crate::synthetic::{SyntheticFoe, SyntheticPickup, SyntheticRules, SyntheticTimer};
 
     fn session() -> SessionId {
         SessionId::new(77).unwrap()
@@ -1660,9 +1711,13 @@ mod tests {
             ..valid.clone()
         };
         let err = game
-            .apply_commands(vec![valid.clone(), bad_ui])
+            .apply_commands(vec![valid.clone(), bad_ui.clone()])
             .unwrap_err();
         assert_eq!(err.command_ids.len(), 2);
+        // Documented first-failure policy: all batch IDs are reported, but only the first invalid
+        // envelope's typed reason is returned (not one reason per envelope).
+        assert_eq!(err.reasons.len(), 1);
+        assert_eq!(err.reasons[0].command_id, bad_ui.id);
         assert!(matches!(
             err.reasons[0].kind,
             CommandRejectKind::StaleUiRevision { .. }
@@ -1928,5 +1983,338 @@ mod tests {
             TickOutcome::Stepped(_)
         ));
         assert_eq!(paused_game.view().tick(), tick(1));
+    }
+
+    #[test]
+    fn timer_currency_overflow_tick_is_failure_atomic_and_retry_preserves_effects() {
+        let scenario = SyntheticScenario {
+            hero_currency: u32::MAX,
+            timers: vec![SyntheticTimer {
+                due_tick: tick(1),
+                effect: GameTimer::AddCurrency { amount: 1 },
+            }],
+            pickups: vec![SyntheticPickup {
+                id: PickupId::new(3),
+                collect_tick: tick(1),
+                effect: PickupEffect::AddXp(10),
+            }],
+            ..SyntheticScenario::default()
+        };
+        let mut game = game_with(scenario, 0x1234_5678);
+        let before = game.export_save().unwrap();
+        // The initial GameInit state with max currency and an overflowing scheduled timer
+        // is constructible and saveable; the overflow is a typed tick-time error, not a hidden
+        // pre-save invalid state. Loading that exact snapshot round-trips unchanged.
+        assert_eq!(
+            Game::load_save(before.clone())
+                .unwrap()
+                .export_save()
+                .unwrap(),
+            before
+        );
+        assert_eq!(game.view().pending_timers(), 1);
+        assert_eq!(game.view().pending_pickups(), 1);
+        assert_eq!(game.view().gameplay_draws(), 0);
+
+        assert_eq!(game.step_tick().unwrap_err(), SimError::CurrencyOverflow);
+
+        // Entire exported state (including pending command queue, timers, pickups, RNG, queue seq)
+        // is byte-for-byte equivalent to before the failed tick.
+        let after = game.export_save().unwrap();
+        assert_eq!(after, before);
+        assert_eq!(game.view().tick(), tick(0));
+        assert_eq!(game.view().state(), &PlayState::Playing);
+        assert_eq!(game.view().pending_timers(), 1);
+        assert_eq!(game.view().pending_pickups(), 1);
+        assert_eq!(game.view().gameplay_draws(), 0);
+        // A second failing retry remains identical (no hidden consumption on first failure).
+        assert_eq!(game.step_tick().unwrap_err(), SimError::CurrencyOverflow);
+        assert_eq!(game.export_save().unwrap(), before);
+
+        // Fix only the initial currency in the saved snapshot and retry: both the timer and pickup
+        // effects must still be present, and the opening offer/RNG draws must occur once.
+        let mut fixed = before.clone();
+        fixed.payload.hero.currency = 0;
+        let mut retry = Game::load_save(fixed).unwrap();
+        let TickOutcome::Stepped(report) = retry.step_tick().unwrap() else {
+            panic!();
+        };
+        assert_eq!(report.tick, tick(1));
+        assert!(report.events.iter().any(|e| matches!(
+            e,
+            SimEvent::TimerFired {
+                effect: GameTimer::AddCurrency { amount: 1 },
+                ..
+            }
+        )));
+        assert!(report.events.iter().any(|e| matches!(
+            e,
+            SimEvent::PickupCollected {
+                pickup_id,
+                effect: PickupEffect::AddXp(10)
+            } if *pickup_id == PickupId::new(3)
+        )));
+        assert_eq!(retry.view().hero().currency, 1);
+        assert_eq!(retry.view().hero().xp, 10);
+        assert_eq!(retry.view().hero().pending_level_ups, 1);
+        assert_eq!(retry.view().gameplay_draws(), 3);
+        let view = retry.view();
+        assert!(
+            matches!(view.state(), PlayState::LevelUp(level) if level.offer == LevelUpOffer::OpeningFirstPick)
+        );
+    }
+
+    #[test]
+    fn currency_pickup_overflow_rolls_back_earlier_timer_phase_in_same_tick() {
+        let scenario = SyntheticScenario {
+            hero_currency: u32::MAX,
+            timers: vec![SyntheticTimer {
+                due_tick: tick(1),
+                effect: GameTimer::Record(7),
+            }],
+            pickups: vec![SyntheticPickup {
+                id: PickupId::new(4),
+                collect_tick: tick(1),
+                effect: PickupEffect::AddCurrency(1),
+            }],
+            ..SyntheticScenario::default()
+        };
+        let mut game = game_with(scenario, 0x1234_5678);
+        let before = game.export_save().unwrap();
+        assert_eq!(game.step_tick().unwrap_err(), SimError::CurrencyOverflow);
+        let after = game.export_save().unwrap();
+        // The earlier Record timer in the same staged tick must be restored, not silently lost,
+        // and no event or gameplay RNG draw leaks from the failed tick.
+        assert_eq!(after, before);
+        assert_eq!(game.view().pending_timers(), 1);
+        assert_eq!(game.view().pending_pickups(), 1);
+        assert_eq!(game.view().gameplay_draws(), 0);
+
+        let mut fixed = before.clone();
+        fixed.payload.hero.currency = 0;
+        let mut retry = Game::load_save(fixed).unwrap();
+        let TickOutcome::Stepped(report) = retry.step_tick().unwrap() else {
+            panic!();
+        };
+        let record_pos = report
+            .events
+            .iter()
+            .position(|e| {
+                matches!(
+                    e,
+                    SimEvent::TimerFired {
+                        effect: GameTimer::Record(7),
+                        ..
+                    }
+                )
+            })
+            .expect("timer event survives rollback");
+        let pickup_pos = report
+            .events
+            .iter()
+            .position(|e| matches!(e, SimEvent::PickupCollected { pickup_id, .. } if *pickup_id == PickupId::new(4)))
+            .expect("pickup event");
+        assert!(record_pos < pickup_pos);
+        assert_eq!(retry.view().hero().currency, 1);
+        assert_eq!(retry.view().pending_timers(), 0);
+        assert_eq!(retry.view().pending_pickups(), 0);
+    }
+
+    #[test]
+    fn xp_pickup_overflow_rolls_back_timer_pickup_and_rng_state() {
+        let scenario = SyntheticScenario {
+            hero_xp: u32::MAX,
+            timers: vec![SyntheticTimer {
+                due_tick: tick(1),
+                effect: GameTimer::Record(8),
+            }],
+            pickups: vec![SyntheticPickup {
+                id: PickupId::new(5),
+                collect_tick: tick(1),
+                effect: PickupEffect::AddXp(1),
+            }],
+            ..SyntheticScenario::default()
+        };
+        let mut game = game_with(scenario, 0);
+        let before = game.export_save().unwrap();
+        assert_eq!(game.step_tick().unwrap_err(), SimError::XpOverflow);
+        let after = game.export_save().unwrap();
+        assert_eq!(after, before);
+        assert_eq!(game.view().pending_timers(), 1);
+        assert_eq!(game.view().pending_pickups(), 1);
+        assert_eq!(game.view().gameplay_draws(), 0);
+        assert_eq!(game.view().tick(), tick(0));
+
+        let mut fixed = before.clone();
+        fixed.payload.hero.xp = 0;
+        let mut retry = Game::load_save(fixed).unwrap();
+        let TickOutcome::Stepped(report) = retry.step_tick().unwrap() else {
+            panic!();
+        };
+        assert!(report.events.iter().any(|e| matches!(
+            e,
+            SimEvent::TimerFired {
+                effect: GameTimer::Record(8),
+                ..
+            }
+        )));
+        assert!(report.events.iter().any(|e| matches!(
+            e,
+            SimEvent::PickupCollected { pickup_id, .. } if *pickup_id == PickupId::new(5)
+        )));
+        assert_eq!(retry.view().hero().xp, 1);
+        assert_eq!(retry.view().pending_timers(), 0);
+        assert_eq!(retry.view().pending_pickups(), 0);
+        assert!(matches!(
+            retry.view().state(),
+            PlayState::LevelUp(level) if level.offer == LevelUpOffer::OpeningFirstPick
+        ));
+    }
+
+    #[test]
+    fn earlier_action_phase_rolls_back_when_later_timer_overflows() {
+        let scenario = SyntheticScenario {
+            timers: vec![SyntheticTimer {
+                due_tick: tick(2),
+                effect: GameTimer::AddCurrency { amount: u32::MAX },
+            }],
+            ..SyntheticScenario::default()
+        };
+        let mut game = game_with(scenario, 0);
+        let _ = game.step_tick().unwrap(); // tick 1 opening LevelUp
+        game.apply_commands(vec![pick_command(&game, 1, 0)])
+            .unwrap();
+        let _ = game.apply_between_tick_commands().unwrap();
+        let before_tick2 = game.export_save().unwrap();
+        assert_eq!(before_tick2.payload.hero.currency, 10);
+        assert_eq!(game.view().foe(FoeId::new(1)).unwrap().health.current(), 30);
+        let action_before = game.view().hero().action.clone().unwrap();
+        assert_eq!(action_before.cooldown, Cooldown::ZERO);
+
+        assert_eq!(game.step_tick().unwrap_err(), SimError::CurrencyOverflow);
+        let after = game.export_save().unwrap();
+        assert_eq!(after, before_tick2);
+        // Action cast damage/currency spend/cooldown change must all be rolled back too.
+        assert_eq!(game.view().hero().currency, 10);
+        assert_eq!(game.view().foe(FoeId::new(1)).unwrap().health.current(), 30);
+        assert_eq!(
+            game.view().hero().action.as_ref().unwrap().cooldown,
+            Cooldown::ZERO
+        );
+        assert_eq!(game.view().pending_timers(), 1);
+        assert_eq!(game.view().tick(), tick(1));
+        assert_eq!(game.view().gameplay_draws(), 3);
+    }
+
+    #[test]
+    fn ui_revision_overflow_rolls_back_rng_draws_timer_pickup_offer_and_state() {
+        let scenario = SyntheticScenario {
+            timers: vec![SyntheticTimer {
+                due_tick: tick(1),
+                effect: GameTimer::Record(9),
+            }],
+            pickups: vec![SyntheticPickup {
+                id: PickupId::new(6),
+                collect_tick: tick(1),
+                effect: PickupEffect::AddXp(10),
+            }],
+            ..SyntheticScenario::default()
+        };
+        let mut game = game_with(scenario, 0x1234_5678);
+        game.ui_revision = u64::MAX;
+        let before = game.export_save().unwrap();
+        assert_eq!(game.step_tick().unwrap_err(), SimError::UiRevisionOverflow);
+        let after = game.export_save().unwrap();
+        // Offer phase already rolled opening cards (3 RNG draws) before bump_ui_revision failed;
+        // the whole transaction must restore RNG state, opening flag, timer, pickup and tick.
+        assert_eq!(after, before);
+        assert_eq!(game.view().gameplay_draws(), 0);
+        assert_eq!(game.view().tick(), tick(0));
+        assert_eq!(game.view().pending_timers(), 1);
+        assert_eq!(game.view().pending_pickups(), 1);
+        assert_eq!(game.view().state(), &PlayState::Playing);
+    }
+
+    #[test]
+    fn host_frame_later_tick_failure_rolls_back_prior_ticks_and_events() {
+        let scenario = SyntheticScenario {
+            timers: vec![SyntheticTimer {
+                due_tick: tick(3),
+                effect: GameTimer::AddCurrency { amount: u32::MAX },
+            }],
+            ..SyntheticScenario::default()
+        };
+        let mut game = game_with(scenario, 0);
+        let _ = game.step_tick().unwrap(); // tick 1 LevelUp
+        game.apply_commands(vec![pick_command(&game, 1, 0)])
+            .unwrap();
+        let _ = game.apply_between_tick_commands().unwrap();
+        let before_frame = game.export_save().unwrap();
+        let mut acc = HostFrameAccumulator::new();
+        // 0.2 s plans 6 ticks: tick 2 casts successfully, tick 3's timer overflows. The whole
+        // frame must roll back rather than leaving tick 2 committed without its events.
+        assert_eq!(
+            game.advance_host_frame(&mut acc, 0.2).unwrap_err(),
+            SimError::CurrencyOverflow
+        );
+        assert_eq!(game.export_save().unwrap(), before_frame);
+        assert_eq!(game.view().tick(), tick(1));
+        assert_eq!(game.view().hero().currency, 10);
+        assert_eq!(game.view().foe(FoeId::new(1)).unwrap().health.current(), 30);
+        assert_eq!(acc.carry_seconds(), 0.0);
+        assert!(!acc.interpolation().active);
+        assert!(acc.interpolation().reset_this_frame);
+    }
+
+    #[test]
+    fn between_tick_pick_error_rolls_back_queue_pop_and_state_without_poisoning() {
+        let mut game = game_default(0);
+        let _ = game.step_tick().unwrap(); // LevelUp opening, ui_revision 2
+        game.apply_commands(vec![pick_command(&game, 1, 0)])
+            .unwrap();
+        // Force the next ui_revision bump inside apply_pick to fail after the queue pop.
+        game.ui_revision = u64::MAX;
+        let before = game.export_save().unwrap();
+        assert_eq!(
+            game.apply_between_tick_commands().unwrap_err(),
+            SimError::UiRevisionOverflow
+        );
+        let after = game.export_save().unwrap();
+        assert_eq!(after, before);
+        assert_eq!(game.view().pending_command_count(), 1);
+        assert!(matches!(game.view().state(), PlayState::LevelUp(_)));
+        assert!(game.view().hero().action.is_none());
+        assert_eq!(game.view().tick(), tick(1));
+        assert_eq!(game.view().gameplay_draws(), 3);
+
+        // Restore a valid revision and retry: the preserved pending pick resolves exactly once.
+        game.ui_revision = 2;
+        let outcome = game.apply_between_tick_commands().unwrap();
+        assert_eq!(outcome.tick, tick(1));
+        assert!(matches!(outcome.state, PlayState::Playing));
+        assert_eq!(outcome.applied.len(), 1);
+        assert_eq!(game.view().pending_command_count(), 0);
+        assert!(game.view().hero().action.is_some());
+    }
+
+    #[test]
+    fn step_tick_error_preserves_pending_command_queue_unchanged() {
+        let mut game = game_default(0);
+        // Artificially place an admitted modal command in Playing for this rollback assertion
+        // (normal admission/load rejects that state). Direct stepping must error without consuming
+        // or otherwise altering the queued envelope or any other field.
+        let env = pick_command(&game, 33, 0);
+        game.seen_command_ids.insert(env.id);
+        game.commands.push_back(env);
+        let before = game.export_save().unwrap();
+        assert!(matches!(
+            game.step_tick(),
+            Err(SimError::CommandExecution { .. })
+        ));
+        let after = game.export_save().unwrap();
+        assert_eq!(after, before);
+        assert_eq!(game.view().pending_command_count(), 1);
+        assert_eq!(game.view().tick(), tick(0));
+        assert_eq!(game.view().gameplay_draws(), 0);
     }
 }

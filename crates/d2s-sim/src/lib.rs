@@ -16,11 +16,21 @@
 //!   Bolt), consuming one gameplay RNG draw per tree even for one-element candidate lists;
 //! - wrapping-32 mulberry32/fmix32 RNG evidence with named streams, draw counts, item-id salt
 //!   `0x1d5eed`, Shattered Light salt `5951975`, act-begin counting and isolated cosmetic RNG;
-//! - deterministic timer FIFO order and deferred timer-phase scheduling enforced by typestate.
+//! - deterministic timer insertion-order due selection (matching reference `runTimers` filter
+//!   order, not due-tick sorting) and deferred timer-phase scheduling enforced by typestate; the
+//!   `compile_fail` doctest pins only the borrow rule, while runtime phase tokens remain the
+//!   state-machine discipline;
+//! - failure-atomic prototype ticks and host frames (clone-and-commit rollback); the clone cost is
+//!   acknowledged and must be replaced by validated staging before large-state performance claims;
+//! - save/load of the synthetic prototype with preserved session/generation, pending commands,
+//!   exact sequence-suffix validation (`None` = exhausted after `u32::MAX`, never zero/default),
+//!   and explicit unsupported-resume handling.
 //!
 //! This is **not** a full Sorceress or Act I implementation, and no value in the synthetic
 //! encounter is claimed as a D2/D2 Survivors damage, rate, mana or XP rule. Unsupported
 //! behaviors (such as a later non-opening level-up card roll) fail explicitly and visibly.
+//! `ClientCommand`, `CommandEnvelope`, save envelopes and ID/tick types remain isolated mirrors of
+//! the in-progress `d2s-model` contract until the separately queued integration replaces them.
 //!
 //! Gate 1 stand-in types (`Tick`, `CommandId`, `SessionId`, `GenerationId`, `CommandEnvelope`,
 //! `ClientCommand`) mirror the contract in `docs/INTERFACES.md`, which assigns canonical
@@ -60,7 +70,7 @@ pub use ids::{
 pub use opening::{Card, OpeningSkill, SORCERESS_OPENING_CANDIDATES, SORCERESS_TREE_COUNT};
 pub use rng::{
     CosmeticRng, ITEM_ID_SALT, RngError, RngStreams, SHATTERED_LIGHT_SALT, SimRandom, StreamId,
-    StreamSnapshot,
+    StreamSnapshot, roll_seed,
 };
 pub use save::{
     ResumeSupport, SAVE_SCHEMA_VERSION, SYNTHETIC_CONTENT_VERSION, SaveError, SaveState,

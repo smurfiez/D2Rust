@@ -48,14 +48,18 @@ impl std::error::Error for FrameTimeError {}
 
 /// Presentation interpolation state produced by the host accumulator.
 ///
-/// `epoch` changes whenever interpolation metadata is reset (activated after a non-playing gap,
-/// or interrupted by a mid-frame exit from `Playing`). Consumers discard cached interpolation when
-/// the epoch changes. While not playing, `alpha` is `1.0` (draw at authoritative positions).
+/// `epoch` changes whenever interpolation metadata is reset (entering non-playing, resuming after
+/// a non-playing gap, or an interrupt reset from a mid-frame exit/error). Consumers discard cached
+/// interpolation when the epoch changes; `reset_this_frame` and the matching `FrameTicks::
+/// interpolation_reset` are true on exactly the frame where a reset occurred, including the frame
+/// that enters non-playing. While not playing, `alpha` is `1.0` (draw at authoritative
+/// positions).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct InterpolationMetadata {
     pub alpha: f64,
     pub epoch: u64,
-    /// True on the first frame that resumes playback / after an interrupt reset.
+    /// True on the frame that enters non-playing, the frame that resumes playback, or an
+    /// interrupt reset. Never true while silently changing `epoch`.
     pub reset_this_frame: bool,
     /// Whether the simulation is currently being advanced.
     pub active: bool,
@@ -83,7 +87,9 @@ pub struct FrameTicks {
     pub alpha: f64,
     /// True on the first playing frame after any non-playing frame (or initial start).
     pub resumed: bool,
-    /// Whether interpolation metadata was reset for this frame.
+    /// Whether interpolation metadata was reset for this frame. True both when entering
+    /// non-playing from an active playing state and when resuming playback; always reflects an
+    /// epoch change on this call.
     pub interpolation_reset: bool,
     /// Monotonic interpolation epoch, incremented on every reset.
     pub interpolation_epoch: u64,
@@ -126,8 +132,10 @@ impl HostFrameAccumulator {
     /// Begin a host frame.
     ///
     /// - Validates `frame_seconds` is finite and non-negative.
-    /// - While `playing == false`: emits zero ticks, zero carry and resets interpolation metadata;
-    ///   accumulated non-playing frame time is discarded.
+    /// - While `playing == false`: emits zero ticks, zero carry and resets interpolation metadata
+    ///   on entry from active play (`interpolation_reset`/`reset_this_frame` true on that frame);
+    ///   accumulated non-playing frame time is discarded and repeated paused frames do not bump
+    ///   the epoch again.
     /// - While `playing == true`: on resume resets interpolation and carry, then clamps frame time
     ///   to [`MAX_FRAME_SECONDS`] and emits complete ticks from carry + clamped time.
     pub fn begin_frame(
@@ -143,8 +151,11 @@ impl HostFrameAccumulator {
         }
 
         if !playing {
-            let was_active = self.was_playing || self.interpolation.active;
-            if was_active {
+            // Entering non-playing (from an active playing frame or after an interrupt) resets
+            // interpolation metadata and exposes that reset on this frame; staying non-playing
+            // does not bump the epoch again.
+            let entered_non_playing = self.was_playing || self.interpolation.active;
+            if entered_non_playing {
                 self.interpolation.epoch = self.interpolation.epoch.wrapping_add(1);
             }
             self.carry_seconds = 0.0;
@@ -152,7 +163,7 @@ impl HostFrameAccumulator {
             self.interpolation = InterpolationMetadata {
                 alpha: 1.0,
                 epoch: self.interpolation.epoch,
-                reset_this_frame: false,
+                reset_this_frame: entered_non_playing,
                 active: false,
             };
             return Ok(FrameTicks {
@@ -160,7 +171,7 @@ impl HostFrameAccumulator {
                 carry_seconds: 0.0,
                 alpha: 1.0,
                 resumed: false,
-                interpolation_reset: false,
+                interpolation_reset: entered_non_playing,
                 interpolation_epoch: self.interpolation.epoch,
             });
         }
@@ -287,12 +298,24 @@ mod tests {
         assert_eq!(first.ticks, 0);
         assert!(acc.carry_seconds() > 0.0);
         // Pause/level-up: every frame emits no ticks and clears carry, however long it lasts.
-        for _ in 0..20 {
+        let first_paused = acc.begin_frame(false, 0.2).unwrap();
+        assert_eq!(first_paused.ticks, 0);
+        assert_eq!(first_paused.interpolation_epoch, 2);
+        assert!(
+            first_paused.interpolation_reset,
+            "entering non-playing must expose the epoch reset"
+        );
+        assert!(acc.interpolation().reset_this_frame);
+        assert!(!first_paused.resumed);
+        for _ in 1..20 {
             let paused = acc.begin_frame(false, 0.2).unwrap();
             assert_eq!(paused.ticks, 0);
             assert_eq!(paused.carry_seconds, 0.0);
             assert_eq!(paused.alpha, 1.0);
             assert!(!paused.resumed);
+            assert_eq!(paused.interpolation_epoch, 2);
+            assert!(!paused.interpolation_reset);
+            assert!(!acc.interpolation().reset_this_frame);
             assert_eq!(acc.carry_seconds(), 0.0);
         }
         // Resume: interpolation metadata resets and no stale carry bursts out. 0.02 s is under one

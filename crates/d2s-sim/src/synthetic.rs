@@ -259,6 +259,8 @@ pub struct SyntheticScenario {
     pub rules: SyntheticRules,
     pub hero_health: u32,
     pub hero_currency: u32,
+    /// Initial synthetic XP (any `u32`; overflow on pickup addition is a typed tick error).
+    pub hero_xp: u32,
     pub foes: Vec<SyntheticFoe>,
     pub pickups: Vec<SyntheticPickup>,
     pub timers: Vec<SyntheticTimer>,
@@ -270,6 +272,7 @@ impl Default for SyntheticScenario {
             rules: SyntheticRules::default(),
             hero_health: SYNTHETIC_TEST_HERO_HEALTH,
             hero_currency: SYNTHETIC_TEST_CURRENCY,
+            hero_xp: 0,
             foes: vec![SyntheticFoe {
                 id: FoeId::new(1),
                 health: 30,

@@ -63,7 +63,7 @@ pub struct CommandReceipt {
     pub next_seq: Option<u32>,
 }
 
-/// Typed rejection reason for each offending envelope.
+/// Typed rejection reason for one offending envelope.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommandRejectReason {
     pub command_id: CommandId,
@@ -71,6 +71,12 @@ pub struct CommandRejectReason {
 }
 
 /// All-or-nothing rejection: nothing in the batch was queued and no sequence/id state changed.
+///
+/// Failure-report policy is explicitly **first-failure**: envelopes are validated in input order
+/// and the controller stops at the first invalid envelope. `command_ids` lists every envelope id in
+/// the rejected batch in input order, while `reasons` contains exactly that first failure (length
+/// one for every non-empty rejected batch). It is not a per-envelope list of all defects; fix the
+/// reported envelope before retrying. A valid empty batch is admitted with no mutation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommandRejection {
     pub command_ids: Vec<CommandId>,
