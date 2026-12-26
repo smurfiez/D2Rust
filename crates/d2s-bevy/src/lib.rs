@@ -28,14 +28,21 @@
 //!
 //! The Bevy feature set is deliberately restricted to Gate 0: no default
 //! features, no `multi_threaded`, no 3D/UI/audio/gamepad/PBR/glTF features.
-//! UI is therefore data-only in the bridge (`UiSnapshotView`) and is never
-//! interpolated.
+//! UI is therefore data-only in the bridge (`UiSnapshotView`, including the
+//! versioned semantic screen payload) and is never interpolated or rendered as
+//! game widgets.
 //!
 //! ## Feeding presentation frames: exact adapter contract
 //!
-//! A host (or client-api adapter) implements
-//! [`presentation::PresentationFrameCursor`] over the validated per-tick cursor
-//! and inserts [`presentation::PresentationFrameSource`] as a resource before
+//! The reviewed production adapter is
+//! [`presentation::ClientFrameAdapter`]: a host feeds it sealed
+//! `d2s_client_api::PublishedFrame` handles through a bounded
+//! [`presentation::SealedFrameSource`] (for example
+//! [`presentation::BoundedSealedFrameQueue`]), the adapter routes every frame
+//! through `d2s_client_api::FrameCursor` validation, then maps only accepted
+//! frames to [`presentation::PresentationFrameView`]. Hosts that need a custom
+//! cursor implement [`presentation::PresentationFrameCursor`] and insert
+//! [`presentation::PresentationFrameSource`] as a resource before
 //! running/updating the app. No `Command` type or event channel is introduced;
 //! the renderer pulls validated keyframe/delta views.
 //!
@@ -81,15 +88,20 @@ pub mod presentation;
 pub use bevy::app::{App, AppExit};
 
 pub use presentation::{
-    AnimSemanticView, AnimStateView, AppearanceView, ClassicPresentationPlugin, CosmeticEventView,
-    DeltaView, EntitySection, EntityUpdateView, FacingView, FrameHeaderView, FrameOutcome,
-    FrameRejection, GenerationId, KeyframeView, MAX_FRAMES_PER_UPDATE,
+    AdapterShared, AdapterStats, AdapterStatus, AnimSemanticView, AnimStateView, AppearanceView,
+    BoundedSealedFrameQueue, CardOfferView, ClassicPresentationPlugin, ClientAdapterError,
+    ClientFrameAdapter, ClientMapError, CosmeticEventKind, CosmeticEventPayloadView,
+    CosmeticEventView, DEFAULT_SEALED_QUEUE_CAPACITY, DeltaView, EntitySection, EntityUpdateView,
+    FacingView, FrameHeaderView, FrameOutcome, FrameRejection, GenerationId, HudUiView,
+    KeyframeRecoveryAdvice, KeyframeView, MAX_FRAMES_PER_UPDATE, MAX_SEALED_QUEUE_CAPACITY,
     PRESENTATION_VIEW_SCHEMA_VERSION, PositionView, PresentationAnimation, PresentationAppearance,
     PresentationBridge, PresentationEntityId, PresentationEntityRef, PresentationEntityState,
     PresentationEntityView, PresentationFacing, PresentationFrameCursor, PresentationFrameSource,
     PresentationFrameView, PresentationPayloadView, PresentationPlugin, PresentationSystems,
-    SessionId, SnapshotId, Tick, TickDurationView, UiScreenView, UiSnapshotView,
-    VerifiedPayloadDigest, VisualIdView,
+    SealedFrameSource, SealedQueueError, SessionId, SnapshotId, Tick, TickDurationView,
+    UI_SEMANTIC_VIEW_VERSION, UiScreenClass, UiScreenSemanticView, UiScreenView, UiSnapshotView,
+    UiTextIdView, UnknownUiScreenId, VerifiedPayloadDigest, VisualIdView, canonical_ui_text_id,
+    decode_ui_screen_class, map_tick,
 };
 
 /// Application name used by hosts for logical session/save identification.

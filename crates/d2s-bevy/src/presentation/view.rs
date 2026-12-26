@@ -1,13 +1,13 @@
 //! Stable renderer-facing view of accepted client-api presentation frames.
 //!
-//! `d2s-client-api` owns validation of the authoritative wire protocol. Until
-//! its per-tick validated cursor is available to this crate, the display bridge
-//! consumes this small, renderer-local view through [`super::PresentationFrameCursor`].
-//! The view deliberately defines its own schema constant and semantic types so
-//! no cross-crate constant has to move when the client-api protocol evolves:
-//! an adapter in the host/client-api layer maps an already-validated,
-//! self-contained keyframe or delta into these values (including the verified
-//! whole-payload SHA-256 digest).
+//! `d2s-client-api` owns validation of the authoritative wire protocol and its
+//! per-tick validated cursor; [`super::ClientFrameAdapter`] maps only
+//! cursor-accepted frames into this small, renderer-local view, which the
+//! display bridge consumes through [`super::PresentationFrameCursor`]. The view
+//! deliberately defines its own schema constant and semantic types so no
+//! cross-crate constant has to move when the client-api protocol evolves: an
+//! adapter maps an already-validated, self-contained keyframe or delta into
+//! these values (including the verified whole-payload SHA-256 digest).
 //!
 //! There is no command, authoritative input or simulation reference in this
 //! module. Renderer state is presentation-only and never written back.
@@ -196,10 +196,15 @@ pub struct VisualIdView(pub u32);
 /// this resolution while keeping spawn/static appearance update semantics.
 /// This type and its rendering are presentation-only: changing the placeholder
 /// resolution cannot affect simulation state, commands or saves.
+///
+/// `variant` preserves the client-api presentation variant alongside the
+/// semantic visual ID; real sprite/atlas selection consumes both later.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AppearanceView {
     /// Stable semantic visual ID.
     pub visual: VisualIdView,
+    /// Versioned visual variant from the projection.
+    pub variant: u16,
     /// Fill color in sRGB channels (0.0..=1.0).
     pub color_srgb: [f32; 3],
     /// Square edge length in logical pixels (both components > 0).
@@ -207,10 +212,21 @@ pub struct AppearanceView {
 }
 
 impl AppearanceView {
-    /// Creates a procedural placeholder appearance.
+    /// Creates a procedural placeholder appearance with the default variant 0.
     pub const fn placeholder(visual: u32, color_srgb: [f32; 3], size: [f32; 2]) -> Self {
+        Self::placeholder_with_variant(visual, 0, color_srgb, size)
+    }
+
+    /// Creates a procedural placeholder preserving the projection variant.
+    pub const fn placeholder_with_variant(
+        visual: u32,
+        variant: u16,
+        color_srgb: [f32; 3],
+        size: [f32; 2],
+    ) -> Self {
         Self {
             visual: VisualIdView(visual),
+            variant,
             color_srgb,
             size,
         }
@@ -384,11 +400,288 @@ impl EntityUpdateView {
 /// Opaque cosmetic presentation event token.
 ///
 /// Cosmetic events are droppable ordering hints, never game state. Their source
-/// order is preserved in [`DeltaView::cosmetic_events`]. Presentation-side
-/// cosmetic handling is intentionally allowed to differ or skip work without
-/// affecting simulation.
+/// order is preserved in [`DeltaView::cosmetic_events`] and
+/// [`KeyframeView::cosmetic_events`]. The token is the deterministic semantic
+/// event-kind tag from [`CosmeticEventKind::token`]; payload details live in
+/// the aligned `cosmetic_event_payloads` vector. Presentation-side cosmetic
+/// handling is intentionally allowed to differ or skip work without affecting
+/// simulation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct CosmeticEventView(pub u32);
+
+/// Versioned cosmetic event kind with deterministic ordinal tags.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CosmeticEventKind {
+    /// Spawn a cosmetic visual effect.
+    Effect,
+    /// Play a sound.
+    Sound,
+    /// Show floating text.
+    FloatingText,
+    /// Shake the presentation camera.
+    ScreenShake,
+}
+
+impl CosmeticEventKind {
+    /// Deterministic ordinal tag used as [`CosmeticEventView`] token.
+    pub const fn ordinal(self) -> u32 {
+        match self {
+            Self::Effect => 0,
+            Self::Sound => 1,
+            Self::FloatingText => 2,
+            Self::ScreenShake => 3,
+        }
+    }
+
+    /// Canonical opaque token for this event kind.
+    pub const fn token(self) -> CosmeticEventView {
+        CosmeticEventView(self.ordinal())
+    }
+
+    /// Decodes a token ordinal; unknown tags are explicitly rejected.
+    pub const fn from_ordinal(ordinal: u32) -> Option<Self> {
+        match ordinal {
+            0 => Some(Self::Effect),
+            1 => Some(Self::Sound),
+            2 => Some(Self::FloatingText),
+            3 => Some(Self::ScreenShake),
+            _ => None,
+        }
+    }
+}
+
+/// Renderer-local cosmetic event payload preserving source order with tokens.
+///
+/// These are presentation-only droppable hints; they never affect simulation.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CosmeticEventPayloadView {
+    /// Cosmetic effect spawn.
+    Effect {
+        /// Semantic visual ID.
+        visual: VisualIdView,
+        /// Versioned visual variant.
+        variant: u16,
+        /// Display-space position.
+        position: PositionView,
+    },
+    /// Sound event, optionally positional.
+    Sound {
+        /// Opaque semantic sound ID.
+        sound: u32,
+        /// Versioned sound variant.
+        variant: u16,
+        /// Optional display-space position.
+        position: Option<PositionView>,
+    },
+    /// Floating text template plus numeric value.
+    FloatingText {
+        /// Opaque semantic floating-text template ID.
+        text: u16,
+        /// Displayed numeric value.
+        value: i32,
+        /// Display-space position.
+        position: PositionView,
+    },
+    /// Bounded presentation camera shake.
+    ScreenShake {
+        /// Shake strength.
+        strength: u16,
+        /// Shake duration in ticks.
+        duration_ticks: u32,
+    },
+}
+
+impl CosmeticEventPayloadView {
+    /// Semantic kind of this payload.
+    pub const fn kind(&self) -> CosmeticEventKind {
+        match self {
+            Self::Effect { .. } => CosmeticEventKind::Effect,
+            Self::Sound { .. } => CosmeticEventKind::Sound,
+            Self::FloatingText { .. } => CosmeticEventKind::FloatingText,
+            Self::ScreenShake { .. } => CosmeticEventKind::ScreenShake,
+        }
+    }
+}
+
+/// Version of the renderer-local semantic UI projection mapping.
+///
+/// This versions the representation of semantic screen data carried in
+/// [`UiSnapshotView::semantic`] and the canonical [`UiScreenClass`] ordinal
+/// table, independently of the client-api wire UI schema.
+pub const UI_SEMANTIC_VIEW_VERSION: u16 = 1;
+
+/// Stable semantic UI screen class with deterministic canonical ordinals.
+///
+/// All six client-api UI screens have an explicit entry in one canonical
+/// table. `None` is the explicit empty screen; every present screen uses a
+/// deterministic `UiScreenView::Present` id (`1..=5`) and is never conflated
+/// with `None`. Unknown present ids decode to a typed error rather than an
+/// empty screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum UiScreenClass {
+    /// Explicitly empty screen.
+    None,
+    /// Main menu screen.
+    MainMenu,
+    /// In-run HUD screen.
+    Hud,
+    /// Level-up card choice screen.
+    LevelUp,
+    /// Pause screen.
+    Pause,
+    /// Death screen.
+    Death,
+}
+
+/// Error decoding an unknown opaque UI screen id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnknownUiScreenId {
+    /// Unknown screen identifier.
+    pub screen_id: u32,
+}
+
+impl core::fmt::Display for UnknownUiScreenId {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "unknown presentation UI screen id {}", self.screen_id)
+    }
+}
+
+impl std::error::Error for UnknownUiScreenId {}
+
+impl UiScreenClass {
+    /// Deterministic ordinal of this class in the versioned canonical table.
+    pub const fn ordinal(self) -> u32 {
+        match self {
+            Self::None => 0,
+            Self::MainMenu => 1,
+            Self::Hud => 2,
+            Self::LevelUp => 3,
+            Self::Pause => 4,
+            Self::Death => 5,
+        }
+    }
+
+    /// Canonical opaque `screen_id` for `UiScreenView::Present`; `None` is the
+    /// explicit empty screen `UiScreenView::None`.
+    pub const fn canonical_screen_id(self) -> Option<u32> {
+        match self {
+            Self::None => None,
+            Self::MainMenu => Some(1),
+            Self::Hud => Some(2),
+            Self::LevelUp => Some(3),
+            Self::Pause => Some(4),
+            Self::Death => Some(5),
+        }
+    }
+
+    /// Decodes an opaque present screen id; unknown ids are a typed error.
+    pub const fn from_screen_id(screen_id: u32) -> Result<Self, UnknownUiScreenId> {
+        match screen_id {
+            1 => Ok(Self::MainMenu),
+            2 => Ok(Self::Hud),
+            3 => Ok(Self::LevelUp),
+            4 => Ok(Self::Pause),
+            5 => Ok(Self::Death),
+            other => Err(UnknownUiScreenId { screen_id: other }),
+        }
+    }
+
+    /// Decodes a complete view screen; unknown present ids are a typed error,
+    /// never conflated with `UiScreenView::None`.
+    pub const fn from_screen_view(view: &UiScreenView) -> Result<Self, UnknownUiScreenId> {
+        match view {
+            UiScreenView::None => Ok(Self::None),
+            UiScreenView::Present { screen_id } => Self::from_screen_id(*screen_id),
+        }
+    }
+
+    /// The canonical view screen value for this class.
+    pub const fn screen_view(self) -> UiScreenView {
+        match self.canonical_screen_id() {
+            None => UiScreenView::None,
+            Some(screen_id) => UiScreenView::Present { screen_id },
+        }
+    }
+}
+
+/// Opaque semantic UI text/template identifier (card title/description).
+///
+/// Text resolution belongs to presentation content, not this bridge; the ID is
+/// preserved unchanged as an opaque semantic identifier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct UiTextIdView(pub u16);
+
+/// Complete HUD presentation values (data only; no game widgets are claimed).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct HudUiView {
+    /// Current life.
+    pub life: u32,
+    /// Maximum life.
+    pub max_life: u32,
+    /// Current mana.
+    pub mana: u32,
+    /// Maximum mana.
+    pub max_mana: u32,
+    /// Character level.
+    pub level: u32,
+    /// Current experience.
+    pub experience: u64,
+    /// Experience required for the next level.
+    pub experience_to_next: u64,
+    /// Collected gold.
+    pub gold: u64,
+    /// Kill count.
+    pub kills: u32,
+    /// Elapsed run ticks.
+    pub elapsed_ticks: u64,
+}
+
+/// One level-up card offer with opaque semantic title/description IDs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CardOfferView {
+    /// Semantic visual ID for the card.
+    pub visual: VisualIdView,
+    /// Versioned card visual variant.
+    pub variant: u16,
+    /// Opaque semantic title text/template ID.
+    pub title: UiTextIdView,
+    /// Opaque semantic description text/template ID.
+    pub description: UiTextIdView,
+}
+
+/// Complete renderer-local semantic UI screen view.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum UiScreenSemanticView {
+    /// Explicitly empty screen.
+    None,
+    /// Main menu.
+    MainMenu,
+    /// In-run HUD with complete values.
+    Hud(HudUiView),
+    /// Level-up card offers with opaque semantic text IDs.
+    LevelUp {
+        /// Card offers in projection order.
+        offers: Vec<CardOfferView>,
+    },
+    /// Pause screen.
+    Pause,
+    /// Death screen.
+    Death,
+}
+
+impl UiScreenSemanticView {
+    /// Semantic screen class of this value.
+    pub fn class(&self) -> UiScreenClass {
+        match self {
+            Self::None => UiScreenClass::None,
+            Self::MainMenu => UiScreenClass::MainMenu,
+            Self::Hud(_) => UiScreenClass::Hud,
+            Self::LevelUp { .. } => UiScreenClass::LevelUp,
+            Self::Pause => UiScreenClass::Pause,
+            Self::Death => UiScreenClass::Death,
+        }
+    }
+}
 
 /// Complete current UI screen carried by a keyframe or full UI revision.
 ///
@@ -403,6 +696,13 @@ pub struct UiSnapshotView {
     pub revision: u64,
     /// Complete screen; `None` models the empty `UiScreen::None` screen.
     pub screen: UiScreenView,
+    /// Complete semantic screen mapped by the client-api adapter.
+    ///
+    /// `None` means a host-opaque/legacy screen without semantic data (for
+    /// example the public [`Self::screen`] test/helper constructor). The
+    /// client-api adapter always populates this so HUD values, card offers and
+    /// opaque title/description IDs are never dropped.
+    pub semantic: Option<UiScreenSemanticView>,
 }
 
 impl UiSnapshotView {
@@ -411,6 +711,7 @@ impl UiSnapshotView {
         Self {
             revision: 0,
             screen: UiScreenView::None,
+            semantic: None,
         }
     }
 
@@ -419,7 +720,31 @@ impl UiSnapshotView {
         Self {
             revision,
             screen: UiScreenView::Present { screen_id },
+            semantic: None,
         }
+    }
+
+    /// Builds a complete snapshot from the canonical semantic screen value.
+    ///
+    /// The opaque screen identifier is derived from the single canonical
+    /// [`UiScreenClass`] table, so the semantic content and screen id cannot
+    /// disagree.
+    pub fn from_semantic(revision: u64, semantic: UiScreenSemanticView) -> Self {
+        let class = semantic.class();
+        Self {
+            revision,
+            screen: class.screen_view(),
+            semantic: Some(semantic),
+        }
+    }
+
+    /// Whether the complete screen value changed (ignoring revision).
+    ///
+    /// Compares both the opaque screen id and complete semantic screen where
+    /// present, so HUD/card content changes are not mistaken for identical
+    /// screens.
+    pub fn screen_changed(&self, other: &Self) -> bool {
+        self.screen != other.screen || self.semantic != other.semantic
     }
 }
 
@@ -451,12 +776,44 @@ pub struct KeyframeView {
     pub entities: Vec<PresentationEntityView>,
     /// Complete current UI, including the explicit empty screen.
     pub ui: UiSnapshotView,
+    /// Source-ordered cosmetic events admitted with this keyframe.
+    ///
+    /// Empty for ordinary keyframes without events and for idempotent replay
+    /// (receipt events are delivered once, never replayed).
+    pub cosmetic_events: Vec<CosmeticEventView>,
+    /// Aligned source-ordered payloads for [`Self::cosmetic_events`].
+    ///
+    /// When populated this vector has the same length and order as
+    /// `cosmetic_events`, and each token equals `payload.kind().token()`.
+    /// Host-constructed views may leave it empty for opaque token-only
+    /// events; [`super::ClientFrameAdapter`] always populates it.
+    pub cosmetic_event_payloads: Vec<CosmeticEventPayloadView>,
 }
 
 impl KeyframeView {
-    /// Creates a keyframe payload.
+    /// Creates a keyframe payload with no cosmetic events.
     pub const fn new(entities: Vec<PresentationEntityView>, ui: UiSnapshotView) -> Self {
-        Self { entities, ui }
+        Self {
+            entities,
+            ui,
+            cosmetic_events: Vec::new(),
+            cosmetic_event_payloads: Vec::new(),
+        }
+    }
+
+    /// Creates a keyframe payload carrying source-ordered cosmetic events.
+    pub fn with_cosmetic_events(
+        entities: Vec<PresentationEntityView>,
+        ui: UiSnapshotView,
+        cosmetic_events: Vec<CosmeticEventView>,
+        cosmetic_event_payloads: Vec<CosmeticEventPayloadView>,
+    ) -> Self {
+        Self {
+            entities,
+            ui,
+            cosmetic_events,
+            cosmetic_event_payloads,
+        }
     }
 }
 
@@ -471,6 +828,13 @@ pub struct DeltaView {
     pub retired: Vec<PresentationEntityId>,
     /// Ordered, droppable cosmetic hints.
     pub cosmetic_events: Vec<CosmeticEventView>,
+    /// Aligned source-ordered payloads for [`Self::cosmetic_events`].
+    ///
+    /// When populated this vector has the same length and order as
+    /// `cosmetic_events`, and each token equals `payload.kind().token()`.
+    /// Host-constructed views may leave it empty for opaque token-only
+    /// events; [`super::ClientFrameAdapter`] always populates it.
+    pub cosmetic_event_payloads: Vec<CosmeticEventPayloadView>,
     /// `Some` replaces the complete UI; `None` keeps the last keyframe/update UI.
     pub ui: Option<UiSnapshotView>,
 }
@@ -483,6 +847,7 @@ impl DeltaView {
             updates: Vec::new(),
             retired: Vec::new(),
             cosmetic_events: Vec::new(),
+            cosmetic_event_payloads: Vec::new(),
             ui: None,
         }
     }

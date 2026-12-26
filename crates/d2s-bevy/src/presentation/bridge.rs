@@ -28,10 +28,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use bevy::prelude::Resource;
 
 use super::view::{
-    AnimStateView, AppearanceView, CosmeticEventView, DeltaView, EntityUpdateView, FacingView,
-    FrameHeaderView, GenerationId, KeyframeView, PRESENTATION_VIEW_SCHEMA_VERSION, PositionView,
-    PresentationEntityId, PresentationEntityView, PresentationFrameView, PresentationPayloadView,
-    SessionId, SnapshotId, Tick, TickDurationView, UiSnapshotView, VerifiedPayloadDigest,
+    AnimStateView, AppearanceView, CosmeticEventPayloadView, CosmeticEventView, DeltaView,
+    EntityUpdateView, FacingView, FrameHeaderView, GenerationId, KeyframeView,
+    PRESENTATION_VIEW_SCHEMA_VERSION, PositionView, PresentationEntityId, PresentationEntityView,
+    PresentationFrameView, PresentationPayloadView, SessionId, SnapshotId, Tick, TickDurationView,
+    UiSnapshotView, VerifiedPayloadDigest,
 };
 
 /// Entity-list section named by [`FrameRejection::NonCanonicalOrder`].
@@ -359,6 +360,7 @@ pub struct PresentationBridge {
     entities: BTreeMap<PresentationEntityId, PresentationEntityState>,
     ui: UiSnapshotView,
     last_cosmetic_events: Vec<CosmeticEventView>,
+    last_cosmetic_event_payloads: Vec<CosmeticEventPayloadView>,
     last_rejection: Option<FrameRejection>,
     history: GenerationHistory,
     render_epoch: u64,
@@ -376,6 +378,7 @@ impl Default for PresentationBridge {
             entities: BTreeMap::new(),
             ui: UiSnapshotView::none(),
             last_cosmetic_events: Vec::new(),
+            last_cosmetic_event_payloads: Vec::new(),
             last_rejection: None,
             history: GenerationHistory::default(),
             render_epoch: 0,
@@ -430,9 +433,17 @@ impl PresentationBridge {
         &self.ui
     }
 
-    /// Latest accepted delta's cosmetic hints in explicit source order.
+    /// Latest accepted frame's cosmetic hints in explicit source order.
     pub fn last_cosmetic_events(&self) -> &[CosmeticEventView] {
         &self.last_cosmetic_events
+    }
+
+    /// Latest accepted frame's cosmetic payloads aligned with
+    /// [`Self::last_cosmetic_events`]. When the source frame supplied
+    /// payloads, this vector has the same length and order and each token
+    /// equals `payload.kind().token()`.
+    pub fn last_cosmetic_event_payloads(&self) -> &[CosmeticEventPayloadView] {
+        &self.last_cosmetic_event_payloads
     }
 
     /// Rejection that caused the current latch (or the first rejection after a
@@ -733,7 +744,7 @@ impl PresentationBridge {
                     got: ui.revision,
                 }));
             }
-            if ui.screen == self.ui.screen {
+            if !ui.screen_changed(&self.ui) {
                 return Err(self.reject(FrameRejection::UiNotChanged {
                     revision: ui.revision,
                 }));
@@ -788,7 +799,8 @@ impl PresentationBridge {
         }
         self.next_serial = next_serial;
         self.ui = keyframe.ui;
-        self.last_cosmetic_events.clear();
+        self.last_cosmetic_events = keyframe.cosmetic_events;
+        self.last_cosmetic_event_payloads = keyframe.cosmetic_event_payloads;
         self.accepted = Some(AcceptedFrame {
             schema: header.schema,
             kind: AcceptedKind::Keyframe,
@@ -869,6 +881,7 @@ impl PresentationBridge {
         }
         self.next_serial = next_serial;
         self.last_cosmetic_events = delta.cosmetic_events;
+        self.last_cosmetic_event_payloads = delta.cosmetic_event_payloads;
         if let Some(ui) = delta.ui {
             self.ui = ui;
         }
@@ -1030,7 +1043,7 @@ fn validate_keyframe(
                 got: keyframe.ui.revision,
             });
         }
-        if keyframe.ui.screen != current_ui.screen && keyframe.ui.revision <= current_ui.revision {
+        if keyframe.ui.screen_changed(current_ui) && keyframe.ui.revision <= current_ui.revision {
             return Err(FrameRejection::UiRevisionNotIncreasing {
                 previous: current_ui.revision,
                 got: keyframe.ui.revision,
@@ -1312,6 +1325,7 @@ mod tests {
             updates: vec![EntityUpdateView::new(id1).with_position(PositionView::new(10.0, 0.0))],
             retired: vec![id2],
             cosmetic_events: vec![CosmeticEventView(7), CosmeticEventView(8)],
+            cosmetic_event_payloads: Vec::new(),
             ui: Some(UiSnapshotView::screen(2, 11)),
         };
         let outcome = bridge
