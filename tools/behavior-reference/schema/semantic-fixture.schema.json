@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:d2rust:semantic-fixture:v1",
   "title": "D2Rust Gate 0 semantic fixture",
-  "description": "Documentation schema for tools/behavior-reference/lib/validate-fixture.mjs. The validator is authoritative and additionally checks reference pins, evidence hashes/quotes, content hashes, strict manifest structure/policy, command ordering, safe-integer identity fields, seed-stream consistency and forbidden legacy/media fields. Non-integer stat values in expected_outcomes remain allowed; RNG seeds, command seq/tick and byte counts are exact safe integers (maximum Number.MAX_SAFE_INTEGER).",
+  "description": "Documentation schema for tools/behavior-reference/lib/validate-fixture.mjs. The validator is authoritative and additionally checks reference pins, evidence hashes/quotes, content hashes, strict manifest structure/policy, command ordering, safe-integer identity fields, operator value semantics, seed-stream consistency and forbidden legacy/media fields. equals outcome values are general stat/visible values and may be non-integer; count_equals values, RNG seeds, command seq/tick and byte counts are exact safe integers (maximum Number.MAX_SAFE_INTEGER); contains values must be non-null non-empty member expectations.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -145,9 +145,12 @@
               "equals",
               "contains",
               "count_equals"
-            ]
+            ],
+            "description": "equals: any JSON value; contains: positive membership of a non-null, non-empty scalar/object/array member expectation (array element, object subset, or substring); count_equals: exact non-negative safe-integer count."
           },
-          "value": {},
+          "value": {
+            "description": "Expected outcome value. Operator-specific typing is enforced by allOf below: count_equals requires an exact safe non-negative integer; contains requires a non-null non-empty member expectation; equals accepts any stat/visible JSON value."
+          },
           "evidence": {
             "type": "array",
             "minItems": 1,
@@ -155,7 +158,78 @@
               "type": "string"
             }
           }
-        }
+        },
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "op": {
+                  "const": "count_equals"
+                }
+              },
+              "required": [
+                "op"
+              ]
+            },
+            "then": {
+              "properties": {
+                "value": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991,
+                  "description": "Exact count in the JavaScript safe-integer domain."
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "op": {
+                  "const": "contains"
+                }
+              },
+              "required": [
+                "op"
+              ]
+            },
+            "then": {
+              "properties": {
+                "value": {
+                  "not": {
+                    "type": "null"
+                  },
+                  "allOf": [
+                    {
+                      "if": {
+                        "type": "string"
+                      },
+                      "then": {
+                        "minLength": 1
+                      }
+                    },
+                    {
+                      "if": {
+                        "type": "array"
+                      },
+                      "then": {
+                        "minItems": 1
+                      }
+                    },
+                    {
+                      "if": {
+                        "type": "object"
+                      },
+                      "then": {
+                        "minProperties": 1
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        ]
       }
     },
     "evidence": {

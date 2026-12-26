@@ -95,6 +95,31 @@
         "wiki.skill-systems.first-card",
         "wiki.a-run.level-ups"
       ]
+    },
+    {
+      "id": "barbarian.learned_skills.count.mechanic",
+      "surface": "mechanic",
+      "target": "player.learned_skills",
+      "op": "count_equals",
+      "value": 0,
+      "evidence": [
+        "wiki.skill-systems.first-card",
+        "wiki.a-run.level-ups"
+      ]
+    },
+    {
+      "id": "barbarian.first_hand.contains.visible",
+      "surface": "visible",
+      "target": "run.first_hand",
+      "op": "contains",
+      "value": {
+        "one_per_tree": true,
+        "tree_count": 3
+      },
+      "evidence": [
+        "wiki.skill-systems.first-card",
+        "wiki.a-run.level-ups"
+      ]
     }
   ],
   "evidence": [

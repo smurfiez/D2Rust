@@ -25,6 +25,21 @@ export const VERIFICATION_MODES = Object.freeze([
   'schema-only',
   'schema-only+content-hash',
 ]);
+// Typed outcome operators/surfaces and exact structural key lists are exported
+// so tests can keep the documentation JSON Schema and docs from drifting away
+// from the authoritative validator.
+export const OUTCOME_OPS = Object.freeze(['equals', 'contains', 'count_equals']);
+export const OUTCOME_SURFACES = Object.freeze(['visible', 'mechanic']);
+export const FIXTURE_TOP_LEVEL_KEYS = Object.freeze([
+  'schema', 'fixture_id', 'status', 'description', 'reference', 'content',
+  'initial_state', 'seed_streams', 'commands', 'expected_outcomes', 'evidence', 'not_asserted',
+]);
+export const CONTENT_BINDING_KEYS = Object.freeze(['schema', 'content_hash', 'record_ids']);
+export const SEED_STREAM_KEYS = Object.freeze(['name', 'seed', 'draws_asserted']);
+export const COMMAND_KEYS = Object.freeze(['seq', 'tick', 'type', 'payload']);
+export const OUTCOME_KEYS = Object.freeze(['id', 'surface', 'target', 'op', 'value', 'evidence']);
+export const EVIDENCE_KEYS = Object.freeze(['id', 'path', 'sha256', 'bytes', 'claim', 'quote']);
+export const NOT_ASSERTED_KEYS = Object.freeze(['topic', 'reason']);
 
 export class FixtureValidationError extends Error {
   constructor(code, path, message) {
@@ -100,16 +115,8 @@ const SEED_STREAM_PATTERN = /^[a-z][a-z0-9_]*(?:\.[a-z0-9_]+)*$/;
 const COMMAND_TYPE_PATTERN = /^[a-z][a-z0-9_]*(?:\.[a-z0-9_]+)+$/;
 const SOURCE_ID_PATTERN = /^[a-z][a-z0-9_-]*(?:\.[a-z0-9_-]+)+$/;
 
-const TOP_LEVEL_KEYS = [
-  'schema', 'fixture_id', 'status', 'description', 'reference', 'content',
-  'initial_state', 'seed_streams', 'commands', 'expected_outcomes', 'evidence', 'not_asserted',
-];
-const CONTENT_KEYS = ['schema', 'content_hash', 'record_ids'];
-const SEED_STREAM_KEYS = ['name', 'seed', 'draws_asserted'];
-const COMMAND_KEYS = ['seq', 'tick', 'type', 'payload'];
-const OUTCOME_KEYS = ['id', 'surface', 'target', 'op', 'value', 'evidence'];
-const EVIDENCE_KEYS = ['id', 'path', 'sha256', 'bytes', 'claim', 'quote'];
-const NOT_ASSERTED_KEYS = ['topic', 'reason'];
+const TOP_LEVEL_KEYS = FIXTURE_TOP_LEVEL_KEYS;
+const CONTENT_KEYS = CONTENT_BINDING_KEYS;
 
 const MANIFEST_KEYS = ['schema', 'reference', 'sources', 'records', 'content_hash'];
 const MANIFEST_SOURCE_KEYS = ['id', 'kind', 'uri', 'sha256', 'bytes', 'build', 'build_match'];
@@ -276,6 +283,38 @@ function validateCommands(fixture) {
   });
 }
 
+function validateContainsValue(value, path) {
+  if (value === null || value === undefined) {
+    fail('OUTCOME_CONTAINS_VALUE_INVALID', path, 'contains value must be a non-null member expectation');
+  }
+  if (typeof value === 'string') {
+    if (value.length === 0) {
+      fail('OUTCOME_CONTAINS_VALUE_INVALID', path, 'contains value string must not be empty');
+    }
+    return;
+  }
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) {
+      fail('OUTCOME_CONTAINS_VALUE_INVALID', path, 'contains value number must be finite');
+    }
+    return;
+  }
+  if (typeof value === 'boolean') return;
+  if (Array.isArray(value)) {
+    if (value.length === 0) {
+      fail('OUTCOME_CONTAINS_VALUE_INVALID', path, 'contains value array must not be empty');
+    }
+    return;
+  }
+  if (typeof value === 'object') {
+    if (Object.keys(value).length === 0) {
+      fail('OUTCOME_CONTAINS_VALUE_INVALID', path, 'contains value object must not be empty');
+    }
+    return;
+  }
+  fail('OUTCOME_CONTAINS_VALUE_INVALID', path, `contains value type ${typeof value} is not a JSON member expectation`);
+}
+
 function validateOutcomes(fixture, evidenceIds) {
   if (!Array.isArray(fixture.expected_outcomes) || fixture.expected_outcomes.length === 0) {
     fail('OUTCOMES_REQUIRED', 'expected_outcomes', 'expected_outcomes must be a non-empty array');
@@ -288,19 +327,31 @@ function validateOutcomes(fixture, evidenceIds) {
     const id = requireString(outcome.id, `${path}.id`, 'outcome id', { pattern: RECORD_ID_PATTERN });
     if (ids.has(id)) fail('OUTCOME_ID_DUPLICATE', `${path}.id`, `duplicate outcome id ${id}`);
     ids.add(id);
-    if (outcome.surface !== 'visible' && outcome.surface !== 'mechanic') {
-      fail('OUTCOME_SURFACE_INVALID', `${path}.surface`, 'outcome surface must be "visible" or "mechanic"');
+    if (!OUTCOME_SURFACES.includes(outcome.surface)) {
+      fail('OUTCOME_SURFACE_INVALID', `${path}.surface`, `outcome surface must be one of ${OUTCOME_SURFACES.join(', ')}`);
     }
     requireString(outcome.target, `${path}.target`, 'outcome target', { pattern: RECORD_ID_PATTERN });
-    if (!['equals', 'contains', 'count_equals'].includes(outcome.op)) {
-      fail('OUTCOME_OP_INVALID', `${path}.op`, 'outcome op must be equals, contains, or count_equals');
+    if (!OUTCOME_OPS.includes(outcome.op)) {
+      fail('OUTCOME_OP_INVALID', `${path}.op`, `outcome op must be one of ${OUTCOME_OPS.join(', ')}`);
     }
     if (!Object.prototype.hasOwnProperty.call(outcome, 'value')) {
       fail('FIELD_REQUIRED', `${path}.value`, 'expected outcome requires a value');
     }
-    // Outcome values are general stat/visible values: legitimate non-integer
-    // numbers (e.g. 1.5 life per level) remain allowed; identity fields above
-    // are the exact-integer category.
+    // Operator value typing:
+    // - equals carries any stat/visible JSON value; legitimate non-integer
+    //   stats (e.g. 1.5 life per level) stay allowed.
+    // - contains is a positive membership expectation for a collection/string
+    //   target: the expected member must be a non-null non-empty scalar/object
+    //   (empty strings, arrays and objects would match everything).
+    // - count_equals is an exact non-negative safe-integer count.
+    if (outcome.op === 'count_equals') {
+      requireSafeInteger(outcome.value, `${path}.value`, 'count_equals value', {
+        min: 0,
+        code: 'OUTCOME_COUNT_INVALID',
+      });
+    } else if (outcome.op === 'contains') {
+      validateContainsValue(outcome.value, `${path}.value`);
+    }
     if (outcome.evidence !== undefined) {
       if (!Array.isArray(outcome.evidence) || outcome.evidence.length === 0) {
         fail('FIELD_INVALID', `${path}.evidence`, 'outcome evidence must be a non-empty array of evidence ids');
