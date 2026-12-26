@@ -1,75 +1,132 @@
-//! Controller-owned save/load for the Gate 1 synthetic prototype.
+//! Controller save/load using the canonical `d2s-model` save envelope/header.
 //!
-//! The canonical `SaveState` envelope belongs to `d2s-model` in
-//! `docs/INTERFACES.md`; this module is the Gate 1 stand-in while the model crate is not yet
-//! integrated. It preserves every field the contract requires for a resumable save:
-//! save-schema/content versions, `SessionId`/`GenerationId`, post-step tick and authoritative UI
-//! revision, phase/state, named RNG stream states and draw counts, scheduled timers, pickups and
-//! **admitted-but-not-yet-executed `CommandEnvelope`s** in emission order. Loading preserves the
-//! saved session/generation so pending envelopes stay valid instead of becoming stale.
+//! `Game::export_save` produces a real `SaveState<SimSavePayload>` whose `SaveStateHeader`
+//! carries:
+//! - save schema version and the bound content version token (verified
+//!   `d2rust.content/1:<hash>` or the explicit synthetic prototype test token);
+//! - preserved `SessionId`/`GenerationId`, post-step `Tick` and typed controller
+//!   `ui_revision` in `SaveIdentity`;
+//! - admitted-but-not-yet-executed canonical `CommandEnvelope`s in emission order;
+//! - the canonical session-scoped `CommandLedger` snapshot (global seen `CommandId` history and
+//!   per-target-tick `seq` cursors, including executed history);
+//! - the generation-scoped `PresentationSlotAllocator` (high-water allocation limit and
+//!   tombstone slots).
 //!
-//! Scope honesty: this is only a save for the synthetic Gate 1 encounter. It does not pretend that
-//! initial Act I has a resumable checkpoint; full Act I/save semantics arrive with later evidence
-//! and content. The model's `ResumeSupport::NoResumableActOne` outcome is also accepted as an
-//! explicit unsupported save, and is rejected by `load_save` rather than silently ignored.
+//! An exhausted per-tick sequence cursor is an explicit unsupported save boundary:
+//! `CommandLedger::snapshot()` returns `UnsupportedExhaustedSequence` and we propagate it as
+//! [`SaveError::UnsupportedExhaustedSequence`] rather than pretending a reset tick-zero/cursor.
+//! Loading an exhausted ledger snapshot is likewise rejected by the canonical model validators.
+//! Canonical ledger accounting is stricter than the old synthetic mirror: a synthetic save that
+//! omitted seen command history / had an inconsistent `seen_ids` count or a `u32::MAX` cursor
+//! with a tiny seen-id list can no longer be constructed or restored; that is intentional and
+//! tested as a typed failure without weakening the model validators.
 //!
-//! Load validation mirrors controller admission invariants rather than only structural shape:
-//! pending envelopes must match preserved session/generation, target the next tick, have unique
-//! command IDs and form the exact contiguous sequence suffix ending at `expected_seq - 1` (or
-//! ending at `u32::MAX` when `expected_seq` is `None`, the explicit exhausted state). An empty
-//! queue preserves any recorded next sequence (nonzero future or exhausted) and is never reset to
-//! zero. Seen command IDs must be unique, strictly ordered and include every pending ID; pending
-//! card picks must be valid for the saved opening `LevelUp` offer (at most one pick intent for the
-//! target tick), with an allowed `expected_ui_revision` matching the saved controller revision;
-//! and saved state/opening-flag/hero-action combinations must be reachable (no blocked opening
-//! pick or exhausted-LevelUp softlock). Saved `SessionId`/`GenerationId` are always preserved on
-//! load, never reallocated.
+//! Pending envelopes are already covered by the saved ledger. Resuming preserves them directly
+//! from the header and never re-records them; their session/generation identities stay valid.
+//! Load validation keeps controller semantics beyond model structure: pending target must be the
+//! next tick, pending `seq`s must be the exact contiguous suffix below the ledger cursor, pending
+//! payloads/UI revisions must be valid for the saved state, and reachable opening/action/RNG
+//! shapes are checked. The payload owns phase, rules, hero/foes, pickups, timers and named RNG
+//! streams; the header owns identities, ledger, slots, UI revision and pending commands.
 //!
-//! Opening lifecycle validation is exact to the controller transitions: `Tick(0)` is only
-//! pre-offer `Playing`/`Paused` with `opening_pick_pending == true`, no chosen action, no pending
-//! level-ups and zero gameplay RNG draws; `Tick >= 1` has the flag cleared, exactly the three
-//! opening-roll gameplay draws and a chosen opening-hand action for `Playing`/`Paused` (cooldown
-//! zero at `Tick(1)`). `LevelUp` opening offers exist only at `Tick(1)` with the canonical ordered
-//! hand `[Fire Bolt, Charged Bolt, Ice Bolt]` at level 1; duplicate, reordered or wrong-skill
-//! hands are rejected. Explicit unsupported non-opening level-ups exist only at `Tick >= 2` with
-//! an empty hand and the opening action already chosen. Prechosen tick-zero cards or a skipped
-//! offer flag are unreachable and rejected instead of silently skipping opening draws.
+//! Scope honesty: this is a resumable save for the synthetic/verified prototype encounter. The
+//! verified slice only fixes initial Sorceress/Act I facts; it does not claim complete Act I or
+//! world-replay resumption from the synthetic fixture hero/enemy.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use crate::command::{ClientCommand, CommandEnvelope};
+use d2s_content::{ContentError, ContentManifest};
+use d2s_model::{
+    CommandEnvelope, CommandLedger, CommandLedgerSnapshotError, CommandSequenceError,
+    ContentVersion, NumericError, PresentationSlotAllocator, SaveIdentity, SaveState,
+    SaveStateError, SaveStateHeader, Tick,
+};
+pub use d2s_model::{ResumeSupport, SaveSchemaVersion};
+use serde::{Deserialize, Serialize};
+
+use crate::command::ClientCommand;
+use crate::content::{HeroAttributes, VerifiedContent};
 use crate::cooldown::Cooldown;
 use crate::game::{ActionState, Game, HeroState, LevelUpOffer, PlayState};
-use crate::ids::{CommandId, GenerationId, SessionId, Tick};
 use crate::opening::{SORCERESS_OPENING_HAND, SORCERESS_TREE_COUNT, is_sorceress_opening_skill};
+use crate::projection::UiRevision;
 use crate::rng::{RngError, RngStreams};
 use crate::synthetic::{FoeState, GameTimer, ScenarioError, SyntheticPickup, SyntheticRules};
 use crate::timers::TimerQueue;
 
-/// Version of the simulation-owned synthetic save payload/schema.
-pub const SAVE_SCHEMA_VERSION: u16 = 1;
+/// Current canonical save schema version.
+pub const SAVE_SCHEMA_VERSION: SaveSchemaVersion = SaveSchemaVersion::CURRENT;
 
-/// Explicit synthetic content version token for this prototype. Future content loading supplies
-/// the real `d2s-content` version/hash; this stand-in never claims Act I content fidelity.
+/// Explicit synthetic content version token for the test-mode prototype.
+///
+/// This token is never a verified build/content identity. It is only accepted by the explicitly
+/// synthetic `Game::new`/`Game::load_synthetic_save` path with synthetic data; verified saves use
+/// `d2rust.content/1:<manifest content hash>` from `d2s-content`.
 pub const SYNTHETIC_CONTENT_VERSION: &str = "d2s-sim-synthetic-prototype/1";
 
-/// Mirrors `d2s-model`'s explicit resume capability. `NoResumableActOne` is never silently
-/// treated as a successful resumable save.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum ResumeSupport {
-    Resumable,
-    NoResumableActOne,
+/// Content identity carried by a live controller and exported into the save header.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ContentIdentity {
+    /// Explicitly synthetic prototype test content token.
+    SyntheticTestOnly { version: ContentVersion },
+    /// Verified `d2s-content` token bound to a manifest content hash plus the initial hero facts
+    /// needed to keep export/load symmetric without re-reading the manifest at export time.
+    Verified {
+        version: ContentVersion,
+        attributes: HeroAttributes,
+        max_life: u32,
+    },
 }
 
-impl ResumeSupport {
-    pub const fn is_resumable(self) -> bool {
-        matches!(self, ResumeSupport::Resumable)
+impl ContentIdentity {
+    pub(crate) fn synthetic_test_only() -> Self {
+        Self::SyntheticTestOnly {
+            version: ContentVersion::new(SYNTHETIC_CONTENT_VERSION)
+                .expect("synthetic content token is non-empty"),
+        }
+    }
+
+    pub(crate) fn verified(
+        version: ContentVersion,
+        attributes: HeroAttributes,
+        max_life: u32,
+    ) -> Self {
+        Self::Verified {
+            version,
+            attributes,
+            max_life,
+        }
+    }
+
+    pub(crate) fn version(&self) -> &ContentVersion {
+        match self {
+            Self::SyntheticTestOnly { version } | Self::Verified { version, .. } => version,
+        }
+    }
+
+    pub(crate) fn is_verified(&self) -> bool {
+        matches!(self, Self::Verified { .. })
+    }
+
+    pub(crate) fn verified_facts(&self) -> Option<(HeroAttributes, u32)> {
+        match self {
+            Self::SyntheticTestOnly { .. } => None,
+            Self::Verified {
+                attributes,
+                max_life,
+                ..
+            } => Some((*attributes, *max_life)),
+        }
     }
 }
 
-/// Authoritative payload preserved by the synthetic prototype save.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Authoritative payload preserved by the prototype save.
+///
+/// Policy/ledger identity, pending commands, ledger snapshot, slot allocator and UI revision are
+/// owned by the canonical `SaveStateHeader`, not duplicated here.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SimSavePayload {
     pub state: PlayState,
     pub rules: SyntheticRules,
@@ -79,88 +136,40 @@ pub struct SimSavePayload {
     pub timers: TimerQueue<GameTimer>,
     pub rng: RngStreams,
     pub opening_pick_pending: bool,
-    /// Saved authoritative next sequence for the next target tick's command stream.
-    /// `Some(n)` is the known next value (including `n > 1` after earlier processed commands or a
-    /// nonzero pending suffix); `None` is legitimate exhaustion after `u32::MAX` was admitted.
-    /// There is no "missing means zero" state: export always persists this `Option`, load never
-    /// substitutes `Some(0)`, and pending suffix validation uses it directly.
-    pub expected_seq: Option<u32>,
-    pub seen_command_ids: Vec<CommandId>,
-}
-
-/// Versioned save envelope stand-in (model `SaveState<SimSavePayload>` is the canonical owner).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SaveState {
-    pub schema_version: u16,
-    pub content_version: String,
-    pub resume_support: ResumeSupport,
-    pub session_id: SessionId,
-    pub generation_id: GenerationId,
-    pub tick: Tick,
-    pub ui_revision: u64,
-    /// Admitted-but-not-yet-executed envelopes in emission order, including pending modal picks.
-    pub pending_commands: Vec<CommandEnvelope>,
-    pub payload: SimSavePayload,
-}
-
-impl SaveState {
-    pub fn session_id(&self) -> SessionId {
-        self.session_id
-    }
-
-    pub fn generation_id(&self) -> GenerationId {
-        self.generation_id
-    }
-
-    pub fn tick(&self) -> Tick {
-        self.tick
-    }
-
-    pub fn ui_revision(&self) -> u64 {
-        self.ui_revision
-    }
-
-    pub fn pending_commands(&self) -> &[CommandEnvelope] {
-        &self.pending_commands
-    }
-
-    pub fn state(&self) -> &PlayState {
-        &self.payload.state
-    }
 }
 
 /// Typed save/load errors; version/identity mismatches and unsupported resume fail explicitly.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SaveError {
     SchemaVersion {
-        found: u16,
-        expected: u16,
+        found: SaveSchemaVersion,
+        expected: SaveSchemaVersion,
     },
     ContentVersion {
-        found: String,
-        expected: String,
+        found: ContentVersion,
+        expected: ContentVersion,
     },
     UnsupportedResume(ResumeSupport),
-    PendingSessionMismatch {
-        command_id: CommandId,
+    /// Canonical model header structural validation failure (pending identity/coverage/etc.).
+    SaveHeader(SaveStateError),
+    /// Explicitly unsupported exhausted sequence cursor (canonical `snapshot()` boundary).
+    UnsupportedExhaustedSequence {
+        target_tick: Tick,
     },
-    PendingGenerationMismatch {
-        command_id: CommandId,
-    },
-    DuplicatePendingCommandId {
-        command_id: CommandId,
-    },
+    /// Verified content extraction/validation failure on verified load.
+    Content(ContentError),
+    /// Canonical safe-integer identity bound failure.
+    Identity(NumericError),
     PendingOrder {
-        command_id: CommandId,
+        command_id: d2s_model::CommandId,
         expected_seq: u32,
         found_seq: u32,
     },
     PendingTarget {
-        command_id: CommandId,
+        command_id: d2s_model::CommandId,
         expected: Tick,
         found: Tick,
     },
-    ZeroGeneration,
     InvalidScenario(ScenarioError),
     Rng(RngError),
     InvalidPayload {
@@ -180,41 +189,69 @@ impl From<RngError> for SaveError {
     }
 }
 
+impl From<ContentError> for SaveError {
+    fn from(value: ContentError) -> SaveError {
+        SaveError::Content(value)
+    }
+}
+
+impl From<NumericError> for SaveError {
+    fn from(value: NumericError) -> SaveError {
+        SaveError::Identity(value)
+    }
+}
+
+impl From<CommandLedgerSnapshotError> for SaveError {
+    fn from(error: CommandLedgerSnapshotError) -> Self {
+        match error {
+            CommandLedgerSnapshotError::UnsupportedExhaustedSequence { target_tick } => {
+                Self::UnsupportedExhaustedSequence { target_tick }
+            }
+        }
+    }
+}
+
+impl From<SaveStateError> for SaveError {
+    fn from(error: SaveStateError) -> Self {
+        match error {
+            SaveStateError::UnsupportedExhaustedSequence { target_tick } => {
+                Self::UnsupportedExhaustedSequence { target_tick }
+            }
+            other => Self::SaveHeader(other),
+        }
+    }
+}
+
 impl fmt::Display for SaveError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             SaveError::SchemaVersion { found, expected } => {
                 write!(
                     f,
-                    "unsupported save schema version {found} (expected {expected})"
+                    "unsupported save schema version {} (expected {})",
+                    found.get(),
+                    expected.get()
                 )
             }
             SaveError::ContentVersion { found, expected } => {
                 write!(
                     f,
-                    "save content version {found:?} does not match {expected:?}"
+                    "save content version {:?} does not match {:?}",
+                    found.as_str(),
+                    expected.as_str()
                 )
             }
             SaveError::UnsupportedResume(support) => {
                 write!(f, "save is not resumable ({support:?})")
             }
-            SaveError::PendingSessionMismatch { command_id } => {
-                write!(
-                    f,
-                    "pending command {} belongs to another session",
-                    command_id.get()
-                )
-            }
-            SaveError::PendingGenerationMismatch { command_id } => {
-                write!(
-                    f,
-                    "pending command {} belongs to another generation",
-                    command_id.get()
-                )
-            }
-            SaveError::DuplicatePendingCommandId { command_id } => {
-                write!(f, "pending command id {} is duplicated", command_id.get())
-            }
+            SaveError::SaveHeader(error) => write!(f, "invalid save header: {error}"),
+            SaveError::UnsupportedExhaustedSequence { target_tick } => write!(
+                f,
+                "unsupported exhausted sequence cursor for tick {}",
+                target_tick.get()
+            ),
+            SaveError::Content(error) => write!(f, "verified content error: {error}"),
+            SaveError::Identity(error) => write!(f, "save identity error: {error}"),
             SaveError::PendingOrder {
                 command_id,
                 expected_seq,
@@ -233,11 +270,12 @@ impl fmt::Display for SaveError {
             } => {
                 write!(
                     f,
-                    "pending command {} targets tick {found}, expected next tick {expected}",
-                    command_id.get()
+                    "pending command {} targets tick {}, expected next tick {}",
+                    command_id.get(),
+                    found.get(),
+                    expected.get()
                 )
             }
-            SaveError::ZeroGeneration => f.write_str("save generation id must be non-zero"),
             SaveError::InvalidScenario(err) => write!(f, "invalid saved scenario: {err}"),
             SaveError::Rng(err) => write!(f, "invalid saved RNG streams: {err}"),
             SaveError::InvalidPayload { reason } => write!(f, "invalid saved payload: {reason}"),
@@ -248,67 +286,122 @@ impl fmt::Display for SaveError {
 impl std::error::Error for SaveError {}
 
 /// Validate that nonempty pending sequence numbers form the exact contiguous suffix ending at
-/// `saved_next - 1` (for `Some(saved_next)`), or the exact contiguous suffix ending at `u32::MAX`
-/// (for `None`, the explicitly exhausted state). Empty pending queues accept any saved next state
-/// unchanged (future next seq or exhausted) and never default to zero.
-fn validate_pending_suffix(
-    pending: &[CommandEnvelope],
-    saved_next: Option<u32>,
-) -> Result<(), SaveError> {
+/// `saved_next - 1` for the canonical ledger's per-target-tick cursor `saved_next`.
+///
+/// Empty pending queues preserve any ledger cursor unchanged (future next seq), never resetting it
+/// to zero. Under the canonical model a loaded ledger can never be exhausted (its snapshot/restore
+/// rejects `Exhausted`), so `saved_next` is always the available cursor.
+fn validate_pending_suffix(pending: &[CommandEnvelope], saved_next: u32) -> Result<(), SaveError> {
     if pending.is_empty() {
         return Ok(());
     }
     let count = pending.len() as u64;
-    let expected_first_u64 = match saved_next {
-        Some(next) => {
-            let next = u64::from(next);
-            if count > next {
-                return Err(SaveError::InvalidPayload {
-                    reason: "saved next sequence has no room for pending suffix",
-                });
-            }
-            next - count
-        }
-        None => {
-            let max_plus_one = u64::from(u32::MAX) + 1;
-            if count > max_plus_one {
-                return Err(SaveError::InvalidPayload {
-                    reason: "pending suffix longer than the u32 sequence space",
-                });
-            }
-            max_plus_one - count
-        }
-    };
+    let next = u64::from(saved_next);
+    if count > next {
+        return Err(SaveError::InvalidPayload {
+            reason: "saved next sequence has no room for pending suffix",
+        });
+    }
+    let expected_first = next - count;
     for (index, env) in pending.iter().enumerate() {
-        let expected_u64 = expected_first_u64 + index as u64;
+        let expected_u64 = expected_first + index as u64;
         let expected = u32::try_from(expected_u64).map_err(|_| SaveError::InvalidPayload {
             reason: "pending sequence exceeds u32",
         })?;
-        if env.seq != expected {
+        if env.seq() != expected {
             return Err(SaveError::PendingOrder {
-                command_id: env.id,
+                command_id: env.id(),
                 expected_seq: expected,
-                found_seq: env.seq,
+                found_seq: env.seq(),
             });
         }
     }
     Ok(())
 }
 
-/// Deterministic RNG state reachable at a post-step boundary under the prototype's current
-/// draw schedule: no gameplay draws before the first step (`Tick(0)`); exactly three gameplay
-/// draws for the opening first-choice roll at the end of `Tick(1)`; no other current system
-/// draws gameplay, item-id or Shattered Light evidence randomness. If future mechanics add
-/// authoritative draws, this opening-lifecycle check must be extended with those evidenced draw
-/// positions instead of being relaxed.
-fn expected_rng_for_tick(run_seed: u32, tick: Tick) -> RngStreams {
-    let mut rng = RngStreams::new(run_seed);
-    if tick != Tick::ZERO {
-        for _ in 0..SORCERESS_TREE_COUNT {
-            let _ = rng.draw_gameplay();
+/// Validate saved pickup semantics against the same construction rules in `SyntheticScenario`
+/// (`collect_tick` at least the first gameplay tick, positive effect amount, unique ids).
+///
+/// This deliberately checks only construction-equivalent semantics: it does not invent an
+/// unreachable intermediate-state rule beyond what the controller's scenario validation proves.
+fn validate_saved_pickups(pickups: &[SyntheticPickup]) -> Result<(), SaveError> {
+    let mut pickup_ids = BTreeSet::new();
+    for pickup in pickups {
+        if !pickup_ids.insert(pickup.id) {
+            return Err(SaveError::InvalidPayload {
+                reason: "saved pickups contain a duplicate pickup id",
+            });
+        }
+        if pickup.collect_tick < Tick::FIRST {
+            return Err(SaveError::InvalidPayload {
+                reason: "saved pickup must be due at tick 1 or later",
+            });
+        }
+        let amount = match pickup.effect {
+            crate::synthetic::PickupEffect::AddCurrency(amount)
+            | crate::synthetic::PickupEffect::AddXp(amount) => amount,
+        };
+        if amount == 0 {
+            return Err(SaveError::InvalidPayload {
+                reason: "saved pickup amount must be positive",
+            });
         }
     }
-    rng
+    Ok(())
+}
+
+/// Validate saved foe ids/health against the construction rules (unique ids and positive bounded
+/// health). `Health` invariants are validated separately in `validate_saved_state_shape`.
+fn validate_saved_foes(foes: &[FoeState]) -> Result<(), SaveError> {
+    let mut foe_ids = BTreeSet::new();
+    for foe in foes {
+        if !foe_ids.insert(foe.id) {
+            return Err(SaveError::InvalidPayload {
+                reason: "saved foes contain a duplicate foe id",
+            });
+        }
+        foe.health
+            .validate_saved()
+            .map_err(|reason| SaveError::InvalidPayload { reason })?;
+    }
+    Ok(())
+}
+
+/// Validate a saved timer entry's semantic payload matching the construction rules in
+/// `SyntheticScenario::validate`: due tick at gameplay tick or later, no zero-amount silent
+/// effects, representable `due_tick + delay_ticks` for deferred scheduling.
+fn validate_saved_timer_entry(
+    entry: &crate::timers::TimerEntry<GameTimer>,
+) -> Result<(), &'static str> {
+    if entry.due < Tick::FIRST {
+        return Err("saved timer must be due at tick 1 or later");
+    }
+    match &entry.payload {
+        GameTimer::Record(_) => Ok(()),
+        GameTimer::AddCurrency { amount } if *amount == 0 => {
+            Err("saved timer amount must be positive")
+        }
+        GameTimer::AddCurrency { .. } => Ok(()),
+        GameTimer::ScheduleDeferred { delay_ticks, .. } => {
+            crate::ids::tick_checked_add(entry.due, u64::from(*delay_ticks))
+                .map_err(|_| "saved timer due tick + delay overflows")?;
+            Ok(())
+        }
+    }
+}
+
+/// Deterministic RNG state reachable at a post-step boundary under the prototype draw schedule:
+/// no gameplay draws before the first step (`Tick(0)`); exactly three gameplay draws for the
+/// opening first-choice roll at the end of `Tick(1)`; no other current system draws gameplay,
+/// item-id or Shattered Light evidence randomness.
+fn expected_rng_for_tick(run_seed: u32, tick: Tick) -> Result<RngStreams, RngError> {
+    let mut rng = RngStreams::new(run_seed)?;
+    if tick != Tick::INITIAL {
+        for _ in 0..SORCERESS_TREE_COUNT {
+            let _ = rng.draw_gameplay()?;
+        }
+    }
+    Ok(rng)
 }
 
 /// Validate that a chosen action is one of the Sorceress opening hand's skills.
@@ -318,42 +411,36 @@ fn validate_opening_action(action: &ActionState) -> Result<(), SaveError> {
             reason: "chosen action skill is not a Sorceress opening hand skill",
         });
     }
+    action
+        .cooldown
+        .validate_saved()
+        .map_err(|reason| SaveError::InvalidPayload { reason })?;
     Ok(())
 }
 
 /// Validate that saved state, opening-pick flag, RNG opening lifecycle, offer/card data and hero
-/// action agree with the exact reachable states produced by the controller:
-///
-/// - `Tick(0)` is pre-offer only: `Playing`/`Paused`, `opening_pick_pending == true`, no chosen
-///   action, no pending level-ups and no gameplay RNG draws. A prechosen card, an already-cleared
-///   opening flag or any offer at tick zero is unreachable and rejected instead of restoring a
-///   state that would skip the opening roll.
-/// - `Tick >= 1` has `opening_pick_pending == false` and exactly three opening-roll gameplay
-///   draws. `Playing`/`Paused` require a chosen opening-hand action; at `Tick(1)` that action's
-///   cooldown must still be zero because no action phase has run yet.
-/// - `OpeningFirstPick` `LevelUp` is only reachable at `Tick(1)`, with `offer_tick == 1`, no
-///   chosen action and the canonical ordered hand `[Fire Bolt, Charged Bolt, Ice Bolt]` (level 1
-///   each, no duplicates/reorderings/wrong skills). This also preserves the exhausted-sequence
-///   softlock rejection for an empty pending queue at the opening pick.
-/// - `UnsupportedNonOpeningLevelUp` is explicit and only reachable at `Tick >= 2` after the
-///   opening action was chosen, with an empty hand and offer tick equal to the saved tick.
-fn validate_saved_state_shape(
-    payload: &SimSavePayload,
-    save_tick: Tick,
-    saved_next: Option<u32>,
-    pending_is_empty: bool,
-) -> Result<(), SaveError> {
+/// action agree with the exact reachable states produced by the controller.
+fn validate_saved_state_shape(payload: &SimSavePayload, save_tick: Tick) -> Result<(), SaveError> {
     let state = &payload.state;
     let hero = &payload.hero;
     let opening = payload.opening_pick_pending;
 
-    if payload.rng != expected_rng_for_tick(payload.rng.run_seed(), save_tick) {
+    hero.health
+        .validate_saved()
+        .map_err(|reason| SaveError::InvalidPayload { reason })?;
+    for foe in &payload.foes {
+        foe.health
+            .validate_saved()
+            .map_err(|reason| SaveError::InvalidPayload { reason })?;
+    }
+
+    if payload.rng != expected_rng_for_tick(payload.rng.run_seed(), save_tick)? {
         return Err(SaveError::InvalidPayload {
             reason: "saved RNG state does not match opening lifecycle draws",
         });
     }
 
-    if save_tick == Tick::ZERO {
+    if save_tick == Tick::INITIAL {
         if !matches!(state, PlayState::Playing | PlayState::Paused) {
             return Err(SaveError::InvalidPayload {
                 reason: "tick zero must be pre-offer playing or paused",
@@ -434,11 +521,6 @@ fn validate_saved_state_shape(
                             reason: "opening level-up cards must be the canonical ordered Sorceress hand",
                         });
                     }
-                    if pending_is_empty && saved_next.is_none() {
-                        return Err(SaveError::InvalidPayload {
-                            reason: "exhausted sequence with no pending pick leaves opening level-up blocked",
-                        });
-                    }
                 }
                 LevelUpOffer::UnsupportedNonOpeningLevelUp => {
                     if save_tick.get() < 2 {
@@ -464,227 +546,403 @@ fn validate_saved_state_shape(
     Ok(())
 }
 
-impl Game {
-    /// Export a resumable snapshot of the synthetic prototype, including admitted pending
-    /// commands and the preserved session/generation identity.
-    pub fn export_save(&self) -> Result<SaveState, SaveError> {
-        let pending_commands: Vec<CommandEnvelope> = self.commands.iter().cloned().collect();
-        Ok(SaveState {
-            schema_version: SAVE_SCHEMA_VERSION,
-            content_version: SYNTHETIC_CONTENT_VERSION.to_owned(),
-            resume_support: ResumeSupport::Resumable,
-            session_id: self.session_id,
-            generation_id: self.generation_id,
-            tick: self.tick,
-            ui_revision: self.ui_revision,
-            pending_commands,
-            payload: SimSavePayload {
-                state: self.state.clone(),
-                rules: self.rules.clone(),
-                hero: self.hero.clone(),
-                foes: self.foes.values().cloned().collect(),
-                pickups: self.pickups.values().cloned().collect(),
-                timers: self.timers.clone(),
-                rng: self.rng.clone(),
-                opening_pick_pending: self.opening_pick_pending,
-                expected_seq: self.expected_seq,
-                seen_command_ids: self.seen_command_ids.iter().copied().collect(),
-            },
-        })
+/// Build the canonical header, explicitly propagating the ledger snapshot boundary first.
+fn build_header(game: &Game, pending: Vec<CommandEnvelope>) -> Result<SaveStateHeader, SaveError> {
+    // Explicit exhausted-cursor boundary: never hide a non-snapshottable ledger as tick-zero or a
+    // reset cursor. `SaveStateHeader::new` repeats this check; failing here surfaces the canonical
+    // `CommandLedgerSnapshotError` directly.
+    game.ledger.snapshot()?;
+    let identity = SaveIdentity::new(
+        game.session_id,
+        game.generation_id,
+        game.tick,
+        game.ui_revision.get(),
+    )?;
+    SaveStateHeader::new(
+        SAVE_SCHEMA_VERSION,
+        game.content.version().clone(),
+        identity,
+        ResumeSupport::Resumable,
+        pending,
+        game.ledger.clone(),
+        game.presentation_slots.clone(),
+    )
+    .map_err(SaveError::from)
+}
+
+fn check_schema_and_resume(header: &SaveStateHeader) -> Result<(), SaveError> {
+    header
+        .validate_schema_version()
+        .map_err(|error| SaveError::SchemaVersion {
+            found: error.found,
+            expected: error.expected,
+        })?;
+    let support = header.resume_support();
+    if !support.is_resumable() {
+        return Err(SaveError::UnsupportedResume(support));
     }
+    Ok(())
+}
 
-    /// Load a resumable synthetic save, preserving session/generation and pending commands.
-    ///
-    /// Explicit errors cover version/content mismatches, unsupported resume, structural pending
-    /// command violations and derived RNG seed tampering. A fresh session id is never allocated
-    /// for a load.
-    pub fn load_save(save: SaveState) -> Result<Game, SaveError> {
-        if save.schema_version != SAVE_SCHEMA_VERSION {
-            return Err(SaveError::SchemaVersion {
-                found: save.schema_version,
-                expected: SAVE_SCHEMA_VERSION,
-            });
-        }
-        if save.content_version != SYNTHETIC_CONTENT_VERSION {
-            return Err(SaveError::ContentVersion {
-                found: save.content_version,
-                expected: SYNTHETIC_CONTENT_VERSION.to_owned(),
-            });
-        }
-        if !save.resume_support.is_resumable() {
-            return Err(SaveError::UnsupportedResume(save.resume_support));
-        }
-        if save.generation_id.get() == 0 {
-            return Err(SaveError::ZeroGeneration);
-        }
-        save.payload.rules.validate()?;
-        RngStreams::validate_saved(&save.payload.rng)?;
+/// Content-identity expectation applied while validating a save payload.
+enum SaveContentCheck<'a> {
+    /// Explicit synthetic prototype save: must not carry verified content attributes.
+    Synthetic,
+    /// Verified load against a validated `d2s-content` manifest: hero attributes/life must match.
+    Verified(&'a VerifiedContent),
+    /// Export from a verified controller: payload must match the verified facts bound to the
+    /// controller's content identity.
+    VerifiedShape {
+        attributes: HeroAttributes,
+        max_life: u32,
+    },
+}
 
-        let pending = save.pending_commands;
-        let saved_next = save.payload.expected_seq;
-        let next_tick = save
-            .tick
-            .checked_next()
-            .map_err(|_| SaveError::InvalidPayload {
-                reason: "tick overflow at next target",
-            })?;
+/// Validate all load/export invariants shared by `load_*_save` and `export_save` so export can
+/// never produce a state its loader rejects.
+fn validate_payload_for_save(
+    header: &SaveStateHeader,
+    payload: &SimSavePayload,
+    content: SaveContentCheck<'_>,
+) -> Result<(), SaveError> {
+    let session = header.session();
+    let generation = header.generation();
+    let tick = header.tick();
+    if header.presentation_slots().generation() != generation {
+        return Err(SaveError::InvalidPayload {
+            reason: "saved presentation slot allocator generation does not match save generation",
+        });
+    }
+    let ledger = header.command_ledger();
+    if ledger.session() != session {
+        return Err(SaveError::InvalidPayload {
+            reason: "saved command ledger session does not match save session",
+        });
+    }
+    let pending = header.pending_commands();
+    // A settled `Tick(MAX_SAFE_INTEGER)` is a valid saved boundary; there is no next tick and no
+    // pending future command can target one. Do not invent a wrapped target or require an
+    // unreachable next tick construction. Legal recorded ledger history stays preserved.
+    let next_tick = tick.checked_next().ok();
 
-        // Structural pending-envelope identity/target checks in emission order.
-        let mut pending_ids = BTreeSet::new();
-        for env in &pending {
-            if env.session != save.session_id {
-                return Err(SaveError::PendingSessionMismatch { command_id: env.id });
-            }
-            if env.generation != save.generation_id {
-                return Err(SaveError::PendingGenerationMismatch { command_id: env.id });
-            }
-            if !pending_ids.insert(env.id) {
-                return Err(SaveError::DuplicatePendingCommandId { command_id: env.id });
-            }
-            if env.target_tick != next_tick {
-                return Err(SaveError::PendingTarget {
-                    command_id: env.id,
-                    expected: next_tick,
-                    found: env.target_tick,
-                });
-            }
-        }
-
-        // Pending seqs must be the exact contiguous suffix immediately before saved next_seq.
-        // `Some(next)` is the saved authoritative next sequence (possibly nonzero after already
-        // executed commands or a nonzero pending suffix); `None` is legitimate exhaustion after
-        // u32::MAX, never a missing/default zero. An empty queue keeps whichever saved state was
-        // recorded (future next or exhausted) without recomputing/dropping it.
-        validate_pending_suffix(&pending, saved_next)?;
-
-        // Validate the saved dedup ledger: unique strictly ordered IDs, and every admitted
-        // pending command ID must already be recorded in it.
-        let mut seen_ids = BTreeSet::new();
-        let mut previous_seen: Option<CommandId> = None;
-        for id in &save.payload.seen_command_ids {
-            if let Some(previous) = previous_seen
-                && *id <= previous
-            {
-                return Err(SaveError::InvalidPayload {
-                    reason: "saved seen command ids must be unique and strictly ordered",
-                });
-            }
-            previous_seen = Some(*id);
-            seen_ids.insert(*id);
-        }
-        for env in &pending {
-            if !seen_ids.contains(&env.id) {
-                return Err(SaveError::InvalidPayload {
-                    reason: "saved seen command ids omit a pending command",
-                });
-            }
-        }
-
-        // Validate state/opening/action shape, including the LevelUp softlock avoidance.
-        validate_saved_state_shape(&save.payload, save.tick, saved_next, pending.is_empty())?;
-
-        // Validate pending payloads against the saved state, controller UI revision, and the
-        // at-most-one card-pick intent policy.
-        let mut pick_count = 0usize;
-        for env in &pending {
-            if let Some(expected_revision) = env.expected_ui_revision
-                && expected_revision != save.ui_revision
-            {
-                return Err(SaveError::InvalidPayload {
-                    reason: "pending command expected_ui_revision does not match saved ui_revision",
-                });
-            }
-            match &env.payload {
-                ClientCommand::PickCard { index } => match &save.payload.state {
-                    PlayState::LevelUp(level) if level.offer == LevelUpOffer::OpeningFirstPick => {
-                        if usize::from(*index) >= level.cards.len() {
-                            return Err(SaveError::InvalidPayload {
-                                reason: "pending pick index is outside saved offer",
-                            });
-                        }
-                        pick_count += 1;
-                        if pick_count > 1 {
-                            return Err(SaveError::InvalidPayload {
-                                reason: "more than one card pick pending for the same target tick",
-                            });
-                        }
-                    }
-                    _ => {
-                        return Err(SaveError::InvalidPayload {
-                            reason: "pending pick outside opening level-up state",
-                        });
-                    }
+    // Semantic pending-envelope checks beyond canonical structural header validation.
+    // (Header already validated session/generation/unique id/unique (tick,seq)/ledger coverage.)
+    for env in pending {
+        if env.session() != session {
+            return Err(SaveError::SaveHeader(
+                SaveStateError::PendingSessionMismatch {
+                    command_id: env.id(),
                 },
-                ClientCommand::RerollCards
-                | ClientCommand::SkipCards
-                | ClientCommand::BanishCard { .. } => {
-                    return Err(SaveError::InvalidPayload {
-                        reason: "unsupported command in pending save queue",
+            ));
+        }
+        if env.generation() != generation {
+            return Err(SaveError::SaveHeader(
+                SaveStateError::PendingGenerationMismatch {
+                    command_id: env.id(),
+                },
+            ));
+        }
+        match next_tick {
+            Some(expected) => {
+                if env.target_tick() != expected {
+                    return Err(SaveError::PendingTarget {
+                        command_id: env.id(),
+                        expected,
+                        found: env.target_tick(),
                     });
                 }
             }
+            None => {
+                return Err(SaveError::InvalidPayload {
+                    reason: "pending command cannot target a tick beyond MAX_SAFE_INTEGER",
+                });
+            }
         }
+    }
+    if let Some(next_tick) = next_tick {
+        // The canonical ledger cursor for the next target tick; an exhausted cursor is not
+        // representable in a validated save header, but map the canonical error explicitly.
+        let next_cursor = match ledger.next_expected_seq(next_tick) {
+            Ok(next) => next,
+            Err(CommandSequenceError::SequenceOverflow { target_tick }) => {
+                return Err(SaveError::UnsupportedExhaustedSequence { target_tick });
+            }
+            Err(_) => {
+                return Err(SaveError::InvalidPayload {
+                    reason: "saved command ledger cursor is invalid for next tick",
+                });
+            }
+        };
+        validate_pending_suffix(pending, next_cursor)?;
+    }
 
-        // Exhausted sequence with no pending command while waiting for the opening pick would
-        // softlock LevelUp: no future modal envelope can be admitted and direct stepping is
-        // NoAdvance. Reject explicitly rather than restoring an unrecoverable state.
-        if saved_next.is_none()
-            && pending.is_empty()
-            && matches!(
-                &save.payload.state,
-                PlayState::LevelUp(level) if level.offer == LevelUpOffer::OpeningFirstPick
-            )
+    payload.rng.validate_saved()?;
+    validate_saved_state_shape(payload, tick)?;
+
+    // Verified/synthetic content consistency of the payload.
+    match content {
+        SaveContentCheck::Verified(verified) => {
+            if payload.hero.attributes != Some(verified.attributes()) {
+                return Err(SaveError::InvalidPayload {
+                    reason: "saved hero attributes do not match verified content",
+                });
+            }
+            if payload.hero.health.max() != verified.max_life() {
+                return Err(SaveError::InvalidPayload {
+                    reason: "saved hero maximum life does not match verified content",
+                });
+            }
+        }
+        SaveContentCheck::Synthetic => {
+            if payload.hero.attributes.is_some() {
+                return Err(SaveError::InvalidPayload {
+                    reason: "synthetic save must not carry verified content attributes",
+                });
+            }
+        }
+        SaveContentCheck::VerifiedShape {
+            attributes,
+            max_life,
+        } => {
+            if payload.hero.attributes != Some(attributes) {
+                return Err(SaveError::InvalidPayload {
+                    reason: "saved hero attributes do not match verified content",
+                });
+            }
+            if payload.hero.health.max() != max_life {
+                return Err(SaveError::InvalidPayload {
+                    reason: "saved hero maximum life does not match verified content",
+                });
+            }
+        }
+    }
+
+    // Validate pending payloads against the saved state, controller UI revision and
+    // at-most-one card-pick intent policy.
+    let mut pick_count = 0usize;
+    for env in pending {
+        if let Some(expected_revision) = env.expected_ui_revision()
+            && expected_revision != header.ui_revision()
         {
             return Err(SaveError::InvalidPayload {
-                reason: "exhausted sequence with no pending pick leaves opening level-up blocked",
+                reason: "pending command expected_ui_revision does not match saved ui_revision",
             });
         }
+        match env.payload() {
+            ClientCommand::PickCard { index } => match &payload.state {
+                PlayState::LevelUp(level) if level.offer == LevelUpOffer::OpeningFirstPick => {
+                    if usize::from(*index) >= level.cards.len() {
+                        return Err(SaveError::InvalidPayload {
+                            reason: "pending pick index is outside saved offer",
+                        });
+                    }
+                    pick_count += 1;
+                    if pick_count > 1 {
+                        return Err(SaveError::InvalidPayload {
+                            reason: "more than one card pick pending for the same target tick",
+                        });
+                    }
+                }
+                _ => {
+                    return Err(SaveError::InvalidPayload {
+                        reason: "pending pick outside opening level-up state",
+                    });
+                }
+            },
+            ClientCommand::RerollCards
+            | ClientCommand::SkipCards
+            | ClientCommand::BanishCard { .. } => {
+                return Err(SaveError::InvalidPayload {
+                    reason: "unsupported command in pending save queue",
+                });
+            }
+        }
+    }
 
-        let mut commands = std::collections::VecDeque::new();
-        for env in pending {
-            commands.push_back(env);
+    // Validate payload rules/timers/pickups/foes with construction-equivalent semantics.
+    payload.rules.validate()?;
+    payload
+        .timers
+        .validate_saved_with(validate_saved_timer_entry)
+        .map_err(|reason| SaveError::InvalidPayload { reason })?;
+    validate_saved_foes(&payload.foes)?;
+    validate_saved_pickups(&payload.pickups)?;
+    Ok(())
+}
+
+fn restore_game(
+    header: SaveStateHeader,
+    payload: SimSavePayload,
+    verified: Option<&VerifiedContent>,
+) -> Result<Game, SaveError> {
+    let session = header.session();
+    let generation = header.generation();
+    let tick = header.tick();
+    let ui_revision = UiRevision::new(header.ui_revision())?;
+    let presentation_slots: PresentationSlotAllocator = header.presentation_slots().clone();
+    let ledger: CommandLedger = header.command_ledger().clone();
+    let pending: Vec<CommandEnvelope> = header.pending_commands().to_vec();
+    let content_check = match verified {
+        Some(verified) => SaveContentCheck::Verified(verified),
+        None => SaveContentCheck::Synthetic,
+    };
+    validate_payload_for_save(&header, &payload, content_check)?;
+
+    let mut foes = BTreeMap::new();
+    for foe in payload.foes {
+        foes.insert(foe.id, foe);
+    }
+    let mut pickups = BTreeMap::new();
+    for pickup in payload.pickups {
+        pickups.insert(pickup.id, pickup);
+    }
+    let content = match verified {
+        Some(verified) => ContentIdentity::verified(
+            verified.content_version().clone(),
+            verified.attributes(),
+            verified.max_life(),
+        ),
+        None => ContentIdentity::synthetic_test_only(),
+    };
+    let mut commands = std::collections::VecDeque::new();
+    for env in pending {
+        commands.push_back(env);
+    }
+    Ok(Game {
+        session_id: session,
+        generation_id: generation,
+        tick,
+        state: payload.state,
+        rules: payload.rules,
+        hero: payload.hero,
+        foes,
+        pickups,
+        timers: payload.timers,
+        rng: payload.rng,
+        ui_revision,
+        opening_pick_pending: payload.opening_pick_pending,
+        commands,
+        ledger,
+        presentation_slots,
+        content,
+    })
+}
+
+impl Game {
+    /// Export a resumable canonical `SaveState<SimSavePayload>` including preserved
+    /// session/generation identity, UI revision, ledger snapshot, presentation slot allocator
+    /// state and admitted-but-not-yet-executed pending commands.
+    ///
+    /// Fails explicitly with [`SaveError::UnsupportedExhaustedSequence`] if the canonical
+    /// command ledger has an exhausted per-tick cursor (a non-snapshottable state).
+    pub fn export_save(&self) -> Result<SaveState<SimSavePayload>, SaveError> {
+        let pending_commands: Vec<CommandEnvelope> = self.commands.iter().cloned().collect();
+        let header = build_header(self, pending_commands)?;
+        let payload = SimSavePayload {
+            state: self.state.clone(),
+            rules: self.rules.clone(),
+            hero: self.hero.clone(),
+            foes: self.foes.values().cloned().collect(),
+            pickups: self.pickups.values().cloned().collect(),
+            timers: self.timers.clone(),
+            rng: self.rng.clone(),
+            opening_pick_pending: self.opening_pick_pending,
+        };
+        // Never return a save state that the load path would reject: validate the complete
+        // payload/header contract (state shape, RNG, safe bounded cooldown/rules, timer counters
+        // and effects, pickups/foes, pending/ledger/UI revision, MAX_SAFE tick boundary) with the
+        // same validator the loader uses. Validation never clamps/wraps or rewrites values.
+        let content_check = match self.content.verified_facts() {
+            Some((attributes, max_life)) => SaveContentCheck::VerifiedShape {
+                attributes,
+                max_life,
+            },
+            None => SaveContentCheck::Synthetic,
+        };
+        validate_payload_for_save(&header, &payload, content_check)?;
+        Ok(SaveState::new(header, payload))
+    }
+
+    /// Load a save from the explicit synthetic prototype test path.
+    ///
+    /// This accepts only the synthetic test content token and explicitly synthetic payload
+    /// (no verified attributes). It is test-mode API for synthetic data; verified host saves use
+    /// [`Game::load_verified_save`] with the verified manifest. The saved
+    /// `SessionId`/`GenerationId`, UI revision, pending envelopes, ledger history and slot
+    /// allocator are preserved exactly; pending commands are never re-recorded.
+    pub fn load_synthetic_save(save: SaveState<SimSavePayload>) -> Result<Game, SaveError> {
+        let (header, payload) = save.into_parts();
+        check_schema_and_resume(&header)?;
+        let expected =
+            ContentVersion::new(SYNTHETIC_CONTENT_VERSION).expect("synthetic token non-empty");
+        if header.content_version() != &expected {
+            return Err(SaveError::ContentVersion {
+                found: header.content_version().clone(),
+                expected,
+            });
         }
-        let payload = save.payload;
-        let mut foes = std::collections::BTreeMap::new();
-        for foe in payload.foes {
-            foes.insert(foe.id, foe);
+        restore_game(header, payload, None)
+    }
+
+    /// Load a verified content save, validating the save's content version against the supplied
+    /// `require_verified()` `d2s-content` manifest and checking saved hero attributes/life against
+    /// the verified slice facts.
+    pub fn load_verified_save(
+        save: SaveState<SimSavePayload>,
+        manifest: &ContentManifest,
+    ) -> Result<Game, SaveError> {
+        let verified = VerifiedContent::sorceress_act_i(manifest).map_err(SaveError::Content)?;
+        verified
+            .validate_game_initial()
+            .map_err(SaveError::Content)?;
+        let (header, payload) = save.into_parts();
+        check_schema_and_resume(&header)?;
+        if header.content_version() != verified.content_version() {
+            return Err(SaveError::ContentVersion {
+                found: header.content_version().clone(),
+                expected: verified.content_version().clone(),
+            });
         }
-        let mut pickups = std::collections::BTreeMap::new();
-        for pickup in payload.pickups {
-            pickups.insert(pickup.id, pickup);
-        }
-        Ok(Game {
-            session_id: save.session_id,
-            generation_id: save.generation_id,
-            tick: save.tick,
-            state: payload.state,
-            rules: payload.rules,
-            hero: payload.hero,
-            foes,
-            pickups,
-            timers: payload.timers,
-            rng: payload.rng,
-            ui_revision: save.ui_revision,
-            opening_pick_pending: payload.opening_pick_pending,
-            commands,
-            expected_seq: payload.expected_seq,
-            seen_command_ids: seen_ids,
-        })
+        restore_game(header, payload, Some(&verified))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::command::{CommandEnvelope, CommandRejectKind};
+
+    use d2s_content::{
+        ContentError, ContentManifest, ImportOptions, MemoryInputProvider, import_content_text,
+    };
+    use d2s_model::{
+        CommandId, CommandLedgerRestoreError, CommandLedgerSnapshot, GenerationId, NextSeqSnapshot,
+        PresentationSlotAllocator, SaveStateHeader, SessionId, TickSequenceSnapshot,
+    };
+    use serde_json::{Value, json};
+
+    use crate::command::CommandRejectKind;
     use crate::cooldown::Cooldown;
     use crate::game::{
-        ActionState, GameInit, GameInitError, LevelUpOffer, LevelUpState, PlayState, TickOutcome,
+        ActionState, GameInit, GameInitError, LevelUpOffer, LevelUpState, PlayState, SimError,
+        TickOutcome,
     };
-    use crate::ids::{CommandId, GenerationId, PickupId, RunSeed, SessionId, Tick};
+    use crate::host::HostFrameAccumulator;
+    use crate::ids::{FoeId, MAX_SAFE_INTEGER, NumericError, PickupId, RunSeed, Tick};
     use crate::opening::{Card, OpeningSkill, SORCERESS_OPENING_HAND};
+    use crate::projection::{ProjectionUnavailable, UiProjectionScreen, UiRevision};
     use crate::rng::RngStreams;
-    use crate::synthetic::{PickupEffect, SyntheticPickup, SyntheticScenario};
+    use crate::synthetic::{
+        GameTimer, Health, PickupEffect, SyntheticFoe, SyntheticPickup, SyntheticScenario,
+        SyntheticTimer,
+    };
+    use crate::timers::TimerError;
+
+    const SORCERESS_INPUT: &str =
+        include_str!("../../../fixtures/content/sorceress-fresh-start.input.json");
+    const BARBARIAN_INPUT: &str =
+        include_str!("../../../fixtures/content/barbarian-fresh-start.input.json");
+    const EXPECTED_SORCERESS_CONTENT_HASH: &str =
+        "30d3416968f34e0befb565146c8762aa918f0bbe81f4bc64c71cfd774fe73893";
 
     fn session(raw: u64) -> SessionId {
         SessionId::new(raw).unwrap()
@@ -694,34 +952,83 @@ mod tests {
         Tick::new(raw).unwrap()
     }
 
+    fn generation(raw: u32) -> GenerationId {
+        GenerationId::new(raw)
+    }
+
     fn game() -> Game {
         let mut init = GameInit::synthetic(0x1234_5678, session(42));
-        init.generation = GenerationId::new(3);
+        init.generation = generation(3);
         Game::new(init).unwrap()
     }
 
+    fn verified_game() -> (Game, ContentManifest) {
+        let manifest = sorceress_manifest();
+        let verified = VerifiedContent::sorceress_act_i(&manifest).unwrap();
+        let mut scenario = SyntheticScenario {
+            hero_health: verified.max_life(),
+            ..SyntheticScenario::default()
+        };
+        // Keep the scenario explicitly synthetic; only initial hero facts come from content.
+        scenario.hero_currency = 10;
+        let mut init = GameInit::synthetic(0x1234_5678, session(42));
+        init.generation = generation(3);
+        init.scenario = scenario;
+        let game = Game::new_verified(init, &manifest).unwrap();
+        (game, manifest)
+    }
+
+    fn envelope(
+        game: &Game,
+        id: u64,
+        seq: u32,
+        expected_ui_revision: Option<u64>,
+        target_tick: Tick,
+        payload: ClientCommand,
+    ) -> CommandEnvelope {
+        CommandEnvelope::new(
+            CommandId::new(id).unwrap(),
+            game.view().session_id(),
+            game.view().generation_id(),
+            target_tick,
+            seq,
+            expected_ui_revision,
+            payload,
+        )
+        .unwrap()
+    }
+
     fn pick_env(game: &Game, id: u64, index: u8) -> CommandEnvelope {
-        CommandEnvelope {
-            id: CommandId::new(id).unwrap(),
-            session: game.view().session_id(),
-            generation: game.view().generation_id(),
-            target_tick: game.view().next_tick().unwrap(),
-            seq: 0,
-            expected_ui_revision: Some(game.view().ui_revision()),
-            payload: ClientCommand::PickCard { index },
-        }
+        envelope(
+            game,
+            id,
+            0,
+            Some(game.view().ui_revision().get()),
+            game.view().next_tick().unwrap(),
+            ClientCommand::PickCard { index },
+        )
     }
 
     fn env_with_seq(game: &Game, id: u64, seq: u32, index: u8) -> CommandEnvelope {
-        CommandEnvelope {
-            id: CommandId::new(id).unwrap(),
-            session: game.view().session_id(),
-            generation: game.view().generation_id(),
-            target_tick: game.view().next_tick().unwrap(),
+        envelope(
+            game,
+            id,
             seq,
-            expected_ui_revision: Some(game.view().ui_revision()),
-            payload: ClientCommand::PickCard { index },
-        }
+            Some(game.view().ui_revision().get()),
+            game.view().next_tick().unwrap(),
+            ClientCommand::PickCard { index },
+        )
+    }
+
+    fn env_for_tick(game: &Game, id: u64, seq: u32, target: Tick, index: u8) -> CommandEnvelope {
+        envelope(
+            game,
+            id,
+            seq,
+            Some(game.view().ui_revision().get()),
+            target,
+            ClientCommand::PickCard { index },
+        )
     }
 
     fn levelup_game() -> Game {
@@ -730,23 +1037,292 @@ mod tests {
         game
     }
 
-    fn custom_save(
-        game: &Game,
-        pending: Vec<CommandEnvelope>,
-        expected_seq: Option<u32>,
-        seen_ids: Vec<CommandId>,
-    ) -> SaveState {
-        let mut save = game.export_save().unwrap();
-        save.pending_commands = pending;
-        save.payload.expected_seq = expected_seq;
-        save.payload.seen_command_ids = seen_ids;
-        save
+    fn mutate_payload(
+        save: SaveState<SimSavePayload>,
+        mutate: impl FnOnce(&mut SimSavePayload),
+    ) -> SaveState<SimSavePayload> {
+        let (header, mut payload) = save.into_parts();
+        mutate(&mut payload);
+        SaveState::new(header, payload)
     }
 
-    fn sorted_ids(ids: &[u64]) -> Vec<CommandId> {
-        let mut ids: Vec<CommandId> = ids.iter().map(|id| CommandId::new(*id).unwrap()).collect();
-        ids.sort();
-        ids
+    fn save_with_payload(
+        game: &Game,
+        mutate: impl FnOnce(&mut SimSavePayload),
+    ) -> SaveState<SimSavePayload> {
+        let (header, mut payload) = game.export_save().unwrap().into_parts();
+        mutate(&mut payload);
+        SaveState::new(header, payload)
+    }
+
+    /// Build a save directly from controller fields without the export validator (tests that
+    /// intentionally construct unreachable/invalid payloads to prove the loader rejects them).
+    fn raw_save_from_game(
+        game: &Game,
+        tick: Tick,
+        mutate: impl FnOnce(&mut SimSavePayload),
+    ) -> SaveState<SimSavePayload> {
+        let mut payload = SimSavePayload {
+            state: game.state.clone(),
+            rules: game.rules.clone(),
+            hero: game.hero.clone(),
+            foes: game.foes.values().cloned().collect(),
+            pickups: game.pickups.values().cloned().collect(),
+            timers: game.timers.clone(),
+            rng: game.rng.clone(),
+            opening_pick_pending: game.opening_pick_pending,
+        };
+        mutate(&mut payload);
+        let identity = SaveIdentity::new(
+            game.session_id,
+            game.generation_id,
+            tick,
+            game.ui_revision.get(),
+        )
+        .unwrap();
+        let header = SaveStateHeader::new(
+            SAVE_SCHEMA_VERSION,
+            game.content.version().clone(),
+            identity,
+            ResumeSupport::Resumable,
+            Vec::new(),
+            game.ledger.clone(),
+            game.presentation_slots.clone(),
+        )
+        .unwrap();
+        SaveState::new(header, payload)
+    }
+
+    fn ledger_from_parts(
+        session_id: SessionId,
+        seen_ids: &[u64],
+        cursors: &[(u64, u32)],
+    ) -> CommandLedger {
+        let ids: Vec<CommandId> = seen_ids
+            .iter()
+            .map(|id| CommandId::new(*id).unwrap())
+            .collect();
+        let seq_state: Vec<TickSequenceSnapshot> = cursors
+            .iter()
+            .map(|&(target, next)| {
+                TickSequenceSnapshot::new(tick(target), NextSeqSnapshot::Available(next))
+            })
+            .collect();
+        CommandLedger::restore(CommandLedgerSnapshot::new(session_id, ids, seq_state).unwrap())
+            .unwrap()
+    }
+
+    fn custom_save_from_game(
+        game: &Game,
+        pending: Vec<CommandEnvelope>,
+        ledger: CommandLedger,
+    ) -> Result<SaveState<SimSavePayload>, SaveStateError> {
+        let (_, payload) = game.export_save().unwrap().into_parts();
+        let identity = SaveIdentity::new(
+            game.session_id,
+            game.generation_id,
+            game.tick,
+            game.ui_revision.get(),
+        )
+        .unwrap();
+        let header = SaveStateHeader::new(
+            SAVE_SCHEMA_VERSION,
+            game.content.version().clone(),
+            identity,
+            ResumeSupport::Resumable,
+            pending,
+            ledger,
+            game.presentation_slots.clone(),
+        )?;
+        Ok(SaveState::new(header, payload))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rebuild_with(
+        save: &SaveState<SimSavePayload>,
+        schema: SaveSchemaVersion,
+        content: ContentVersion,
+        identity: SaveIdentity,
+        resume: ResumeSupport,
+        pending: Vec<CommandEnvelope>,
+        ledger: CommandLedger,
+        slots: PresentationSlotAllocator,
+    ) -> Result<SaveState<SimSavePayload>, SaveStateError> {
+        let (_, payload) = save.clone().into_parts();
+        let header =
+            SaveStateHeader::new(schema, content, identity, resume, pending, ledger, slots)?;
+        Ok(SaveState::new(header, payload))
+    }
+
+    /// Pinned-layout synthetic wiki page footer accepted by d2s-content's importer
+    /// (`extract_build_pin`) exactly like the real pinned wiki pages.
+    fn wiki_build_footer(build: &str, commit: &str) -> String {
+        format!(
+            "<p class=\"wiki-build quiet\"><span data-in=\"en\">From the game’s code as of build</span> {build} ·{commit}.</p>"
+        )
+    }
+
+    /// Pinned-layout synthetic attributes page carrying one class row and one life row.
+    fn layout_attributes_page(
+        class_display: &str,
+        attributes: [u64; 4],
+        max_life: u64,
+        build: &str,
+        commit: &str,
+    ) -> String {
+        let [strength, dexterity, vitality, energy] = attributes;
+        format!(
+            r#"<!doctype html><html><body><article>
+<section id="classes">
+<div><table><thead><tr>
+<th><span data-in="en">Class</span></th>
+<th><span data-in="en">Strength</span></th>
+<th><span data-in="en">Dexterity</span></th>
+<th><span data-in="en">Vitality</span></th>
+<th><span data-in="en">Energy</span></th>
+</tr></thead><tbody>
+<tr><td><span data-in="en">{class_display}</span></td><td>{strength}</td><td>{dexterity}</td><td>{vitality}</td><td>{energy}</td></tr>
+</tbody></table></div>
+<div><table><thead><tr>
+<th><span data-in="en">Class</span></th>
+<th><span data-in="en">Life at level 1</span></th>
+</tr></thead><tbody>
+<tr><td><span data-in="en">{class_display}</span></td><td>{max_life}</td></tr>
+</tbody></table></div>
+</section>
+{}
+</article></body></html>"#,
+            wiki_build_footer(build, commit)
+        )
+    }
+
+    /// Pinned-layout synthetic skill-systems page with the first-card evidence sentence.
+    fn layout_skill_systems_page(tree_phrase: &str, build: &str, commit: &str) -> String {
+        format!(
+            r#"<!doctype html><html><body><article>
+<section id="first-card">
+<h2><span data-in="en">The first card</span></h2>
+<ul class="wiki-rules">
+<li><span data-in="en">A new run starts with no skill, as a Diablo II character starts with no skill point spent. Its first card comes at once: one card for each of your class’s {tree_phrase} trees.</span></li>
+</ul>
+</section>
+{}
+</article></body></html>"#,
+            wiki_build_footer(build, commit)
+        )
+    }
+
+    /// Pinned-layout synthetic a-run page with the initial-skill evidence sentence.
+    fn layout_a_run_page(build: &str, commit: &str) -> String {
+        format!(
+            r#"<!doctype html><html><body><article>
+<section id="level-ups">
+<h2><span data-in="en">Level-ups and cards</span></h2>
+<ul class="wiki-rules">
+<li><span data-in="en">A new hero’s first run starts at level 1 with no skill, only Diablo II’s Attack with your class’s starting weapon, which takes no slot. Your first card comes at once: one first skill of each tree.</span></li>
+</ul>
+</section>
+{}
+</article></body></html>"#,
+            wiki_build_footer(build, commit)
+        )
+    }
+
+    /// Feed pinned-layout wiki HTML pages through the real `d2s-content` importer algorithm
+    /// (`import_content_text` + `MemoryInputProvider`), mutating only the source hash/byte
+    /// descriptors in the committed fixture input spec to describe the generated pages. The
+    /// importer verifies bytes/hash/build footer and extracts the typed facts from the HTML; no
+    /// typed `RecordData` is hand-assembled here.
+    fn import_layout_fixture(
+        input_text: &str,
+        attributes_page: &str,
+        skill_systems_page: &str,
+        a_run_page: &str,
+    ) -> Result<ContentManifest, ContentError> {
+        let mut value: Value = serde_json::from_str(input_text).unwrap();
+        let pages = [
+            ("wiki.attributes", attributes_page),
+            ("wiki.skill-systems", skill_systems_page),
+            ("wiki.a-run", a_run_page),
+        ];
+        let mut provider = MemoryInputProvider::new();
+        for (source_id, html) in pages {
+            let bytes = html.as_bytes();
+            let sha256 = d2s_content::sha256_hex(bytes);
+            let byte_len = bytes.len() as u64;
+            let mut found = false;
+            for source in value["sources"].as_array_mut().unwrap() {
+                if source["id"] == source_id {
+                    source["sha256"] = json!(sha256);
+                    source["bytes"] = json!(byte_len);
+                    let uri = source["uri"].as_str().unwrap().to_owned();
+                    provider.insert_wiki_html(&uri, bytes.to_vec());
+                    found = true;
+                }
+            }
+            assert!(found, "fixture input must declare source {source_id}");
+        }
+        let input_text = value.to_string();
+        let imported = import_content_text(
+            &input_text,
+            &provider,
+            ImportOptions {
+                require_build_match: true,
+            },
+        )?;
+        Ok(imported
+            .content_manifest()
+            .expect("normalize import returns a content manifest")
+            .clone())
+    }
+
+    fn imported_manifest_with(
+        input_text: &str,
+        class_display: &str,
+        attributes: [u64; 4],
+        max_life: u64,
+        tree_phrase: &str,
+        build: &str,
+        commit: &str,
+    ) -> Result<ContentManifest, ContentError> {
+        let attributes_page =
+            layout_attributes_page(class_display, attributes, max_life, build, commit);
+        let skill_systems_page = layout_skill_systems_page(tree_phrase, build, commit);
+        let a_run_page = layout_a_run_page(build, commit);
+        import_layout_fixture(
+            input_text,
+            &attributes_page,
+            &skill_systems_page,
+            &a_run_page,
+        )
+    }
+
+    /// Source-backed Sorceress/Act I manifest: HTML -> d2s-content importer -> typed manifest.
+    fn sorceress_manifest() -> ContentManifest {
+        imported_manifest_with(
+            SORCERESS_INPUT,
+            "Sorceress",
+            [10, 25, 10, 35],
+            80,
+            "three",
+            d2s_content::REFERENCE_BUILD,
+            d2s_content::REFERENCE_COMMIT,
+        )
+        .expect("synthetic pinned-layout Sorceress fixture imports")
+    }
+
+    /// Source-backed Barbarian manifest for explicit unsupported-slice tests.
+    fn barbarian_manifest() -> ContentManifest {
+        imported_manifest_with(
+            BARBARIAN_INPUT,
+            "Barbarian",
+            [30, 20, 25, 10],
+            110,
+            "three",
+            d2s_content::REFERENCE_BUILD,
+            d2s_content::REFERENCE_COMMIT,
+        )
+        .expect("synthetic pinned-layout Barbarian fixture imports")
     }
 
     #[test]
@@ -763,25 +1339,58 @@ mod tests {
         assert_eq!(game.view().pending_command_count(), 1);
 
         let save = game.export_save().unwrap();
-        assert_eq!(save.schema_version, SAVE_SCHEMA_VERSION);
-        assert_eq!(save.content_version, SYNTHETIC_CONTENT_VERSION);
-        assert_eq!(save.resume_support, ResumeSupport::Resumable);
-        assert_eq!(save.session_id(), session(42));
-        assert_eq!(save.generation_id(), GenerationId::new(3));
+        assert_all_json_numbers_safe(&serde_json::to_value(&save).unwrap());
+        assert_eq!(save.schema_version(), SAVE_SCHEMA_VERSION);
+        assert_eq!(save.content_version().as_str(), SYNTHETIC_CONTENT_VERSION);
+        assert_eq!(save.resume_support(), ResumeSupport::Resumable);
+        assert_eq!(save.session(), session(42));
+        assert_eq!(save.generation(), generation(3));
         assert_eq!(save.tick(), tick(1));
+        assert_eq!(save.ui_revision(), game.view().ui_revision().get());
         assert_eq!(save.pending_commands(), std::slice::from_ref(&cmd));
         assert!(
-            matches!(save.state(), PlayState::LevelUp(level) if level.offer == LevelUpOffer::OpeningFirstPick)
+            matches!(&save.state().state, PlayState::LevelUp(level) if level.offer == LevelUpOffer::OpeningFirstPick)
         );
+        // Canonical ledger snapshot contains the admitted pending id and per-tick cursor.
+        assert!(save.command_ledger().contains_command_id(cmd.id()));
+        assert_eq!(save.command_ledger().next_expected_seq(tick(2)), Ok(1));
+        // Canonical allocator snapshot preserves generation/high-water/tombstones.
+        assert_eq!(save.presentation_slots().generation(), generation(3));
+
+        // Real canonical SaveState JSON round-trip.
+        let json = serde_json::to_string(&save).unwrap();
+        let decoded: SaveState<SimSavePayload> = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, save);
 
         // Resume preserves SessionId/GenerationId (does not allocate a fresh session).
-        let mut loaded = Game::load_save(save.clone()).unwrap();
+        let mut loaded = Game::load_synthetic_save(decoded).unwrap();
         assert_eq!(loaded.view().session_id(), session(42));
-        assert_eq!(loaded.view().generation_id(), GenerationId::new(3));
+        assert_eq!(loaded.view().generation_id(), generation(3));
         assert_eq!(loaded.view().tick(), tick(1));
-        assert_eq!(loaded.view().ui_revision(), save.ui_revision());
+        assert_eq!(loaded.view().ui_revision().get(), save.ui_revision());
         assert_eq!(loaded.view().rng_snapshots(), game.view().rng_snapshots());
         assert_eq!(loaded.view().pending_command_count(), 1);
+        assert_eq!(loaded.view().content_version(), save.content_version());
+        // Restored executed/seen command history is not lost: the admitted pending id is already
+        // recorded and is not re-recorded on resume.
+        assert!(loaded.view().command_ledger().contains_command_id(cmd.id()));
+        assert_eq!(loaded.view().next_expected_seq(), Some(1));
+        let dup = env_with_seq(&loaded, 7, 1, 0);
+        assert_eq!(
+            loaded.apply_commands(vec![dup]).unwrap_err().reasons[0].kind,
+            CommandRejectKind::DuplicateCommandId
+        );
+        let second_pick = env_with_seq(&loaded, 8, 1, 1);
+        assert_eq!(
+            loaded
+                .apply_commands(vec![second_pick])
+                .unwrap_err()
+                .reasons[0]
+                .kind,
+            CommandRejectKind::DuplicatePickForTick
+        );
+        assert_eq!(loaded.view().pending_command_count(), 1);
+        assert_eq!(loaded.export_save().unwrap(), save);
 
         // The saved pending pick stays valid and resolves without advancing time.
         let before = loaded.export_save().unwrap();
@@ -792,6 +1401,8 @@ mod tests {
         let original_between = game.apply_between_tick_commands().unwrap();
         assert_eq!(between.state, original_between.state);
         assert_eq!(between.applied, original_between.applied);
+        // Cursor for the old target tick remains in the canonical ledger after execution.
+        assert_eq!(loaded.view().next_expected_seq_for_tick(tick(2)), Some(1));
 
         // Continue one tick on both: state and RNG match.
         let _ = loaded.step_tick().unwrap();
@@ -804,55 +1415,177 @@ mod tests {
     }
 
     #[test]
-    fn save_version_content_resume_and_pending_identity_mismatches_are_typed_errors() {
+    fn versions_content_resume_and_header_invariant_mismatches_are_typed() {
         let mut game = game();
         let _ = game.step_tick().unwrap();
-        game.apply_commands(vec![pick_env(&game, 1, 0)]).unwrap();
+        let cmd = pick_env(&game, 1, 0);
+        game.apply_commands(vec![cmd.clone()]).unwrap();
         let save = game.export_save().unwrap();
+        let (header, _) = save.clone().into_parts();
 
-        let mut wrong_version = save.clone();
-        wrong_version.schema_version = SAVE_SCHEMA_VERSION + 1;
+        // Unsupported save schema version is rejected at load.
+        let wrong_version = rebuild_with(
+            &save,
+            SaveSchemaVersion::new(SAVE_SCHEMA_VERSION.get() + 1),
+            header.content_version().clone(),
+            header.identity(),
+            header.resume_support(),
+            header.pending_commands().to_vec(),
+            header.command_ledger().clone(),
+            header.presentation_slots().clone(),
+        )
+        .unwrap();
         assert_eq!(
-            Game::load_save(wrong_version).unwrap_err(),
+            Game::load_synthetic_save(wrong_version).unwrap_err(),
             SaveError::SchemaVersion {
-                found: SAVE_SCHEMA_VERSION + 1,
+                found: SaveSchemaVersion::new(SAVE_SCHEMA_VERSION.get() + 1),
                 expected: SAVE_SCHEMA_VERSION,
             }
         );
 
-        let mut wrong_content = save.clone();
-        wrong_content.content_version = "other-content/9".to_owned();
+        // Content version mismatch is explicit (synthetic token never accepted as verified).
+        let wrong_content = rebuild_with(
+            &save,
+            SAVE_SCHEMA_VERSION,
+            ContentVersion::new("other-content/9").unwrap(),
+            header.identity(),
+            header.resume_support(),
+            header.pending_commands().to_vec(),
+            header.command_ledger().clone(),
+            header.presentation_slots().clone(),
+        )
+        .unwrap();
         assert!(matches!(
-            Game::load_save(wrong_content),
+            Game::load_synthetic_save(wrong_content),
             Err(SaveError::ContentVersion { .. })
         ));
 
-        let mut no_resume = save.clone();
-        no_resume.resume_support = ResumeSupport::NoResumableActOne;
+        // Explicit non-resumable support is rejected.
+        let no_resume = rebuild_with(
+            &save,
+            SAVE_SCHEMA_VERSION,
+            header.content_version().clone(),
+            header.identity(),
+            ResumeSupport::NoResumableActOne,
+            header.pending_commands().to_vec(),
+            header.command_ledger().clone(),
+            header.presentation_slots().clone(),
+        )
+        .unwrap();
         assert_eq!(
-            Game::load_save(no_resume).unwrap_err(),
+            Game::load_synthetic_save(no_resume).unwrap_err(),
             SaveError::UnsupportedResume(ResumeSupport::NoResumableActOne)
         );
 
-        let mut wrong_session = save.clone();
-        wrong_session.pending_commands[0].session = session(999);
+        // Canonical header rejects pending session/generation mismatches at construction.
+        let wrong_session = CommandEnvelope::new(
+            cmd.id(),
+            session(999),
+            game.view().generation_id(),
+            cmd.target_tick(),
+            cmd.seq(),
+            cmd.expected_ui_revision(),
+            cmd.payload().clone(),
+        )
+        .unwrap();
         assert!(matches!(
-            Game::load_save(wrong_session),
-            Err(SaveError::PendingSessionMismatch { .. })
+            custom_save_from_game(
+                &game,
+                vec![wrong_session],
+                game.view().command_ledger().clone()
+            ),
+            Err(SaveStateError::PendingSessionMismatch { .. })
+        ));
+        let wrong_generation = CommandEnvelope::new(
+            cmd.id(),
+            game.view().session_id(),
+            generation(99),
+            cmd.target_tick(),
+            cmd.seq(),
+            cmd.expected_ui_revision(),
+            cmd.payload().clone(),
+        )
+        .unwrap();
+        assert!(matches!(
+            custom_save_from_game(
+                &game,
+                vec![wrong_generation],
+                game.view().command_ledger().clone()
+            ),
+            Err(SaveStateError::PendingGenerationMismatch { .. })
         ));
 
-        let mut wrong_generation = save.clone();
-        wrong_generation.pending_commands[0].generation = GenerationId::new(99);
+        // Canonical header rejects ledger/slot allocator identity mismatches.
+        let wrong_ledger_session = ledger_from_parts(session(999), &[1], &[(2, 1)]);
         assert!(matches!(
-            Game::load_save(wrong_generation),
-            Err(SaveError::PendingGenerationMismatch { .. })
+            custom_save_from_game(&game, vec![cmd.clone()], wrong_ledger_session),
+            Err(SaveStateError::LedgerSessionMismatch { .. })
+        ));
+        let wrong_slots = PresentationSlotAllocator::new(generation(99));
+        let header_bad_slots = SaveStateHeader::new(
+            SAVE_SCHEMA_VERSION,
+            header.content_version().clone(),
+            header.identity(),
+            header.resume_support(),
+            header.pending_commands().to_vec(),
+            header.command_ledger().clone(),
+            wrong_slots,
+        );
+        assert!(matches!(
+            header_bad_slots,
+            Err(SaveStateError::SlotAllocatorGenerationMismatch { .. })
         ));
 
-        let mut wrong_rng = save.clone();
-        // Tamper with the item-id stream seed (must stay derived from run seed + 0x1d5eed).
-        wrong_rng.payload.rng.tamper_item_seed_for_test();
-        assert!(matches!(Game::load_save(wrong_rng), Err(SaveError::Rng(_))));
-        let _ = RngStreams::new(123);
+        // Duplicate pending command id and duplicate pending (target,seq) coordinates are rejected
+        // by the canonical header, not silently accepted.
+        assert!(matches!(
+            custom_save_from_game(
+                &game,
+                vec![cmd.clone(), cmd.clone()],
+                game.view().command_ledger().clone()
+            ),
+            Err(SaveStateError::DuplicatePendingCommandId { .. })
+        ));
+        let duplicate_coord = envelope(
+            &game,
+            2,
+            0,
+            Some(game.view().ui_revision().get()),
+            tick(2),
+            ClientCommand::PickCard { index: 1 },
+        );
+        assert!(matches!(
+            custom_save_from_game(
+                &game,
+                vec![cmd.clone(), duplicate_coord],
+                game.view().command_ledger().clone()
+            ),
+            Err(SaveStateError::DuplicatePendingSequence { .. })
+        ));
+
+        // Pending id not covered by ledger, and pending seq not below ledger cursor, are header
+        // errors (admission-ledger consistency).
+        let empty_ledger = CommandLedger::new(session(42));
+        assert!(matches!(
+            custom_save_from_game(&game, vec![cmd.clone()], empty_ledger),
+            Err(SaveStateError::PendingCommandNotInLedger { .. })
+        ));
+        // Put the valid accounting cursor on another tick so pending seq 0 is not covered.
+        let other_tick_ledger = ledger_from_parts(session(42), &[1], &[(3, 1)]);
+        assert!(matches!(
+            custom_save_from_game(&game, vec![cmd.clone()], other_tick_ledger),
+            Err(SaveStateError::PendingSequenceNotCovered { .. })
+        ));
+
+        // Invalid saved RNG derivation is rejected on load.
+        let wrong_rng = mutate_payload(save.clone(), |payload| {
+            payload.rng.tamper_item_seed_for_test();
+        });
+        assert!(matches!(
+            Game::load_synthetic_save(wrong_rng),
+            Err(SaveError::Rng(RngError::SeedMismatch { .. }))
+        ));
+        RngStreams::new(123).unwrap();
     }
 
     #[test]
@@ -863,11 +1596,13 @@ mod tests {
         let _ = game.apply_between_tick_commands().unwrap();
         let paused = game.pause().unwrap();
         let save = game.export_save().unwrap();
+        assert_all_json_numbers_safe(&serde_json::to_value(&save).unwrap());
         assert_eq!(save.tick(), tick(1));
-        assert_eq!(save.ui_revision(), paused.ui_revision);
-        assert!(matches!(save.state(), PlayState::Paused));
-        let mut loaded = Game::load_save(save).unwrap();
+        assert_eq!(save.ui_revision(), paused.ui_revision.get());
+        assert!(matches!(save.state().state, PlayState::Paused));
+        let mut loaded = Game::load_synthetic_save(save).unwrap();
         assert!(matches!(loaded.view().state(), PlayState::Paused));
+        assert_eq!(loaded.view().ui_revision(), paused.ui_revision);
         // Direct step while paused remains NoAdvance and changes nothing.
         assert!(matches!(
             loaded.step_tick().unwrap(),
@@ -881,106 +1616,57 @@ mod tests {
     }
 
     #[test]
-    fn save_load_rejects_unsupported_construction_values() {
-        // Guard against a regression where GameInit errors leak into load.
-        let bad = GameInit::synthetic(0, session(1));
-        assert!(
-            Game::new(GameInit {
-                generation: GenerationId::new(0),
-                ..bad
-            })
-            .is_err()
-        );
-        let _ = GameInitError::ZeroGeneration;
+    fn save_load_accepts_intentional_zero_generation_and_roundtrips_identity_aliases() {
+        // GenerationId zero is a valid canonical model value; it is the intentional initial
+        // generation and must round-trip rather than being rejected by a sim-local rule.
+        let init = GameInit::synthetic(0x1234_5678, session(1));
+        assert_eq!(init.generation, crate::ids::INITIAL_GENERATION);
+        let game = Game::new(init).unwrap();
+        let save = game.export_save().unwrap();
+        assert_eq!(save.generation(), generation(0));
+        assert_eq!(save.session(), session(1));
+        let loaded = Game::load_synthetic_save(save).unwrap();
+        assert_eq!(loaded.view().generation_id(), generation(0));
+        assert_eq!(loaded.view().session_id(), session(1));
         let _ = RunSeed::new(0);
-    }
-
-    #[test]
-    fn exhausted_sequence_max_roundtrip_preserves_pending_and_rejects_more_admissions() {
-        let base = levelup_game();
-        let max_env = env_with_seq(&base, 50, u32::MAX, 0);
-        // Start from a saved authoritative next sequence of u32::MAX with no pending command.
-        let at_max = custom_save(&base, Vec::new(), Some(u32::MAX), Vec::new());
-        let mut game = Game::load_save(at_max.clone()).unwrap();
-        assert_eq!(game.view().pending_command_count(), 0);
-        assert_eq!(
-            game.export_save().unwrap().payload.expected_seq,
-            Some(u32::MAX)
-        );
-
-        // Admitting seq u32::MAX succeeds once and advances next to None (exhausted, not 0).
-        let receipt = game.apply_commands(vec![max_env.clone()]).unwrap();
-        assert_eq!(receipt.admitted, vec![max_env.id]);
-        assert_eq!(receipt.next_seq, None);
-        let exhausted_save = game.export_save().unwrap();
-        assert_eq!(exhausted_save.payload.expected_seq, None);
-        assert_eq!(exhausted_save.pending_commands, vec![max_env.clone()]);
-
-        // Own save reloads with the pending exhausted envelope preserved.
-        let mut reloaded = Game::load_save(exhausted_save.clone()).unwrap();
-        assert_eq!(reloaded.view().pending_command_count(), 1);
-        assert_eq!(reloaded.export_save().unwrap(), exhausted_save);
-        assert_eq!(reloaded.export_save().unwrap().payload.expected_seq, None);
-
-        // Further admission for the same target tick is typed SequenceOverflow, with no mutation.
-        for seq in [0u32, u32::MAX] {
-            let extra = env_with_seq(&base, 51, seq, 1);
-            let err = reloaded.apply_commands(vec![extra]).unwrap_err();
-            assert_eq!(err.command_ids.len(), 1);
-            assert!(matches!(
-                err.reasons[0].kind,
-                CommandRejectKind::SequenceOverflow
-            ));
-        }
-        assert_eq!(reloaded.export_save().unwrap(), exhausted_save);
-
-        // The restored pending pick resolves without advancing time; sequence remains exhausted.
-        let between = reloaded.apply_between_tick_commands().unwrap();
-        assert_eq!(between.tick, tick(1));
-        assert_eq!(between.applied, vec![max_env.id]);
-        assert!(matches!(between.state, PlayState::Playing));
-        let after_pick = reloaded.export_save().unwrap();
-        assert_eq!(after_pick.payload.expected_seq, None);
-        assert!(after_pick.pending_commands.is_empty());
-        // Empty exhausted queue after MAX has been processed is a legal saved state while Playing.
-        let mut after_load = Game::load_save(after_pick.clone()).unwrap();
-        assert_eq!(after_load.export_save().unwrap(), after_pick);
-        let extra = env_with_seq(&base, 52, u32::MAX, 0);
-        assert!(matches!(
-            after_load.apply_commands(vec![extra]).unwrap_err().reasons[0].kind,
-            CommandRejectKind::SequenceOverflow
-        ));
-        // Advancing to a new tick starts a fresh per-target sequence space (Some(0)); a command for
-        // the next tick now passes sequence validation and fails only semantic state validation.
-        let TickOutcome::Stepped(step) = after_load.step_tick().unwrap() else {
-            panic!();
+        let _ = GameInitError::HeroHealthMismatch {
+            expected: 1,
+            found: 2,
         };
-        assert_eq!(step.tick, tick(2));
-        let next_tick_env = CommandEnvelope {
-            target_tick: tick(3),
-            ..env_with_seq(&after_load, 53, 0, 0)
-        };
-        let err = after_load.apply_commands(vec![next_tick_env]).unwrap_err();
-        assert!(matches!(
-            err.reasons[0].kind,
-            CommandRejectKind::StateInconsistent { .. }
-        ));
     }
 
     #[test]
     fn nonzero_sequence_suffix_roundtrips_and_validates_order() {
         let base = levelup_game();
-        let pending_env = env_with_seq(&base, 10, 5, 0);
-        let save = custom_save(&base, vec![pending_env.clone()], Some(6), sorted_ids(&[10]));
-        let mut loaded = Game::load_save(save.clone()).unwrap();
+        let pending_env = env_with_seq(&base, 15, 5, 0);
+        // Canonical ledger accounting requires 6 admitted seen ids for a cursor of 6; the five
+        // earlier ids are executed/historical commands and must survive resume even though only
+        // the last one is still pending.
+        let ledger = ledger_from_parts(session(42), &[10, 11, 12, 13, 14, 15], &[(2, 6)]);
+        let save = custom_save_from_game(&base, vec![pending_env.clone()], ledger).unwrap();
+        let mut loaded = Game::load_synthetic_save(save.clone()).unwrap();
         assert_eq!(loaded.export_save().unwrap(), save);
         assert_eq!(loaded.view().pending_command_count(), 1);
-        assert_eq!(loaded.export_save().unwrap().pending_commands[0].seq, 5);
+        assert_eq!(loaded.export_save().unwrap().pending_commands()[0].seq(), 5);
+        assert_eq!(loaded.view().next_expected_seq(), Some(6));
+        assert!(
+            loaded
+                .view()
+                .command_ledger()
+                .contains_command_id(CommandId::new(10).unwrap())
+        );
 
         // Pending suffix is seq 5 with saved next 6: seq 4/7 are rejected as order errors and do
         // not mutate queue or equality.
         for bad_seq in [4u32, 7u32] {
-            let bad = env_with_seq(&base, 11, bad_seq, 1);
+            let bad = envelope(
+                &loaded,
+                16,
+                bad_seq,
+                Some(loaded.view().ui_revision().get()),
+                tick(2),
+                ClientCommand::PickCard { index: 1 },
+            );
             let err = loaded.apply_commands(vec![bad]).unwrap_err();
             assert!(matches!(
                 err.reasons[0].kind,
@@ -989,7 +1675,7 @@ mod tests {
         }
         assert_eq!(loaded.export_save().unwrap(), save);
         // The pending id is already seen; re-admission is a duplicate id rejection.
-        let dup_id = env_with_seq(&base, 10, 6, 1);
+        let dup_id = env_with_seq(&loaded, 15, 6, 1);
         assert!(matches!(
             loaded.apply_commands(vec![dup_id]).unwrap_err().reasons[0].kind,
             CommandRejectKind::DuplicateCommandId
@@ -997,17 +1683,17 @@ mod tests {
 
         // Resolve the pick; next expected seq 6 must be preserved with an empty queue.
         let between = loaded.apply_between_tick_commands().unwrap();
-        assert_eq!(between.applied, vec![pending_env.id]);
+        assert_eq!(between.applied, vec![pending_env.id()]);
         let after_pick = loaded.export_save().unwrap();
-        assert_eq!(after_pick.payload.expected_seq, Some(6));
-        assert!(after_pick.pending_commands.is_empty());
-        let mut reloaded = Game::load_save(after_pick.clone()).unwrap();
+        assert_eq!(
+            after_pick.command_ledger().next_expected_seq(tick(2)),
+            Ok(6)
+        );
+        assert!(after_pick.pending_commands().is_empty());
+        let mut reloaded = Game::load_synthetic_save(after_pick.clone()).unwrap();
         assert_eq!(reloaded.export_save().unwrap(), after_pick);
         for bad_seq in [4u32, 7u32] {
-            let bad = CommandEnvelope {
-                target_tick: tick(2),
-                ..env_with_seq(&reloaded, 20, bad_seq, 0)
-            };
+            let bad = env_for_tick(&reloaded, 20, bad_seq, tick(2), 0);
             let err = reloaded.apply_commands(vec![bad]).unwrap_err();
             assert!(matches!(
                 err.reasons[0].kind,
@@ -1015,24 +1701,39 @@ mod tests {
             ));
         }
         // Seq 6 satisfies ordering (state is now Playing after the pick, so semantic state rejects).
-        let seq_ok = CommandEnvelope {
-            target_tick: tick(2),
-            ..env_with_seq(&reloaded, 21, 6, 0)
-        };
+        let seq_ok = env_for_tick(&reloaded, 21, 6, tick(2), 0);
         assert!(matches!(
             reloaded.apply_commands(vec![seq_ok]).unwrap_err().reasons[0].kind,
             CommandRejectKind::StateInconsistent { .. }
         ));
 
-        // Direct suffix validator coverage for arbitrary-length contiguous suffix seq N, N+1 with
-        // next N+2 (the current command surface admits at most one pick per target tick, so a
-        // two-pick game save is invalid by that separate policy; see the assertion below).
-        let two = vec![env_with_seq(&base, 30, 5, 0), env_with_seq(&base, 31, 6, 0)];
-        assert_eq!(validate_pending_suffix(&two, Some(7)), Ok(()));
-        assert_eq!(validate_pending_suffix(&[two[0].clone()], Some(6)), Ok(()));
-        let two_save = custom_save(&base, two, Some(7), sorted_ids(&[30, 31]));
+        // The canonical ledger keeps old tick cursors and starts a new target tick at Some(0),
+        // not as an exhaustion/reset of history.
+        let TickOutcome::Stepped(step) = reloaded.step_tick().unwrap() else {
+            panic!();
+        };
+        assert_eq!(step.tick, tick(2));
+        assert_eq!(reloaded.view().next_expected_seq_for_tick(tick(2)), Some(6));
+        assert_eq!(reloaded.view().next_expected_seq(), Some(0));
+        let receipt = reloaded.apply_commands(Vec::new()).unwrap();
+        assert_eq!(receipt.target_tick, tick(3));
+        assert_eq!(receipt.next_seq, Some(0));
+        let next_tick_env = env_for_tick(&reloaded, 53, 0, tick(3), 0);
+        let err = reloaded.apply_commands(vec![next_tick_env]).unwrap_err();
         assert!(matches!(
-            Game::load_save(two_save),
+            err.reasons[0].kind,
+            CommandRejectKind::StateInconsistent { .. }
+        ));
+
+        // Direct suffix validator coverage for arbitrary-length contiguous suffix seq N, N+1 with
+        // next N+2, while two card-pick intents for the same target tick remain rejected.
+        let two = vec![env_with_seq(&base, 30, 5, 0), env_with_seq(&base, 31, 6, 0)];
+        assert_eq!(validate_pending_suffix(&two, 7), Ok(()));
+        assert_eq!(validate_pending_suffix(&[two[0].clone()], 6), Ok(()));
+        let ledger7 = ledger_from_parts(session(42), &[30, 31, 32, 33, 34, 35, 36], &[(2, 7)]);
+        let two_save = custom_save_from_game(&base, two, ledger7).unwrap();
+        assert!(matches!(
+            Game::load_synthetic_save(two_save),
             Err(SaveError::InvalidPayload {
                 reason: "more than one card pick pending for the same target tick"
             })
@@ -1040,163 +1741,258 @@ mod tests {
     }
 
     #[test]
-    fn invalid_pending_sequence_jump_backward_repeated_and_repeated_id_rejected() {
+    fn invalid_pending_suffix_gap_backward_repeated_and_repeated_id_rejected() {
         let base = levelup_game();
-        let five = env_with_seq(&base, 10, 5, 0);
-        let seen = sorted_ids(&[10]);
+        let five = env_with_seq(&base, 15, 5, 0);
+        let seen6 = [10, 11, 12, 13, 14, 15];
 
-        // Gap / backward relative to saved next (6 expected for seq5).
-        for (expected, reason_kind) in [
-            (Some(7u32), "gap"),
-            (Some(5u32), "backward"),
-            (Some(0u32), "no-room"),
-        ] {
-            let save = custom_save(&base, vec![five.clone()], expected, seen.clone());
-            let err = Game::load_save(save).unwrap_err();
-            if reason_kind == "no-room" {
-                assert!(matches!(err, SaveError::InvalidPayload { .. }));
-            } else {
-                assert!(matches!(err, SaveError::PendingOrder { .. }));
-            }
-        }
-        // Wrong seq in pending entry.
-        let four = env_with_seq(&base, 10, 4, 0);
+        // Gap relative to cursor 7 (pending seq 5 with expected suffix start 6): the canonical
+        // ledger accounting is valid (7 seen ids) and load rejects the non-suffix order.
+        let ledger_gap = ledger_from_parts(session(42), &[10, 11, 12, 13, 14, 15, 16], &[(2, 7)]);
+        let save = custom_save_from_game(&base, vec![five.clone()], ledger_gap).unwrap();
         assert!(matches!(
-            Game::load_save(custom_save(&base, vec![four], Some(6), seen.clone())),
-            Err(SaveError::PendingOrder { .. })
-        ));
-        let repeated_seq = vec![env_with_seq(&base, 30, 5, 0), env_with_seq(&base, 31, 5, 0)];
-        assert!(matches!(
-            Game::load_save(custom_save(
-                &base,
-                repeated_seq,
-                Some(7),
-                sorted_ids(&[30, 31])
-            )),
+            Game::load_synthetic_save(save),
             Err(SaveError::PendingOrder {
                 expected_seq: 6,
                 found_seq: 5,
                 ..
             })
         ));
-        let jump = vec![env_with_seq(&base, 30, 5, 0), env_with_seq(&base, 31, 7, 0)];
+        // Backward cursor 5 cannot cover pending seq 5 under canonical header validation
+        // (pending seq must be strictly below the cursor).
+        let ledger_back = ledger_from_parts(session(42), &[10, 11, 12, 13, 15], &[(2, 5)]);
         assert!(matches!(
-            Game::load_save(custom_save(&base, jump, Some(7), sorted_ids(&[30, 31]))),
+            custom_save_from_game(&base, vec![five.clone()], ledger_back),
+            Err(SaveStateError::PendingSequenceNotCovered { .. })
+        ));
+        // Accounting requires seen ids == sum cursors; cursor 0 with seen ids is not representable.
+        assert_eq!(
+            CommandLedgerSnapshot::new(
+                session(42),
+                seen6
+                    .iter()
+                    .map(|id| CommandId::new(*id).unwrap())
+                    .collect(),
+                vec![TickSequenceSnapshot::new(
+                    tick(2),
+                    NextSeqSnapshot::Available(0)
+                )],
+            ),
+            Err(CommandLedgerRestoreError::SequenceCountMismatch {
+                seen_ids: 6,
+                implied_commands: 0
+            })
+        );
+
+        // Wrong seq in pending entry: gap from 6 (expected first 5, found 4 or 7).
+        let ledger7 = ledger_from_parts(session(42), &[10, 11, 12, 13, 14, 15, 16], &[(2, 7)]);
+        let seq4 = env_with_seq(&base, 15, 4, 0);
+        let save = custom_save_from_game(&base, vec![seq4], ledger7.clone()).unwrap();
+        assert!(matches!(
+            Game::load_synthetic_save(save),
             Err(SaveError::PendingOrder {
                 expected_seq: 6,
-                found_seq: 7,
+                found_seq: 4,
                 ..
             })
         ));
-        let backward = vec![env_with_seq(&base, 30, 6, 0), env_with_seq(&base, 31, 5, 0)];
+        // seq 7 is not below the canonical cursor 7; the header rejects coverage before load.
+        let seq7 = env_with_seq(&base, 15, 7, 0);
         assert!(matches!(
-            Game::load_save(custom_save(&base, backward, Some(7), sorted_ids(&[30, 31]))),
+            custom_save_from_game(&base, vec![seq7], ledger7),
+            Err(SaveStateError::PendingSequenceNotCovered { .. })
+        ));
+
+        // Repeated sequence coordinate with distinct ids: canonical header rejects coordinates.
+        let repeated_coord = vec![
+            envelope(
+                &base,
+                30,
+                5,
+                Some(base.view().ui_revision().get()),
+                tick(2),
+                ClientCommand::PickCard { index: 0 },
+            ),
+            envelope(
+                &base,
+                31,
+                5,
+                Some(base.view().ui_revision().get()),
+                tick(2),
+                ClientCommand::PickCard { index: 0 },
+            ),
+        ];
+        let ledger_6_ids = ledger_from_parts(session(42), &seen6, &[(2, 6)]);
+        assert!(matches!(
+            custom_save_from_game(&base, repeated_coord, ledger_6_ids),
+            Err(SaveStateError::DuplicatePendingSequence { .. })
+        ));
+
+        // Jump: pending [5,7] with cursor 8 accounting; load rejects expected 6 found 7.
+        let jump = vec![env_with_seq(&base, 30, 5, 0), env_with_seq(&base, 31, 7, 0)];
+        // Cursor 8 covers both pending seqs (5 and 7 are below 8), so the canonical header
+        // accepts the ledger; the controller's exact-suffix rule rejects the gap.
+        let ledger_jump =
+            ledger_from_parts(session(42), &[30, 31, 32, 33, 34, 35, 36, 37], &[(2, 8)]);
+        let jump_save = custom_save_from_game(&base, jump, ledger_jump).unwrap();
+        assert!(matches!(
+            Game::load_synthetic_save(jump_save),
+            Err(SaveError::PendingOrder {
+                expected_seq: 6,
+                found_seq: 5,
+                ..
+            })
+        ));
+
+        // Backward pair [6,5] with cursor 7: expected first 5, found 6.
+        let backward = vec![env_with_seq(&base, 30, 6, 0), env_with_seq(&base, 31, 5, 0)];
+        let ledger7b = ledger_from_parts(session(42), &[30, 31, 32, 33, 34, 35, 36], &[(2, 7)]);
+        let backward_save = custom_save_from_game(&base, backward, ledger7b).unwrap();
+        assert!(matches!(
+            Game::load_synthetic_save(backward_save),
             Err(SaveError::PendingOrder {
                 expected_seq: 5,
                 found_seq: 6,
                 ..
             })
         ));
-        // Repeated command ID is rejected before sequence checks.
-        let repeated_id = vec![env_with_seq(&base, 30, 5, 0), env_with_seq(&base, 30, 6, 0)];
-        assert!(matches!(
-            Game::load_save(custom_save(&base, repeated_id, Some(7), seen.clone())),
-            Err(SaveError::DuplicatePendingCommandId { .. })
-        ));
-        // Nonempty pending under exhausted None must be contiguous ending at u32::MAX.
-        assert!(matches!(
-            Game::load_save(custom_save(&base, vec![five.clone()], None, seen.clone())),
-            Err(SaveError::PendingOrder { .. })
-        ));
-        let max_env = env_with_seq(&base, 40, u32::MAX, 0);
-        assert!(matches!(
-            Game::load_save(custom_save(
+
+        // Repeated command ID is rejected by the canonical header before load.
+        let repeated_id = vec![
+            envelope(
                 &base,
-                vec![max_env],
-                Some(u32::MAX),
-                sorted_ids(&[40])
-            )),
-            Err(SaveError::PendingOrder { .. })
-        ));
-        // Correct exhausted suffix [MAX] with None is accepted (also covered via admin in the
-        // exhausted test above).
-        let max_env = env_with_seq(&base, 41, u32::MAX, 0);
-        let max_ok = custom_save(&base, vec![max_env.clone()], None, sorted_ids(&[41]));
-        assert!(Game::load_save(max_ok).is_ok());
-        // Direct validator checks the exhausted contiguous suffix too.
-        let five2 = env_with_seq(&base, 42, 5, 0);
-        let mut max2 = env_with_seq(&base, 43, u32::MAX, 0);
-        max2.seq = u32::MAX;
-        let mut max_minus = max2.clone();
-        max_minus.seq = u32::MAX - 1;
-        assert_eq!(validate_pending_suffix(&[max_minus, max2], None), Ok(()));
+                30,
+                5,
+                Some(base.view().ui_revision().get()),
+                tick(2),
+                ClientCommand::PickCard { index: 0 },
+            ),
+            envelope(
+                &base,
+                30,
+                6,
+                Some(base.view().ui_revision().get()),
+                tick(2),
+                ClientCommand::PickCard { index: 0 },
+            ),
+        ];
+        let ledger7c = ledger_from_parts(session(42), &[30, 31, 32, 33, 34, 35, 36], &[(2, 7)]);
         assert!(matches!(
-            validate_pending_suffix(&[five2], None),
-            Err(SaveError::PendingOrder { .. })
+            custom_save_from_game(&base, repeated_id, ledger7c),
+            Err(SaveStateError::DuplicatePendingCommandId { .. })
         ));
-    }
 
-    #[test]
-    fn empty_queue_future_next_and_exhausted_softlock_validation() {
-        let base = levelup_game();
-        // Empty pending queue with future next seq 4 is legal; preserve it exactly.
-        let save = custom_save(&base, Vec::new(), Some(4), sorted_ids(&[1, 2]));
-        let mut game = Game::load_save(save.clone()).unwrap();
-        assert_eq!(game.export_save().unwrap(), save);
-        for bad_seq in [3u32, 5u32] {
-            let bad = env_with_seq(&base, 11, bad_seq, 0);
-            assert!(matches!(
-                game.apply_commands(vec![bad]).unwrap_err().reasons[0].kind,
-                CommandRejectKind::SequenceOrder { expected: 4, .. }
-            ));
-        }
-        let env4 = env_with_seq(&base, 12, 4, 0);
-        let receipt = game.apply_commands(vec![env4.clone()]).unwrap();
-        assert_eq!(receipt.next_seq, Some(5));
-        assert_eq!(game.export_save().unwrap().payload.expected_seq, Some(5));
-
-        // Exhausted None with an empty queue while LevelUp waits for its first pick has no future
-        // modal sequence space and would softlock; explicitly invalid on load.
-        let softlock = custom_save(&base, Vec::new(), None, Vec::new());
+        // Direct validator checks contiguous suffix and exhausted accounting boundary.
+        let two = vec![env_with_seq(&base, 40, 5, 0), env_with_seq(&base, 41, 6, 0)];
+        assert_eq!(validate_pending_suffix(&two, 7), Ok(()));
         assert!(matches!(
-            Game::load_save(softlock),
+            validate_pending_suffix(
+                &[env_with_seq(&base, 42, 0, 0), env_with_seq(&base, 43, 1, 0)],
+                1
+            ),
             Err(SaveError::InvalidPayload {
-                reason: "exhausted sequence with no pending pick leaves opening level-up blocked"
+                reason: "saved next sequence has no room for pending suffix"
+            })
+        ));
+        assert!(matches!(
+            validate_pending_suffix(&[env_with_seq(&base, 44, 5, 0)], 4),
+            Err(SaveError::PendingOrder {
+                expected_seq: 3,
+                found_seq: 5,
+                ..
             })
         ));
     }
 
     #[test]
-    fn load_save_rejects_unreachable_state_shapes_seen_ledger_and_ui_mismatch() {
+    fn empty_queue_future_next_preserves_cursor_and_new_tick_starts_at_zero() {
+        let base = levelup_game();
+        // Empty pending queue with future ledger cursor 4 is legal when canonical accounting
+        // holds (4 previously admitted/seen ids).
+        let ledger4 = ledger_from_parts(session(42), &[1, 2, 3, 4], &[(2, 4)]);
+        let save = custom_save_from_game(&base, Vec::new(), ledger4).unwrap();
+        let mut game = Game::load_synthetic_save(save.clone()).unwrap();
+        assert_eq!(game.export_save().unwrap(), save);
+        assert_eq!(game.view().next_expected_seq(), Some(4));
+        for bad_seq in [3u32, 5u32] {
+            let bad = env_for_tick(&game, 11, bad_seq, tick(2), 0);
+            assert!(matches!(
+                game.apply_commands(vec![bad]).unwrap_err().reasons[0].kind,
+                CommandRejectKind::SequenceOrder { expected: 4, .. }
+            ));
+        }
+        let env4 = env_for_tick(&game, 12, 4, tick(2), 0);
+        let receipt = game.apply_commands(vec![env4.clone()]).unwrap();
+        assert_eq!(receipt.next_seq, Some(5));
+        assert_eq!(
+            game.export_save()
+                .unwrap()
+                .command_ledger()
+                .next_expected_seq(tick(2)),
+            Ok(5)
+        );
+
+        // Resolve the pick and step to a new target tick: the new tick's cursor is Some(0) while
+        // old tick history/cursor stays intact (not exhaustion, not reset of seen ids).
+        let _ = game.apply_between_tick_commands().unwrap();
+        let TickOutcome::Stepped(step) = game.step_tick().unwrap() else {
+            panic!();
+        };
+        assert_eq!(step.tick, tick(2));
+        assert_eq!(game.view().next_expected_seq_for_tick(tick(2)), Some(5));
+        assert_eq!(game.view().next_expected_seq(), Some(0));
+        let empty_receipt = game.apply_commands(Vec::new()).unwrap();
+        assert_eq!(empty_receipt.target_tick, tick(3));
+        assert_eq!(empty_receipt.next_seq, Some(0));
+        assert!(game.view().command_ledger().contains_command_id(env4.id()));
+        assert!(
+            game.view()
+                .command_ledger()
+                .contains_command_id(CommandId::new(1).unwrap())
+        );
+
+        // Exhausted-with-empty-queue softlock state is not representable in a canonical loaded
+        // save; the canonical model rejects exhausted snapshots (see exhaustion test).
+    }
+
+    #[test]
+    fn load_save_rejects_unreachable_state_shapes_ui_mismatch_and_pending_semantics() {
         let base = levelup_game();
         let mut action_save = base.export_save().unwrap();
-        action_save.payload.hero.action = Some(ActionState {
-            skill: OpeningSkill::FireBolt,
-            cooldown: Cooldown::ZERO,
+        action_save = mutate_payload(action_save, |payload| {
+            payload.hero.action = Some(ActionState {
+                skill: OpeningSkill::FireBolt,
+                cooldown: Cooldown::ZERO,
+            });
         });
         assert!(matches!(
-            Game::load_save(action_save.clone()),
+            Game::load_synthetic_save(action_save.clone()),
             Err(SaveError::InvalidPayload {
                 reason: "opening level-up has a chosen action already set"
             })
         ));
         // Even with a pending pick, that blocked combination must not be restored.
         let pending = env_with_seq(&base, 10, 0, 0);
-        let blocked_pending = custom_save(&base, vec![pending.clone()], Some(1), sorted_ids(&[10]));
-        let mut blocked_pending = blocked_pending;
-        blocked_pending.payload.hero.action = action_save.payload.hero.action.clone();
+        let ledger1 = ledger_from_parts(session(42), &[10], &[(2, 1)]);
+        let blocked_pending =
+            custom_save_from_game(&base, vec![pending.clone()], ledger1.clone()).unwrap();
+        let blocked_pending = mutate_payload(blocked_pending, |payload| {
+            payload.hero.action = Some(ActionState {
+                skill: OpeningSkill::FireBolt,
+                cooldown: Cooldown::ZERO,
+            });
+        });
         assert!(matches!(
-            Game::load_save(blocked_pending),
+            Game::load_synthetic_save(blocked_pending),
             Err(SaveError::InvalidPayload {
                 reason: "opening level-up has a chosen action already set"
             })
         ));
 
-        // Opening-pick pending flag inconsistent with LevelUp state/tick 0.
-        let mut flag_mismatch = base.export_save().unwrap();
-        flag_mismatch.payload.opening_pick_pending = true;
+        // Opening-pick pending flag inconsistent with LevelUp state/tick.
+        let flag_mismatch = save_with_payload(&base, |payload| payload.opening_pick_pending = true);
         assert!(matches!(
-            Game::load_save(flag_mismatch),
+            Game::load_synthetic_save(flag_mismatch),
             Err(SaveError::InvalidPayload { .. })
         ));
 
@@ -1205,113 +2001,150 @@ mod tests {
             PlayState::LevelUp(level) => level.cards.clone(),
             _ => unreachable!(),
         };
-        let mut bad_offer_tick = base.export_save().unwrap();
-        bad_offer_tick.payload.state = PlayState::LevelUp(LevelUpState {
-            offer_tick: tick(9),
-            offer: LevelUpOffer::OpeningFirstPick,
-            cards: valid_cards,
+        let bad_offer_tick = save_with_payload(&base, |payload| {
+            payload.state = PlayState::LevelUp(LevelUpState {
+                offer_tick: tick(9),
+                offer: LevelUpOffer::OpeningFirstPick,
+                cards: valid_cards.clone(),
+            });
         });
         assert!(matches!(
-            Game::load_save(bad_offer_tick),
+            Game::load_synthetic_save(bad_offer_tick),
             Err(SaveError::InvalidPayload {
                 reason: "level-up offer tick does not match saved tick"
             })
         ));
-        let mut bad_cards = base.export_save().unwrap();
-        bad_cards.payload.state = PlayState::LevelUp(LevelUpState {
-            offer_tick: tick(1),
-            offer: LevelUpOffer::OpeningFirstPick,
-            cards: Vec::new(),
+        let bad_cards = save_with_payload(&base, |payload| {
+            payload.state = PlayState::LevelUp(LevelUpState {
+                offer_tick: tick(1),
+                offer: LevelUpOffer::OpeningFirstPick,
+                cards: Vec::new(),
+            });
         });
         assert!(matches!(
-            Game::load_save(bad_cards),
+            Game::load_synthetic_save(bad_cards),
             Err(SaveError::InvalidPayload {
                 reason: "opening level-up card count does not match Sorceress trees"
             })
         ));
+
         // Pending expected_ui_revision must equal saved controller revision when present.
-        let mut ui_mismatch = custom_save(&base, vec![pending.clone()], Some(1), sorted_ids(&[10]));
-        ui_mismatch.pending_commands[0].expected_ui_revision = Some(99);
+        let ui_mismatch_env = envelope(
+            &base,
+            10,
+            0,
+            Some(99),
+            tick(2),
+            ClientCommand::PickCard { index: 0 },
+        );
+        let ui_mismatch =
+            custom_save_from_game(&base, vec![ui_mismatch_env], ledger1.clone()).unwrap();
         assert!(matches!(
-            Game::load_save(ui_mismatch),
+            Game::load_synthetic_save(ui_mismatch),
             Err(SaveError::InvalidPayload {
                 reason: "pending command expected_ui_revision does not match saved ui_revision"
             })
         ));
         // None revision is policy-allowed and preserved.
-        let mut none_revision =
-            custom_save(&base, vec![pending.clone()], Some(1), sorted_ids(&[10]));
-        none_revision.pending_commands[0].expected_ui_revision = None;
-        let loaded_none = Game::load_save(none_revision.clone()).unwrap();
+        let none_env = CommandEnvelope::new(
+            CommandId::new(10).unwrap(),
+            session(42),
+            generation(3),
+            tick(2),
+            0,
+            None,
+            ClientCommand::PickCard { index: 0 },
+        )
+        .unwrap();
+        let none_revision = custom_save_from_game(&base, vec![none_env], ledger1.clone()).unwrap();
+        let loaded_none = Game::load_synthetic_save(none_revision.clone()).unwrap();
         assert_eq!(loaded_none.export_save().unwrap(), none_revision);
 
-        // Seen dedup ledger must include pending IDs, be unique, strictly ordered.
-        let missing_seen = custom_save(&base, vec![pending.clone()], Some(1), Vec::new());
-        assert!(matches!(
-            Game::load_save(missing_seen),
-            Err(SaveError::InvalidPayload {
-                reason: "saved seen command ids omit a pending command"
+        // Canonical ledger snapshot accounting rejects missing/duplicate/unsorted seen history
+        // rather than accepting the old loose synthetic arrays.
+        let dup_ids = vec![CommandId::new(10).unwrap(), CommandId::new(10).unwrap()];
+        assert_eq!(
+            CommandLedgerSnapshot::new(
+                session(42),
+                dup_ids,
+                vec![TickSequenceSnapshot::new(
+                    tick(2),
+                    NextSeqSnapshot::Available(1)
+                )],
+            ),
+            Err(CommandLedgerRestoreError::DuplicateCommandId {
+                id: CommandId::new(10).unwrap()
             })
-        ));
-        let duplicate_seen = custom_save(
-            &base,
-            vec![pending.clone()],
-            Some(1),
-            vec![CommandId::new(10).unwrap(), CommandId::new(10).unwrap()],
         );
+        let unsorted = vec![CommandId::new(11).unwrap(), CommandId::new(10).unwrap()];
         assert!(matches!(
-            Game::load_save(duplicate_seen),
-            Err(SaveError::InvalidPayload {
-                reason: "saved seen command ids must be unique and strictly ordered"
-            })
+            CommandLedgerSnapshot::new(
+                session(42),
+                unsorted,
+                vec![TickSequenceSnapshot::new(
+                    tick(2),
+                    NextSeqSnapshot::Available(2)
+                )],
+            ),
+            Err(CommandLedgerRestoreError::CommandIdsOutOfOrder { .. })
         ));
-        let unsorted_seen = custom_save(
-            &base,
-            vec![pending.clone()],
-            Some(1),
-            vec![CommandId::new(11).unwrap(), CommandId::new(10).unwrap()],
+        assert_eq!(
+            CommandLedgerSnapshot::new(
+                session(42),
+                vec![CommandId::new(10).unwrap()],
+                vec![TickSequenceSnapshot::new(
+                    tick(2),
+                    NextSeqSnapshot::Available(2)
+                )],
+            ),
+            Err(CommandLedgerRestoreError::SequenceCountMismatch {
+                seen_ids: 1,
+                implied_commands: 2
+            })
         );
-        assert!(matches!(
-            Game::load_save(unsorted_seen),
-            Err(SaveError::InvalidPayload {
-                reason: "saved seen command ids must be unique and strictly ordered"
-            })
-        ));
 
         // Pending card index out of range, unsupported pending command and targeted tick mismatch.
-        let bad_index = custom_save(
-            &base,
-            vec![env_with_seq(&base, 10, 0, 3)],
-            Some(1),
-            sorted_ids(&[10]),
-        );
+        let bad_index_env = env_with_seq(&base, 10, 0, 3);
+        let bad_index = custom_save_from_game(&base, vec![bad_index_env], ledger1.clone()).unwrap();
         assert!(matches!(
-            Game::load_save(bad_index),
+            Game::load_synthetic_save(bad_index),
             Err(SaveError::InvalidPayload {
                 reason: "pending pick index is outside saved offer"
             })
         ));
-        let mut unsupported = custom_save(&base, vec![pending.clone()], Some(1), sorted_ids(&[10]));
-        unsupported.pending_commands[0].payload = ClientCommand::RerollCards;
+        let unsupported_env = CommandEnvelope::new(
+            CommandId::new(10).unwrap(),
+            session(42),
+            generation(3),
+            tick(2),
+            0,
+            Some(base.view().ui_revision().get()),
+            ClientCommand::RerollCards,
+        )
+        .unwrap();
+        let unsupported =
+            custom_save_from_game(&base, vec![unsupported_env], ledger1.clone()).unwrap();
         assert!(matches!(
-            Game::load_save(unsupported),
+            Game::load_synthetic_save(unsupported),
             Err(SaveError::InvalidPayload {
                 reason: "unsupported command in pending save queue"
             })
         ));
-        let mut wrong_target =
-            custom_save(&base, vec![pending.clone()], Some(1), sorted_ids(&[10]));
-        wrong_target.pending_commands[0].target_tick = tick(3);
+        let wrong_target_env = env_for_tick(&base, 10, 0, tick(3), 0);
+        let ledger_tick3 = ledger_from_parts(session(42), &[10], &[(3, 1)]);
+        let wrong_target =
+            custom_save_from_game(&base, vec![wrong_target_env], ledger_tick3).unwrap();
         assert!(matches!(
-            Game::load_save(wrong_target),
+            Game::load_synthetic_save(wrong_target),
             Err(SaveError::PendingTarget { .. })
         ));
 
         // Tampered Shattered Light rolled/plan seed is rejected by derivation validation.
-        let mut bad_light = base.export_save().unwrap();
-        bad_light.payload.rng.tamper_light_plan_seed_for_test();
+        let bad_light = save_with_payload(&base, |payload| {
+            payload.rng.tamper_light_plan_seed_for_test();
+        });
         assert!(matches!(
-            Game::load_save(bad_light),
+            Game::load_synthetic_save(bad_light),
             Err(SaveError::Rng(RngError::SeedMismatch { .. }))
         ));
     }
@@ -1320,15 +2153,15 @@ mod tests {
     fn tick_zero_pre_offer_save_valid_and_prechosen_or_skipped_offer_rejected() {
         let base = game();
         let fresh = base.export_save().unwrap();
-        assert_eq!(fresh.tick(), Tick::ZERO);
-        assert!(fresh.payload.opening_pick_pending);
-        assert!(fresh.payload.hero.action.is_none());
-        assert_eq!(fresh.payload.hero.pending_level_ups, 0);
-        assert_eq!(fresh.payload.rng.gameplay_draws(), 0);
+        assert_eq!(fresh.tick(), Tick::INITIAL);
+        assert!(fresh.state().opening_pick_pending);
+        assert!(fresh.state().hero.action.is_none());
+        assert_eq!(fresh.state().hero.pending_level_ups, 0);
+        assert_eq!(fresh.state().rng.gameplay_draws(), 0);
 
         // The genuine tick-zero pre-offer save round-trips and ticks into the 3-draw opening
         // LevelUp with the canonical hand.
-        let loaded = Game::load_save(fresh.clone()).unwrap();
+        let loaded = Game::load_synthetic_save(fresh.clone()).unwrap();
         assert_eq!(loaded.export_save().unwrap(), fresh);
         let mut ticking = loaded;
         let TickOutcome::Stepped(step) = ticking.step_tick().unwrap() else {
@@ -1341,16 +2174,15 @@ mod tests {
         };
         assert_eq!(level.offer, LevelUpOffer::OpeningFirstPick);
         assert_eq!(level.cards, SORCERESS_OPENING_HAND.to_vec());
-        assert!(!ticking.export_save().unwrap().payload.opening_pick_pending);
+        assert!(!ticking.export_save().unwrap().state().opening_pick_pending);
 
-        // A paused tick-zero pre-offer save remains reachable/valid (pause/resume at tick zero
-        // only changes state and UI revision, never opening/RNG/action semantics).
-        let mut paused = Game::load_save(fresh.clone()).unwrap();
+        // A paused tick-zero pre-offer save remains reachable/valid.
+        let mut paused = Game::load_synthetic_save(fresh.clone()).unwrap();
         paused.pause().unwrap();
         assert!(matches!(paused.view().state(), PlayState::Paused));
         let paused_save = paused.export_save().unwrap();
         assert_eq!(
-            Game::load_save(paused_save.clone())
+            Game::load_synthetic_save(paused_save.clone())
                 .unwrap()
                 .export_save()
                 .unwrap(),
@@ -1358,87 +2190,92 @@ mod tests {
         );
 
         // Skipped offer: tick-zero Playing with opening_pick_pending=false is unreachable.
-        let mut skipped = fresh.clone();
-        skipped.payload.opening_pick_pending = false;
+        let skipped = save_with_payload(&base, |payload| payload.opening_pick_pending = false);
         assert!(matches!(
-            Game::load_save(skipped.clone()),
+            Game::load_synthetic_save(skipped),
             Err(SaveError::InvalidPayload {
                 reason: "tick zero must have opening pick pending"
             })
         ));
 
-        // Prechosen first card with the opening flag cleared (or still set) at tick zero is
-        // unreachable: no reachable transition chooses a card before tick 1's offer.
-        let mut prechosen = fresh.clone();
-        prechosen.payload.opening_pick_pending = false;
-        prechosen.payload.hero.action = Some(ActionState {
-            skill: OpeningSkill::FireBolt,
-            cooldown: Cooldown::ZERO,
+        // Prechosen first card at tick zero is unreachable.
+        let prechosen = save_with_payload(&base, |payload| {
+            payload.opening_pick_pending = false;
+            payload.hero.action = Some(ActionState {
+                skill: OpeningSkill::FireBolt,
+                cooldown: Cooldown::ZERO,
+            });
         });
         assert!(matches!(
-            Game::load_save(prechosen.clone()),
+            Game::load_synthetic_save(prechosen),
             Err(SaveError::InvalidPayload {
                 reason: "tick zero must have opening pick pending"
             })
         ));
-        let mut prechosen_with_flag = fresh.clone();
-        prechosen_with_flag.payload.hero.action = Some(ActionState {
-            skill: OpeningSkill::ChargedBolt,
-            cooldown: Cooldown::ZERO,
+        let prechosen_with_flag = save_with_payload(&base, |payload| {
+            payload.hero.action = Some(ActionState {
+                skill: OpeningSkill::ChargedBolt,
+                cooldown: Cooldown::ZERO,
+            });
         });
         assert!(matches!(
-            Game::load_save(prechosen_with_flag),
+            Game::load_synthetic_save(prechosen_with_flag),
             Err(SaveError::InvalidPayload {
                 reason: "tick zero must not have a chosen action"
             })
         ));
 
-        // Tick zero cannot already be a LevelUp offer, pending level-ups or prefabricated RNG
-        // opening draws.
-        let mut tick_zero_levelup = fresh.clone();
-        tick_zero_levelup.payload.state = PlayState::LevelUp(LevelUpState {
-            offer_tick: Tick::ZERO,
-            offer: LevelUpOffer::OpeningFirstPick,
-            cards: SORCERESS_OPENING_HAND.to_vec(),
+        // Tick zero cannot already be a LevelUp offer, pending level-ups or prefabricated RNG.
+        let tick_zero_levelup = save_with_payload(&base, |payload| {
+            payload.state = PlayState::LevelUp(LevelUpState {
+                offer_tick: Tick::INITIAL,
+                offer: LevelUpOffer::OpeningFirstPick,
+                cards: SORCERESS_OPENING_HAND.to_vec(),
+            });
         });
         assert!(matches!(
-            Game::load_save(tick_zero_levelup),
+            Game::load_synthetic_save(tick_zero_levelup),
             Err(SaveError::InvalidPayload {
                 reason: "tick zero must be pre-offer playing or paused"
             })
         ));
-        let mut pending_levels = fresh.clone();
-        pending_levels.payload.hero.pending_level_ups = 1;
+        let pending_levels = save_with_payload(&base, |payload| payload.hero.pending_level_ups = 1);
         assert!(matches!(
-            Game::load_save(pending_levels),
+            Game::load_synthetic_save(pending_levels),
             Err(SaveError::InvalidPayload {
                 reason: "tick zero must not have pending level-ups"
             })
         ));
-        let mut prefabricated_rng = fresh.clone();
-        for _ in 0..3 {
-            let _ = prefabricated_rng.payload.rng.draw_gameplay();
-        }
+        let prefabricated_rng = save_with_payload(&base, |payload| {
+            for _ in 0..3 {
+                payload.rng.draw_gameplay().unwrap();
+            }
+        });
         assert!(matches!(
-            Game::load_save(prefabricated_rng),
+            Game::load_synthetic_save(prefabricated_rng),
             Err(SaveError::InvalidPayload {
                 reason: "saved RNG state does not match opening lifecycle draws"
             })
         ));
 
-        // Compose the reachability proof: the unreachable prechosen controller (constructed only
-        // through crate-internal test field access) would tick without the opening offer and
-        // with zero gameplay draws, changing mechanics; its exported save must be rejected both
-        // before and after that illicit tick instead of silently continuing with skipped draws.
+        // Unreachable prechosen controller constructed through crate-internal test access.
         let mut malformed_game = game();
         malformed_game.opening_pick_pending = false;
         malformed_game.hero.action = Some(ActionState {
             skill: OpeningSkill::FireBolt,
             cooldown: Cooldown::ZERO,
         });
-        let malformed_tick0_save = malformed_game.export_save().unwrap();
+        // Export now refuses loader-rejected states; build the malformed snapshot directly to
+        // prove the loader still rejects it and to prove the illicit step without export.
+        assert_eq!(
+            malformed_game.export_save().unwrap_err(),
+            SaveError::InvalidPayload {
+                reason: "tick zero must have opening pick pending"
+            }
+        );
+        let malformed_tick0_save = raw_save_from_game(&malformed_game, tick(0), |_| {});
         assert!(matches!(
-            Game::load_save(malformed_tick0_save),
+            Game::load_synthetic_save(malformed_tick0_save),
             Err(SaveError::InvalidPayload {
                 reason: "tick zero must have opening pick pending"
             })
@@ -1449,9 +2286,15 @@ mod tests {
         assert_eq!(illicit.tick, tick(1));
         assert!(matches!(illicit.post_state, PlayState::Playing));
         assert_eq!(malformed_game.view().gameplay_draws(), 0);
-        let malformed_tick1_save = malformed_game.export_save().unwrap();
+        assert_eq!(
+            malformed_game.export_save().unwrap_err(),
+            SaveError::InvalidPayload {
+                reason: "saved RNG state does not match opening lifecycle draws"
+            }
+        );
+        let malformed_tick1_save = raw_save_from_game(&malformed_game, tick(1), |_| {});
         assert!(matches!(
-            Game::load_save(malformed_tick1_save),
+            Game::load_synthetic_save(malformed_tick1_save),
             Err(SaveError::InvalidPayload {
                 reason: "saved RNG state does not match opening lifecycle draws"
             })
@@ -1463,29 +2306,24 @@ mod tests {
         let base = levelup_game();
         let save = base.export_save().unwrap();
         assert_eq!(save.tick(), tick(1));
-        assert!(!save.payload.opening_pick_pending);
-        assert_eq!(save.payload.rng.gameplay_draws(), 3);
-        let PlayState::LevelUp(level) = &save.payload.state else {
+        assert!(!save.state().opening_pick_pending);
+        assert_eq!(save.state().rng.gameplay_draws(), 3);
+        let PlayState::LevelUp(level) = &save.state().state else {
             panic!();
         };
         assert_eq!(level.offer, LevelUpOffer::OpeningFirstPick);
         assert_eq!(level.offer_tick, tick(1));
         assert_eq!(level.cards, SORCERESS_OPENING_HAND.to_vec());
 
-        // Legitimate tick-1 LevelUp load preserves the opening flag (false after the offer
-        // cleared it) and the exact canonical card data.
-        let loaded = Game::load_save(save.clone()).unwrap();
+        let loaded = Game::load_synthetic_save(save.clone()).unwrap();
         let loaded_save = loaded.export_save().unwrap();
         assert_eq!(loaded_save, save);
-        assert!(!loaded_save.payload.opening_pick_pending);
-        let PlayState::LevelUp(loaded_level) = &loaded_save.payload.state else {
+        let PlayState::LevelUp(loaded_level) = &loaded_save.state().state else {
             panic!();
         };
         assert_eq!(loaded_level.cards, SORCERESS_OPENING_HAND.to_vec());
 
-        // Every 3-tuple of opening-family skill cards is tried: only the canonical ordered
-        // [Fire Bolt, Charged Bolt, Ice Bolt] hand is accepted; duplicates, reorderings and
-        // wrong-skill mixtures of the three trees are rejected.
+        // Every 3-tuple of opening-family skill cards is tried: only canonical ordered is accepted.
         let skills = [
             OpeningSkill::FireBolt,
             OpeningSkill::ChargedBolt,
@@ -1494,18 +2332,19 @@ mod tests {
         for (a, first) in skills.iter().enumerate() {
             for (b, second) in skills.iter().enumerate() {
                 for (c, third) in skills.iter().enumerate() {
-                    let mut trial = save.clone();
-                    let PlayState::LevelUp(level) = &mut trial.payload.state else {
-                        panic!();
-                    };
-                    level.cards = vec![Card::new(*first), Card::new(*second), Card::new(*third)];
+                    let trial = mutate_payload(save.clone(), |payload| {
+                        if let PlayState::LevelUp(level) = &mut payload.state {
+                            level.cards =
+                                vec![Card::new(*first), Card::new(*second), Card::new(*third)];
+                        }
+                    });
                     let canonical = (a, b, c) == (0, 1, 2);
                     if canonical {
-                        assert!(Game::load_save(trial).is_ok());
+                        assert!(Game::load_synthetic_save(trial).is_ok());
                     } else {
                         assert!(
                             matches!(
-                                Game::load_save(trial),
+                                Game::load_synthetic_save(trial),
                                 Err(SaveError::InvalidPayload {
                                     reason: "opening level-up cards must be the canonical ordered Sorceress hand"
                                 })
@@ -1517,59 +2356,76 @@ mod tests {
             }
         }
 
-        // Wrong card level/count and an OpeningFirstPick at any other tick are also unreachable.
-        let mut wrong_level = save.clone();
-        if let PlayState::LevelUp(level) = &mut wrong_level.payload.state {
-            level.cards[1].level = 2;
-        }
+        let wrong_level = mutate_payload(save.clone(), |payload| {
+            if let PlayState::LevelUp(level) = &mut payload.state {
+                level.cards[1].level = 2;
+            }
+        });
         assert!(matches!(
-            Game::load_save(wrong_level),
+            Game::load_synthetic_save(wrong_level),
             Err(SaveError::InvalidPayload {
                 reason: "opening level-up card level must be 1"
             })
         ));
-        let mut short_hand = save.clone();
-        if let PlayState::LevelUp(level) = &mut short_hand.payload.state {
-            level.cards.pop();
-        }
+        let short_hand = mutate_payload(save.clone(), |payload| {
+            if let PlayState::LevelUp(level) = &mut payload.state {
+                level.cards.pop();
+            }
+        });
         assert!(matches!(
-            Game::load_save(short_hand),
+            Game::load_synthetic_save(short_hand),
             Err(SaveError::InvalidPayload {
                 reason: "opening level-up card count does not match Sorceress trees"
             })
         ));
-        let mut offer_at_tick2 = save.clone();
-        offer_at_tick2.tick = tick(2);
-        if let PlayState::LevelUp(level) = &mut offer_at_tick2.payload.state {
+        // Change the saved tick to 2 (header identity + payload offer tick).
+        let (header, mut payload) = save.clone().into_parts();
+        if let PlayState::LevelUp(level) = &mut payload.state {
             level.offer_tick = tick(2);
         }
+        let tick2_identity = SaveIdentity::new(
+            header.session(),
+            header.generation(),
+            tick(2),
+            header.ui_revision(),
+        )
+        .unwrap();
+        let offer_at_tick2 = SaveStateHeader::new(
+            header.schema_version(),
+            header.content_version().clone(),
+            tick2_identity,
+            header.resume_support(),
+            header.pending_commands().to_vec(),
+            header.command_ledger().clone(),
+            header.presentation_slots().clone(),
+        )
+        .map(|header| SaveState::new(header, payload));
         assert!(matches!(
-            Game::load_save(offer_at_tick2),
+            Game::load_synthetic_save(offer_at_tick2.unwrap()),
             Err(SaveError::InvalidPayload {
                 reason: "opening first-pick offer is only reachable at tick 1"
             })
         ));
 
-        // Tick-1 Playing (post-pick) is reachable only with a chosen opening skill still at
-        // cooldown zero; no action phase has run before tick 2.
+        // Tick-1 Playing (post-pick) is reachable only with chosen opening skill at cooldown 0.
         let mut picked = levelup_game();
         picked
             .apply_commands(vec![pick_env(&picked, 1, 0)])
             .unwrap();
         picked.apply_between_tick_commands().unwrap();
         let picked_save = picked.export_save().unwrap();
-        assert!(matches!(picked_save.payload.state, PlayState::Playing));
-        assert!(Game::load_save(picked_save.clone()).is_ok());
-        let mut nonzero_cooldown = picked_save;
-        nonzero_cooldown
-            .payload
-            .hero
-            .action
-            .as_mut()
-            .expect("chosen action")
-            .cooldown = Cooldown::from_remaining_units(1_000);
+        assert!(matches!(&picked_save.state().state, PlayState::Playing));
+        assert!(Game::load_synthetic_save(picked_save.clone()).is_ok());
+        let nonzero_cooldown = mutate_payload(picked_save, |payload| {
+            payload
+                .hero
+                .action
+                .as_mut()
+                .expect("chosen action")
+                .cooldown = Cooldown::from_remaining_units(1_000).unwrap();
+        });
         assert!(matches!(
-            Game::load_save(nonzero_cooldown),
+            Game::load_synthetic_save(nonzero_cooldown),
             Err(SaveError::InvalidPayload {
                 reason: "first-tick chosen action cooldown must be zero"
             })
@@ -1587,7 +2443,7 @@ mod tests {
             ..SyntheticScenario::default()
         };
         let mut init = GameInit::synthetic(0x1234_5678, session(42));
-        init.generation = GenerationId::new(3);
+        init.generation = generation(3);
         init.scenario = scenario;
         let mut game = Game::new(init).unwrap();
         let _ = game.step_tick().unwrap(); // tick 1 opening LevelUp; pickup leaves pending level-up
@@ -1604,10 +2460,8 @@ mod tests {
                     && level.cards.is_empty()
         ));
 
-        // The explicit unsupported state is save/load stable, refuses direct stepping (NoAdvance)
-        // and rejects card picks rather than fabricating/approximating a later card roll.
         let unsupported_save = game.export_save().unwrap();
-        let mut loaded = Game::load_save(unsupported_save.clone()).unwrap();
+        let mut loaded = Game::load_synthetic_save(unsupported_save.clone()).unwrap();
         assert_eq!(loaded.export_save().unwrap(), unsupported_save);
         assert!(matches!(
             loaded.view().state(),
@@ -1629,36 +2483,1457 @@ mod tests {
             CommandRejectKind::StateInconsistent { .. }
         ));
 
-        // Unsupported non-opening offers cannot exist at tick 1, with cards, or without the
-        // opening action already chosen.
-        let mut at_tick1 = unsupported_save.clone();
-        at_tick1.tick = tick(1);
-        if let PlayState::LevelUp(level) = &mut at_tick1.payload.state {
+        // Unsupported non-opening offers cannot exist at tick 1, with cards, or without action.
+        let (header, mut payload) = unsupported_save.clone().into_parts();
+        let tick1_identity = SaveIdentity::new(
+            header.session(),
+            header.generation(),
+            tick(1),
+            header.ui_revision(),
+        )
+        .unwrap();
+        if let PlayState::LevelUp(level) = &mut payload.state {
             level.offer_tick = tick(1);
         }
+        let at_tick1 = SaveStateHeader::new(
+            header.schema_version(),
+            header.content_version().clone(),
+            tick1_identity,
+            header.resume_support(),
+            header.pending_commands().to_vec(),
+            header.command_ledger().clone(),
+            header.presentation_slots().clone(),
+        )
+        .map(|header| SaveState::new(header, payload));
         assert!(matches!(
-            Game::load_save(at_tick1),
+            Game::load_synthetic_save(at_tick1.unwrap()),
             Err(SaveError::InvalidPayload {
                 reason: "non-opening level-up is only reachable at tick 2 or later"
             })
         ));
-        let mut with_cards = unsupported_save.clone();
-        if let PlayState::LevelUp(level) = &mut with_cards.payload.state {
-            level.cards = vec![Card::new(OpeningSkill::FireBolt)];
-        }
+        let with_cards = mutate_payload(unsupported_save.clone(), |payload| {
+            if let PlayState::LevelUp(level) = &mut payload.state {
+                level.cards = vec![Card::new(OpeningSkill::FireBolt)];
+            }
+        });
         assert!(matches!(
-            Game::load_save(with_cards),
+            Game::load_synthetic_save(with_cards),
             Err(SaveError::InvalidPayload {
                 reason: "unsupported non-opening level-up must have an empty hand"
             })
         ));
-        let mut no_action = unsupported_save;
-        no_action.payload.hero.action = None;
+        let no_action = mutate_payload(unsupported_save, |payload| {
+            payload.hero.action = None;
+        });
         assert!(matches!(
-            Game::load_save(no_action),
+            Game::load_synthetic_save(no_action),
             Err(SaveError::InvalidPayload {
                 reason: "non-opening level-up before opening action was chosen"
             })
         ));
+    }
+
+    #[test]
+    fn exhausted_sequence_cursors_are_explicit_unsupported_at_both_endpoints() {
+        // Endpoint 1: snapshot construction/serialization rejects the explicit exhausted cursor.
+        let snapshot = CommandLedgerSnapshot::new(
+            session(42),
+            Vec::new(),
+            vec![TickSequenceSnapshot::new(
+                tick(2),
+                NextSeqSnapshot::Exhausted,
+            )],
+        );
+        assert_eq!(
+            snapshot,
+            Err(CommandLedgerRestoreError::UnsupportedExhaustedSequence {
+                target_tick: tick(2)
+            })
+        );
+        assert!(serde_json::to_string(&NextSeqSnapshot::Exhausted).is_err());
+        let exhausted_json = r#"{"session":42,"seen_ids":[],"seq_state":[{"target_tick":2,"next_seq":"exhausted"}]}"#;
+        assert!(
+            serde_json::from_str::<CommandLedger>(exhausted_json).is_err(),
+            "canonical ledger restore must reject exhausted cursors"
+        );
+        assert!(serde_json::from_str::<CommandLedgerSnapshot>(exhausted_json).is_err());
+
+        // Propagated error mapping: both canonical endpoints surface the same explicit variant.
+        let mapped = SaveError::from(CommandLedgerSnapshotError::UnsupportedExhaustedSequence {
+            target_tick: tick(2),
+        });
+        assert_eq!(
+            mapped,
+            SaveError::UnsupportedExhaustedSequence {
+                target_tick: tick(2)
+            }
+        );
+        let mapped_header = SaveError::from(SaveStateError::UnsupportedExhaustedSequence {
+            target_tick: tick(2),
+        });
+        assert_eq!(
+            mapped_header,
+            SaveError::UnsupportedExhaustedSequence {
+                target_tick: tick(2)
+            }
+        );
+        // In-memory exhaustion is only reachable via canonical public admission at u32::MAX
+        // (u32::MAX+1 contiguous admissions); the model intentionally exposes no test constructor
+        // here. `build_header` calls `ledger.snapshot()?` so that runtime state propagates the
+        // typed `UnsupportedExhaustedSequence` boundary rather than resetting to tick zero.
+
+        // Endpoint 2: deserializing a save whose header carries an exhausted ledger is rejected by
+        // the canonical model validators; Game::load_* never sees/accepts it.
+        let base = levelup_game();
+        let save = base.export_save().unwrap();
+        let mut value = serde_json::to_value(&save).unwrap();
+        value["header"]["command_ledger"]["seq_state"] =
+            json!([{"target_tick": 2, "next_seq": "exhausted"}]);
+        value["header"]["command_ledger"]["seen_ids"] = json!([]);
+        let error = serde_json::from_value::<SaveState<SimSavePayload>>(value).unwrap_err();
+        assert!(
+            error.to_string().contains("unsupported exhausted sequence"),
+            "unexpected exhausted-save error: {error}"
+        );
+
+        // The old synthetic snapshot encoding (`expected_seq`/`seen_command_ids` payload fields)
+        // is rejected under the stronger canonical model/payload types; the ledger accounting is
+        // enforced instead of being weakened.
+        let mut old_style = serde_json::to_value(&save).unwrap();
+        old_style["state"]["expected_seq"] = json!(null);
+        old_style["state"]["seen_command_ids"] = json!([]);
+        assert!(
+            serde_json::from_value::<SaveState<SimSavePayload>>(old_style).is_err(),
+            "legacy synthetic payload fields must not be silently accepted"
+        );
+        assert_eq!(
+            CommandLedgerSnapshot::new(
+                session(42),
+                vec![CommandId::new(1).unwrap()],
+                vec![TickSequenceSnapshot::new(
+                    tick(2),
+                    NextSeqSnapshot::Available(2)
+                )],
+            ),
+            Err(CommandLedgerRestoreError::SequenceCountMismatch {
+                seen_ids: 1,
+                implied_commands: 2
+            })
+        );
+    }
+
+    #[test]
+    fn presentation_slot_allocator_highwater_and_tombstones_roundtrip() {
+        let mut game = game();
+        let first = game.presentation_slots.allocate().unwrap();
+        let second = game.presentation_slots.allocate().unwrap();
+        game.presentation_slots.retire(first).unwrap();
+        let save = game.export_save().unwrap();
+        assert_eq!(save.presentation_slots().generation(), generation(3));
+        assert_eq!(save.presentation_slots().allocated_count(), 2);
+        assert_eq!(save.presentation_slots().retired_count(), 1);
+        assert!(save.presentation_slots().is_retired(first));
+        assert!(!save.presentation_slots().is_retired(second));
+        let loaded = Game::load_synthetic_save(save.clone()).unwrap();
+        let reloaded = loaded.export_save().unwrap();
+        assert_eq!(reloaded, save);
+        assert!(reloaded.presentation_slots().is_retired(first));
+        assert_eq!(reloaded.presentation_slots().allocated_count(), 2);
+        // Tombstones survive load: a resumed allocator cannot reuse the retired slot.
+        let mut allocator = reloaded.presentation_slots().clone();
+        let third = allocator.allocate().unwrap();
+        assert_ne!(third.slot, first.slot);
+        assert_eq!(third.slot, 2);
+    }
+
+    #[test]
+    fn verified_content_initial_facts_and_invalid_provenance_are_explicit() {
+        // Source-backed manifest imported from pinned-layout HTML through the d2s-content
+        // importer algorithm (not hand-assembled typed records).
+        let manifest = sorceress_manifest();
+        assert_eq!(
+            manifest.recompute_content_hash().unwrap(),
+            *manifest.content_hash()
+        );
+        let imported_hash = manifest.content_hash().as_str().to_owned();
+        let verified = VerifiedContent::sorceress_act_i(&manifest).unwrap();
+        assert_eq!(
+            verified.supported_class(),
+            d2s_model::SupportedClass::Sorceress
+        );
+        assert_eq!(verified.supported_act(), d2s_model::SupportedAct::ActI);
+        assert_eq!(
+            verified.attributes(),
+            crate::content::HeroAttributes::new(10, 25, 10, 35)
+        );
+        assert_eq!(verified.max_life(), 80);
+        assert_eq!(verified.hand_size(), 3);
+        assert_eq!(verified.tree_count(), 3);
+        assert!(verified.one_per_tree());
+        assert_eq!(verified.learned_skill_count(), 0);
+        assert_eq!(
+            verified.content_version().as_str(),
+            format!("d2rust.content/1:{imported_hash}")
+        );
+        // Dynamic importer check: changing the pinned-layout source HTML numbers changes the
+        // imported typed facts and verified constructor values (they are parsed, not hardcoded).
+        let custom = imported_manifest_with(
+            SORCERESS_INPUT,
+            "Sorceress",
+            [11, 26, 11, 36],
+            81,
+            "three",
+            d2s_content::REFERENCE_BUILD,
+            d2s_content::REFERENCE_COMMIT,
+        )
+        .unwrap();
+        let custom_verified = VerifiedContent::sorceress_act_i(&custom).unwrap();
+        assert_eq!(
+            custom_verified.attributes(),
+            crate::content::HeroAttributes::new(11, 26, 11, 36)
+        );
+        assert_eq!(custom_verified.max_life(), 81);
+        let mut custom_init = GameInit::synthetic(0, session(1));
+        custom_init.scenario.hero_health = 81;
+        let custom_game = Game::new_verified(custom_init, &custom).unwrap();
+        assert_eq!(custom_game.view().hero().health.max(), 81);
+        assert_eq!(
+            custom_game.view().hero().attributes,
+            Some(crate::content::HeroAttributes::new(11, 26, 11, 36))
+        );
+
+        let (mut verified_run, manifest) = verified_game();
+        assert!(verified_run.view().content_verified());
+        assert_eq!(
+            verified_run.view().content_version(),
+            verified.content_version()
+        );
+        let view = verified_run.view();
+        let hero = view.hero();
+        assert_eq!(hero.health.current(), 80);
+        assert_eq!(hero.health.max(), 80);
+        assert_eq!(
+            hero.attributes,
+            Some(crate::content::HeroAttributes::new(10, 25, 10, 35))
+        );
+        let projection = verified_run.view().hero_projection();
+        assert!(projection.content_verified);
+        assert_eq!(projection.health.max(), 80);
+        assert_eq!(
+            projection.attributes,
+            Some(crate::content::HeroAttributes::new(10, 25, 10, 35))
+        );
+        // Evidence boundary: Energy 35 must NOT be silently projected as max_mana (the Energy ->
+        // max mana relation is not established by current content). Mana/max-mana stay typed
+        // unavailable on the verified HUD input too.
+        let ui = verified_run.view().ui_projection();
+        let UiProjectionScreen::Hud(hud) = ui.screen else {
+            panic!("initial verified state should project a HUD");
+        };
+        assert_eq!(hud.life, 80);
+        assert_eq!(hud.max_life, 80);
+        assert_eq!(
+            hud.mana.unavailable_reason(),
+            Some(ProjectionUnavailable::ManaRelationNotEvidenced)
+        );
+        assert_eq!(
+            hud.max_mana.unavailable_reason(),
+            Some(ProjectionUnavailable::ManaRelationNotEvidenced)
+        );
+        assert_ne!(hud.max_mana.value(), Some(35));
+        // Opening offer still uses the evidenced triple and three draws.
+        let TickOutcome::Stepped(step) = verified_run.step_tick().unwrap() else {
+            panic!();
+        };
+        let PlayState::LevelUp(level) = &step.post_state else {
+            panic!();
+        };
+        assert_eq!(level.cards, SORCERESS_OPENING_HAND.to_vec());
+        assert_eq!(verified_run.view().gameplay_draws(), 3);
+
+        // Scenario hero health must match the verified content starting life (no hardcoded 100).
+        let mut bad_init = GameInit::synthetic(0, session(1));
+        bad_init.scenario.hero_health = 100;
+        assert_eq!(
+            Game::new_verified(bad_init, &manifest).unwrap_err(),
+            GameInitError::HeroHealthMismatch {
+                expected: 80,
+                found: 100
+            }
+        );
+
+        // Barbarian-only manifest is not the Sorceress/Act I slice.
+        let barbarian = barbarian_manifest();
+        assert!(matches!(
+            VerifiedContent::sorceress_act_i(&barbarian),
+            Err(ContentError::Unsupported {
+                code: "UNSUPPORTED_CONTENT_SLICE",
+                ..
+            })
+        ));
+        let mut init = GameInit::synthetic(0, session(1));
+        init.scenario.hero_health = 110;
+        assert!(matches!(
+            Game::new_verified(init, &barbarian),
+            Err(GameInitError::Content(ContentError::Unsupported { .. }))
+        ));
+
+        // Content declaring a non-evidenced opening-hand shape (four trees in the source HTML)
+        // imports as typed facts but is rejected at the verified constructor boundary.
+        let wide_hand = imported_manifest_with(
+            SORCERESS_INPUT,
+            "Sorceress",
+            [10, 25, 10, 35],
+            80,
+            "four",
+            d2s_content::REFERENCE_BUILD,
+            d2s_content::REFERENCE_COMMIT,
+        )
+        .unwrap();
+        assert!(matches!(
+            VerifiedContent::sorceress_act_i(&wide_hand),
+            Err(ContentError::Unsupported {
+                code: "CONTENT_SLICE_UNSUPPORTED",
+                ..
+            })
+        ));
+        // A zero starting life parsed from source HTML is rejected while extracting the typed
+        // initial facts.
+        let zero_life = imported_manifest_with(
+            SORCERESS_INPUT,
+            "Sorceress",
+            [10, 25, 10, 35],
+            0,
+            "three",
+            d2s_content::REFERENCE_BUILD,
+            d2s_content::REFERENCE_COMMIT,
+        )
+        .unwrap();
+        assert!(matches!(
+            VerifiedContent::sorceress_act_i(&zero_life),
+            Err(ContentError::FieldInvalid { .. })
+        ));
+
+        // Stale-build source pages (20261217.1 footer) are rejected by the real importer before
+        // typed content is ever produced; no verified manifest can be built from them.
+        let stale = imported_manifest_with(
+            SORCERESS_INPUT,
+            "Sorceress",
+            [10, 25, 10, 35],
+            80,
+            "three",
+            "20261217.1",
+            d2s_content::REFERENCE_COMMIT,
+        );
+        assert!(matches!(
+            stale,
+            Err(ContentError::Unsupported {
+                code: "BUILD_MISMATCH",
+                ..
+            })
+        ));
+    }
+
+    /// Optional real-reference integration: run the real d2s-content importer over the pinned
+    /// sandbox wiki pages when D2S_REFERENCE_ROOT is set. Without the env var this skips
+    /// explicitly (matching d2s-content's own importer integration test); the source-backed
+    /// pinned-layout fixture above always exercises the importer algorithm.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn optional_real_reference_sorceress_import_matches_pinned_hash_and_constructor() {
+        let Some(root) = std::env::var_os("D2S_REFERENCE_ROOT") else {
+            eprintln!(
+                "D2S_REFERENCE_ROOT is not set; skipping optional real-reference Sorceress import"
+            );
+            return;
+        };
+        assert!(!root.is_empty(), "D2S_REFERENCE_ROOT must not be empty");
+        let root_path = std::path::PathBuf::from(&root);
+        assert!(
+            root_path.is_dir(),
+            "D2S_REFERENCE_ROOT must be an existing directory: {}",
+            root_path.display()
+        );
+        let provider = d2s_content::NativeFsProvider::new(Some(&root_path), None).unwrap();
+        let imported = import_content_text(
+            SORCERESS_INPUT,
+            &provider,
+            ImportOptions {
+                require_build_match: true,
+            },
+        )
+        .unwrap();
+        let manifest = imported.content_manifest().unwrap();
+        assert_eq!(
+            manifest.content_hash().as_str(),
+            EXPECTED_SORCERESS_CONTENT_HASH
+        );
+        let verified = VerifiedContent::sorceress_act_i(manifest).unwrap();
+        assert_eq!(
+            verified.attributes(),
+            crate::content::HeroAttributes::new(10, 25, 10, 35)
+        );
+        assert_eq!(verified.max_life(), 80);
+        let mut init = GameInit::synthetic(0x1234_5678, session(42));
+        init.generation = generation(3);
+        init.scenario.hero_health = 80;
+        let game = Game::new_verified(init, manifest).unwrap();
+        assert!(game.view().content_verified());
+        assert_eq!(
+            game.view().content_version().as_str(),
+            format!("d2rust.content/1:{EXPECTED_SORCERESS_CONTENT_HASH}")
+        );
+        let save = game.export_save().unwrap();
+        let json = serde_json::to_string(&save).unwrap();
+        let decoded: SaveState<SimSavePayload> = serde_json::from_str(&json).unwrap();
+        let loaded = Game::load_verified_save(decoded, manifest).unwrap();
+        assert_eq!(loaded.export_save().unwrap(), save);
+    }
+
+    #[test]
+    fn verified_save_roundtrip_json_preserves_ids_state_and_step_outcome() {
+        let (mut verified_run, manifest) = verified_game();
+        let _ = verified_run.step_tick().unwrap(); // tick 1 opening LevelUp
+        let cmd = pick_env(&verified_run, 7, 2); // Ice Bolt
+        verified_run.apply_commands(vec![cmd.clone()]).unwrap();
+        let save = verified_run.export_save().unwrap();
+        assert_eq!(
+            save.content_version().as_str(),
+            format!("d2rust.content/1:{}", manifest.content_hash().as_str())
+        );
+        assert_eq!(save.session(), session(42));
+        assert_eq!(save.generation(), generation(3));
+        assert_eq!(save.tick(), tick(1));
+        assert_eq!(save.pending_commands(), std::slice::from_ref(&cmd));
+
+        // Real canonical-model JSON serialization + deserialization + verified load.
+        let json = serde_json::to_string(&save).unwrap();
+        let decoded: SaveState<SimSavePayload> = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, save);
+        let mut loaded = Game::load_verified_save(decoded, &manifest).unwrap();
+        assert_eq!(loaded.view().session_id(), session(42));
+        assert_eq!(loaded.view().generation_id(), generation(3));
+        assert!(loaded.view().content_verified());
+        assert_eq!(loaded.view().ui_revision().get(), save.ui_revision());
+        assert_eq!(
+            loaded.view().hero().attributes,
+            Some(crate::content::HeroAttributes::new(10, 25, 10, 35))
+        );
+        assert_eq!(loaded.view().hero().health.max(), 80);
+        assert_eq!(loaded.view().pending_command_count(), 1);
+        assert!(loaded.view().command_ledger().contains_command_id(cmd.id()));
+        assert_eq!(loaded.export_save().unwrap(), save);
+
+        // Pending input stays valid; executing the chosen pick and one tick matches the original.
+        let original_between = verified_run.apply_between_tick_commands().unwrap();
+        let loaded_between = loaded.apply_between_tick_commands().unwrap();
+        assert_eq!(loaded_between.applied, original_between.applied);
+        assert_eq!(loaded_between.state, original_between.state);
+        let TickOutcome::Stepped(original_step) = verified_run.step_tick().unwrap() else {
+            panic!();
+        };
+        let TickOutcome::Stepped(loaded_step) = loaded.step_tick().unwrap() else {
+            panic!();
+        };
+        assert_eq!(loaded_step.tick, original_step.tick);
+        assert_eq!(loaded_step.post_state, original_step.post_state);
+        assert_eq!(loaded_step.events, original_step.events);
+        assert_eq!(loaded.view().hero(), verified_run.view().hero());
+        assert_eq!(
+            loaded.view().rng_snapshots(),
+            verified_run.view().rng_snapshots()
+        );
+        assert_eq!(
+            loaded.export_save().unwrap(),
+            verified_run.export_save().unwrap()
+        );
+
+        // Content identity is enforced at load: synthetic save is not accepted as verified, and
+        // verified save is not accepted on the synthetic test path.
+        let synthetic = {
+            let mut g = game();
+            let _ = g.step_tick().unwrap();
+            g.export_save().unwrap()
+        };
+        assert!(matches!(
+            Game::load_verified_save(synthetic.clone(), &manifest),
+            Err(SaveError::ContentVersion { .. })
+        ));
+        let verified_save = loaded.export_save().unwrap();
+        assert!(matches!(
+            Game::load_synthetic_save(verified_save.clone()),
+            Err(SaveError::ContentVersion { .. })
+        ));
+        // Different verified manifest content hash is rejected.
+        let barbarian = barbarian_manifest();
+        assert!(matches!(
+            Game::load_verified_save(verified_save.clone(), &barbarian),
+            Err(SaveError::Content(ContentError::Unsupported { .. }))
+        ));
+
+        // Saved hero attributes/life must agree with the verified content facts.
+        let tampered_attrs = mutate_payload(save.clone(), |payload| {
+            payload.hero.attributes = Some(crate::content::HeroAttributes::new(1, 1, 1, 1));
+        });
+        assert!(matches!(
+            Game::load_verified_save(tampered_attrs, &manifest),
+            Err(SaveError::InvalidPayload {
+                reason: "saved hero attributes do not match verified content"
+            })
+        ));
+        let tampered_life = mutate_payload(save.clone(), |payload| {
+            payload.hero.health = Health::full(99).unwrap();
+        });
+        assert!(matches!(
+            Game::load_verified_save(tampered_life, &manifest),
+            Err(SaveError::InvalidPayload {
+                reason: "saved hero maximum life does not match verified content"
+            })
+        ));
+        // Export from a verified controller is equally symmetric: internal tampering of the
+        // verified facts cannot produce a save the loader would reject.
+        let (header, payload) = save.clone().into_parts();
+        let mut bad_attrs_game =
+            Game::load_verified_save(SaveState::new(header.clone(), payload.clone()), &manifest)
+                .unwrap();
+        bad_attrs_game.hero.attributes = Some(crate::content::HeroAttributes::new(1, 2, 3, 4));
+        assert_eq!(
+            bad_attrs_game.export_save().unwrap_err(),
+            SaveError::InvalidPayload {
+                reason: "saved hero attributes do not match verified content"
+            }
+        );
+        let mut bad_life_game =
+            Game::load_verified_save(SaveState::new(header, payload), &manifest).unwrap();
+        bad_life_game.hero.health = Health::full(99).unwrap();
+        assert_eq!(
+            bad_life_game.export_save().unwrap_err(),
+            SaveError::InvalidPayload {
+                reason: "saved hero maximum life does not match verified content"
+            }
+        );
+    }
+
+    #[test]
+    fn save_roundtrip_preserves_timers_pickups_and_rng_streams() {
+        let scenario = SyntheticScenario {
+            timers: vec![
+                SyntheticTimer {
+                    due_tick: tick(1),
+                    effect: GameTimer::Record(1),
+                },
+                SyntheticTimer {
+                    due_tick: tick(1),
+                    effect: GameTimer::AddCurrency { amount: 2 },
+                },
+            ],
+            pickups: vec![SyntheticPickup {
+                id: PickupId::new(9),
+                collect_tick: tick(2),
+                effect: PickupEffect::AddXp(10),
+            }],
+            ..SyntheticScenario::default()
+        };
+        let mut init = GameInit::synthetic(0x1234_5678, session(42));
+        init.generation = generation(3);
+        init.scenario = scenario;
+        let mut game = Game::new(init).unwrap();
+        let save = game.export_save().unwrap();
+        let json = serde_json::to_string(&save).unwrap();
+        let decoded: SaveState<SimSavePayload> = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, save);
+        let mut loaded = Game::load_synthetic_save(decoded).unwrap();
+        let original = game.step_tick().unwrap();
+        let restored = loaded.step_tick().unwrap();
+        let (TickOutcome::Stepped(a), TickOutcome::Stepped(b)) = (original, restored) else {
+            panic!();
+        };
+        assert_eq!(a.events, b.events);
+        assert_eq!(a.post_state, b.post_state);
+        assert_eq!(game.export_save().unwrap(), loaded.export_save().unwrap());
+        let _ = MAX_SAFE_INTEGER;
+    }
+
+    #[test]
+    fn timer_counter_safe_bound_near_limit_roundtrip_and_atomic_boundary_failure() {
+        let scenario = SyntheticScenario {
+            timers: vec![
+                SyntheticTimer {
+                    due_tick: tick(1),
+                    effect: GameTimer::ScheduleDeferred {
+                        delay_ticks: 1,
+                        tag: 100,
+                    },
+                },
+                SyntheticTimer {
+                    due_tick: tick(2),
+                    effect: GameTimer::ScheduleDeferred {
+                        delay_ticks: 1,
+                        tag: 101,
+                    },
+                },
+            ],
+            ..SyntheticScenario::default()
+        };
+        let mut init = GameInit::synthetic(0x1234_5678, session(42));
+        init.generation = generation(3);
+        init.scenario = scenario;
+        let mut game = Game::new(init).unwrap();
+        assert_eq!(game.timers.next_counters_for_test(), (2, 2));
+
+        // Near-limit state: both counters share the canonical safe bound. Scheduling at
+        // MAX_SAFE_INTEGER - 1 succeeds and moves both to MAX_SAFE_INTEGER (still exportable).
+        game.timers.set_next_counters_for_test(MAX_SAFE_INTEGER - 1);
+        let TickOutcome::Stepped(report) = game.step_tick().unwrap() else {
+            panic!("near-limit timer scheduling should succeed at tick 1");
+        };
+        assert_eq!(report.tick, tick(1));
+        assert_eq!(
+            game.timers.next_counters_for_test(),
+            (MAX_SAFE_INTEGER, MAX_SAFE_INTEGER)
+        );
+        // The newly scheduled Record timer received the last safe id/sequence value.
+        let scheduled = report
+            .events
+            .iter()
+            .find_map(|event| match event {
+                crate::game::SimEvent::TimerScheduledDeferred { timer_id, .. } => Some(*timer_id),
+                _ => None,
+            })
+            .expect("deferred timer scheduled near the boundary");
+        assert_eq!(scheduled.get(), MAX_SAFE_INTEGER - 1);
+
+        // Export produces safe, loadable JSON at the boundary and round-trips exactly.
+        let after_success = game.export_save().unwrap();
+        let json = serde_json::to_string(&after_success).unwrap();
+        let decoded: SaveState<SimSavePayload> = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, after_success);
+        let mut loaded = Game::load_synthetic_save(decoded).unwrap();
+        assert_eq!(
+            loaded.timers.next_counters_for_test(),
+            (MAX_SAFE_INTEGER, MAX_SAFE_INTEGER)
+        );
+        assert_eq!(loaded.export_save().unwrap(), after_success);
+
+        // Resolve the opening pick between ticks on both copies; tick boundary 1 Playing.
+        game.apply_commands(vec![pick_env(&game, 1, 0)]).unwrap();
+        let between = game.apply_between_tick_commands().unwrap();
+        assert!(matches!(between.state, PlayState::Playing));
+        loaded
+            .apply_commands(vec![pick_env(&loaded, 1, 0)])
+            .unwrap();
+        let _ = loaded.apply_between_tick_commands().unwrap();
+        let before_error = game.export_save().unwrap();
+        assert_eq!(loaded.export_save().unwrap(), before_error);
+        assert_eq!(
+            Game::load_synthetic_save(before_error.clone())
+                .unwrap()
+                .export_save()
+                .unwrap(),
+            before_error
+        );
+
+        // Tick 2: the action phase would mutate cooldown/currency/foe health, then the second
+        // deferred timer tries to schedule with next counters already at MAX_SAFE_INTEGER. That
+        // crosses the safe bound and must be rejected atomically BEFORE any Game mutation:
+        // queue/timers/RNG/state/pending commands/ledger all roll back to the pre-tick export.
+        let rng_before = game.view().rng_snapshots();
+        let pending_before = game.view().pending_command_count();
+        let foe_before = game.view().foe(FoeId::new(1)).unwrap().health.current();
+        let err = game.step_tick().unwrap_err();
+        assert_eq!(err, SimError::Timer(TimerError::IdOverflow));
+        assert_eq!(game.export_save().unwrap(), before_error);
+        assert_eq!(game.view().rng_snapshots(), rng_before);
+        assert_eq!(game.view().tick(), tick(1));
+        assert_eq!(game.view().pending_command_count(), pending_before);
+        assert_eq!(
+            game.view().foe(FoeId::new(1)).unwrap().health.current(),
+            foe_before
+        );
+        assert_eq!(
+            game.timers.next_counters_for_test(),
+            (MAX_SAFE_INTEGER, MAX_SAFE_INTEGER)
+        );
+        // Reloaded copy behaves identically and remains export-equal.
+        assert_eq!(
+            loaded.step_tick().unwrap_err(),
+            SimError::Timer(TimerError::IdOverflow)
+        );
+        assert_eq!(loaded.export_save().unwrap(), before_error);
+
+        // Export must never return an unloadable state: an internally tampered counter above the
+        // safe bound fails explicitly instead of emitting unsafe JSON. A save JSON carrying such
+        // counters is likewise rejected on load (never clamped/wrapped/reset to zero).
+        let mut over_bound = Game::new(GameInit::synthetic(0, session(42))).unwrap();
+        over_bound
+            .timers
+            .set_next_counters_for_test(MAX_SAFE_INTEGER + 1);
+        assert_eq!(
+            over_bound.export_save().unwrap_err(),
+            SaveError::InvalidPayload {
+                reason: "saved timer queue counters exceed the exact safe-integer bound"
+            }
+        );
+        let mut tampered = serde_json::to_value(&after_success).unwrap();
+        tampered["state"]["timers"]["next_id"] = json!(MAX_SAFE_INTEGER + 1);
+        tampered["state"]["timers"]["next_seq"] = json!(MAX_SAFE_INTEGER + 1);
+        let tampered_save: SaveState<SimSavePayload> = serde_json::from_value(tampered).unwrap();
+        assert_eq!(
+            Game::load_synthetic_save(tampered_save).unwrap_err(),
+            SaveError::InvalidPayload {
+                reason: "saved timer queue counters exceed the exact safe-integer bound"
+            }
+        );
+    }
+
+    #[test]
+    fn saved_pickups_validate_semantics_and_legitimate_states_resume() {
+        let base = game();
+        let invalid = [
+            (
+                SyntheticPickup {
+                    id: PickupId::new(1),
+                    collect_tick: tick(0),
+                    effect: PickupEffect::AddXp(0),
+                },
+                "saved pickup must be due at tick 1 or later",
+            ),
+            (
+                SyntheticPickup {
+                    id: PickupId::new(1),
+                    collect_tick: tick(0),
+                    effect: PickupEffect::AddCurrency(5),
+                },
+                "saved pickup must be due at tick 1 or later",
+            ),
+            (
+                SyntheticPickup {
+                    id: PickupId::new(1),
+                    collect_tick: tick(1),
+                    effect: PickupEffect::AddXp(0),
+                },
+                "saved pickup amount must be positive",
+            ),
+            (
+                SyntheticPickup {
+                    id: PickupId::new(1),
+                    collect_tick: tick(1),
+                    effect: PickupEffect::AddCurrency(0),
+                },
+                "saved pickup amount must be positive",
+            ),
+        ];
+        for (pickup, reason) in invalid {
+            let bad = save_with_payload(&base, |payload| payload.pickups = vec![pickup]);
+            assert_eq!(
+                Game::load_synthetic_save(bad).unwrap_err(),
+                SaveError::InvalidPayload { reason }
+            );
+        }
+        let duplicate = save_with_payload(&base, |payload| {
+            payload.pickups = vec![
+                SyntheticPickup {
+                    id: PickupId::new(4),
+                    collect_tick: tick(2),
+                    effect: PickupEffect::AddXp(3),
+                },
+                SyntheticPickup {
+                    id: PickupId::new(4),
+                    collect_tick: tick(3),
+                    effect: PickupEffect::AddCurrency(2),
+                },
+            ];
+        });
+        assert_eq!(
+            Game::load_synthetic_save(duplicate).unwrap_err(),
+            SaveError::InvalidPayload {
+                reason: "saved pickups contain a duplicate pickup id"
+            }
+        );
+
+        // Pickup payload serde is strict: unknown fields/type coercion are rejected, never
+        // defaulted or coerced to zero.
+        let valid_save = base.export_save().unwrap();
+        let mut value = serde_json::to_value(&valid_save).unwrap();
+        value["state"]["pickups"] = json!([{
+            "id": 9,
+            "collect_tick": 2,
+            "effect": {"AddXp": 3},
+            "unrecognized": true
+        }]);
+        assert!(serde_json::from_value::<SaveState<SimSavePayload>>(value).is_err());
+        for bad_effect in [
+            json!({"AddXp": "3"}),
+            json!({"AddXp": {"amount": 3}}),
+            json!({"AddXp": 1.5}),
+            json!({"AddXp": null}),
+        ] {
+            let mut value = serde_json::to_value(&valid_save).unwrap();
+            value["state"]["pickups"] = json!([{
+                "id": 9,
+                "collect_tick": 2,
+                "effect": bad_effect
+            }]);
+            assert!(
+                serde_json::from_value::<SaveState<SimSavePayload>>(value).is_err(),
+                "pickup effect must reject malformed/coerced values"
+            );
+        }
+        let mut value = serde_json::to_value(&valid_save).unwrap();
+        value["state"]["pickups"] = json!([{
+            "id": 9,
+            "collect_tick": 2,
+            "effect": {"AddXp": 0}
+        }]);
+        let saved_zero: SaveState<SimSavePayload> = serde_json::from_value(value).unwrap();
+        assert_eq!(
+            Game::load_synthetic_save(saved_zero).unwrap_err(),
+            SaveError::InvalidPayload {
+                reason: "saved pickup amount must be positive"
+            }
+        );
+
+        // Deterministic property-style check: legitimate pickup/target states across several
+        // due ticks and effects survive save/load at every boundary and step identically.
+        let effects = [
+            PickupEffect::AddCurrency(2),
+            PickupEffect::AddXp(3),
+            PickupEffect::AddCurrency(1),
+        ];
+        for (index, effect) in effects.into_iter().enumerate() {
+            let due = 1 + index as u64;
+            let scenario = SyntheticScenario {
+                foes: vec![
+                    SyntheticFoe {
+                        id: FoeId::new(1),
+                        health: 30,
+                        distance: 10,
+                    },
+                    SyntheticFoe {
+                        id: FoeId::new(2),
+                        health: 30,
+                        distance: 61,
+                    },
+                ],
+                pickups: vec![
+                    SyntheticPickup {
+                        id: PickupId::new(7),
+                        collect_tick: tick(due),
+                        effect,
+                    },
+                    SyntheticPickup {
+                        id: PickupId::new(8),
+                        collect_tick: tick(due + 2),
+                        effect: PickupEffect::AddCurrency(1),
+                    },
+                ],
+                ..SyntheticScenario::default()
+            };
+            let mut init = GameInit::synthetic(0x1234_5678, session(42));
+            init.generation = generation(3);
+            init.scenario = scenario;
+            let mut game = Game::new(init).unwrap();
+
+            // Save at tick 0, JSON round-trip, resume; both step tick 1 identically.
+            let save0 = game.export_save().unwrap();
+            let decoded: SaveState<SimSavePayload> =
+                serde_json::from_str(&serde_json::to_string(&save0).unwrap()).unwrap();
+            let mut resumed0 = Game::load_synthetic_save(decoded).unwrap();
+            assert_eq!(resumed0.export_save().unwrap(), save0);
+            let TickOutcome::Stepped(original1) = game.step_tick().unwrap() else {
+                panic!();
+            };
+            let TickOutcome::Stepped(resumed1) = resumed0.step_tick().unwrap() else {
+                panic!();
+            };
+            assert_eq!(original1.tick, resumed1.tick);
+            assert_eq!(original1.events, resumed1.events);
+            assert_eq!(original1.post_state, resumed1.post_state);
+            assert_eq!(
+                game.view().hero().xp,
+                resumed0.view().hero().xp,
+                "effect {index} tick1 xp"
+            );
+            assert_eq!(
+                game.view().pending_pickups(),
+                resumed0.view().pending_pickups()
+            );
+
+            // Resolve the opening pick and verify multiple later save/load boundaries preserve
+            // pending pickups and produce identical step outcomes.
+            game.apply_commands(vec![pick_env(&game, 1, 0)]).unwrap();
+            let _ = game.apply_between_tick_commands().unwrap();
+            resumed0
+                .apply_commands(vec![pick_env(&resumed0, 1, 0)])
+                .unwrap();
+            let _ = resumed0.apply_between_tick_commands().unwrap();
+            assert_eq!(game.export_save().unwrap(), resumed0.export_save().unwrap());
+            for _ in 0..3 {
+                let save = game.export_save().unwrap();
+                let decoded: SaveState<SimSavePayload> =
+                    serde_json::from_str(&serde_json::to_string(&save).unwrap()).unwrap();
+                let mut reloaded = Game::load_synthetic_save(decoded).unwrap();
+                assert_eq!(reloaded.export_save().unwrap(), save);
+                assert_eq!(
+                    reloaded.view().pending_pickups(),
+                    game.view().pending_pickups()
+                );
+                let TickOutcome::Stepped(original) = game.step_tick().unwrap() else {
+                    panic!();
+                };
+                let TickOutcome::Stepped(restored) = reloaded.step_tick().unwrap() else {
+                    panic!();
+                };
+                assert_eq!(original.tick, restored.tick);
+                assert_eq!(original.events, restored.events);
+                assert_eq!(original.post_state, restored.post_state);
+                assert_eq!(game.view().hero().xp, reloaded.view().hero().xp);
+                assert_eq!(game.view().hero().currency, reloaded.view().hero().currency);
+                assert_eq!(
+                    game.view().pending_pickups(),
+                    reloaded.view().pending_pickups()
+                );
+                assert_eq!(
+                    game.view().foes().cloned().collect::<Vec<_>>(),
+                    reloaded.view().foes().cloned().collect::<Vec<_>>()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn saved_timers_validate_semantics_and_strict_serde_fields() {
+        let scenario = SyntheticScenario {
+            timers: vec![SyntheticTimer {
+                due_tick: tick(1),
+                effect: GameTimer::ScheduleDeferred {
+                    delay_ticks: 1,
+                    tag: 9,
+                },
+            }],
+            ..SyntheticScenario::default()
+        };
+        let mut init = GameInit::synthetic(0x1234_5678, session(42));
+        init.generation = generation(3);
+        init.scenario = scenario;
+        let game = Game::new(init).unwrap();
+        let save = game.export_save().unwrap();
+        let value = serde_json::to_value(&save).unwrap();
+        assert!(value["state"]["timers"]["active"][0]["payload"]["ScheduleDeferred"].is_object());
+        assert!(
+            serde_json::from_str::<GameTimer>(
+                r#"{"ScheduleDeferred":{"delay_ticks":1,"tag":9,"unrecognized":true}}"#
+            )
+            .is_err()
+        );
+        // Structurally invalid schedule-deferred JSON is rejected (unknown field, string/float
+        // coercion, missing field, null) including through the full SaveState import path.
+        for bad_payload in [
+            json!({"ScheduleDeferred": {"delay_ticks": 1, "tag": 9, "unrecognized": true}}),
+            json!({"ScheduleDeferred": {"delay_ticks": "1", "tag": 9}}),
+            json!({"ScheduleDeferred": {"delay_ticks": 1.5, "tag": 9}}),
+            json!({"ScheduleDeferred": {"delay_ticks": 1}}),
+            json!({"ScheduleDeferred": {"delay_ticks": null, "tag": 9}}),
+            json!({"AddCurrency": {"amount": 0, "unrecognized": true}}),
+            json!({"AddCurrency": "0"}),
+            json!({"Record": 0, "unrecognized": true}),
+        ] {
+            let mut mutated = value.clone();
+            mutated["state"]["timers"]["active"][0]["payload"] = bad_payload;
+            assert!(
+                serde_json::from_value::<SaveState<SimSavePayload>>(mutated).is_err(),
+                "strict timer payload import must reject unknown/missing/coerced fields"
+            );
+        }
+        // Unknown fields on the serialized timer entry (active and deferred) and timer queue
+        // itself are rejected; missing required queue fields are rejected too (no defaulting).
+        let mut mutated = value.clone();
+        mutated["state"]["timers"]["active"][0]["unrecognized"] = json!(true);
+        assert!(serde_json::from_value::<SaveState<SimSavePayload>>(mutated).is_err());
+        let mut mutated = value.clone();
+        mutated["state"]["timers"]["deferred"] = json!([{
+            "id": 3,
+            "due": 2,
+            "seq": 3,
+            "payload": {"Record": 1},
+            "unrecognized": true
+        }]);
+        assert!(serde_json::from_value::<SaveState<SimSavePayload>>(mutated).is_err());
+        let mut mutated = value.clone();
+        mutated["state"]["timers"]["unrecognized"] = json!(true);
+        assert!(serde_json::from_value::<SaveState<SimSavePayload>>(mutated).is_err());
+        let mut mutated = value.clone();
+        mutated["state"]["timers"]
+            .as_object_mut()
+            .unwrap()
+            .remove("deferred");
+        assert!(serde_json::from_value::<SaveState<SimSavePayload>>(mutated).is_err());
+
+        // Semantic construction-equivalent timer checks on saved entries: zero amounts and
+        // due tick 0 / unrepresentable deferred delay are rejected (never silent zero effects).
+        let mut zero_amount = value.clone();
+        zero_amount["state"]["timers"]["active"][0]["payload"] =
+            json!({"AddCurrency": {"amount": 0}});
+        let zero_save: SaveState<SimSavePayload> = serde_json::from_value(zero_amount).unwrap();
+        assert_eq!(
+            Game::load_synthetic_save(zero_save).unwrap_err(),
+            SaveError::InvalidPayload {
+                reason: "saved timer amount must be positive"
+            }
+        );
+        let mut tick_zero = value.clone();
+        tick_zero["state"]["timers"]["active"][0]["due"] = json!(0);
+        tick_zero["state"]["timers"]["min_active_due"] = json!(0);
+        let tick_zero_save: SaveState<SimSavePayload> = serde_json::from_value(tick_zero).unwrap();
+        assert_eq!(
+            Game::load_synthetic_save(tick_zero_save).unwrap_err(),
+            SaveError::InvalidPayload {
+                reason: "saved timer must be due at tick 1 or later"
+            }
+        );
+        let mut overflow = value.clone();
+        overflow["state"]["timers"]["active"][0]["due"] = json!(MAX_SAFE_INTEGER);
+        overflow["state"]["timers"]["min_active_due"] = json!(MAX_SAFE_INTEGER);
+        overflow["state"]["timers"]["active"][0]["payload"] =
+            json!({"ScheduleDeferred": {"delay_ticks": 1, "tag": 9}});
+        let overflow_save: SaveState<SimSavePayload> = serde_json::from_value(overflow).unwrap();
+        assert_eq!(
+            Game::load_synthetic_save(overflow_save).unwrap_err(),
+            SaveError::InvalidPayload {
+                reason: "saved timer due tick + delay overflows"
+            }
+        );
+    }
+
+    fn picked_playing_game_at_tick1() -> Game {
+        let mut game = game();
+        let _ = game.step_tick().unwrap();
+        game.apply_commands(vec![pick_env(&game, 1, 0)]).unwrap();
+        let _ = game.apply_between_tick_commands().unwrap();
+        game
+    }
+
+    fn assert_all_json_numbers_safe(value: &Value) {
+        match value {
+            Value::Number(number) => {
+                if let Some(unsigned) = number.as_u64() {
+                    assert!(unsigned <= MAX_SAFE_INTEGER, "unsafe JSON u64 {unsigned}");
+                } else if let Some(signed) = number.as_i64() {
+                    assert!(
+                        signed >= -(MAX_SAFE_INTEGER as i64) && signed <= MAX_SAFE_INTEGER as i64,
+                        "unsafe JSON i64 {signed}"
+                    );
+                } else {
+                    panic!("unexpected non-integer JSON number {number}");
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    assert_all_json_numbers_safe(item);
+                }
+            }
+            Value::Object(map) => {
+                for item in map.values() {
+                    assert_all_json_numbers_safe(item);
+                }
+            }
+            Value::Null | Value::Bool(_) | Value::String(_) => {}
+        }
+    }
+
+    #[test]
+    fn safe_bounds_reject_unsafe_integers_on_serde_construct_and_export() {
+        // `SyntheticRules`: MAX_SAFE + 1 and i64::MAX serialize/deserialize/construct failures.
+        for bad_base in [MAX_SAFE_INTEGER as i64 + 1, i64::MAX, i64::MIN] {
+            let mut bad_game = game();
+            bad_game.rules = SyntheticRules::unchecked_base_cooldown_for_test(bad_base);
+            assert_eq!(
+                bad_game.export_save().unwrap_err(),
+                SaveError::InvalidScenario(ScenarioError::InvalidBaseCooldownUnits(bad_base))
+            );
+        }
+        let base_save = game().export_save().unwrap();
+        assert_all_json_numbers_safe(&serde_json::to_value(&base_save).unwrap());
+        for bad in [
+            json!(MAX_SAFE_INTEGER + 1),
+            json!(i64::MAX),
+            json!(i64::MIN),
+            json!(0),
+            json!(-5),
+            json!("2500"),
+            json!(2500.5),
+        ] {
+            let mut value = serde_json::to_value(&base_save).unwrap();
+            value["state"]["rules"]["base_cooldown_units"] = bad.clone();
+            assert!(
+                serde_json::from_value::<SaveState<SimSavePayload>>(value).is_err(),
+                "rules base_cooldown_units must reject {bad:?}"
+            );
+        }
+
+        // `Cooldown`: safe bounded construct/arithmetic/serde/export, including negative overshoot.
+        let mut tick2_game = picked_playing_game_at_tick1();
+        let _ = tick2_game.step_tick().unwrap(); // tick 2 Playing, action cooldown may be nonzero
+        let tick2_save = tick2_game.export_save().unwrap();
+        assert_all_json_numbers_safe(&serde_json::to_value(&tick2_save).unwrap());
+        let json = serde_json::to_string(&tick2_save).unwrap();
+        let decoded: SaveState<SimSavePayload> = serde_json::from_str(&json).unwrap();
+        let loaded = Game::load_synthetic_save(decoded).unwrap();
+        assert_eq!(loaded.export_save().unwrap(), tick2_save);
+        for bad in [
+            json!(MAX_SAFE_INTEGER + 1),
+            json!(i64::MAX),
+            json!(i64::MIN),
+            json!(-(MAX_SAFE_INTEGER as i64) - 1),
+            json!("1000"),
+            json!(1.5),
+            json!(null),
+        ] {
+            let mut value = serde_json::to_value(&tick2_save).unwrap();
+            value["state"]["hero"]["action"]["cooldown"] = bad.clone();
+            assert!(
+                serde_json::from_value::<SaveState<SimSavePayload>>(value).is_err(),
+                "cooldown must reject {bad:?} on deserialize"
+            );
+        }
+        // Internal out-of-range cooldown/serialization is rejected explicitly, never emitted as
+        // unsafe JSON.
+        assert!(serde_json::to_string(&Cooldown::unchecked_for_test(i64::MAX)).is_err());
+        let mut bad_cooldown_game = picked_playing_game_at_tick1();
+        let _ = bad_cooldown_game.step_tick().unwrap();
+        bad_cooldown_game.hero.action.as_mut().unwrap().cooldown =
+            Cooldown::unchecked_for_test(MAX_SAFE_INTEGER as i64 + 1);
+        assert_eq!(
+            bad_cooldown_game.export_save().unwrap_err(),
+            SaveError::InvalidPayload {
+                reason: "saved cooldown units exceed the safe bounded range"
+            }
+        );
+
+        // RNG draw counters are bounded safe integers on deserialize/load/export; out-of-range
+        // counters are rejected, never truncated/wrapped.
+        for stream in ["gameplay", "item_ids", "shattered_light"] {
+            for bad in [json!(MAX_SAFE_INTEGER + 1), json!(u64::MAX)] {
+                let mut value = serde_json::to_value(&base_save).unwrap();
+                value["state"]["rng"][stream]["draws"] = bad.clone();
+                assert!(
+                    serde_json::from_value::<SaveState<SimSavePayload>>(value).is_err(),
+                    "RNG {stream} draws must reject {bad:?}"
+                );
+            }
+        }
+
+        // Timer sequence/id counters and effects remain bounded on load; representable delay
+        // addition is checked (existing tests cover semantics; this asserts safe integer export).
+        let timer_scenario = SyntheticScenario {
+            timers: vec![SyntheticTimer {
+                due_tick: tick(1),
+                effect: GameTimer::ScheduleDeferred {
+                    delay_ticks: 2,
+                    tag: 1,
+                },
+            }],
+            ..SyntheticScenario::default()
+        };
+        let mut init = GameInit::synthetic(0x1234_5678, session(42));
+        init.generation = generation(3);
+        init.scenario = timer_scenario;
+        let timer_game = Game::new(init).unwrap();
+        let timer_save = timer_game.export_save().unwrap();
+        assert_all_json_numbers_safe(&serde_json::to_value(&timer_save).unwrap());
+        let decoded: SaveState<SimSavePayload> =
+            serde_json::from_str(&serde_json::to_string(&timer_save).unwrap()).unwrap();
+        assert_eq!(
+            Game::load_synthetic_save(decoded)
+                .unwrap()
+                .export_save()
+                .unwrap(),
+            timer_save
+        );
+    }
+
+    #[test]
+    fn settled_tick_max_safe_roundtrips_and_rejects_further_step_atomically() {
+        let picked = picked_playing_game_at_tick1();
+        let base_save = picked.export_save().unwrap();
+        let max_tick = tick(MAX_SAFE_INTEGER);
+        let identity = SaveIdentity::new(
+            base_save.session(),
+            base_save.generation(),
+            max_tick,
+            base_save.ui_revision(),
+        )
+        .unwrap();
+        // Preserve legal recorded command history at the settled boundary: an executed command
+        // for the final target tick (MAX_SAFE_INTEGER) alongside earlier-tick history, no pending.
+        let boundary_history_ledger =
+            ledger_from_parts(session(42), &[1, 2], &[(2, 1), (MAX_SAFE_INTEGER, 1)]);
+        let max_save = rebuild_with(
+            &base_save,
+            SAVE_SCHEMA_VERSION,
+            base_save.content_version().clone(),
+            identity,
+            ResumeSupport::Resumable,
+            Vec::new(),
+            boundary_history_ledger,
+            base_save.presentation_slots().clone(),
+        )
+        .unwrap();
+        assert_eq!(max_save.tick(), max_tick);
+        let value = serde_json::to_value(&max_save).unwrap();
+        assert_all_json_numbers_safe(&value);
+        let decoded: SaveState<SimSavePayload> =
+            serde_json::from_str(&serde_json::to_string(&max_save).unwrap()).unwrap();
+        assert_eq!(decoded, max_save);
+
+        let mut loaded = Game::load_synthetic_save(decoded).unwrap();
+        assert_eq!(loaded.view().tick(), max_tick);
+        assert_eq!(loaded.view().next_tick(), None);
+        assert_eq!(loaded.view().next_expected_seq(), None);
+        assert_eq!(loaded.view().session_id(), session(42));
+        assert_eq!(loaded.view().generation_id(), generation(3));
+        assert_eq!(loaded.view().ui_revision().get(), max_save.ui_revision());
+        assert_eq!(loaded.view().content_version(), max_save.content_version());
+        // Recorded ledger history (executed command id + per-tick cursor) and slot allocator
+        // identity are preserved exactly at the boundary.
+        assert!(
+            loaded
+                .view()
+                .command_ledger()
+                .contains_command_id(CommandId::new(1).unwrap())
+        );
+        assert_eq!(loaded.view().next_expected_seq_for_tick(tick(2)), Some(1));
+        assert_eq!(loaded.view().next_expected_seq_for_tick(max_tick), Some(1));
+        assert!(
+            loaded
+                .view()
+                .command_ledger()
+                .contains_command_id(CommandId::new(2).unwrap())
+        );
+        assert_eq!(
+            loaded.export_save().unwrap(),
+            max_save,
+            "settled Tick(MAX_SAFE_INTEGER) must round-trip unchanged"
+        );
+
+        // A further step fails explicitly and atomically; no pretend invalid tick advances, no
+        // wrap to 0, RNG/pending/ledger/state remain exactly as before.
+        let before = loaded.export_save().unwrap();
+        let rng_before = loaded.view().rng_snapshots();
+        let hero_before = loaded.view().hero().clone();
+        let foes_before: Vec<_> = loaded.view().foes().cloned().collect();
+        assert_eq!(
+            loaded.step_tick().unwrap_err(),
+            SimError::TickOverflow(NumericError::Overflow)
+        );
+        assert_eq!(loaded.export_save().unwrap(), before);
+        assert_eq!(loaded.view().tick(), max_tick);
+        assert_eq!(loaded.view().rng_snapshots(), rng_before);
+        assert_eq!(loaded.view().hero(), &hero_before);
+        assert_eq!(
+            loaded.view().foes().cloned().collect::<Vec<_>>(),
+            foes_before
+        );
+        assert_eq!(loaded.view().pending_command_count(), 0);
+
+        // Between-tick command resolution and host frame catch-up fail explicitly/atomically too.
+        assert_eq!(
+            loaded.apply_between_tick_commands().unwrap_err(),
+            SimError::TickOverflow(NumericError::Overflow)
+        );
+        assert_eq!(loaded.export_save().unwrap(), before);
+        let mut acc = HostFrameAccumulator::new();
+        assert_eq!(
+            loaded.advance_host_frame(&mut acc, 0.2).unwrap_err(),
+            SimError::TickOverflow(NumericError::Overflow)
+        );
+        assert_eq!(loaded.export_save().unwrap(), before);
+        assert_eq!(loaded.view().tick(), max_tick);
+        assert_eq!(acc.carry_seconds(), 0.0);
+        assert!(!acc.interpolation().active);
+        assert!(acc.interpolation().reset_this_frame);
+
+        // Pending future command admission fails explicitly with the model/controller boundary
+        // error; no fake wrapped u64 target is recorded or serialized.
+        let rejected_env = envelope(
+            &loaded,
+            99,
+            0,
+            None,
+            max_tick,
+            ClientCommand::PickCard { index: 0 },
+        );
+        let rejection = loaded
+            .apply_commands(vec![rejected_env.clone()])
+            .unwrap_err();
+        assert_eq!(rejection.command_ids, vec![rejected_env.id()]);
+        assert!(matches!(
+            rejection.reasons[0].kind,
+            CommandRejectKind::TickOverflow
+        ));
+        assert_eq!(loaded.export_save().unwrap(), before);
+        assert!(
+            !loaded
+                .view()
+                .command_ledger()
+                .contains_command_id(rejected_env.id())
+        );
+
+        // A save containing a pending future command at the settled boundary is explicitly
+        // rejected rather than requiring/conjuring a wrapped target tick.
+        let pending_env = CommandEnvelope::new(
+            CommandId::new(77).unwrap(),
+            session(42),
+            generation(3),
+            max_tick,
+            0,
+            None,
+            ClientCommand::PickCard { index: 0 },
+        )
+        .unwrap();
+        let pending_ledger = ledger_from_parts(session(42), &[77], &[(MAX_SAFE_INTEGER, 1)]);
+        let pending_header = SaveStateHeader::new(
+            SAVE_SCHEMA_VERSION,
+            max_save.content_version().clone(),
+            SaveIdentity::new(session(42), generation(3), max_tick, max_save.ui_revision())
+                .unwrap(),
+            ResumeSupport::Resumable,
+            vec![pending_env.clone()],
+            pending_ledger,
+            max_save.presentation_slots().clone(),
+        )
+        .unwrap();
+        let pending_save = SaveState::new(pending_header, max_save.state().clone());
+        assert_eq!(
+            Game::load_synthetic_save(pending_save).unwrap_err(),
+            SaveError::InvalidPayload {
+                reason: "pending command cannot target a tick beyond MAX_SAFE_INTEGER"
+            }
+        );
+        // Manually injected internal pending at the boundary cannot be exported either. Use a
+        // command id already recorded in the preserved boundary history (id 2) with pending
+        // seq 0 covered by that tick's cursor; the boundary check still rejects it before any
+        // header serialization.
+        let mut injected = Game::load_synthetic_save(max_save.clone()).unwrap();
+        let injected_env = CommandEnvelope::new(
+            CommandId::new(2).unwrap(),
+            session(42),
+            generation(3),
+            max_tick,
+            0,
+            None,
+            ClientCommand::PickCard { index: 0 },
+        )
+        .unwrap();
+        injected.commands.push_back(injected_env);
+        assert_eq!(
+            injected.export_save().unwrap_err(),
+            SaveError::InvalidPayload {
+                reason: "pending command cannot target a tick beyond MAX_SAFE_INTEGER"
+            }
+        );
+    }
+
+    #[test]
+    fn ordinary_tick_ui_revision_matches_save_header_and_restored_controller() {
+        let mut game = picked_playing_game_at_tick1();
+        let revision_after_pick = game.view().ui_revision();
+        let mut previous_view = game.view().ui_projection();
+        for step in 1..=3u64 {
+            let _ = game.step_tick().unwrap();
+            let current_view = game.view().ui_projection();
+            assert_eq!(
+                current_view.revision,
+                UiRevision::new(previous_view.revision.get() + 1).unwrap(),
+                "ordinary tick {step} must bump revision exactly once"
+            );
+            match (&previous_view.screen, &current_view.screen) {
+                (UiProjectionScreen::Hud(prev), UiProjectionScreen::Hud(cur)) => {
+                    assert_ne!(prev, cur, "HUD content must differ when revision changes");
+                    assert_eq!(cur.elapsed_ticks, prev.elapsed_ticks + 1);
+                }
+                other => panic!("expected HUD->HUD for ordinary tick, got {other:?}"),
+            }
+            previous_view = current_view;
+        }
+        assert!(game.view().ui_revision() > revision_after_pick);
+
+        // Header identity UI revision exactly matches the authoritative controller view.
+        let save = game.export_save().unwrap();
+        assert_eq!(save.ui_revision(), game.view().ui_revision().get());
+        assert_eq!(save.header().ui_revision(), game.view().ui_revision().get());
+        let json = serde_json::to_string(&save).unwrap();
+        let decoded: SaveState<SimSavePayload> = serde_json::from_str(&json).unwrap();
+        let loaded = Game::load_synthetic_save(decoded).unwrap();
+        assert_eq!(
+            loaded.view().ui_revision().get(),
+            loaded.export_save().unwrap().header().ui_revision()
+        );
+        assert_eq!(loaded.view().ui_revision().get(), save.ui_revision());
+        assert_eq!(loaded.export_save().unwrap(), save);
+        // Loading itself does not bump the revision; the next ordinary tick does once.
+        let reloaded_revision = loaded.view().ui_revision();
+        let mut loaded = loaded;
+        let _ = loaded.step_tick().unwrap();
+        assert_eq!(
+            loaded.view().ui_revision(),
+            UiRevision::new(reloaded_revision.get() + 1).unwrap()
+        );
+    }
+
+    #[test]
+    fn deferred_timer_delay_at_tick_boundary_fails_atomically_without_unsafe_addition() {
+        let mut game = picked_playing_game_at_tick1();
+        {
+            let mut phase = game.timers.tick_phase();
+            phase
+                .schedule(
+                    tick(MAX_SAFE_INTEGER - 1),
+                    GameTimer::ScheduleDeferred {
+                        delay_ticks: 1,
+                        tag: 5,
+                    },
+                )
+                .unwrap();
+        }
+        let base_save = game.export_save().unwrap();
+        // Rewind/settle the saved tick at MAX_SAFE_INTEGER - 1: the timer is due at the next
+        // executable tick (MAX_SAFE_INTEGER), and its due + delay is representable (MAX_SAFE).
+        let identity = SaveIdentity::new(
+            session(42),
+            generation(3),
+            tick(MAX_SAFE_INTEGER - 1),
+            base_save.ui_revision(),
+        )
+        .unwrap();
+        let boundary_save = rebuild_with(
+            &base_save,
+            SAVE_SCHEMA_VERSION,
+            base_save.content_version().clone(),
+            identity,
+            ResumeSupport::Resumable,
+            Vec::new(),
+            base_save.command_ledger().clone(),
+            base_save.presentation_slots().clone(),
+        )
+        .unwrap();
+        let mut loaded = Game::load_synthetic_save(boundary_save.clone()).unwrap();
+        assert_eq!(loaded.view().tick(), tick(MAX_SAFE_INTEGER - 1));
+        assert_eq!(loaded.view().next_tick(), Some(tick(MAX_SAFE_INTEGER)));
+        let before = loaded.export_save().unwrap();
+        // At the timer phase now_tick=MAX_SAFE and tick + delay would be MAX_SAFE + 1; must fail
+        // explicitly and atomically instead of wrapping or silently scheduling an unsafe tick.
+        assert_eq!(
+            loaded.step_tick().unwrap_err(),
+            SimError::TickOverflow(NumericError::AboveMaxSafeInteger)
+        );
+        assert_eq!(loaded.export_save().unwrap(), before);
+        assert_eq!(loaded.view().tick(), tick(MAX_SAFE_INTEGER - 1));
+        assert_eq!(loaded.view().pending_timers(), 1);
+        assert_eq!(loaded.view().hero().currency, 10);
+        assert_eq!(
+            loaded.view().foe(FoeId::new(1)).unwrap().health.current(),
+            30
+        );
     }
 }

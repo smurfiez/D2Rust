@@ -40,7 +40,9 @@
 use std::fmt;
 use std::marker::PhantomData;
 
-use crate::ids::{Tick, TickOverflow, TimerId};
+use serde::{Deserialize, Serialize};
+
+use crate::ids::{MAX_SAFE_INTEGER, NumericError, Tick, TimerId};
 
 /// Typed timer bookkeeping errors; overflow never wraps or reuses an id.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,8 +52,8 @@ pub enum TimerError {
     SequenceOverflow,
 }
 
-impl From<TickOverflow> for TimerError {
-    fn from(_: TickOverflow) -> TimerError {
+impl From<NumericError> for TimerError {
+    fn from(_: NumericError) -> TimerError {
         TimerError::TickOverflow
     }
 }
@@ -69,7 +71,8 @@ impl fmt::Display for TimerError {
 impl std::error::Error for TimerError {}
 
 /// A scheduled timer entry.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TimerEntry<A> {
     pub id: TimerId,
     pub due: Tick,
@@ -81,7 +84,8 @@ pub struct TimerEntry<A> {
 
 /// Deterministic timer queue kept in insertion order (`seq` ascending), with a cached earliest
 /// active deadline for `has_due`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TimerQueue<A> {
     active: Vec<TimerEntry<A>>,
     deferred: Vec<TimerEntry<A>>,
@@ -135,6 +139,81 @@ impl<A: Clone> TimerQueue<A> {
         self.min_active_due
     }
 
+    /// Validate invariants required after loading saved timer state.
+    ///
+    /// A resumable save is only taken between ticks, so no deferred entries may exist. Active
+    /// entries must be in insertion (`seq`) order with monotonic ids below the next counters,
+    /// ids/sequences unique, and the cached earliest deadline must match the active entries.
+    pub(crate) fn validate_saved(&self) -> Result<(), &'static str> {
+        if !self.deferred.is_empty() {
+            return Err("saved timer queue has deferred entries outside a timer phase");
+        }
+        if self.next_seq != self.next_id {
+            return Err("saved timer queue id and sequence counters disagree");
+        }
+        if self.next_seq > MAX_SAFE_INTEGER || self.next_id > MAX_SAFE_INTEGER {
+            return Err("saved timer queue counters exceed the exact safe-integer bound");
+        }
+        let mut previous_seq: Option<u64> = None;
+        let mut previous_id: Option<u64> = None;
+        let mut min_due: Option<Tick> = None;
+        for entry in &self.active {
+            if entry.seq >= self.next_seq {
+                return Err("saved timer insertion sequence is not below the next counter");
+            }
+            if entry.id.get() >= self.next_id {
+                return Err("saved timer id is not below the next counter");
+            }
+            if let Some(previous) = previous_seq
+                && entry.seq <= previous
+            {
+                return Err("saved timer queue is not in strictly ascending insertion order");
+            }
+            if let Some(previous) = previous_id
+                && entry.id.get() <= previous
+            {
+                return Err("saved timer ids are not in strictly ascending order");
+            }
+            previous_seq = Some(entry.seq);
+            previous_id = Some(entry.id.get());
+            note_due(&mut min_due, entry.due);
+        }
+        if min_due != self.min_active_due {
+            return Err("saved timer queue earliest due metadata disagrees with active entries");
+        }
+        Ok(())
+    }
+
+    /// Validate saved timer state and each active entry's semantic payload constraints.
+    ///
+    /// The queue structure is checked by [`Self::validate_saved`]; `check_entry` additionally
+    /// validates effect semantics equivalent to construction (no zero-amount silent effects,
+    /// representable due tick + delay) for the simulation's `GameTimer` payload.
+    pub(crate) fn validate_saved_with(
+        &self,
+        mut check_entry: impl FnMut(&TimerEntry<A>) -> Result<(), &'static str>,
+    ) -> Result<(), &'static str> {
+        self.validate_saved()?;
+        for entry in &self.active {
+            check_entry(entry)?;
+        }
+        Ok(())
+    }
+
+    /// Test-only override of the monotonic counters to reach near-limit scheduling boundaries
+    /// without materializing billions of entries.
+    #[cfg(test)]
+    pub(crate) fn set_next_counters_for_test(&mut self, next: u64) {
+        self.next_id = next;
+        self.next_seq = next;
+    }
+
+    /// Test-only read access to the monotonic `(next_id, next_seq)` counters.
+    #[cfg(test)]
+    pub(crate) fn next_counters_for_test(&self) -> (u64, u64) {
+        (self.next_id, self.next_seq)
+    }
+
     /// Enter the ordinary tick phase where scheduling targets the active queue.
     ///
     /// Only one phase guard can exist at a time because each mutably borrows the queue.
@@ -154,11 +233,18 @@ impl<A: Clone> TimerQueue<A> {
         }
     }
 
+    /// Allocate the next monotonic id/sequence entry.
+    ///
+    /// Both counters share the canonical JSON-safe integer bound (`MAX_SAFE_INTEGER`): a queue
+    /// with next counter `MAX_SAFE_INTEGER` is still loadable/exportable, but scheduling would
+    /// increment it past the safe bound, so it is rejected *before* either counter, the active
+    /// queue, the deferred buffer or any caller/RNG state is mutated. Exhaustion is a typed
+    /// error, never clamped or wrapped.
     fn make_entry(&mut self, due: Tick, payload: A) -> Result<TimerEntry<A>, TimerError> {
-        if self.next_id == u64::MAX {
+        if self.next_id >= MAX_SAFE_INTEGER {
             return Err(TimerError::IdOverflow);
         }
-        if self.next_seq == u64::MAX {
+        if self.next_seq >= MAX_SAFE_INTEGER {
             return Err(TimerError::SequenceOverflow);
         }
         let id = TimerId::new(self.next_id);
@@ -381,6 +467,62 @@ mod tests {
         let entry = phase.next_due().expect("due at same tick");
         assert_eq!(entry.payload, 7);
         assert!(phase.next_due().is_none());
+    }
+
+    #[test]
+    fn timer_counters_share_the_safe_integer_bound_and_reject_before_mutation() {
+        // Near-limit success: id/seq MAX_SAFE_INTEGER - 1 is emitted; both counters advance to
+        // MAX_SAFE_INTEGER (still representable and loadable), never beyond.
+        let mut queue: TimerQueue<u32> = TimerQueue::new();
+        queue.set_next_counters_for_test(MAX_SAFE_INTEGER - 1);
+        let id = {
+            let mut phase = queue.tick_phase();
+            phase.schedule(tick(1), 7).unwrap()
+        };
+        assert_eq!(id, TimerId::new(MAX_SAFE_INTEGER - 1));
+        assert_eq!(
+            queue.next_counters_for_test(),
+            (MAX_SAFE_INTEGER, MAX_SAFE_INTEGER)
+        );
+        assert_eq!(queue.validate_saved(), Ok(()));
+
+        // Boundary failure in the ordinary tick phase: rejected atomically before any mutation.
+        let before = queue.clone();
+        {
+            let mut phase = queue.tick_phase();
+            assert_eq!(phase.schedule(tick(2), 8), Err(TimerError::IdOverflow));
+        }
+        assert_eq!(queue, before);
+        assert_eq!(
+            queue.next_counters_for_test(),
+            (MAX_SAFE_INTEGER, MAX_SAFE_INTEGER)
+        );
+
+        // Boundary failure in the timer phase (deferred buffer) rejects before any deferred
+        // push/counter change; the guard drop leaves the queue exactly unchanged.
+        let mut boundary: TimerQueue<u32> = TimerQueue::new();
+        boundary.set_next_counters_for_test(MAX_SAFE_INTEGER);
+        let before_boundary = boundary.clone();
+        {
+            let mut phase = boundary.start_timer_phase(tick(1));
+            assert_eq!(phase.schedule(tick(1), 9), Err(TimerError::IdOverflow));
+            assert_eq!(phase.next_due(), None);
+            assert_eq!(phase.schedule(tick(2), 10), Err(TimerError::IdOverflow));
+        }
+        assert_eq!(boundary, before_boundary);
+        assert_eq!(
+            boundary.next_counters_for_test(),
+            (MAX_SAFE_INTEGER, MAX_SAFE_INTEGER)
+        );
+
+        // Counters above the safe bound are rejected by saved-state validation rather than
+        // serialized as unsafe JSON (no clamp/wrap/reset).
+        let mut over = boundary.clone();
+        over.set_next_counters_for_test(MAX_SAFE_INTEGER + 1);
+        assert_eq!(
+            over.validate_saved(),
+            Err("saved timer queue counters exceed the exact safe-integer bound")
+        );
     }
 
     #[test]

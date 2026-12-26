@@ -2,9 +2,17 @@
 //!
 //! This crate supplies renderer-independent classic sprite manifests, typed
 //! sheet geometry, direction tables, provenance-gated local reads, bounded
-//! PNG page decoding and a safe parser for the decompressed gear `.bin`
-//! layout. It never substitutes unknown media, mutates snapshot contents,
-//! hardcodes a home directory or eagerly loads the whole monster media tree.
+//! PNG page decoding, bounded zlib gear `.bin` decompression/parsing, strict
+//! gear metadata parsing, typed loadout/tint resolution and tight RGBA8
+//! multi-layer gear composition (including explicitly unloaded/absent hand
+//! layers and retry-safe sheet-slot APIs). It never substitutes unknown media,
+//! mutates snapshot contents, hardcodes a home directory or eagerly loads the
+//! whole monster media tree. Full feature boundaries (affix/set colors, shadow
+//! rendering pass, any layer blend presence including 0, Necromancer S3 layers
+//! and Items-metadata aliases/two-hand flags) fail explicitly instead of
+//! guessing or drawing a stand-in. Only the Sorceress evidenced class profile
+//! is curated; other class manifests parse structurally but require explicit
+//! first-class metadata profiles.
 //!
 //! Selected pack roots are canonicalized at open and every nested read rejects
 //! symlink components, non-regular/non-directory types and canonical escapes
@@ -41,12 +49,29 @@
 //! timings, decodes `fallen1` `NU`/`A1`/`DD` pages, and validates and decodes
 //! the Sorceress `NU` class grid page. It performs no writes and no network
 //! access.
+//!
+//! The bounded real gear opt-in uses the same environment variables:
+//!
+//! ```text
+//! D2S_CLASSIC_ASSETS_ROOT=/path/to/classic-sorceress-snapshot \
+//! D2S_CLASSIC_ASSETS_PROVENANCE=/path/to/provenance.json \
+//!   cargo test -p d2s-classic-assets --locked real_gear_sorceress_opt_in -- --nocapture
+//! ```
+//!
+//! or the read-only example:
+//!
+//! ```text
+//! cargo run -p d2s-classic-assets --locked --example compose_sorceress -- \
+//!   /path/to/classic-sorceress-snapshot /path/to/provenance.json
+//! ```
 
 #![forbid(unsafe_code)]
 
 pub mod direction;
 pub mod error;
 pub mod gear;
+pub mod gear_compose;
+pub mod gear_metadata;
 pub mod geometry;
 pub mod manifest;
 pub mod path;
@@ -57,10 +82,26 @@ pub mod validate;
 pub use direction::{
     DirectionLut, INVERSE_LUT8, INVERSE_LUT16, LUT8, LUT16, clockwise_direction_lut,
 };
-pub use error::{ClassicAssetError, GearBinError, GeometryError, ManifestError};
+pub use error::{
+    ClassicAssetError, GearBinError, GearComposeError, GearMetadataError, GeometryError,
+    ManifestError,
+};
 pub use gear::{
     GEAR_BIN_LAYOUT_VERSION, GEAR_BIN_RECORD_BYTES, GearBinFrame, GearBinLimits, GearBinPage,
-    GearBinSheet, compose_gear_frame_rgba8, parse_gear_bin_file,
+    GearBinSheet, compose_gear_frame_rgba8, decompress_gear_bin_zlib, parse_gear_bin_file,
+};
+pub use gear_compose::{
+    EquippedGearItem, GearBounds, GearClassProfile, GearComposeLimits, GearComposedFrame,
+    GearCompositionPass, GearEquipment, GearFacing, GearItemTint, GearOffHand, GearTint,
+    GearUnloadedReason, LoadedGearSheet, ResolvedGearAnimation, ResolvedGearLayer,
+    compose_resolved_gear_frame, gear_bin_asset_path, load_gear_bin_sheet,
+    load_gear_bin_sheet_with_stats, load_resolved_gear_sheets,
+    load_resolved_gear_sheets_with_stats, resolve_gear_animation, resolve_idle_gear_animation,
+};
+pub use gear_metadata::{
+    DEFAULT_ARMOR_VARIANT, GEAR_COLOR_COUNT, GEAR_COLOR_MAP_BYTES, GEAR_COLOR_MAP_COUNT,
+    GEAR_PALETTE_BYTES, GearAnimation, GearAnimationLayer, GearClassManifest, GearColorMap,
+    GearComponent, GearItemDef, GearLoadout, GearMetadata, GearSheetKey, normalize_unique_name,
 };
 pub use geometry::{
     FrameBox, FrameEvents, GridSheet, PackedFrame, PackedSheet, PixelSize, SheetFrame, SourceRef,
