@@ -21,6 +21,26 @@
 
 use std::fmt;
 
+use serde::de::Error as DeError;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+use crate::ids::MAX_SAFE_INTEGER;
+
+/// Largest magnitude of a cooldown amount in integer time units.
+///
+/// Cooldown values are serialized as JSON integers. JSON/JavaScript exact integers are bounded
+/// by [`MAX_SAFE_INTEGER`], so both positive base/remaining amounts and negative overshoot are
+/// bounded symmetrically instead of using `i64::MAX`/`i64::MIN` or `MAX_SAFE_INTEGER + 1`.
+pub const MAX_COOLDOWN_UNITS: i64 = MAX_SAFE_INTEGER as i64;
+
+/// Lower bound for `remaining_units`, including negative overshoot after failed cast attempts.
+pub const MIN_COOLDOWN_UNITS: i64 = -MAX_COOLDOWN_UNITS;
+
+/// Whether a remaining amount fits the explicit safe bounded range (including negative overshoot).
+const fn remaining_in_bounds(value: i64) -> bool {
+    matches!(value, MIN_COOLDOWN_UNITS..=MAX_COOLDOWN_UNITS)
+}
+
 /// Cooldown arithmetic errors (typed, never silent wrapping).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CooldownError {
@@ -30,7 +50,9 @@ pub enum CooldownError {
     InvalidBaseUnits,
     /// A successful cast cannot be recorded while the cooldown is still positive.
     NotReady,
-    /// Integer time-unit arithmetic overflowed.
+    /// A cooldown amount or tick/base unit is outside the safe bounded cooldown range.
+    OutOfBounds,
+    /// Integer time-unit arithmetic would leave the safe bounded cooldown range.
     Overflow,
 }
 
@@ -40,6 +62,10 @@ impl fmt::Display for CooldownError {
             CooldownError::NonPositiveTickUnits => f.write_str("tick time units must be positive"),
             CooldownError::InvalidBaseUnits => f.write_str("base cooldown units must be positive"),
             CooldownError::NotReady => f.write_str("cooldown is not ready for a successful cast"),
+            CooldownError::OutOfBounds => write!(
+                f,
+                "cooldown units outside safe bounded range [{MIN_COOLDOWN_UNITS}, {MAX_COOLDOWN_UNITS}] (base units must be in [1, {MAX_COOLDOWN_UNITS}])"
+            ),
             CooldownError::Overflow => f.write_str("cooldown integer arithmetic overflow"),
         }
     }
@@ -48,6 +74,11 @@ impl fmt::Display for CooldownError {
 impl std::error::Error for CooldownError {}
 
 /// Remaining cooldown in integer time units. `<= 0` means the action is ready to try casting.
+///
+/// The remaining value is bounded to `[MIN_COOLDOWN_UNITS, MAX_COOLDOWN_UNITS]` on construction,
+/// arithmetic and deserialization. The negative side is intentional: failed cast attempts keep
+/// decrementing below zero, and the safe bound preserves that overshoot without allowing
+/// JSON-unsafe integers or arithmetic overflow.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(transparent)]
 pub struct Cooldown {
@@ -58,10 +89,16 @@ impl Cooldown {
     /// Ready with zero remaining units (the fresh-action state).
     pub const ZERO: Cooldown = Cooldown { remaining_units: 0 };
 
-    /// Construct from an arbitrary remaining amount (used to model an in-progress negative ready
-    /// state after failed attempts). Values are bounded integer units.
-    pub const fn from_remaining_units(remaining_units: i64) -> Cooldown {
-        Cooldown { remaining_units }
+    /// Construct a bounded remaining cooldown amount (including negative overshoot states).
+    ///
+    /// Values outside `[MIN_COOLDOWN_UNITS, MAX_COOLDOWN_UNITS]` fail explicitly instead of
+    /// being clamped or wrapped.
+    pub const fn from_remaining_units(remaining_units: i64) -> Result<Cooldown, CooldownError> {
+        if remaining_in_bounds(remaining_units) {
+            Ok(Cooldown { remaining_units })
+        } else {
+            Err(CooldownError::OutOfBounds)
+        }
     }
 
     /// Remaining integer units (`<= 0` means ready).
@@ -77,14 +114,25 @@ impl Cooldown {
 
     /// Apply the repository's generic per-tick decrement. Returns the remaining units after the
     /// decrement, which is `<= 0` when a cast attempt is eligible this tick.
+    ///
+    /// The input and result are validated against the explicit safe bounds before mutating self.
     pub fn decrement_for_tick(&mut self, tick_units: i64) -> Result<i64, CooldownError> {
         if tick_units <= 0 {
             return Err(CooldownError::NonPositiveTickUnits);
+        }
+        if tick_units > MAX_COOLDOWN_UNITS {
+            return Err(CooldownError::OutOfBounds);
+        }
+        if !remaining_in_bounds(self.remaining_units) {
+            return Err(CooldownError::OutOfBounds);
         }
         let after = self
             .remaining_units
             .checked_sub(tick_units)
             .ok_or(CooldownError::Overflow)?;
+        if !remaining_in_bounds(after) {
+            return Err(CooldownError::Overflow);
+        }
         self.remaining_units = after;
         Ok(after)
     }
@@ -95,6 +143,9 @@ impl Cooldown {
     /// Generic numeric rule, not a Sorceress formula:
     /// `overshoot = min(tick_units, max(0, -remaining_after_decrement))`;
     /// `remaining = base_units - overshoot`.
+    ///
+    /// `base_units` must be in `[1, MAX_COOLDOWN_UNITS]`; the computed remaining value stays
+    /// within the safe remaining bounds before self is mutated.
     pub fn start_after_successful_cast(
         &mut self,
         base_units: i64,
@@ -103,19 +154,65 @@ impl Cooldown {
         if tick_units <= 0 {
             return Err(CooldownError::NonPositiveTickUnits);
         }
+        if tick_units > MAX_COOLDOWN_UNITS {
+            return Err(CooldownError::OutOfBounds);
+        }
         if base_units <= 0 {
             return Err(CooldownError::InvalidBaseUnits);
+        }
+        if base_units > MAX_COOLDOWN_UNITS {
+            return Err(CooldownError::OutOfBounds);
         }
         let after = self.remaining_units;
         if after > 0 {
             return Err(CooldownError::NotReady);
         }
-        let overshoot = after.saturating_neg().clamp(0, tick_units);
+        let overshoot = (-after).min(tick_units);
         let new_remaining = base_units
             .checked_sub(overshoot)
             .ok_or(CooldownError::Overflow)?;
+        if !remaining_in_bounds(new_remaining) {
+            return Err(CooldownError::Overflow);
+        }
         self.remaining_units = new_remaining;
         Ok(new_remaining)
+    }
+
+    /// Validate that the stored remaining amount is inside the safe bounded range.
+    pub(crate) const fn validate_saved(&self) -> Result<(), &'static str> {
+        if remaining_in_bounds(self.remaining_units) {
+            Ok(())
+        } else {
+            Err("saved cooldown units exceed the safe bounded range")
+        }
+    }
+
+    /// Test-only unchecked constructor used to prove export/serialization boundaries reject
+    /// out-of-range internal values rather than emitting unsafe JSON.
+    #[cfg(test)]
+    pub(crate) const fn unchecked_for_test(remaining_units: i64) -> Cooldown {
+        Cooldown { remaining_units }
+    }
+}
+
+impl Serialize for Cooldown {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        self.validate_saved()
+            .map_err(<S::Error as serde::ser::Error>::custom)?;
+        serializer.serialize_i64(self.remaining_units)
+    }
+}
+
+impl<'de> Deserialize<'de> for Cooldown {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = i64::deserialize(deserializer)?;
+        Self::from_remaining_units(raw).map_err(D::Error::custom)
     }
 }
 
@@ -164,7 +261,7 @@ mod tests {
     #[test]
     fn failed_attempts_keep_decrementing_and_overshoot_is_capped_at_one_tick() {
         // A ready action that cannot cast (e.g. no target/currency) keeps decrementing below zero.
-        let mut c = Cooldown::from_remaining_units(500);
+        let mut c = Cooldown::from_remaining_units(500).unwrap();
         assert_eq!(c.decrement_for_tick(1_000).unwrap(), -500);
         assert!(c.is_ready());
         // Failed attempt: no reset.
@@ -204,12 +301,85 @@ mod tests {
             c.start_after_successful_cast(0, 1_000),
             Err(CooldownError::InvalidBaseUnits)
         );
-        let mut positive = Cooldown::from_remaining_units(1);
+        let mut positive = Cooldown::from_remaining_units(1).unwrap();
         assert_eq!(
             positive.start_after_successful_cast(TEST_BASE, 1_000),
             Err(CooldownError::NotReady)
         );
-        let mut huge = Cooldown::from_remaining_units(i64::MIN);
-        assert_eq!(huge.decrement_for_tick(1_000), Err(CooldownError::Overflow));
+        assert_eq!(
+            Cooldown::from_remaining_units(i64::MIN),
+            Err(CooldownError::OutOfBounds)
+        );
+        assert_eq!(
+            Cooldown::from_remaining_units(-(MAX_COOLDOWN_UNITS + 1)),
+            Err(CooldownError::OutOfBounds)
+        );
+        assert_eq!(
+            Cooldown::from_remaining_units(MAX_COOLDOWN_UNITS + 1),
+            Err(CooldownError::OutOfBounds)
+        );
+        // The safe negative overshoot bound itself constructs, but decrementing below it fails
+        // without mutating.
+        let mut at_min = Cooldown::from_remaining_units(MIN_COOLDOWN_UNITS).unwrap();
+        assert_eq!(
+            at_min.decrement_for_tick(1_000),
+            Err(CooldownError::Overflow)
+        );
+        assert_eq!(at_min.remaining_units(), MIN_COOLDOWN_UNITS);
+        assert_eq!(
+            Cooldown::from_remaining_units(MAX_COOLDOWN_UNITS)
+                .unwrap()
+                .decrement_for_tick(MAX_COOLDOWN_UNITS + 1),
+            Err(CooldownError::OutOfBounds)
+        );
+        // Start-cast base bounds: MAX_SAFE - 1 is valid; MAX_SAFE + 1 / i64::MAX are not.
+        let mut ready = Cooldown::ZERO;
+        assert_eq!(
+            ready.start_after_successful_cast(MAX_COOLDOWN_UNITS + 1, 1_000),
+            Err(CooldownError::OutOfBounds)
+        );
+        assert_eq!(
+            ready.start_after_successful_cast(i64::MAX, 1_000),
+            Err(CooldownError::OutOfBounds)
+        );
+        assert_eq!(
+            ready.start_after_successful_cast(MAX_COOLDOWN_UNITS, 1_000),
+            Ok(MAX_COOLDOWN_UNITS)
+        );
+        // Negative overshoot path: remaining -1000 carries 1000 overshoot into the max base.
+        let mut negative = Cooldown::from_remaining_units(-1_000).unwrap();
+        assert_eq!(
+            negative.start_after_successful_cast(MAX_COOLDOWN_UNITS, 1_000),
+            Ok(MAX_COOLDOWN_UNITS - 1_000)
+        );
+    }
+
+    #[test]
+    fn cooldown_serde_is_safe_bounded_and_strict() {
+        for valid in [0, MAX_COOLDOWN_UNITS, -1_000, MIN_COOLDOWN_UNITS, TEST_BASE] {
+            let cooldown = Cooldown::from_remaining_units(valid).unwrap();
+            let json = serde_json::to_string(&cooldown).unwrap();
+            assert_eq!(json, valid.to_string());
+            assert_eq!(serde_json::from_str::<Cooldown>(&json).unwrap(), cooldown);
+        }
+        for bad in [
+            (MAX_COOLDOWN_UNITS + 1).to_string(),
+            i64::MAX.to_string(),
+            i64::MIN.to_string(),
+            (MIN_COOLDOWN_UNITS - 1).to_string(),
+            "\"10\"".to_owned(),
+            "1.5".to_owned(),
+            "null".to_owned(),
+        ] {
+            assert!(
+                serde_json::from_str::<Cooldown>(&bad).is_err(),
+                "cooldown must reject {bad}"
+            );
+        }
+        // Serialization also rejects an unsafe internal value rather than emitting unsafe JSON.
+        assert!(serde_json::to_string(&Cooldown::unchecked_for_test(i64::MAX)).is_err());
+        assert!(
+            serde_json::to_string(&Cooldown::unchecked_for_test(MAX_COOLDOWN_UNITS + 1)).is_err()
+        );
     }
 }

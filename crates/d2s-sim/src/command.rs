@@ -1,56 +1,24 @@
-//! Canonical command envelopes and admission errors.
+//! Simulation admission receipts/rejections plus canonical model command types.
 //!
-//! Gate 1 stand-in module: `docs/INTERFACES.md` assigns `CommandEnvelope` and its `ClientCommand`
-//! payload to `d2s-model`, while `d2s-sim` owns controller validation/mutation. Until the model
-//! crate publishes these types, this crate defines the exact minimal shape the prototype needs and
-//! reports the required model API. `d2s-client-api` may only inspect/re-export these; it never
-//! mutates the controller.
+//! `ClientCommand` and `CommandEnvelope` are owned by `d2s-model` and re-exported here
+//! unchanged (private fields, validated constructor, exact accessors). The simulation owns
+//! only admission control: receipts, typed rejection reasons and all-or-nothing error policy.
 
 use std::fmt;
 
 use crate::ids::{CommandId, GenerationId, SessionId, Tick};
 
-/// Canonical command payload shape mirrored from the in-progress `d2s-model` API.
-///
-/// Gate 1's prototype implements only `PickCard`. `RerollCards`, `SkipCards` and `BanishCard`
-/// are preserved as the same typed variants the model owns so the controller can reject them
-/// explicitly as unsupported (never silently ignore or reinterpret them) until their mechanics
-/// are implemented with evidence.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ClientCommand {
-    /// Pick the `index`-th card offered by the current `LevelUp` state. Valid between ticks: it
-    /// returns the controller to `Playing` without advancing time, timers or RNG.
-    PickCard { index: u8 },
-    /// Reroll the current card offer (explicitly unsupported in this prototype).
-    RerollCards,
-    /// Skip the current card offer (explicitly unsupported in this prototype).
-    SkipCards,
-    /// Banish the offered card at zero-based `index` (explicitly unsupported in this prototype).
-    BanishCard { index: u8 },
-}
+pub use d2s_model::ClientCommand;
+pub use d2s_model::CommandEnvelope;
 
-impl ClientCommand {
-    /// Stable diagnostic name used in typed rejection reasons.
-    pub const fn name(&self) -> &'static str {
-        match self {
-            ClientCommand::PickCard { .. } => "pick_card",
-            ClientCommand::RerollCards => "reroll_cards",
-            ClientCommand::SkipCards => "skip_cards",
-            ClientCommand::BanishCard { .. } => "banish_card",
-        }
+/// Stable diagnostic name for a canonical command payload.
+pub const fn command_name(command: &ClientCommand) -> &'static str {
+    match command {
+        ClientCommand::PickCard { .. } => "pick_card",
+        ClientCommand::RerollCards => "reroll_cards",
+        ClientCommand::SkipCards => "skip_cards",
+        ClientCommand::BanishCard { .. } => "banish_card",
     }
-}
-
-/// A tick-plus-sequence addressed command envelope (see `docs/INTERFACES.md` §2).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CommandEnvelope {
-    pub id: CommandId,
-    pub session: SessionId,
-    pub generation: GenerationId,
-    pub target_tick: Tick,
-    pub seq: u32,
-    pub expected_ui_revision: Option<u64>,
-    pub payload: ClientCommand,
 }
 
 /// Successful admission result. Admission does not claim execution.
@@ -147,7 +115,9 @@ impl fmt::Display for CommandRejectKind {
             CommandRejectKind::TargetOrder { expected, found } => {
                 write!(
                     f,
-                    "target tick out of order (expected {expected}, found {found})"
+                    "target tick out of order (expected {}, found {})",
+                    expected.get(),
+                    found.get()
                 )
             }
             CommandRejectKind::SequenceOrder { expected, found } => {

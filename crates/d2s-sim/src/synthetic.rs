@@ -14,7 +14,11 @@
 
 use std::fmt;
 
-use crate::ids::{FoeId, PickupId, TIME_UNITS_PER_TICK, Tick};
+use serde::de::Error as DeError;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+use crate::cooldown::MAX_COOLDOWN_UNITS;
+use crate::ids::{FoeId, PickupId, TIME_UNITS_PER_TICK, Tick, tick_checked_add};
 
 /// Synthetic test starting health for a default hero. Not a game rule.
 pub const SYNTHETIC_TEST_HERO_HEALTH: u32 = 100;
@@ -57,7 +61,7 @@ impl fmt::Display for ScenarioError {
             ScenarioError::InvalidBaseCooldownUnits(units) => {
                 write!(
                     f,
-                    "synthetic base cooldown units must be positive, got {units}"
+                    "synthetic base cooldown units must be in [1, {MAX_COOLDOWN_UNITS}], got {units}"
                 )
             }
             ScenarioError::DuplicateFoeId(id) => {
@@ -93,7 +97,8 @@ impl fmt::Display for ScenarioError {
 impl std::error::Error for ScenarioError {}
 
 /// Bounded health state used by the synthetic hero/foes.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Health {
     current: u32,
     max: u32,
@@ -127,16 +132,32 @@ impl Health {
         self.current -= applied;
         applied
     }
+
+    /// Validate invariants required after loading saved health state.
+    pub(crate) fn validate_saved(&self) -> Result<(), &'static str> {
+        if self.max == 0 {
+            return Err("saved health maximum must be positive");
+        }
+        if self.current > self.max {
+            return Err("saved health current exceeds maximum");
+        }
+        Ok(())
+    }
 }
 
 /// Synthetic numeric rules. See module docs: all defaults are synthetic test amounts.
+///
+/// Fields are private and validated on construction, deserialization, scenario validation,
+/// save load/export and serialization. `base_cooldown_units` must be strictly positive and at
+/// most [`MAX_COOLDOWN_UNITS`] (the canonical JSON-safe integer bound), so cooldown arithmetic
+/// can never produce JSON-unsafe values or overflow.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SyntheticRules {
-    pub cast_damage: u32,
-    pub cast_range: u32,
-    pub cast_currency_cost: u32,
-    pub base_cooldown_units: i64,
-    pub level_up_xp: u32,
+    cast_damage: u32,
+    cast_range: u32,
+    cast_currency_cost: u32,
+    base_cooldown_units: i64,
+    level_up_xp: u32,
 }
 
 impl Default for SyntheticRules {
@@ -152,7 +173,49 @@ impl Default for SyntheticRules {
 }
 
 impl SyntheticRules {
-    /// Validate positive bounds; zero/negative configuration fails explicitly.
+    /// Construct validated synthetic numeric rules.
+    ///
+    /// Rejects zero rates/costs/thresholds and a non-positive, out-of-safe-bound, or
+    /// `i64::MAX` base cooldown.
+    pub fn new(
+        cast_damage: u32,
+        cast_range: u32,
+        cast_currency_cost: u32,
+        base_cooldown_units: i64,
+        level_up_xp: u32,
+    ) -> Result<SyntheticRules, ScenarioError> {
+        let rules = SyntheticRules {
+            cast_damage,
+            cast_range,
+            cast_currency_cost,
+            base_cooldown_units,
+            level_up_xp,
+        };
+        rules.validate()?;
+        Ok(rules)
+    }
+
+    pub const fn cast_damage(&self) -> u32 {
+        self.cast_damage
+    }
+
+    pub const fn cast_range(&self) -> u32 {
+        self.cast_range
+    }
+
+    pub const fn cast_currency_cost(&self) -> u32 {
+        self.cast_currency_cost
+    }
+
+    pub const fn base_cooldown_units(&self) -> i64 {
+        self.base_cooldown_units
+    }
+
+    pub const fn level_up_xp(&self) -> u32 {
+        self.level_up_xp
+    }
+
+    /// Validate positive/safe bounds; zero/negative/out-of-range configuration fails explicitly.
     pub fn validate(&self) -> Result<(), ScenarioError> {
         if self.cast_damage == 0 {
             return Err(ScenarioError::ZeroRules {
@@ -169,7 +232,7 @@ impl SyntheticRules {
                 field: "cast_currency_cost",
             });
         }
-        if self.base_cooldown_units <= 0 {
+        if self.base_cooldown_units <= 0 || self.base_cooldown_units > MAX_COOLDOWN_UNITS {
             return Err(ScenarioError::InvalidBaseCooldownUnits(
                 self.base_cooldown_units,
             ));
@@ -181,10 +244,69 @@ impl SyntheticRules {
         }
         Ok(())
     }
+
+    /// Test-only unchecked constructor used to prove export/serialization boundaries reject
+    /// out-of-range internal values rather than emitting unsafe JSON.
+    #[cfg(test)]
+    pub(crate) fn unchecked_base_cooldown_for_test(base_cooldown_units: i64) -> SyntheticRules {
+        SyntheticRules {
+            cast_damage: SYNTHETIC_TEST_CAST_DAMAGE,
+            cast_range: SYNTHETIC_TEST_CAST_RANGE,
+            cast_currency_cost: SYNTHETIC_TEST_CAST_CURRENCY_COST,
+            base_cooldown_units,
+            level_up_xp: SYNTHETIC_TEST_LEVEL_UP_XP,
+        }
+    }
+}
+
+impl Serialize for SyntheticRules {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        self.validate()
+            .map_err(<S::Error as serde::ser::Error>::custom)?;
+        use serde::ser::SerializeStruct;
+        let mut state = serializer.serialize_struct("SyntheticRules", 5)?;
+        state.serialize_field("cast_damage", &self.cast_damage)?;
+        state.serialize_field("cast_range", &self.cast_range)?;
+        state.serialize_field("cast_currency_cost", &self.cast_currency_cost)?;
+        state.serialize_field("base_cooldown_units", &self.base_cooldown_units)?;
+        state.serialize_field("level_up_xp", &self.level_up_xp)?;
+        state.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for SyntheticRules {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct RawSyntheticRules {
+            cast_damage: u32,
+            cast_range: u32,
+            cast_currency_cost: u32,
+            base_cooldown_units: i64,
+            level_up_xp: u32,
+        }
+        let raw = RawSyntheticRules::deserialize(deserializer)?;
+        let rules = SyntheticRules {
+            cast_damage: raw.cast_damage,
+            cast_range: raw.cast_range,
+            cast_currency_cost: raw.cast_currency_cost,
+            base_cooldown_units: raw.base_cooldown_units,
+            level_up_xp: raw.level_up_xp,
+        };
+        rules.validate().map_err(D::Error::custom)?;
+        Ok(rules)
+    }
 }
 
 /// Typed synthetic pickups collected in the pickups phase before the end-of-tick offer phase.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum PickupEffect {
     AddCurrency(u32),
     AddXp(u32),
@@ -199,7 +321,8 @@ pub struct SyntheticFoe {
 }
 
 /// Runtime foe state, ordered by [`FoeId`] in `Game`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FoeState {
     pub id: FoeId,
     pub health: Health,
@@ -214,7 +337,8 @@ impl FoeState {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SyntheticPickup {
     pub id: PickupId,
     pub collect_tick: Tick,
@@ -222,7 +346,8 @@ pub struct SyntheticPickup {
 }
 
 /// Synthetic timer payload used by the Game timer phase.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum GameTimer {
     /// Record a deterministic trace tag when fired.
     Record(u32),
@@ -305,7 +430,7 @@ impl SyntheticScenario {
             if !pickup_ids.insert(pickup.id) {
                 return Err(ScenarioError::DuplicatePickupId(pickup.id));
             }
-            if pickup.collect_tick < Tick::from_raw(1) {
+            if pickup.collect_tick < Tick::FIRST {
                 return Err(ScenarioError::PickupTickBeforeGameplay(pickup.id));
             }
             let amount = match pickup.effect {
@@ -316,7 +441,7 @@ impl SyntheticScenario {
             }
         }
         for timer in &self.timers {
-            if timer.due_tick < Tick::from_raw(1) {
+            if timer.due_tick < Tick::FIRST {
                 return Err(ScenarioError::TimerTickBeforeGameplay);
             }
             match &timer.effect {
@@ -328,19 +453,107 @@ impl SyntheticScenario {
             }
             // Check due tick + delay overflow where a delay is present.
             if let GameTimer::ScheduleDeferred { delay_ticks, .. } = timer.effect {
-                timer
-                    .due_tick
-                    .checked_add(u64::from(delay_ticks))
+                tick_checked_add(timer.due_tick, u64::from(delay_ticks))
                     .map_err(|_| ScenarioError::TickOverflow)?;
             }
         }
-        // Base cooldown must be representable with the prototype's tick units.
-        if self.rules.base_cooldown_units <= 0 {
+        // Base cooldown must be representable with the prototype's tick units and within the
+        // canonical safe integer bound (already checked by `rules.validate`).
+        if self.rules.base_cooldown_units <= 0
+            || self.rules.base_cooldown_units > MAX_COOLDOWN_UNITS
+        {
             return Err(ScenarioError::InvalidBaseCooldownUnits(
                 self.rules.base_cooldown_units,
             ));
         }
         let _ = TIME_UNITS_PER_TICK;
         Ok(())
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn synthetic_rules_base_cooldown_is_safe_bounded_on_construct_and_serde() {
+        let default = SyntheticRules::default();
+        assert_eq!(
+            SyntheticRules::new(
+                default.cast_damage(),
+                default.cast_range(),
+                default.cast_currency_cost(),
+                default.base_cooldown_units(),
+                default.level_up_xp(),
+            ),
+            Ok(default.clone())
+        );
+        // MAX_SAFE is the inclusive safe base bound; MAX_SAFE + 1 and i64::MAX are rejected.
+        assert_eq!(
+            SyntheticRules::new(7, 60, 2, MAX_COOLDOWN_UNITS, 10)
+                .unwrap()
+                .base_cooldown_units(),
+            MAX_COOLDOWN_UNITS
+        );
+        for bad_base in [0, -1, MAX_COOLDOWN_UNITS + 1, i64::MAX, i64::MIN] {
+            assert_eq!(
+                SyntheticRules::new(7, 60, 2, bad_base, 10),
+                Err(ScenarioError::InvalidBaseCooldownUnits(bad_base))
+            );
+        }
+        // Serde output stays in canonical safe integers; out-of-range/coerced/unknown fields fail.
+        let json = serde_json::to_value(&default).unwrap();
+        assert_eq!(json["base_cooldown_units"], 2_500);
+        let mut bad = json.clone();
+        bad["base_cooldown_units"] = serde_json::json!(MAX_COOLDOWN_UNITS + 1);
+        assert!(serde_json::from_value::<SyntheticRules>(bad).is_err());
+        let mut bad = json.clone();
+        bad["base_cooldown_units"] = serde_json::json!(i64::MAX);
+        assert!(serde_json::from_value::<SyntheticRules>(bad).is_err());
+        let mut bad = json.clone();
+        bad["base_cooldown_units"] = serde_json::json!("2500");
+        assert!(serde_json::from_value::<SyntheticRules>(bad).is_err());
+        let mut bad = json.clone();
+        bad["base_cooldown_units"] = serde_json::json!(2500.5);
+        assert!(serde_json::from_value::<SyntheticRules>(bad).is_err());
+        let mut bad = json.clone();
+        bad["base_cooldown_units"] = serde_json::json!(null);
+        assert!(serde_json::from_value::<SyntheticRules>(bad).is_err());
+        let mut bad = json.clone();
+        bad["unrecognized"] = serde_json::json!(true);
+        assert!(serde_json::from_value::<SyntheticRules>(bad).is_err());
+        let mut bad = json.clone();
+        bad.as_object_mut().unwrap().remove("base_cooldown_units");
+        assert!(serde_json::from_value::<SyntheticRules>(bad).is_err());
+        // Invalid internal rules fail serialization (no unsafe integer emitted).
+        assert!(
+            serde_json::to_string(&SyntheticRules::unchecked_base_cooldown_for_test(
+                MAX_COOLDOWN_UNITS + 1
+            ))
+            .is_err()
+        );
+        assert!(
+            serde_json::to_string(&SyntheticRules::unchecked_base_cooldown_for_test(i64::MAX))
+                .is_err()
+        );
+        let _ = TIME_UNITS_PER_TICK;
+    }
+
+    #[test]
+    fn scenario_timer_delay_tick_addition_is_bounded() {
+        let max = Tick::new(crate::ids::MAX_SAFE_INTEGER).unwrap();
+        let scenario = SyntheticScenario {
+            timers: vec![SyntheticTimer {
+                due_tick: max,
+                effect: GameTimer::ScheduleDeferred {
+                    delay_ticks: 1,
+                    tag: 1,
+                },
+            }],
+            ..SyntheticScenario::default()
+        };
+        assert_eq!(scenario.validate(), Err(ScenarioError::TickOverflow));
+        // Concrete u64 accumulator values in GameTimer are u32 and safe; the representable
+        // failure is the due tick + delay addition above.
+        assert!(scenario.rules.base_cooldown_units() > 0);
     }
 }

@@ -2,30 +2,67 @@
 //!
 //! `Game` is the host-owned mutable controller. It owns validation/admission, tick execution,
 //! timers, pickups, the opening card offer, the synthetic encounter state, named RNG streams and
-//! the authoritative UI revision. Presentation consumes only [`GameView`] (read-only) and typed
-//! command payloads; it never gets mutable access to `Game`.
+//! the authoritative UI revision. Presentation consumes only [`GameView`] (read-only), typed
+//! command payloads and the read-only projection inputs in [`crate::projection`]; it never gets
+//! mutable access to `Game`.
 //!
-//! A direct `step_tick` executes at most one complete 30 Hz tick and returns the post-step state.
-//! When the controller is not `Playing`, `step_tick` returns typed [`TickOutcome::NoAdvance`] and
-//! changes nothing: no time/timer/RNG advancement and no queued command execution. Modal
-//! between-tick commands (card pick) are explicitly resolved through
-//! [`Game::apply_between_tick_commands`] and return to `Playing` without advancing time.
+//! Canonical model integration:
+//! - Identities/time (`Tick`, `SessionId`, `GenerationId`, `CommandId`, `MAX_SAFE_INTEGER`,
+//!   `TickDuration`), command envelopes/payloads and save headers/envelopes are owned by
+//!   `d2s-model`; this crate re-exports and uses those exact types.
+//! - Admission uses the canonical session-scoped `CommandLedger` for global `CommandId` dedup
+//!   and per-target-tick contiguous `seq` cursors. A save/load preserves the complete ledger
+//!   (including executed history) and pending envelopes are not re-recorded on resume.
+//! - `Tick(0)` is initial construction. A successful step `N` ends at `N / 30` seconds. The
+//!   canonical rational `TickDuration::TICK` is metadata; synthetic cooldown rules use separate
+//!   integer sub-tick units (`TIME_UNITS_PER_TICK`), never a rounded float conversion.
+//! - `GenerationId` uses the documented [`crate::ids::INITIAL_GENERATION`] (zero); zero is a
+//!   valid canonical model value and is not rejected.
+//! - Two honest construction paths exist: the explicitly synthetic prototype `Game::new` /
+//!   `Game::new_synthetic` (test-mode, synthetic content token) and the verified-content
+//!   `Game::new_verified` which extracts/validates the Sorceress / Act I initial facts from a
+//!   `require_verified()` `d2s-content` manifest.
+//! - Save export/load use the real canonical `SaveState<SimSavePayload>` / `SaveStateHeader`
+//!   (schema/content identity, preserved session/generation, ledger snapshot, immutable slot
+//!   allocator high-water/tombstones, UI revision and pending validated commands). An exhausted
+//!   ledger cursor is an explicit unsupported save boundary, never a reset to tick-zero state.
+//! - Failure atomicity remains clone-and-commit for this small prototype: the clone spans
+//!   staged RNG, pending queue, canonical ledger, modal state, timers, presentation-slot
+//!   allocator and content identity, so any typed error rolls back the complete transaction.
+//!
+//! Scope honesty: the encounter numbers are synthetic test amounts, not D2/D2 Survivors rules.
+//! Verified content covers only initial attributes/life/cards for the four accepted records; it
+//! does not claim complete Act I or world-replay resumption.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 
-use crate::command::{
-    ClientCommand, CommandEnvelope, CommandReceipt, CommandRejectKind, CommandRejectReason,
-    CommandRejection,
+use d2s_content::{ContentError, ContentManifest};
+use d2s_model::{
+    CommandEnvelope, CommandLedger, ContentVersion, GenerationId, NumericError,
+    PresentationSlotAllocator,
 };
+use serde::{Deserialize, Serialize};
+
+use crate::command::{
+    ClientCommand, CommandReceipt, CommandRejectKind, CommandRejectReason, CommandRejection,
+    command_name,
+};
+use crate::content::{HeroAttributes, VerifiedContent};
 use crate::cooldown::Cooldown;
 use crate::host::{FrameTicks, FrameTimeError, HostFrameAccumulator, InterpolationMetadata};
 use crate::ids::{
-    CommandId, FoeId, GenerationId, PickupId, RunSeed, SessionId, TICK_DURATION,
-    TIME_UNITS_PER_TICK, Tick, TickDuration, TickOverflow, TimerId,
+    CommandId, FoeId, INITIAL_GENERATION, PickupId, RunSeed, SessionId, TICK_DURATION,
+    TIME_UNITS_PER_TICK, Tick, TickDuration, TimerId, tick_checked_add,
 };
 use crate::opening::{Card, OpeningSkill, roll_opening_cards};
-use crate::rng::{RngStreams, StreamSnapshot};
+use crate::projection::{
+    DomainEntityId, DomainEntityKey, EntityProjectionInput, FoeProjectionInput,
+    HeroProjectionInput, ProjectionField, ProjectionUnavailable, UiProjectionInput,
+    UiProjectionScreen, UiRevision, project_ui_screen,
+};
+use crate::rng::{RngError, RngStreams, StreamSnapshot};
+use crate::save::ContentIdentity;
 use crate::synthetic::{
     FoeState, GameTimer, Health, PickupEffect, ScenarioError, SyntheticPickup, SyntheticRules,
     SyntheticScenario,
@@ -33,7 +70,8 @@ use crate::synthetic::{
 use crate::timers::{TimerEntry, TimerError, TimerQueue};
 
 /// Typed authoritative play state.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum PlayState {
     /// Normal gameplay: ticks advance.
     Playing,
@@ -58,7 +96,7 @@ impl PlayState {
 }
 
 /// Why a `LevelUp` state is open.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LevelUpOffer {
     /// The run's first pick: one card per Sorceress tree, generated at the end of tick 1.
     OpeningFirstPick,
@@ -68,7 +106,8 @@ pub enum LevelUpOffer {
 }
 
 /// Typed `LevelUp` payload: the offered hand and the tick whose end opened it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LevelUpState {
     pub offer_tick: Tick,
     pub offer: LevelUpOffer,
@@ -94,16 +133,21 @@ impl LevelUpState {
 }
 
 /// A named chosen action with generic cooldown state.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ActionState {
     pub skill: OpeningSkill,
     pub cooldown: Cooldown,
 }
 
 /// Authoritative minimal hero state.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HeroState {
     pub health: Health,
+    /// Verified content base attributes (`sorceress.base_attributes`); `None` for the explicit
+    /// synthetic prototype, which has no content-backed attributes.
+    pub attributes: Option<HeroAttributes>,
     /// Synthetic cast currency (test amount; not D2 mana).
     pub currency: u32,
     pub xp: u32,
@@ -117,7 +161,7 @@ pub struct NoAdvance {
     pub state: PlayState,
     /// Post-step boundary is unchanged (no time advanced).
     pub tick: Tick,
-    pub ui_revision: u64,
+    pub ui_revision: UiRevision,
     pub pending_commands: usize,
 }
 
@@ -144,7 +188,7 @@ pub struct BetweenTickOutcome {
     /// Tick boundary is unchanged.
     pub tick: Tick,
     pub state: PlayState,
-    pub ui_revision: u64,
+    pub ui_revision: UiRevision,
     pub applied: Vec<CommandId>,
     pub events: Vec<SimEvent>,
 }
@@ -154,7 +198,7 @@ pub struct BetweenTickOutcome {
 pub struct StateTransition {
     pub tick: Tick,
     pub state: PlayState,
-    pub ui_revision: u64,
+    pub ui_revision: UiRevision,
 }
 
 /// Result of driving one host frame through `Game::advance_host_frame`.
@@ -207,7 +251,12 @@ pub enum SimEvent {
     },
 }
 
-/// Controller construction input. `scenario` is explicitly synthetic Gate 1 content.
+/// Controller construction input. `scenario` is explicitly synthetic Gate 1 encounter content.
+///
+/// This is the stable public test-mode prototype input. `Game::new` constructs a synthetic
+/// prototype game with the explicit synthetic content token (never a verified build identity).
+/// `Game::new_verified` uses the same init plus a verified `d2s-content` manifest and takes the
+/// hero's starting health/attributes/card shape from that content instead.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GameInit {
     pub session: SessionId,
@@ -217,12 +266,12 @@ pub struct GameInit {
 }
 
 impl GameInit {
-    /// Default synthetic encounter with an explicit session and seed. Generation starts at
-    /// [`GenerationId::INITIAL`].
+    /// Default synthetic encounter with an explicit session and seed. Generation starts at the
+    /// documented initial generation [`INITIAL_GENERATION`] (zero, a valid canonical model value).
     pub fn synthetic(seed: u32, session: SessionId) -> GameInit {
         GameInit {
             session,
-            generation: GenerationId::INITIAL,
+            generation: INITIAL_GENERATION,
             seed: RunSeed::new(seed),
             scenario: SyntheticScenario::default(),
         }
@@ -233,8 +282,17 @@ impl GameInit {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GameInitError {
     Scenario(ScenarioError),
-    ZeroGeneration,
+    /// Verified content extraction/validation failed (unverified, missing, mismatched or
+    /// unsupported slice).
+    Content(ContentError),
+    /// The synthetic scenario's hero health disagrees with the verified content starting life.
+    HeroHealthMismatch {
+        expected: u32,
+        found: u32,
+    },
     Timer(TimerError),
+    /// Initial RNG stream construction failed a checked draw boundary (typed, never panics).
+    Rng(RngError),
 }
 
 impl From<ScenarioError> for GameInitError {
@@ -243,12 +301,29 @@ impl From<ScenarioError> for GameInitError {
     }
 }
 
+impl From<ContentError> for GameInitError {
+    fn from(value: ContentError) -> GameInitError {
+        GameInitError::Content(value)
+    }
+}
+
+impl From<RngError> for GameInitError {
+    fn from(value: RngError) -> GameInitError {
+        GameInitError::Rng(value)
+    }
+}
+
 impl fmt::Display for GameInitError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             GameInitError::Scenario(err) => write!(f, "invalid synthetic scenario: {err}"),
-            GameInitError::ZeroGeneration => f.write_str("generation id must be non-zero"),
+            GameInitError::Content(err) => write!(f, "invalid verified content: {err}"),
+            GameInitError::HeroHealthMismatch { expected, found } => write!(
+                f,
+                "scenario hero health {found} does not match verified content starting life {expected}"
+            ),
             GameInitError::Timer(err) => write!(f, "invalid initial timer schedule: {err}"),
+            GameInitError::Rng(err) => write!(f, "invalid initial RNG streams: {err}"),
         }
     }
 }
@@ -258,9 +333,12 @@ impl std::error::Error for GameInitError {}
 /// Typed simulation errors (never guessed approximations or wrapping counters).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SimError {
-    TickOverflow(TickOverflow),
+    TickOverflow(NumericError),
     Cooldown(crate::cooldown::CooldownError),
     Timer(TimerError),
+    /// A required authoritative RNG draw failed its checked safe-integer counter boundary. The
+    /// controller transaction rolls back completely (stage clone/commit), never partially.
+    Rng(RngError),
     FrameTime(FrameTimeError),
     UiRevisionOverflow,
     CurrencyOverflow,
@@ -274,8 +352,8 @@ pub enum SimError {
     },
 }
 
-impl From<TickOverflow> for SimError {
-    fn from(value: TickOverflow) -> SimError {
+impl From<NumericError> for SimError {
+    fn from(value: NumericError) -> SimError {
         SimError::TickOverflow(value)
     }
 }
@@ -292,6 +370,12 @@ impl From<TimerError> for SimError {
     }
 }
 
+impl From<RngError> for SimError {
+    fn from(value: RngError) -> SimError {
+        SimError::Rng(value)
+    }
+}
+
 impl From<FrameTimeError> for SimError {
     fn from(value: FrameTimeError) -> SimError {
         SimError::FrameTime(value)
@@ -304,6 +388,7 @@ impl fmt::Display for SimError {
             SimError::TickOverflow(err) => write!(f, "{err}"),
             SimError::Cooldown(err) => write!(f, "cooldown error: {err}"),
             SimError::Timer(err) => write!(f, "timer error: {err}"),
+            SimError::Rng(err) => write!(f, "RNG error: {err}"),
             SimError::FrameTime(err) => write!(f, "host frame time error: {err}"),
             SimError::UiRevisionOverflow => f.write_str("authoritative ui revision overflow"),
             SimError::CurrencyOverflow => f.write_str("synthetic currency overflow"),
@@ -332,6 +417,8 @@ impl GameView<'_> {
         self.game.tick
     }
 
+    /// Canonical rational one-tick metadata (`1/30` s). Authoritative systems use integer ticks;
+    /// synthetic cooldown rules use separate integer sub-tick units.
     pub fn tick_duration_metadata(&self) -> TickDuration {
         TICK_DURATION
     }
@@ -388,13 +475,15 @@ impl GameView<'_> {
         self.game.rng.gameplay_draws()
     }
 
-    /// Controller-owned authoritative model-level UI revision. It increments only when
-    /// authoritative modal/content state changes in this prototype (opening offer opened, card
-    /// picked, pause/resume) — never on host/renderer frames or presentation-only "breath"
-    /// counters. Future `expected_ui_revision` projection adapters must align with these
-    /// projected-content changes; the controller never reads Bevy/UI state. Reading this through
-    /// `GameView` is the only presentation access; there is no hidden mutable `Game` consumption.
-    pub fn ui_revision(&self) -> u64 {
+    /// Controller-owned authoritative model-level UI revision. It increases exactly when the
+    /// projected [`UiProjectionScreen`] content changes: every successful tick whose HUD
+    /// `elapsed_ticks`/life content changes, modal offer/card transitions and pause/resume when
+    /// the screen differs. It never increments for a `NoAdvance` tick, a failed transaction or a
+    /// host/renderer frame, and unchanged screen content keeps the same revision so the client
+    /// adapter's "same screen => same revision, changed screen => greater revision" contract
+    /// holds. It is bounded to the canonical safe-integer range; overflow is an explicit typed
+    /// error rolled back with the whole controller transaction.
+    pub fn ui_revision(&self) -> UiRevision {
         self.game.ui_revision
     }
 
@@ -409,6 +498,116 @@ impl GameView<'_> {
     pub fn next_tick(&self) -> Option<Tick> {
         self.game.tick.checked_next().ok()
     }
+
+    /// Whether initial facts came from a verified `d2s-content` manifest (`false` for the
+    /// explicitly synthetic prototype).
+    pub fn content_verified(&self) -> bool {
+        self.game.content.is_verified()
+    }
+
+    /// Content version token bound to this game (verified `d2rust.content/1:<hash>` or the
+    /// explicit synthetic prototype test token).
+    pub fn content_version(&self) -> &ContentVersion {
+        self.game.content.version()
+    }
+
+    /// Canonical admission ledger (read-only). Pending admitted envelopes are already recorded
+    /// here and are never re-recorded on resume.
+    pub fn command_ledger(&self) -> &CommandLedger {
+        &self.game.ledger
+    }
+
+    /// Next expected sequence for the next target tick, mapped from the canonical ledger's
+    /// per-target-tick cursor: `Some(0)` after moving to a new target tick, `None` when that
+    /// tick's `u32` cursor is exhausted, or `None` if the tick boundary itself overflows.
+    pub fn next_expected_seq(&self) -> Option<u32> {
+        let next_tick = self.game.tick.checked_next().ok()?;
+        self.next_expected_seq_for_tick(next_tick)
+    }
+
+    /// Next expected sequence for an explicit target tick from the canonical ledger
+    /// (`Some(0)` for a not-yet-admitted tick, `None` for exhausted/invalid tick).
+    pub fn next_expected_seq_for_tick(&self, target_tick: Tick) -> Option<u32> {
+        self.game.ledger.next_expected_seq(target_tick).ok()
+    }
+
+    /// Stable domain entity key for the hero (carries the authoritative generation).
+    pub fn hero_key(&self) -> DomainEntityKey {
+        DomainEntityKey::new(self.game.generation_id, DomainEntityId::Hero)
+    }
+
+    /// Stable domain entity key for a foe id in this generation.
+    pub fn foe_key(&self, id: FoeId) -> DomainEntityKey {
+        DomainEntityKey::new(self.game.generation_id, DomainEntityId::Foe(id))
+    }
+
+    /// Read-only projection input for the hero.
+    pub fn hero_projection(&self) -> HeroProjectionInput {
+        HeroProjectionInput {
+            key: self.hero_key(),
+            class: d2s_model::SupportedClass::Sorceress,
+            act: d2s_model::SupportedAct::ActI,
+            content_verified: self.game.content.is_verified(),
+            health: self.game.hero.health,
+            attributes: self.game.hero.attributes,
+            cast_currency: self.game.hero.currency,
+            synthetic_xp: self.game.hero.xp,
+            pending_level_ups: self.game.hero.pending_level_ups,
+            action: self.game.hero.action.clone(),
+            position: ProjectionField::Unavailable(ProjectionUnavailable::PositionNotModelled),
+            facing: ProjectionField::Unavailable(ProjectionUnavailable::FacingNotModelled),
+            animation: ProjectionField::Unavailable(
+                ProjectionUnavailable::AnimationStateNotModelled,
+            ),
+        }
+    }
+
+    /// Read-only projection input for one foe (already-present foe id).
+    pub fn foe_projection(&self, foe: &FoeState) -> FoeProjectionInput {
+        FoeProjectionInput {
+            key: self.foe_key(foe.id),
+            id: foe.id,
+            health: foe.health,
+            distance: foe.distance,
+            target_eligible: foe.is_target_eligible(self.game.rules.cast_range()),
+            position: ProjectionField::Unavailable(ProjectionUnavailable::PositionNotModelled),
+            facing: ProjectionField::Unavailable(ProjectionUnavailable::FacingNotModelled),
+            animation: ProjectionField::Unavailable(
+                ProjectionUnavailable::AnimationStateNotModelled,
+            ),
+        }
+    }
+
+    /// Visit all entity projection inputs in deterministic domain order (hero first, then foes
+    /// ascending by `FoeId`). This is ready for a host-side `ReadOnlyProjectionView` adapter;
+    /// the adapter owns presentation slots/visuals and must inspect typed unavailable fields
+    /// instead of fabricating positions, facings, animations or mana.
+    pub fn visit_entity_projections(
+        &self,
+        visit: &mut dyn FnMut(DomainEntityKey, EntityProjectionInput),
+    ) {
+        let hero = self.hero_projection();
+        visit(hero.key, EntityProjectionInput::Hero(hero));
+        for foe in self.game.foes.values() {
+            let projection = self.foe_projection(foe);
+            visit(projection.key, EntityProjectionInput::Foe(projection));
+        }
+    }
+
+    /// Ready UI projection input for the client-api adapter: typed UI revision plus the
+    /// authoritative screen data/typed unavailable fields. The adapter maps this into the
+    /// client-api `UiSnapshot`; it must not substitute a fabricated valid mana/hud counter.
+    pub fn ui_projection(&self) -> UiProjectionInput {
+        UiProjectionInput::from_parts(
+            self.game.ui_revision,
+            self.game.tick,
+            &self.game.state,
+            &self.game.hero,
+            &self.game.rules,
+            self.game.hero.xp,
+            self.game.hero.pending_level_ups,
+        )
+    }
 }
 
 /// Host-owned authoritative simulation controller.
@@ -416,13 +615,10 @@ impl GameView<'_> {
 /// Failure atomicity (prototype): a direct `step_tick` or a host frame clones the complete
 /// authoritative state before execution and commits only on success. On any typed `Err`, timers,
 /// pickups, hero/foe/action/currency/XP/cooldown state, RNG states/draw counts, UI revision,
-/// opening flag, sequence/dedup ledger and pending command queue all remain exactly as before.
-/// This clone-and-commit rollback is acceptable for this small Gate 1 synthetic prototype only;
-/// it must be replaced by validated staging/transactional mutation before large-state performance
-/// or production claims. The clone cost is acknowledged, not hidden: every tick/frame copies the
-/// whole controller state, and future real encounter state (missiles, zones, XP orbs, AI,
-/// temporary attack/proc history, scheduled commands and any other fields added to `Game`) must
-/// be included in the atomic snapshot/staging boundary or committed only after validation.
+/// opening flag, canonical command ledger, pending command queue, presentation-slot allocator
+/// and content identity all remain exactly as before. This clone-and-commit rollback is
+/// acceptable for this small Gate 1 prototype only; it must be replaced by validated
+/// staging/transactional mutation before large-state performance or production claims.
 #[derive(Clone, Debug)]
 pub struct Game {
     pub(crate) session_id: SessionId,
@@ -435,22 +631,70 @@ pub struct Game {
     pub(crate) pickups: BTreeMap<PickupId, SyntheticPickup>,
     pub(crate) timers: TimerQueue<GameTimer>,
     pub(crate) rng: RngStreams,
-    pub(crate) ui_revision: u64,
+    pub(crate) ui_revision: UiRevision,
     pub(crate) opening_pick_pending: bool,
     pub(crate) commands: VecDeque<CommandEnvelope>,
-    pub(crate) expected_seq: Option<u32>,
-    pub(crate) seen_command_ids: BTreeSet<CommandId>,
+    pub(crate) ledger: CommandLedger,
+    pub(crate) presentation_slots: PresentationSlotAllocator,
+    pub(crate) content: ContentIdentity,
 }
 
 impl Game {
-    /// Construct a new controller from validated initial synthetic state and an explicit seed.
+    /// Construct the explicit synthetic test-mode prototype controller.
+    ///
+    /// Content identity is the explicitly synthetic prototype test token, never a verified
+    /// build identity. Prefer [`Game::new_verified`] for verified `d2s-content` initial facts.
     pub fn new(init: GameInit) -> Result<Game, GameInitError> {
-        if init.generation.get() == 0 {
-            return Err(GameInitError::ZeroGeneration);
-        }
-        init.scenario.validate()?;
+        let hero_health = init.scenario.hero_health;
+        Self::build(
+            init,
+            hero_health,
+            None,
+            ContentIdentity::synthetic_test_only(),
+        )
+    }
 
-        let hero_health = Health::full(init.scenario.hero_health)?;
+    /// Explicitly named synthetic test-mode constructor alias of [`Game::new`].
+    pub fn new_synthetic(init: GameInit) -> Result<Game, GameInitError> {
+        Self::new(init)
+    }
+
+    /// Construct a controller from verified `d2s-content` initial facts for the Sorceress /
+    /// Act I slice.
+    ///
+    /// The manifest must pass `require_verified()` and contain exactly the four accepted
+    /// records; the hero's starting attributes and maximum life come from the manifest, and the
+    /// opening-hand shape is validated against the evidenced Sorceress opening hand. The initial
+    /// synthetic scenario must declare the same starting life (no hardcoded health answer).
+    pub fn new_verified(init: GameInit, manifest: &ContentManifest) -> Result<Game, GameInitError> {
+        let verified = VerifiedContent::sorceress_act_i(manifest)?;
+        verified.validate_game_initial()?;
+        if init.scenario.hero_health != verified.max_life() {
+            return Err(GameInitError::HeroHealthMismatch {
+                expected: verified.max_life(),
+                found: init.scenario.hero_health,
+            });
+        }
+        Self::build(
+            init,
+            verified.max_life(),
+            Some(verified.attributes()),
+            ContentIdentity::verified(
+                verified.content_version().clone(),
+                verified.attributes(),
+                verified.max_life(),
+            ),
+        )
+    }
+
+    fn build(
+        init: GameInit,
+        hero_health_max: u32,
+        attributes: Option<HeroAttributes>,
+        content: ContentIdentity,
+    ) -> Result<Game, GameInitError> {
+        init.scenario.validate()?;
+        let hero_health = Health::full(hero_health_max)?;
         let mut foes = BTreeMap::new();
         for foe in &init.scenario.foes {
             // Scenario validation already checked positive health; map any construction failure.
@@ -480,11 +724,12 @@ impl Game {
         Ok(Game {
             session_id: init.session,
             generation_id: init.generation,
-            tick: Tick::ZERO,
+            tick: Tick::INITIAL,
             state: PlayState::Playing,
             rules: init.scenario.rules.clone(),
             hero: HeroState {
                 health: hero_health,
+                attributes,
                 currency: init.scenario.hero_currency,
                 xp: init.scenario.hero_xp,
                 pending_level_ups: 0,
@@ -493,12 +738,13 @@ impl Game {
             foes,
             pickups,
             timers,
-            rng: RngStreams::new(init.seed.get()),
-            ui_revision: 1,
+            rng: RngStreams::new(init.seed.get()).map_err(GameInitError::Rng)?,
+            ui_revision: UiRevision::INITIAL,
             opening_pick_pending: true,
             commands: VecDeque::new(),
-            expected_seq: Some(0),
-            seen_command_ids: BTreeSet::new(),
+            ledger: CommandLedger::new(init.session),
+            presentation_slots: PresentationSlotAllocator::new(init.generation),
+            content,
         })
     }
 
@@ -512,21 +758,53 @@ impl Game {
         matches!(self.state, PlayState::Playing)
     }
 
-    fn bump_ui_revision(&mut self) -> Result<u64, SimError> {
-        self.ui_revision = self
+    fn bump_ui_revision(&mut self) -> Result<UiRevision, SimError> {
+        let next = self
             .ui_revision
-            .checked_add(1)
-            .ok_or(SimError::UiRevisionOverflow)?;
+            .checked_next()
+            .map_err(|_| SimError::UiRevisionOverflow)?;
+        self.ui_revision = next;
         Ok(self.ui_revision)
+    }
+
+    fn projected_ui_screen(&self) -> UiProjectionScreen {
+        project_ui_screen(
+            self.tick,
+            &self.state,
+            &self.hero,
+            &self.rules,
+            self.hero.xp,
+            self.hero.pending_level_ups,
+        )
+    }
+
+    /// Bump exactly once if the projected UI screen content changed from `before`.
+    fn bump_if_screen_changed(
+        &mut self,
+        before: &UiProjectionScreen,
+    ) -> Result<UiRevision, SimError> {
+        if &self.projected_ui_screen() != before {
+            self.bump_ui_revision()
+        } else {
+            Ok(self.ui_revision)
+        }
     }
 
     /// Admit a command batch all-or-nothing. Valid input enqueues envelopes; no mutation occurs
     /// until the appropriate between-tick resolution or tick execution.
+    ///
+    /// Structural dedup/sequence admission uses the canonical session-scoped `CommandLedger`:
+    /// `CommandId` history is global to the session and `seq` is contiguous per
+    /// `(session, next_tick)`. The contract differs from a per-tick reset only in persistence:
+    /// after a successful step to a new tick, that new tick's cursor is `Some(0)` (no commands
+    /// admitted yet), while earlier ticks' cursors and the complete seen-id history remain in
+    /// the ledger and are preserved in saves. Pending envelopes are recorded here at admission
+    /// and are never re-recorded on resume.
     pub fn apply_commands(
         &mut self,
         batch: Vec<CommandEnvelope>,
     ) -> Result<CommandReceipt, CommandRejection> {
-        let batch_ids: Vec<CommandId> = batch.iter().map(|env| env.id).collect();
+        let batch_ids: Vec<CommandId> = batch.iter().map(|env| env.id()).collect();
         let reject = |reason: CommandRejectReason| CommandRejection {
             command_ids: batch_ids.clone(),
             reasons: vec![reason],
@@ -537,7 +815,7 @@ impl Game {
             Err(_) => {
                 let id = batch
                     .first()
-                    .map(|env| env.id)
+                    .map(|env| env.id())
                     .unwrap_or_else(|| CommandId::new(0).expect("zero is safe"));
                 return Err(reject(CommandRejectReason {
                     command_id: id,
@@ -546,60 +824,62 @@ impl Game {
             }
         };
 
-        let mut local_expected_seq = self.expected_seq;
+        // Local expected cursor starts from the canonical ledger's next seq for this target tick.
+        // `None` is the explicit exhausted state (never zero/default).
+        let mut local_next_seq = self.ledger.next_expected_seq(next_tick).ok();
         let mut local_ids: BTreeSet<CommandId> = BTreeSet::new();
         let mut pick_claimed = self.commands.iter().any(|existing| {
-            existing.target_tick == next_tick
-                && matches!(existing.payload, ClientCommand::PickCard { .. })
+            existing.target_tick() == next_tick
+                && matches!(existing.payload(), ClientCommand::PickCard { .. })
         });
 
         for env in &batch {
             let check = |kind: CommandRejectKind| {
                 Err(reject(CommandRejectReason {
-                    command_id: env.id,
+                    command_id: env.id(),
                     kind,
                 }))
             };
-            if env.session != self.session_id {
+            if env.session() != self.session_id {
                 return check(CommandRejectKind::StaleSession {
                     expected: self.session_id,
-                    found: env.session,
+                    found: env.session(),
                 });
             }
-            if env.generation != self.generation_id {
+            if env.generation() != self.generation_id {
                 return check(CommandRejectKind::StaleGeneration {
                     expected: self.generation_id,
-                    found: env.generation,
+                    found: env.generation(),
                 });
             }
-            if env.target_tick != next_tick {
+            if env.target_tick() != next_tick {
                 return check(CommandRejectKind::TargetOrder {
                     expected: next_tick,
-                    found: env.target_tick,
+                    found: env.target_tick(),
                 });
             }
-            match local_expected_seq {
-                Some(expected) if env.seq == expected => {}
+            match local_next_seq {
+                Some(expected) if env.seq() == expected => {}
                 Some(expected) => {
                     return check(CommandRejectKind::SequenceOrder {
                         expected,
-                        found: env.seq,
+                        found: env.seq(),
                     });
                 }
                 None => return check(CommandRejectKind::SequenceOverflow),
             }
-            if self.seen_command_ids.contains(&env.id) || local_ids.contains(&env.id) {
+            if self.ledger.contains_command_id(env.id()) || local_ids.contains(&env.id()) {
                 return check(CommandRejectKind::DuplicateCommandId);
             }
-            if let Some(expected) = env.expected_ui_revision
-                && expected != self.ui_revision
+            if let Some(expected) = env.expected_ui_revision()
+                && expected != self.ui_revision.get()
             {
                 return check(CommandRejectKind::StaleUiRevision {
-                    expected: self.ui_revision,
+                    expected: self.ui_revision.get(),
                     found: expected,
                 });
             }
-            match &env.payload {
+            match env.payload() {
                 ClientCommand::PickCard { index } => {
                     let cards = match &self.state {
                         PlayState::LevelUp(level)
@@ -609,7 +889,7 @@ impl Game {
                         }
                         _ => {
                             return check(CommandRejectKind::StateInconsistent {
-                                command: env.payload.name(),
+                                command: command_name(env.payload()),
                                 state: self.state.name(),
                             });
                         }
@@ -630,28 +910,30 @@ impl Game {
                 | ClientCommand::SkipCards
                 | ClientCommand::BanishCard { .. } => {
                     return check(CommandRejectKind::UnsupportedCommand {
-                        command: env.payload.name(),
+                        command: command_name(env.payload()),
                     });
                 }
             }
-            local_ids.insert(env.id);
-            local_expected_seq = match local_expected_seq {
-                Some(value) if value == u32::MAX => None,
-                Some(value) => Some(value + 1),
-                None => None,
+            local_ids.insert(env.id());
+            local_next_seq = match env.seq() {
+                u32::MAX => None,
+                value => Some(value + 1),
             };
         }
 
-        // Commit atomically after every envelope in the batch validated.
+        // Commit atomically after every envelope in the batch validated: record the canonical
+        // ledger (global seen id + per-tick cursor) and enqueue the admitted envelopes.
+        self.ledger
+            .record_batch(&batch)
+            .expect("validated batch matches canonical ledger invariants");
         for env in batch {
-            self.seen_command_ids.insert(env.id);
             self.commands.push_back(env);
         }
-        self.expected_seq = local_expected_seq;
+        let next_seq = self.ledger.next_expected_seq(next_tick).ok();
         Ok(CommandReceipt {
             admitted: batch_ids,
             target_tick: next_tick,
-            next_seq: local_expected_seq,
+            next_seq,
         })
     }
 
@@ -669,15 +951,16 @@ impl Game {
     /// silently lost and the controller is not poisoned.
     pub fn apply_between_tick_commands(&mut self) -> Result<BetweenTickOutcome, SimError> {
         let next_tick = self.tick.checked_next()?;
+        let before_screen = self.projected_ui_screen();
         let snapshot = self.clone();
         let result = (|| -> Result<BetweenTickOutcome, SimError> {
             let mut applied = Vec::new();
             let mut events = Vec::new();
             while let Some(front) = self.commands.front() {
-                if front.target_tick != next_tick {
+                if front.target_tick() != next_tick {
                     break;
                 }
-                let (card, index) = match (&self.state, &front.payload) {
+                let (card, index) = match (&self.state, front.payload()) {
                     (PlayState::LevelUp(level), ClientCommand::PickCard { index })
                         if level.offer == LevelUpOffer::OpeningFirstPick =>
                     {
@@ -693,12 +976,13 @@ impl Game {
                 };
                 let env = self.commands.pop_front().expect("front exists");
                 self.apply_pick(card, index, &mut events)?;
-                applied.push(env.id);
+                applied.push(env.id());
             }
+            let ui_revision = self.bump_if_screen_changed(&before_screen)?;
             Ok(BetweenTickOutcome {
                 tick: self.tick,
                 state: self.state.clone(),
-                ui_revision: self.ui_revision,
+                ui_revision,
                 applied,
                 events,
             })
@@ -735,7 +1019,6 @@ impl Game {
             cooldown: Cooldown::ZERO,
         });
         self.state = PlayState::Playing;
-        self.bump_ui_revision()?;
         events.push(SimEvent::CardPicked { card, index });
         Ok(())
     }
@@ -754,8 +1037,8 @@ impl Game {
         }
         let next_ui_revision = self
             .ui_revision
-            .checked_add(1)
-            .ok_or(SimError::UiRevisionOverflow)?;
+            .checked_next()
+            .map_err(|_| SimError::UiRevisionOverflow)?;
         self.state = PlayState::Paused;
         self.ui_revision = next_ui_revision;
         Ok(StateTransition {
@@ -780,8 +1063,8 @@ impl Game {
         }
         let next_ui_revision = self
             .ui_revision
-            .checked_add(1)
-            .ok_or(SimError::UiRevisionOverflow)?;
+            .checked_next()
+            .map_err(|_| SimError::UiRevisionOverflow)?;
         self.state = PlayState::Playing;
         self.ui_revision = next_ui_revision;
         Ok(StateTransition {
@@ -829,19 +1112,20 @@ impl Game {
     /// `advance_host_frame`. Private: any error is rolled back by the owning transaction.
     fn step_tick_in_place(&mut self) -> Result<StepReport, SimError> {
         let next_tick = self.tick.checked_next()?;
+        let before_screen = self.projected_ui_screen();
         let mut events = Vec::new();
 
         // Commands targeting the next tick would be applied immediately before the step. The only
         // prototype payload is a modal card pick, which must have been resolved while in LevelUp;
         // reaching tick execution in Playing is a typed error rather than a silent skip.
         if let Some(front) = self.commands.front() {
-            if front.target_tick != next_tick {
+            if front.target_tick() != next_tick {
                 return Err(SimError::CommandExecution {
                     reason: "queued command target does not match next tick",
                 });
             }
             return Err(SimError::CommandExecution {
-                reason: format_command_in_playing(&front.payload),
+                reason: format_command_in_playing(front.payload()),
             });
         }
 
@@ -856,8 +1140,14 @@ impl Game {
         self.offer_phase(next_tick, &mut events)?;
 
         self.tick = next_tick;
-        // A new target tick starts a fresh sequence space.
-        self.expected_seq = Some(0);
+        // The projected UI content changed (HUD elapsed_ticks/life on an ordinary step, or an
+        // offer transition). Bump the authoritative revision exactly once for the one screen
+        // content change; overflow fails here before the staged transaction commits, so the
+        // whole tick (RNG/queue/ledger/timers/pickups/state/tick) rolls back atomically.
+        self.bump_if_screen_changed(&before_screen)?;
+        // The canonical session ledger keeps every tick's cursor and global seen-id history.
+        // The next target tick simply has no cursor yet, so `next_expected_seq` maps to
+        // `Some(0)` until commands are admitted for it; nothing is reset or forgotten here.
         Ok(StepReport {
             tick: next_tick,
             post_state: self.state.clone(),
@@ -868,7 +1158,7 @@ impl Game {
     fn select_eligible_target(&self) -> Option<FoeId> {
         self.foes
             .values()
-            .filter(|foe| foe.is_target_eligible(self.rules.cast_range))
+            .filter(|foe| foe.is_target_eligible(self.rules.cast_range()))
             .min_by_key(|foe| (foe.distance, foe.id))
             .map(|foe| foe.id)
     }
@@ -886,21 +1176,22 @@ impl Game {
                 // No target: cast does not fire; cooldown remains at its decremented value.
                 return Ok(());
             };
-            let cost = self.rules.cast_currency_cost;
+            let cost = self.rules.cast_currency_cost();
             if self.hero.currency < cost {
                 // Insufficient synthetic cast currency: no cast, cooldown continues decrementing.
                 return Ok(());
             }
-            let cooldown_after = action
-                .cooldown
-                .start_after_successful_cast(self.rules.base_cooldown_units, TIME_UNITS_PER_TICK)?;
+            let cooldown_after = action.cooldown.start_after_successful_cast(
+                self.rules.base_cooldown_units(),
+                TIME_UNITS_PER_TICK,
+            )?;
             self.hero.currency -= cost;
             let applied = {
                 let foe = self
                     .foes
                     .get_mut(&target_id)
                     .expect("target chosen from foes");
-                foe.health.apply_damage(self.rules.cast_damage)
+                foe.health.apply_damage(self.rules.cast_damage())
             };
             events.push(SimEvent::CastStarted {
                 skill: action.skill,
@@ -939,7 +1230,7 @@ impl Game {
                         timer_id: id,
                         effect: payload.clone(),
                     });
-                    let due_tick = now_tick.checked_add(u64::from(*delay_ticks))?;
+                    let due_tick = tick_checked_add(now_tick, u64::from(*delay_ticks))?;
                     let new_id = phase.schedule(due_tick, GameTimer::Record(*tag))?;
                     events.push(SimEvent::TimerScheduledDeferred {
                         timer_id: new_id,
@@ -993,7 +1284,7 @@ impl Game {
                 PickupEffect::AddXp(amount) => {
                     let old_xp = self.hero.xp;
                     let new_xp = old_xp.checked_add(amount).ok_or(SimError::XpOverflow)?;
-                    let threshold = self.rules.level_up_xp;
+                    let threshold = self.rules.level_up_xp();
                     let old_levels = old_xp / threshold;
                     let new_levels = new_xp / threshold;
                     let gained = new_levels - old_levels;
@@ -1016,9 +1307,8 @@ impl Game {
     fn offer_phase(&mut self, now_tick: Tick, events: &mut Vec<SimEvent>) -> Result<(), SimError> {
         if self.opening_pick_pending {
             self.opening_pick_pending = false;
-            let cards = roll_opening_cards(self.rng.gameplay_mut());
+            let cards = roll_opening_cards(self.rng.gameplay_mut())?;
             self.state = PlayState::LevelUp(LevelUpState::opening(now_tick, cards));
-            self.bump_ui_revision()?;
             events.push(SimEvent::OfferOpened {
                 offer_tick: now_tick,
                 offer: LevelUpOffer::OpeningFirstPick,
@@ -1032,7 +1322,6 @@ impl Game {
             // prototype; expose a visible typed LevelUp state rather than fabricating cards.
             self.hero.pending_level_ups -= 1;
             self.state = PlayState::LevelUp(LevelUpState::unsupported_non_opening(now_tick));
-            self.bump_ui_revision()?;
             events.push(SimEvent::OfferOpened {
                 offer_tick: now_tick,
                 offer: LevelUpOffer::UnsupportedNonOpeningLevelUp,
@@ -1122,11 +1411,14 @@ mod tests {
     use super::*;
     use crate::cooldown::Cooldown;
     use crate::host::HostFrameAccumulator;
-    use crate::ids::{GenerationId, SessionId};
-    use crate::opening::OpeningSkill;
+    use crate::ids::{GenerationId, MAX_SAFE_INTEGER, SessionId, TICKS_PER_SECOND};
+    use crate::opening::{OpeningSkill, SORCERESS_OPENING_HAND};
+    use crate::rng::{RngError, RngStreams, StreamId};
+    use crate::save::{SaveError, SimSavePayload};
     use crate::synthetic::GameTimer;
     use crate::synthetic::PickupEffect;
     use crate::synthetic::{SyntheticFoe, SyntheticPickup, SyntheticRules, SyntheticTimer};
+    use d2s_model::SaveState;
 
     fn session() -> SessionId {
         SessionId::new(77).unwrap()
@@ -1146,17 +1438,45 @@ mod tests {
         Game::new(GameInit::synthetic(seed, session())).unwrap()
     }
 
+    fn envelope(
+        game: &Game,
+        id: u64,
+        seq: u32,
+        expected_ui_revision: Option<UiRevision>,
+        target_tick: Tick,
+        payload: ClientCommand,
+    ) -> CommandEnvelope {
+        CommandEnvelope::new(
+            CommandId::new(id).unwrap(),
+            game.view().session_id(),
+            game.view().generation_id(),
+            target_tick,
+            seq,
+            expected_ui_revision.map(UiRevision::get),
+            payload,
+        )
+        .unwrap()
+    }
+
     fn pick_command(game: &Game, id: u64, index: u8) -> CommandEnvelope {
         let next_tick = game.view().next_tick().unwrap();
-        CommandEnvelope {
-            id: CommandId::new(id).unwrap(),
-            session: game.view().session_id(),
-            generation: game.view().generation_id(),
-            target_tick: next_tick,
-            seq: 0,
-            expected_ui_revision: Some(game.view().ui_revision()),
-            payload: ClientCommand::PickCard { index },
-        }
+        envelope(
+            game,
+            id,
+            0,
+            Some(game.view().ui_revision()),
+            next_tick,
+            ClientCommand::PickCard { index },
+        )
+    }
+
+    fn mutate_payload(
+        save: SaveState<SimSavePayload>,
+        mutate: impl FnOnce(&mut SimSavePayload),
+    ) -> SaveState<SimSavePayload> {
+        let (header, mut payload) = save.into_parts();
+        mutate(&mut payload);
+        SaveState::new(header, payload)
     }
 
     #[test]
@@ -1169,7 +1489,10 @@ mod tests {
             panic!("first tick should step");
         };
         assert_eq!(report.tick, tick(1));
-        assert_eq!(report.tick.as_seconds_metadata(), 1.0 / 30.0);
+        assert_eq!(
+            report.tick.get() as f64 / f64::from(TICKS_PER_SECOND),
+            1.0 / 30.0
+        );
         let PlayState::LevelUp(level) = &report.post_state else {
             panic!("opening tick should end in LevelUp");
         };
@@ -1200,7 +1523,7 @@ mod tests {
         // Admit a pick targeting the next tick boundary (tick 2) and observe admission does not execute.
         let cmd = pick_command(&game, 1, 1); // choose Charged Bolt
         let receipt = game.apply_commands(vec![cmd.clone()]).unwrap();
-        assert_eq!(receipt.admitted, vec![cmd.id]);
+        assert_eq!(receipt.admitted, vec![cmd.id()]);
         assert_eq!(receipt.target_tick, tick(2));
         assert_eq!(receipt.next_seq, Some(1));
         assert_eq!(game.view().pending_command_count(), 1);
@@ -1219,12 +1542,15 @@ mod tests {
         // Resolve the between-tick pick: state becomes Playing, time/RNG unchanged, command consumed.
         let between = game.apply_between_tick_commands().unwrap();
         assert_eq!(between.tick, tick_after_open);
-        assert_eq!(between.applied, vec![cmd.id]);
+        assert_eq!(between.applied, vec![cmd.id()]);
         assert!(matches!(between.state, PlayState::Playing));
         assert_eq!(game.view().tick(), tick_after_open);
         assert_eq!(game.view().rng_snapshots(), rng_after_open);
         assert_eq!(game.view().pending_command_count(), 0);
-        assert_eq!(game.view().ui_revision(), before_pick + 1);
+        assert_eq!(
+            game.view().ui_revision(),
+            UiRevision::new(before_pick.get() + 1).unwrap()
+        );
         let view = game.view();
         let hero = view.hero();
         let action = hero.action.as_ref().expect("chosen action");
@@ -1243,9 +1569,9 @@ mod tests {
         let cmd = pick_command(&game, 1, 0); // Fire Bolt
         game.apply_commands(vec![cmd]).unwrap();
         let _ = game.apply_between_tick_commands().unwrap();
-        let base_cooldown = game.view().rules().base_cooldown_units;
-        let cost = game.view().rules().cast_currency_cost;
-        let damage = game.view().rules().cast_damage;
+        let base_cooldown = game.view().rules().base_cooldown_units();
+        let cost = game.view().rules().cast_currency_cost();
+        let damage = game.view().rules().cast_damage();
         let currency_before = game.view().hero().currency;
         let foe_before = game.view().foe(FoeId::new(1)).unwrap().health.current();
 
@@ -1386,7 +1712,7 @@ mod tests {
             cast,
             Some((
                 FoeId::new(2),
-                game.view().rules().base_cooldown_units - TIME_UNITS_PER_TICK
+                game.view().rules().base_cooldown_units() - TIME_UNITS_PER_TICK
             ))
         );
         assert_eq!(game.view().foe(FoeId::new(2)).unwrap().health.current(), 23);
@@ -1705,12 +2031,14 @@ mod tests {
         let _ = game.step_tick().unwrap(); // LevelUp opening
         let valid = pick_command(&game, 10, 0);
         // An invalid card index in the empty queue is rejected without admitting anything.
-        let bad_index = CommandEnvelope {
-            id: CommandId::new(16).unwrap(),
-            seq: 0,
-            payload: ClientCommand::PickCard { index: 3 },
-            ..valid.clone()
-        };
+        let bad_index = envelope(
+            &game,
+            16,
+            0,
+            Some(game.view().ui_revision()),
+            game.view().next_tick().unwrap(),
+            ClientCommand::PickCard { index: 3 },
+        );
         assert!(matches!(
             game.apply_commands(vec![bad_index]).unwrap_err().reasons[0].kind,
             CommandRejectKind::InvalidCardIndex {
@@ -1720,12 +2048,14 @@ mod tests {
         ));
         assert_eq!(game.view().pending_command_count(), 0);
         // Bad batch: first valid, second stale UI revision -> nothing admitted.
-        let bad_ui = CommandEnvelope {
-            id: CommandId::new(11).unwrap(),
-            seq: 1,
-            expected_ui_revision: Some(game.view().ui_revision() - 1),
-            ..valid.clone()
-        };
+        let bad_ui = envelope(
+            &game,
+            11,
+            1,
+            Some(UiRevision::new(game.view().ui_revision().get() - 1).unwrap()),
+            valid.target_tick(),
+            ClientCommand::PickCard { index: 0 },
+        );
         let err = game
             .apply_commands(vec![valid.clone(), bad_ui.clone()])
             .unwrap_err();
@@ -1733,7 +2063,7 @@ mod tests {
         // Documented first-failure policy: all batch IDs are reported, but only the first invalid
         // envelope's typed reason is returned (not one reason per envelope).
         assert_eq!(err.reasons.len(), 1);
-        assert_eq!(err.reasons[0].command_id, bad_ui.id);
+        assert_eq!(err.reasons[0].command_id, bad_ui.id());
         assert!(matches!(
             err.reasons[0].kind,
             CommandRejectKind::StaleUiRevision { .. }
@@ -1741,23 +2071,30 @@ mod tests {
         assert_eq!(game.view().pending_command_count(), 0);
         // Corrected batch admits.
         let ok = game.apply_commands(vec![valid.clone()]).unwrap();
-        assert_eq!(ok.admitted, vec![valid.id]);
+        assert_eq!(ok.admitted, vec![valid.id()]);
         // Duplicate id rejected; stale session/generation/target/seq rejected without queue change.
-        let dup = CommandEnvelope {
-            id: valid.id,
-            seq: 1,
-            ..valid.clone()
-        };
+        let dup = envelope(
+            &game,
+            valid.id().get(),
+            1,
+            Some(game.view().ui_revision()),
+            valid.target_tick(),
+            ClientCommand::PickCard { index: 0 },
+        );
         assert_eq!(
             game.apply_commands(vec![dup]).unwrap_err().reasons[0].kind,
             CommandRejectKind::DuplicateCommandId
         );
-        let stale_session = CommandEnvelope {
-            id: CommandId::new(12).unwrap(),
-            session: SessionId::new(99).unwrap(),
-            seq: 1,
-            ..valid.clone()
-        };
+        let stale_session = CommandEnvelope::new(
+            CommandId::new(12).unwrap(),
+            SessionId::new(99).unwrap(),
+            game.view().generation_id(),
+            valid.target_tick(),
+            1,
+            Some(game.view().ui_revision().get()),
+            ClientCommand::PickCard { index: 0 },
+        )
+        .unwrap();
         assert!(matches!(
             game.apply_commands(vec![stale_session])
                 .unwrap_err()
@@ -1765,31 +2102,40 @@ mod tests {
                 .kind,
             CommandRejectKind::StaleSession { .. }
         ));
-        let stale_gen = CommandEnvelope {
-            id: CommandId::new(13).unwrap(),
-            generation: GenerationId::new(2),
-            seq: 1,
-            ..valid.clone()
-        };
+        let stale_gen = CommandEnvelope::new(
+            CommandId::new(13).unwrap(),
+            game.view().session_id(),
+            GenerationId::new(2),
+            valid.target_tick(),
+            1,
+            Some(game.view().ui_revision().get()),
+            ClientCommand::PickCard { index: 0 },
+        )
+        .unwrap();
         assert!(matches!(
             game.apply_commands(vec![stale_gen]).unwrap_err().reasons[0].kind,
             CommandRejectKind::StaleGeneration { .. }
         ));
-        let wrong_target = CommandEnvelope {
-            id: CommandId::new(14).unwrap(),
-            target_tick: tick(3),
-            seq: 1,
-            ..valid.clone()
-        };
+        let wrong_target = envelope(
+            &game,
+            14,
+            1,
+            Some(game.view().ui_revision()),
+            tick(3),
+            ClientCommand::PickCard { index: 0 },
+        );
         assert!(matches!(
             game.apply_commands(vec![wrong_target]).unwrap_err().reasons[0].kind,
             CommandRejectKind::TargetOrder { .. }
         ));
-        let wrong_seq = CommandEnvelope {
-            id: CommandId::new(15).unwrap(),
-            seq: 2,
-            ..valid.clone()
-        };
+        let wrong_seq = envelope(
+            &game,
+            15,
+            2,
+            Some(game.view().ui_revision()),
+            valid.target_tick(),
+            ClientCommand::PickCard { index: 0 },
+        );
         assert!(matches!(
             game.apply_commands(vec![wrong_seq]).unwrap_err().reasons[0].kind,
             CommandRejectKind::SequenceOrder {
@@ -1798,12 +2144,14 @@ mod tests {
             }
         ));
         // A second pick for the same target tick is rejected as duplicate tick intent.
-        let second_pick = CommandEnvelope {
-            id: CommandId::new(16).unwrap(),
-            seq: 1,
-            payload: ClientCommand::PickCard { index: 1 },
-            ..valid.clone()
-        };
+        let second_pick = envelope(
+            &game,
+            16,
+            1,
+            Some(game.view().ui_revision()),
+            valid.target_tick(),
+            ClientCommand::PickCard { index: 1 },
+        );
         assert!(matches!(
             game.apply_commands(vec![second_pick]).unwrap_err().reasons[0].kind,
             CommandRejectKind::DuplicatePickForTick
@@ -1811,7 +2159,7 @@ mod tests {
         assert_eq!(game.view().pending_command_count(), 1);
         // The originally admitted pick still resolves exactly once.
         let between = game.apply_between_tick_commands().unwrap();
-        assert_eq!(between.applied, vec![valid.id]);
+        assert_eq!(between.applied, vec![valid.id()]);
         assert!(matches!(between.state, PlayState::Playing));
     }
 
@@ -1824,12 +2172,14 @@ mod tests {
             (1, ClientCommand::SkipCards),
             (2, ClientCommand::BanishCard { index: 0 }),
         ] {
-            let env = CommandEnvelope {
-                id: CommandId::new(900 + offset).unwrap(),
-                seq: 0,
+            let env = envelope(
+                &game,
+                900 + offset,
+                0,
+                Some(game.view().ui_revision()),
+                game.view().next_tick().unwrap(),
                 payload,
-                ..pick_command(&game, 900 + offset, 0)
-            };
+            );
             let err = game.apply_commands(vec![env]).unwrap_err();
             assert!(matches!(
                 err.reasons[0].kind,
@@ -1853,21 +2203,27 @@ mod tests {
             Err(GameInitError::Scenario(ScenarioError::ZeroHeroHealth))
         ));
 
-        let scenario = SyntheticScenario {
-            rules: SyntheticRules {
-                base_cooldown_units: 0,
-                ..SyntheticRules::default()
-            },
-            ..SyntheticScenario::default()
-        };
-        let mut init = GameInit::synthetic(0, session());
-        init.scenario = scenario;
-        assert!(matches!(
-            Game::new(init),
-            Err(GameInitError::Scenario(
-                ScenarioError::InvalidBaseCooldownUnits(0)
-            ))
-        ));
+        // SyntheticRules cannot be constructed with a zero/negative/unsafe base cooldown at all.
+        assert_eq!(
+            SyntheticRules::new(
+                SyntheticRules::default().cast_damage(),
+                SyntheticRules::default().cast_range(),
+                SyntheticRules::default().cast_currency_cost(),
+                0,
+                SyntheticRules::default().level_up_xp(),
+            ),
+            Err(ScenarioError::InvalidBaseCooldownUnits(0))
+        );
+        assert_eq!(
+            SyntheticRules::new(
+                SyntheticRules::default().cast_damage(),
+                SyntheticRules::default().cast_range(),
+                SyntheticRules::default().cast_currency_cost(),
+                i64::MAX,
+                SyntheticRules::default().level_up_xp(),
+            ),
+            Err(ScenarioError::InvalidBaseCooldownUnits(i64::MAX))
+        );
 
         let mut scenario = SyntheticScenario::default();
         scenario.foes.push(scenario.foes[0].clone());
@@ -1878,12 +2234,12 @@ mod tests {
             Err(GameInitError::Scenario(ScenarioError::DuplicateFoeId(_)))
         ));
 
-        let mut init = GameInit::synthetic(0, session());
-        init.generation = GenerationId::new(0);
-        assert!(matches!(
-            Game::new(init),
-            Err(GameInitError::ZeroGeneration)
-        ));
+        // GenerationId zero is a valid canonical model value and is accepted intentionally as
+        // the documented initial generation (no sim-local non-zero rejection).
+        let init = GameInit::synthetic(0, session());
+        assert_eq!(init.generation, INITIAL_GENERATION);
+        let game = Game::new(init).unwrap();
+        assert_eq!(game.view().generation_id(), INITIAL_GENERATION);
     }
 
     #[test]
@@ -2022,7 +2378,7 @@ mod tests {
         // is constructible and saveable; the overflow is a typed tick-time error, not a hidden
         // pre-save invalid state. Loading that exact snapshot round-trips unchanged.
         assert_eq!(
-            Game::load_save(before.clone())
+            Game::load_synthetic_save(before.clone())
                 .unwrap()
                 .export_save()
                 .unwrap(),
@@ -2049,9 +2405,8 @@ mod tests {
 
         // Fix only the initial currency in the saved snapshot and retry: both the timer and pickup
         // effects must still be present, and the opening offer/RNG draws must occur once.
-        let mut fixed = before.clone();
-        fixed.payload.hero.currency = 0;
-        let mut retry = Game::load_save(fixed).unwrap();
+        let fixed = mutate_payload(before.clone(), |payload| payload.hero.currency = 0);
+        let mut retry = Game::load_synthetic_save(fixed).unwrap();
         let TickOutcome::Stepped(report) = retry.step_tick().unwrap() else {
             panic!();
         };
@@ -2106,9 +2461,8 @@ mod tests {
         assert_eq!(game.view().pending_pickups(), 1);
         assert_eq!(game.view().gameplay_draws(), 0);
 
-        let mut fixed = before.clone();
-        fixed.payload.hero.currency = 0;
-        let mut retry = Game::load_save(fixed).unwrap();
+        let fixed = mutate_payload(before.clone(), |payload| payload.hero.currency = 0);
+        let mut retry = Game::load_synthetic_save(fixed).unwrap();
         let TickOutcome::Stepped(report) = retry.step_tick().unwrap() else {
             panic!();
         };
@@ -2161,9 +2515,8 @@ mod tests {
         assert_eq!(game.view().gameplay_draws(), 0);
         assert_eq!(game.view().tick(), tick(0));
 
-        let mut fixed = before.clone();
-        fixed.payload.hero.xp = 0;
-        let mut retry = Game::load_save(fixed).unwrap();
+        let fixed = mutate_payload(before.clone(), |payload| payload.hero.xp = 0);
+        let mut retry = Game::load_synthetic_save(fixed).unwrap();
         let TickOutcome::Stepped(report) = retry.step_tick().unwrap() else {
             panic!();
         };
@@ -2202,7 +2555,7 @@ mod tests {
             .unwrap();
         let _ = game.apply_between_tick_commands().unwrap();
         let before_tick2 = game.export_save().unwrap();
-        assert_eq!(before_tick2.payload.hero.currency, 10);
+        assert_eq!(before_tick2.state().hero.currency, 10);
         assert_eq!(game.view().foe(FoeId::new(1)).unwrap().health.current(), 30);
         let action_before = game.view().hero().action.clone().unwrap();
         assert_eq!(action_before.cooldown, Cooldown::ZERO);
@@ -2237,12 +2590,13 @@ mod tests {
             ..SyntheticScenario::default()
         };
         let mut game = game_with(scenario, 0x1234_5678);
-        game.ui_revision = u64::MAX;
+        game.ui_revision = UiRevision::MAX;
         let before = game.export_save().unwrap();
         assert_eq!(game.step_tick().unwrap_err(), SimError::UiRevisionOverflow);
         let after = game.export_save().unwrap();
-        // Offer phase already rolled opening cards (3 RNG draws) before bump_ui_revision failed;
-        // the whole transaction must restore RNG state, opening flag, timer, pickup and tick.
+        // The staged tick phases already rolled opening cards (3 RNG draws) and opened the offer
+        // before the end-of-tick screen-change revision bump failed; the whole transaction must
+        // restore RNG state, opening flag, timer, pickup, state and tick.
         assert_eq!(after, before);
         assert_eq!(game.view().gameplay_draws(), 0);
         assert_eq!(game.view().tick(), tick(0));
@@ -2286,10 +2640,21 @@ mod tests {
     fn between_tick_pick_error_rolls_back_queue_pop_and_state_without_poisoning() {
         let mut game = game_default(0);
         let _ = game.step_tick().unwrap(); // LevelUp opening, ui_revision 2
-        game.apply_commands(vec![pick_command(&game, 1, 0)])
-            .unwrap();
-        // Force the next ui_revision bump inside apply_pick to fail after the queue pop.
-        game.ui_revision = u64::MAX;
+        // Admit a pick with no expected revision so the artificial failed-bump state below is
+        // still a saveable state (a matching Some(revision) would correctly be rejected by export
+        // once the revision is forced for the overflow test).
+        let cmd = envelope(
+            &game,
+            1,
+            0,
+            None,
+            game.view().next_tick().unwrap(),
+            ClientCommand::PickCard { index: 0 },
+        );
+        game.apply_commands(vec![cmd]).unwrap();
+        // Force the next ui_revision bump inside apply_between_tick_commands to fail after the
+        // queue pop.
+        game.ui_revision = UiRevision::MAX;
         let before = game.export_save().unwrap();
         assert_eq!(
             game.apply_between_tick_commands().unwrap_err(),
@@ -2304,7 +2669,7 @@ mod tests {
         assert_eq!(game.view().gameplay_draws(), 3);
 
         // Restore a valid revision and retry: the preserved pending pick resolves exactly once.
-        game.ui_revision = 2;
+        game.ui_revision = UiRevision::new(2).unwrap();
         let outcome = game.apply_between_tick_commands().unwrap();
         assert_eq!(outcome.tick, tick(1));
         assert!(matches!(outcome.state, PlayState::Playing));
@@ -2320,15 +2685,30 @@ mod tests {
         // (normal admission/load rejects that state). Direct stepping must error without consuming
         // or otherwise altering the queued envelope or any other field.
         let env = pick_command(&game, 33, 0);
-        game.seen_command_ids.insert(env.id);
+        game.ledger
+            .record_batch(std::slice::from_ref(&env))
+            .expect("admit test envelope into canonical ledger");
         game.commands.push_back(env);
-        let before = game.export_save().unwrap();
+        // Export correctly refuses this artificial loader-rejected state; use the complete
+        // controller debug snapshot (all fields) to prove step rollback leaves everything intact.
+        assert!(matches!(
+            game.export_save(),
+            Err(SaveError::InvalidPayload {
+                reason: "pending pick outside opening level-up state"
+            })
+        ));
+        let before = format!("{:?}", game);
         assert!(matches!(
             game.step_tick(),
             Err(SimError::CommandExecution { .. })
         ));
-        let after = game.export_save().unwrap();
-        assert_eq!(after, before);
+        assert_eq!(format!("{:?}", game), before);
+        assert!(matches!(
+            game.export_save(),
+            Err(SaveError::InvalidPayload {
+                reason: "pending pick outside opening level-up state"
+            })
+        ));
         assert_eq!(game.view().pending_command_count(), 1);
         assert_eq!(game.view().tick(), tick(0));
         assert_eq!(game.view().gameplay_draws(), 0);
@@ -2364,12 +2744,12 @@ mod tests {
         // other controller field must remain exactly as before; interpolation epoch/carry do not
         // drift or reset because playback never actually left Playing.
         let valid_ui_revision = game.view().ui_revision();
-        game.ui_revision = u64::MAX;
+        game.ui_revision = UiRevision::MAX;
         let before = game.export_save().unwrap();
         assert_eq!(game.pause().unwrap_err(), SimError::UiRevisionOverflow);
         assert_eq!(game.export_save().unwrap(), before);
         assert!(matches!(game.view().state(), PlayState::Playing));
-        assert_eq!(game.view().ui_revision(), u64::MAX);
+        assert_eq!(game.view().ui_revision(), UiRevision::MAX);
         assert_eq!(acc.interpolation().epoch, epoch_before);
         assert_eq!(acc.interpolation().reset_this_frame, reset_before);
         assert_eq!(acc.interpolation().alpha, alpha_before);
@@ -2391,11 +2771,14 @@ mod tests {
         game.ui_revision = valid_ui_revision;
         let paused = game.pause().unwrap();
         assert!(matches!(paused.state, PlayState::Paused));
-        assert_eq!(paused.ui_revision, valid_ui_revision + 1);
+        assert_eq!(
+            paused.ui_revision,
+            UiRevision::new(valid_ui_revision.get() + 1).unwrap()
+        );
         assert_eq!(game.view().tick(), tick(1));
         let paused_save = game.export_save().unwrap();
         assert_eq!(
-            Game::load_save(paused_save.clone())
+            Game::load_synthetic_save(paused_save.clone())
                 .unwrap()
                 .export_save()
                 .unwrap(),
@@ -2413,7 +2796,10 @@ mod tests {
         assert_eq!(acc.carry_seconds(), 0.0);
         let resumed = game.resume().unwrap();
         assert!(matches!(resumed.state, PlayState::Playing));
-        assert_eq!(resumed.ui_revision, valid_ui_revision + 2);
+        assert_eq!(
+            resumed.ui_revision,
+            UiRevision::new(valid_ui_revision.get() + 2).unwrap()
+        );
         assert_eq!(game.view().tick(), tick(1));
     }
 
@@ -2440,12 +2826,12 @@ mod tests {
         // Resume at UI revision u64::MAX fails in the checked increment. State/revision and every
         // field stay Paused/exact; the accumulator neither bumps epoch nor accumulates carry.
         let valid_ui_revision = game.view().ui_revision();
-        game.ui_revision = u64::MAX;
+        game.ui_revision = UiRevision::MAX;
         let before = game.export_save().unwrap();
         assert_eq!(game.resume().unwrap_err(), SimError::UiRevisionOverflow);
         assert_eq!(game.export_save().unwrap(), before);
         assert!(matches!(game.view().state(), PlayState::Paused));
-        assert_eq!(game.view().ui_revision(), u64::MAX);
+        assert_eq!(game.view().ui_revision(), UiRevision::MAX);
         assert_eq!(acc.interpolation().epoch, paused_epoch);
         assert!(!acc.interpolation().active);
         assert_eq!(acc.carry_seconds(), 0.0);
@@ -2460,7 +2846,10 @@ mod tests {
         game.ui_revision = valid_ui_revision;
         let resumed = game.resume().unwrap();
         assert!(matches!(resumed.state, PlayState::Playing));
-        assert_eq!(resumed.ui_revision, valid_ui_revision + 1);
+        assert_eq!(
+            resumed.ui_revision,
+            UiRevision::new(valid_ui_revision.get() + 1).unwrap()
+        );
         assert_eq!(game.view().tick(), tick(1));
         let resume_plan = acc.begin_frame(game.is_playing(), 0.01).unwrap();
         assert!(resume_plan.resumed);
@@ -2472,14 +2861,243 @@ mod tests {
         // A pause after restoring valid state also works and round-trips.
         let paused_again = game.pause().unwrap();
         assert!(matches!(paused_again.state, PlayState::Paused));
-        assert_eq!(paused_again.ui_revision, valid_ui_revision + 2);
+        assert_eq!(
+            paused_again.ui_revision,
+            UiRevision::new(valid_ui_revision.get() + 2).unwrap()
+        );
         let save = game.export_save().unwrap();
         assert_eq!(
-            Game::load_save(save.clone())
+            Game::load_synthetic_save(save.clone())
                 .unwrap()
                 .export_save()
                 .unwrap(),
             save
         );
+    }
+
+    #[test]
+    fn ordinary_tick_ui_revision_overflow_rolls_back_complete_controller_atomically() {
+        let scenario = SyntheticScenario {
+            timers: vec![SyntheticTimer {
+                due_tick: tick(2),
+                effect: GameTimer::AddCurrency { amount: 1 },
+            }],
+            pickups: vec![SyntheticPickup {
+                id: PickupId::new(3),
+                collect_tick: tick(2),
+                effect: PickupEffect::AddCurrency(1),
+            }],
+            ..SyntheticScenario::default()
+        };
+        let mut game = game_with(scenario, 0x1234_5678);
+        let _ = game.step_tick().unwrap(); // tick 1 opening LevelUp (rev 2)
+        game.apply_commands(vec![pick_command(&game, 1, 0)])
+            .unwrap();
+        let _ = game.apply_between_tick_commands().unwrap(); // tick 1 Playing (rev 3)
+        assert_eq!(
+            game.view().hero().action.as_ref().unwrap().skill,
+            OpeningSkill::FireBolt
+        );
+        assert_eq!(game.view().pending_timers(), 1);
+        assert_eq!(game.view().pending_pickups(), 1);
+
+        // Force the HUD-change revision bump on ordinary tick 2 to overflow. Tick 2 phases would
+        // otherwise cast (currency/cooldown/foe health), fire the timer and collect the pickup;
+        // the whole controller transaction must roll back atomically.
+        game.ui_revision = UiRevision::MAX;
+        let before = game.export_save().unwrap();
+        let before_rng = game.view().rng_snapshots();
+        let before_ledger = game.view().command_ledger().clone();
+        let before_pending: Vec<_> = game.view().pending_commands().cloned().collect();
+        assert_eq!(game.step_tick().unwrap_err(), SimError::UiRevisionOverflow);
+        assert_eq!(game.export_save().unwrap(), before);
+        assert_eq!(game.view().tick(), tick(1));
+        assert_eq!(game.view().next_tick(), Some(tick(2)));
+        assert_eq!(game.view().ui_revision(), UiRevision::MAX);
+        assert_eq!(game.view().state(), &PlayState::Playing);
+        assert_eq!(game.view().hero().currency, 10);
+        assert_eq!(
+            game.view().hero().action.as_ref().unwrap().cooldown,
+            Cooldown::ZERO
+        );
+        assert_eq!(game.view().foe(FoeId::new(1)).unwrap().health.current(), 30);
+        assert_eq!(game.view().pending_timers(), 1);
+        assert_eq!(game.view().pending_pickups(), 1);
+        assert_eq!(game.view().rng_snapshots(), before_rng);
+        assert_eq!(game.view().command_ledger(), &before_ledger);
+        assert_eq!(
+            game.view().pending_commands().cloned().collect::<Vec<_>>(),
+            before_pending
+        );
+
+        // Host-frame catch-up under the same failure rolls back the whole frame atomically too.
+        let mut frame_game = game.clone();
+        let mut accumulator = HostFrameAccumulator::new();
+        let before_frame = frame_game.export_save().unwrap();
+        assert_eq!(
+            frame_game
+                .advance_host_frame(&mut accumulator, 0.2)
+                .unwrap_err(),
+            SimError::UiRevisionOverflow
+        );
+        assert_eq!(frame_game.export_save().unwrap(), before_frame);
+        assert_eq!(frame_game.view().tick(), tick(1));
+        assert_eq!(frame_game.view().ui_revision(), UiRevision::MAX);
+        assert_eq!(accumulator.carry_seconds(), 0.0);
+        assert!(!accumulator.interpolation().active);
+        assert!(accumulator.interpolation().reset_this_frame);
+
+        // Restore a valid revision: the still-unused next tick executes exactly once, applies the
+        // retained staged inputs and bumps the revision once for the visible HUD change.
+        let valid_revision = UiRevision::new(3).unwrap();
+        game.ui_revision = valid_revision;
+        let TickOutcome::Stepped(report) = game.step_tick().unwrap() else {
+            panic!("tick 2 should step after restoring a valid revision");
+        };
+        assert_eq!(report.tick, tick(2));
+        assert!(matches!(report.post_state, PlayState::Playing));
+        assert_eq!(
+            game.view().ui_revision(),
+            UiRevision::new(valid_revision.get() + 1).unwrap()
+        );
+        assert_eq!(game.view().hero().currency, 10); // 10 - 2 cast + 1 timer + 1 pickup
+        assert_eq!(game.view().foe(FoeId::new(1)).unwrap().health.current(), 23);
+        assert_eq!(game.view().pending_timers(), 0);
+        assert_eq!(game.view().pending_pickups(), 0);
+    }
+
+    #[test]
+    fn rng_draw_boundary_rolls_back_full_game_and_allows_ordinary_max_three_draw_retry() {
+        let scenario = SyntheticScenario {
+            hero_currency: 5,
+            timers: vec![SyntheticTimer {
+                due_tick: tick(1),
+                effect: GameTimer::AddCurrency { amount: 3 },
+            }],
+            pickups: vec![SyntheticPickup {
+                id: PickupId::new(1),
+                collect_tick: tick(1),
+                effect: PickupEffect::AddXp(10),
+            }],
+            ..SyntheticScenario::default()
+        };
+        let game = game_with(scenario, 0x1234_5678);
+        let initial_export = game.export_save().unwrap();
+        assert_eq!(initial_export.tick(), tick(0));
+        assert_eq!(game.view().pending_command_count(), 0);
+        assert_eq!(game.view().pending_timers(), 1);
+        assert_eq!(game.view().pending_pickups(), 1);
+        assert_eq!(game.view().hero().currency, 5);
+        assert!(game.view().hero().action.is_none());
+        assert!(matches!(game.view().state(), PlayState::Playing));
+
+        // Failure positions: draws=MAX fails immediately; draws=MAX-2 fails on the third draw
+        // after two staged draws already advanced the staged RNG (mid-draw failure). In both
+        // cases the complete Game (including staged RNG/state/UI/pending/timers/pickups/cooldown)
+        // must be byte-equivalent and export-probe-equivalent after the error.
+        for draws in [MAX_SAFE_INTEGER, MAX_SAFE_INTEGER - 2] {
+            let mut failed = game.clone();
+            failed
+                .rng
+                .set_stream_draws_for_test(StreamId::Gameplay, draws);
+            let before_debug = format!("{:?}", failed);
+            let before_snapshots = failed.view().rng_snapshots();
+            let before_export_probe = format!("{:?}", failed.export_save());
+            let expected_error = SimError::Rng(RngError::CounterOutOfBounds { stream: "gameplay" });
+            for attempt in 0..2 {
+                if attempt == 1 {
+                    assert_eq!(format!("{:?}", failed), before_debug);
+                }
+                assert_eq!(failed.step_tick().unwrap_err(), expected_error);
+                assert_eq!(format!("{:?}", failed), before_debug);
+                assert_eq!(failed.view().rng_snapshots(), before_snapshots);
+                assert_eq!(failed.view().tick(), tick(0));
+                assert_eq!(
+                    failed.view().ui_revision().get(),
+                    initial_export.ui_revision()
+                );
+                assert_eq!(failed.view().pending_command_count(), 0);
+                assert_eq!(failed.view().pending_timers(), 1);
+                assert_eq!(failed.view().pending_pickups(), 1);
+                assert_eq!(failed.view().hero().currency, 5);
+                assert!(failed.view().hero().action.is_none());
+                assert!(matches!(failed.view().state(), PlayState::Playing));
+                assert_eq!(format!("{:?}", failed.export_save()), before_export_probe);
+                assert_eq!(
+                    failed.view().rng().snapshot(StreamId::Gameplay).draws,
+                    draws
+                );
+            }
+            // Host frame catch-up uses the same transaction boundary and resets the accumulator
+            // when the required opening draw fails inside tick execution.
+            let mut accumulator = HostFrameAccumulator::new();
+            assert_eq!(
+                failed
+                    .advance_host_frame(&mut accumulator, 0.2)
+                    .unwrap_err(),
+                expected_error
+            );
+            assert_eq!(format!("{:?}", failed), before_debug);
+            assert_eq!(accumulator.carry_seconds(), 0.0);
+            assert!(!accumulator.interpolation().active);
+            assert!(accumulator.interpolation().reset_this_frame);
+        }
+
+        // Ordinary allowed retry from MAX - 3: the three opening draws reach MAX, produce the
+        // canonical offer and fire timers/pickups exactly once. The resulting boundary RNG
+        // streams serialize/round-trip/validate, then reject a further draw unchanged.
+        let mut allowed = game.clone();
+        allowed
+            .rng
+            .set_stream_draws_for_test(StreamId::Gameplay, MAX_SAFE_INTEGER - 3);
+        let TickOutcome::Stepped(report) = allowed.step_tick().unwrap() else {
+            panic!("allowed MAX-3 opening draws must step");
+        };
+        assert_eq!(report.tick, tick(1));
+        let PlayState::LevelUp(level) = &report.post_state else {
+            panic!("opening tick must end in LevelUp");
+        };
+        assert_eq!(level.cards, SORCERESS_OPENING_HAND.to_vec());
+        assert_eq!(allowed.view().gameplay_draws(), MAX_SAFE_INTEGER);
+        assert_eq!(allowed.view().pending_timers(), 0);
+        assert_eq!(allowed.view().pending_pickups(), 0);
+        assert_eq!(allowed.view().hero().currency, 8);
+        assert_eq!(allowed.view().hero().xp, 10);
+        assert_eq!(allowed.view().hero().pending_level_ups, 1);
+        assert_eq!(allowed.view().pending_command_count(), 0);
+        assert_eq!(
+            allowed.view().ui_revision(),
+            UiRevision::new(initial_export.ui_revision() + 1).unwrap()
+        );
+        // The raw algorithm state matches an ordinary fresh 3-draw reference (no value drift).
+        let mut reference = RngStreams::new(0x1234_5678).unwrap();
+        for _ in 0..3 {
+            let _ = reference.draw_gameplay().unwrap();
+        }
+        assert_eq!(
+            allowed.view().rng().gameplay().state(),
+            reference.gameplay().state()
+        );
+        assert_eq!(
+            allowed.view().rng().gameplay().draw_count(),
+            MAX_SAFE_INTEGER
+        );
+        // Boundary RNG streams JSON round-trip + validate + reject further draw unchanged.
+        // (Game save lifecycle validation intentionally requires exact normal opening draw
+        // counts 0/3, so injected near-boundary streams are proven at the RngStreams boundary
+        // rather than weakening that exact lifecycle check.)
+        let rng = allowed.view().rng().clone();
+        let json = serde_json::to_string(&rng).unwrap();
+        let mut restored: RngStreams = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored, rng);
+        assert_eq!(restored.validate_saved(), Ok(()));
+        let before_draw = restored.snapshots();
+        for _ in 0..2 {
+            assert_eq!(
+                restored.draw_gameplay(),
+                Err(RngError::CounterOutOfBounds { stream: "gameplay" })
+            );
+            assert_eq!(restored.snapshots(), before_draw);
+        }
     }
 }
