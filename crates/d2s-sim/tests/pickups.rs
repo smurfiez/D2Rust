@@ -37,7 +37,7 @@ use d2s_content::encounter::{
     DamageRaw, DamageUnits, ExactRational, ModeTiming, MonsterOpeningRow, MonsterTimings,
     TimingEvent, derive_damage_units, derive_radius,
 };
-use geometry::{MAX_WORLD_COORD_RAW, Q16_16_SCALE, UnitVector, WorldPoint};
+use geometry::{MAX_WORLD_COORD_RAW, Q16_16_SCALE, UnitVector, WorldCoord, WorldPoint};
 use monster::{
     KillNotice, MonsterActor, MonsterDefinition, MonsterId, PickupCommand, apply_ordinary_damage,
 };
@@ -53,6 +53,60 @@ use rng::RngStreams;
 use serde_json::{Value, json};
 
 type ValueMutation = Box<dyn Fn(&mut Value)>;
+
+/// Convenience for tests whose spawn calls model separate ticks/frames: each
+/// call uses a fresh `PickupFrame` guard. Same-frame batch and merge-queue
+/// tests bind `store.begin_frame(hero)` explicitly.
+trait FreshFrameSpawns {
+    fn spawn_gem(
+        &mut self,
+        hero_position: WorldPoint,
+        position: WorldPoint,
+        value_xp: u64,
+        worth_xp: u64,
+    ) -> Result<GemId, PickupError>;
+    fn spawn_from_pickup_command(
+        &mut self,
+        hero_position: WorldPoint,
+        command: PickupCommand,
+    ) -> Result<GemId, PickupError>;
+    fn spawn_from_kill_notice(
+        &mut self,
+        hero_position: WorldPoint,
+        notice: &KillNotice,
+    ) -> Result<GemId, PickupError>;
+}
+
+impl FreshFrameSpawns for ExperienceGemStore {
+    fn spawn_gem(
+        &mut self,
+        hero_position: WorldPoint,
+        position: WorldPoint,
+        value_xp: u64,
+        worth_xp: u64,
+    ) -> Result<GemId, PickupError> {
+        self.begin_frame(hero_position)
+            .spawn_gem(position, value_xp, worth_xp)
+    }
+
+    fn spawn_from_pickup_command(
+        &mut self,
+        hero_position: WorldPoint,
+        command: PickupCommand,
+    ) -> Result<GemId, PickupError> {
+        self.begin_frame(hero_position)
+            .spawn_from_pickup_command(command)
+    }
+
+    fn spawn_from_kill_notice(
+        &mut self,
+        hero_position: WorldPoint,
+        notice: &KillNotice,
+    ) -> Result<GemId, PickupError> {
+        self.begin_frame(hero_position)
+            .spawn_from_kill_notice(notice)
+    }
+}
 
 fn rational(num: i64, den: u64) -> ExactRational {
     ExactRational::from_ratio(num, den).expect("valid exact rational")
@@ -1585,6 +1639,848 @@ fn extreme_world_pull_is_bounded_deterministic_and_overflow_free() {
         );
         assert!(gem.is_magnet());
     }
+}
+
+fn store_with_magnetized_and_two_lying(
+    magnetized_position: WorldPoint,
+    lying_position: WorldPoint,
+) -> ExperienceGemStore {
+    let mut store = ExperienceGemStore::new();
+    for index in 0..MAX_GEMS {
+        let position = if index < MAX_GEMS - 2 {
+            magnetized_position
+        } else {
+            lying_position
+        };
+        let id = store
+            .spawn_gem(point_units(0, 0), position, 1, 1)
+            .expect("seed gem");
+        assert_eq!(id.get(), index as u64 + 1);
+    }
+    let mut value = serde_json::to_value(&store).expect("seeded store json");
+    for index in 0..MAX_GEMS - 2 {
+        value["gems"][index]["magnet"] = json!(true);
+    }
+    let store: ExperienceGemStore =
+        serde_json::from_value(value).expect("valid 248 magnet + 2 lying floor");
+    assert_eq!(store.gem_count(), MAX_GEMS);
+    assert_eq!(store.next_id(), MAX_GEMS as u64 + 1);
+    store
+}
+
+fn grid_250_lying_store() -> ExperienceGemStore {
+    let mut store = ExperienceGemStore::new();
+    for i in 0..15_i32 {
+        for j in 0..16_i32 {
+            let id = store
+                .spawn_gem(point_units(0, 0), point_units(i * 170, j * 170), 1, 1)
+                .expect("grid gem");
+            let expected = u64::try_from(i * 16 + j + 1).expect("grid id fits");
+            assert_eq!(id.get(), expected);
+        }
+    }
+    for j in 0..10_i32 {
+        let id = store
+            .spawn_gem(point_units(0, 0), point_units(15 * 170, j * 170), 1, 1)
+            .expect("last row gem");
+        let expected = u64::try_from(240 + j + 1).expect("last row id fits");
+        assert_eq!(id.get(), expected);
+    }
+    assert_eq!(store.gem_count(), MAX_GEMS);
+    // Exact grid IDs used by the queue-exhausted fallback regression.
+    assert_eq!(
+        store.get(gem_id(240)).expect("id 240").position(),
+        point_units(2380, 2550)
+    );
+    assert_eq!(
+        store.get(gem_id(239)).expect("id 239").position(),
+        point_units(2380, 2380)
+    );
+    assert_eq!(
+        store.get(gem_id(224)).expect("id 224").position(),
+        point_units(2210, 2550)
+    );
+    assert_eq!(
+        store.get(gem_id(223)).expect("id 223").position(),
+        point_units(2210, 2380)
+    );
+    assert_eq!(
+        store.get(gem_id(208)).expect("id 208").position(),
+        point_units(2040, 2550)
+    );
+    store
+}
+
+#[test]
+fn same_frame_fold_queue_preserves_cursor_and_source_order_chain() {
+    // Kimi/DeepSeek repro: 250 gems, ids 1..=248 magnetized, ids 249 and
+    // 250 lying at (100, 0) worth 1 each. Source builds mergeQueue once on
+    // the first capped spawn in this frame and keeps cursor 0 after each
+    // successful merge, so old id 249 remains the source and absorbs new
+    // targets 250, then 251, then 252 as they arrive in the same frame.
+    let lying_spot = point_units(100, 0);
+    let mut store = store_with_magnetized_and_two_lying(point_units(1000, 0), lying_spot);
+    let hero = point_units(0, 0);
+    let progress = ExperienceProgress::new();
+    let rng = RngStreams::new(0x5eed).expect("rng");
+    let rng_before = rng.snapshots();
+
+    let mut frame = store.begin_frame(hero);
+    let id251 = frame
+        .spawn_gem(point_units(110, 0), 1, 1)
+        .expect("same-frame spawn 251");
+    assert_eq!(id251.get(), 251);
+    assert_eq!(frame.store().gem_count(), MAX_GEMS);
+    assert_eq!(frame.store().next_id(), 252);
+    assert!(frame.store().get(gem_id(250)).is_none());
+    let absorbed = frame.store().get(gem_id(249)).expect("id 249 source");
+    assert_eq!(absorbed.position(), lying_spot);
+    assert_eq!(absorbed.value_xp(), 2);
+    assert_eq!(absorbed.worth_xp(), 2);
+    assert!(!absorbed.is_magnet());
+    let spawned = frame.store().get(id251).expect("id 251");
+    assert_eq!(spawned.position(), point_units(110, 0));
+    assert_eq!(spawned.value_xp(), 1);
+    assert_eq!(spawned.worth_xp(), 1);
+    assert!(!spawned.is_magnet());
+    // Magnetized old gems are never fold candidates/targets and keep state.
+    for old_id in [1_u64, 128, 248] {
+        let magnetized = frame.store().get(gem_id(old_id)).expect("old magnet");
+        assert_eq!(magnetized.position(), point_units(1000, 0));
+        assert_eq!(magnetized.value_xp(), 1);
+        assert_eq!(magnetized.worth_xp(), 1);
+        assert!(magnetized.is_magnet());
+    }
+    assert_eq!(progress, ExperienceProgress::new());
+    assert_eq!(rng.snapshots(), rng_before);
+
+    // Same frame second capped spawn 252 at (100, 0): source keeps id 249 as
+    // the queue source and absorbs the newly spawned id 251 (now a valid
+    // nearest target), never letting 251 become a source or removing 249.
+    let id252 = frame
+        .spawn_gem(lying_spot, 1, 1)
+        .expect("same-frame spawn 252");
+    assert_eq!(id252.get(), 252);
+    assert_eq!(frame.store().gem_count(), MAX_GEMS);
+    assert_eq!(frame.store().next_id(), 253);
+    assert!(frame.store().get(gem_id(251)).is_none());
+    let survivor = frame.store().get(gem_id(249)).expect("id 249 survives");
+    assert_eq!(survivor.position(), lying_spot);
+    assert_eq!(survivor.value_xp(), 3);
+    assert_eq!(survivor.worth_xp(), 3);
+    assert!(!survivor.is_magnet());
+    let spawned252 = frame.store().get(id252).expect("id 252");
+    assert_eq!(spawned252.position(), lying_spot);
+    assert_eq!(spawned252.value_xp(), 1);
+    assert_eq!(spawned252.worth_xp(), 1);
+    assert!(!spawned252.is_magnet());
+    assert_eq!(progress, ExperienceProgress::new());
+    assert_eq!(rng.snapshots(), rng_before);
+
+    // A third same-frame capped spawn keeps the cursor at 0: id 249 absorbs
+    // id 252 (same spot) and new id 253 remains.
+    let id253 = frame
+        .spawn_gem(point_units(130, 0), 1, 1)
+        .expect("same-frame spawn 253");
+    assert_eq!(id253.get(), 253);
+    assert!(frame.store().get(id252).is_none());
+    let survivor = frame.store().get(gem_id(249)).expect("id 249 still");
+    assert_eq!(survivor.value_xp(), 4);
+    assert_eq!(survivor.worth_xp(), 4);
+    assert_eq!(survivor.position(), lying_spot);
+    let spawned253 = frame.store().get(id253).expect("id 253");
+    assert_eq!(spawned253.position(), point_units(130, 0));
+    assert_eq!(spawned253.value_xp(), 1);
+    assert_eq!(spawned253.worth_xp(), 1);
+    assert_eq!(frame.store().gem_count(), MAX_GEMS);
+    assert_eq!(frame.store().next_id(), 254);
+    assert_eq!(progress, ExperienceProgress::new());
+    assert_eq!(rng.snapshots(), rng_before);
+    drop(frame);
+
+    // Ephemeral queue is not serialized: the strict store JSON has only the
+    // V1 shape and roundtrips to the same floor.
+    let json = serde_json::to_value(&store).expect("store json");
+    let keys: Vec<&str> = json
+        .as_object()
+        .expect("store object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(keys, vec!["schema_version", "next_id", "gems"]);
+    assert_eq!(json["schema_version"], json!(1));
+    assert_eq!(json["next_id"], json!(254));
+    let restored: ExperienceGemStore = serde_json::from_value(json).expect("store roundtrip");
+    assert_eq!(restored, store);
+}
+
+#[test]
+fn next_frame_queue_rebuild_makes_new_gem_a_source() {
+    // Frame 1: old lying ids 249 (front) and 250 (far, same spot value 1),
+    // piece > MERGE_REACH apart. Queue exhaustion merges old 250 into old
+    // 249 (249 -> value 2) and spawns new 251 at 150 (source at next frame).
+    let store = store_with_magnetized_and_two_lying(point_units(1000, 0), point_units(100, 0));
+    // Move id 250 to (500, 0) so the two old lying gems are 400 units apart.
+    let mut value = serde_json::to_value(&store).expect("store json");
+    value["gems"][MAX_GEMS - 1]["position"] = json!({"x": raw_units(500), "y": 0});
+    let mut store: ExperienceGemStore =
+        serde_json::from_value(value).expect("valid far lying floor");
+    let hero = point_units(0, 0);
+    let progress = ExperienceProgress::new();
+
+    {
+        let mut frame = store.begin_frame(hero);
+        let id251 = frame
+            .spawn_gem(point_units(150, 0), 1, 1)
+            .expect("frame 1 spawn 251");
+        assert_eq!(id251.get(), 251);
+        // Queue scanned old 250 (500) then old 249 (100), both alone within
+        // 160, then fallback merged farthest old 250 into old 249.
+        assert!(frame.store().get(gem_id(250)).is_none());
+        let id249 = frame.store().get(gem_id(249)).expect("id 249");
+        assert_eq!(id249.position(), point_units(100, 0));
+        assert_eq!(id249.value_xp(), 2);
+        assert_eq!(id249.worth_xp(), 2);
+        let id251_gem = frame.store().get(id251).expect("id 251");
+        assert_eq!(id251_gem.position(), point_units(150, 0));
+        assert_eq!(id251_gem.value_xp(), 1);
+        assert!(!id251_gem.is_magnet());
+        assert_eq!(frame.store().gem_count(), MAX_GEMS);
+    }
+
+    // Frame 2 rebuilds mergeQueue from current lying gems: new 251 at 150 is
+    // farther from hero than old 249 at 100, so 251 is now a queue source and
+    // absorbs 249 as its nearest target (distance 50 <= MERGE_REACH).
+    let mut frame = store.begin_frame(hero);
+    let id252 = frame
+        .spawn_gem(point_units(600, 0), 1, 1)
+        .expect("frame 2 spawn 252");
+    assert_eq!(id252.get(), 252);
+    assert!(frame.store().get(gem_id(249)).is_none());
+    let id251_gem = frame.store().get(gem_id(251)).expect("id 251 source");
+    assert_eq!(id251_gem.position(), point_units(150, 0));
+    assert_eq!(id251_gem.value_xp(), 3);
+    assert_eq!(id251_gem.worth_xp(), 3);
+    assert!(!id251_gem.is_magnet());
+    let id252_gem = frame.store().get(id252).expect("id 252");
+    assert_eq!(id252_gem.position(), point_units(600, 0));
+    assert_eq!(id252_gem.value_xp(), 1);
+    assert_eq!(frame.store().gem_count(), MAX_GEMS);
+    assert_eq!(frame.store().next_id(), 253);
+    assert_eq!(progress, ExperienceProgress::new());
+    drop(frame);
+    assert_eq!(
+        serde_json::from_str::<ExperienceGemStore>(&serde_json::to_string(&store).unwrap())
+            .unwrap(),
+        store
+    );
+}
+
+#[test]
+fn queue_exhausted_fallback_scans_current_lying_gems_not_rebuilt_queue() {
+    // DeepSeek second fallback repro, exact 170-grid IDs. All 250 lying
+    // gems have no pair within MERGE_REACH, so the frame queue scans all old
+    // candidates and exhausts its cursor.
+    let hero = point_units(0, 0);
+    let mut store = grid_250_lying_store();
+    let progress = ExperienceProgress::new();
+    let rng = RngStreams::new(0x5eed).expect("rng");
+    let rng_before = rng.snapshots();
+
+    let mut frame = store.begin_frame(hero);
+    let id251 = frame
+        .spawn_gem(point_units(2550, 1600), 1, 1)
+        .expect("spawn 251 near old 250");
+    assert_eq!(id251.get(), 251);
+    // First fallback: farthest old id 240 (2380, 2550) goes into its nearest
+    // lying gem. Both id 208 and id 239 are 170 away; inclusive `<=` walking
+    // insertion order makes the later id 239 absorb id 240.
+    assert!(frame.store().get(gem_id(240)).is_none());
+    let id239 = frame.store().get(gem_id(239)).expect("id 239");
+    assert_eq!(id239.position(), point_units(2380, 2380));
+    assert_eq!(id239.value_xp(), 2);
+    assert_eq!(id239.worth_xp(), 2);
+    assert_eq!(
+        frame.store().get(gem_id(224)).expect("id 224").value_xp(),
+        1
+    );
+    assert_eq!(
+        frame.store().get(gem_id(223)).expect("id 223").value_xp(),
+        1
+    );
+    assert_eq!(
+        frame.store().get(gem_id(250)).expect("id 250").value_xp(),
+        1
+    );
+    let id251_gem = frame.store().get(id251).expect("id 251");
+    assert_eq!(id251_gem.position(), point_units(2550, 1600));
+    assert_eq!(id251_gem.value_xp(), 1);
+    assert!(!id251_gem.is_magnet());
+    assert_eq!(frame.store().gem_count(), MAX_GEMS);
+
+    // Same-frame spawn 252: source queue cursor is exhausted, so foldGem's
+    // post-queue fallback scans all current lying gems (old survivors plus
+    // new 251). Farthest is old id 224 (2210, 2550); nearest ties id 223
+    // (later ID) absorbs id 224. New 251 stays untouched at (2550, 1600)
+    // instead of the rebuilt-queue bug that let 251 absorb old 250.
+    let id252 = frame
+        .spawn_gem(point_units(5000, 0), 1, 1)
+        .expect("spawn 252 same frame");
+    assert_eq!(id252.get(), 252);
+    assert!(frame.store().get(gem_id(224)).is_none());
+    let id223 = frame.store().get(gem_id(223)).expect("id 223");
+    assert_eq!(id223.position(), point_units(2210, 2380));
+    assert_eq!(id223.value_xp(), 2);
+    assert_eq!(id223.worth_xp(), 2);
+    assert_eq!(
+        frame.store().get(gem_id(208)).expect("id 208").value_xp(),
+        1
+    );
+    assert_eq!(
+        frame.store().get(gem_id(239)).expect("id 239").value_xp(),
+        2
+    );
+    let old250 = frame.store().get(gem_id(250)).expect("old 250 survives");
+    assert_eq!(old250.position(), point_units(2550, 1530));
+    assert_eq!(old250.value_xp(), 1);
+    assert_eq!(old250.worth_xp(), 1);
+    assert!(!old250.is_magnet());
+    let new251 = frame.store().get(id251).expect("new 251 survives");
+    assert_eq!(new251.position(), point_units(2550, 1600));
+    assert_eq!(new251.value_xp(), 1);
+    assert_eq!(new251.worth_xp(), 1);
+    assert!(!new251.is_magnet());
+    let new252 = frame.store().get(id252).expect("new 252");
+    assert_eq!(new252.position(), point_units(5000, 0));
+    assert_eq!(new252.value_xp(), 1);
+    assert_eq!(new252.worth_xp(), 1);
+    assert_eq!(frame.store().gem_count(), MAX_GEMS);
+    assert_eq!(frame.store().next_id(), 253);
+    // A representative old survivor remains untouched.
+    let id1 = frame.store().get(gem_id(1)).expect("id 1");
+    assert_eq!(id1.position(), point_units(0, 0));
+    assert_eq!(id1.value_xp(), 1);
+    assert_eq!(progress, ExperienceProgress::new());
+    assert_eq!(rng.snapshots(), rng_before);
+    drop(frame);
+    assert_eq!(store.gem_count(), MAX_GEMS);
+}
+
+#[test]
+fn magnetized_candidates_are_skipped_and_new_gem_absorbs_only_remaining_lying() {
+    // 248 magnetized away at (1000, 0), ids 249/250 lying at (100, 0).
+    // Hero at (31, 0): 249 at distance 69 (< 70) magnetizes during the
+    // frame's pickup step; 251 at (110, 0) is distance 79 and stays lying.
+    let lying_spot = point_units(100, 0);
+    let mut store = store_with_magnetized_and_two_lying(point_units(1000, 0), lying_spot);
+    let hero = point_units(31, 0);
+    let mut progress = ExperienceProgress::new();
+    let rng = RngStreams::new(0x5eed).expect("rng");
+    let rng_before = rng.snapshots();
+
+    let mut frame = store.begin_frame(hero);
+    let id251 = frame
+        .spawn_gem(point_units(110, 0), 1, 1)
+        .expect("spawn 251");
+    assert_eq!(id251.get(), 251);
+    let id249_after_fold = frame.store().get(gem_id(249)).expect("249 after fold");
+    assert_eq!(id249_after_fold.value_xp(), 2);
+    assert!(!id249_after_fold.is_magnet());
+
+    // Pickup step magnetizes and pulls id 249 toward the hero; no collection
+    // because distance 69 >= 16; id 251 remains lying; magnetized old gems
+    // far away stay put and are never fold candidates.
+    let step_result = frame
+        .step(&mut progress, allowed())
+        .expect("mid-frame pickup step");
+    assert!(step_result.advanced);
+    assert!(step_result.collected_gems.is_empty());
+    assert_eq!(step_result.collected_xp, 0);
+    assert_eq!(progress, ExperienceProgress::new());
+    let moved_249 = frame.store().get(gem_id(249)).expect("249 moved");
+    assert!(moved_249.is_magnet());
+    assert_eq!(
+        moved_249.position(),
+        point_raw(
+            raw_units(100) - i32::try_from(BASE_PULL_STEP_RAW).unwrap(),
+            0
+        )
+    );
+    assert_eq!(moved_249.value_xp(), 2);
+    let id251_gem = frame.store().get(id251).expect("251 still lying");
+    assert!(!id251_gem.is_magnet());
+    assert_eq!(id251_gem.position(), point_units(110, 0));
+
+    // Same-frame capped spawn 252 at (100, 0): queued cursor 0 sees id 249
+    // now magnetized (not lying) -> skips; old id 250 is gone -> skips;
+    // queue exhausted. Fallback sees only id 251 lying; no other lying gem
+    // exists, so 251 is removed and new 252 absorbs its value/worth at the
+    // new position (source `left` branch of spawnGem).
+    let id252 = frame
+        .spawn_gem(lying_spot, 1, 1)
+        .expect("spawn 252 same frame");
+    assert_eq!(id252.get(), 252);
+    assert!(frame.store().get(gem_id(251)).is_none());
+    let magnetized249 = frame.store().get(gem_id(249)).expect("249 kept");
+    assert!(magnetized249.is_magnet());
+    assert_eq!(
+        magnetized249.position(),
+        point_raw(
+            raw_units(100) - i32::try_from(BASE_PULL_STEP_RAW).unwrap(),
+            0
+        )
+    );
+    assert_eq!(magnetized249.value_xp(), 2);
+    assert_eq!(magnetized249.worth_xp(), 2);
+    let id252_gem = frame.store().get(id252).expect("id 252");
+    assert_eq!(id252_gem.position(), lying_spot);
+    assert_eq!(id252_gem.value_xp(), 2);
+    assert_eq!(id252_gem.worth_xp(), 2);
+    assert!(!id252_gem.is_magnet());
+    assert_eq!(frame.store().gem_count(), MAX_GEMS);
+    assert_eq!(frame.store().next_id(), 253);
+    assert_eq!(progress, ExperienceProgress::new());
+    assert_eq!(rng.snapshots(), rng_before);
+    drop(frame);
+    assert_eq!(store.gem_count(), MAX_GEMS);
+}
+
+#[test]
+fn blocked_frame_step_does_not_mutate_store_progress_or_fold_cursor() {
+    let lying_spot = point_units(100, 0);
+    let hero = point_units(0, 0);
+    let mut baseline = store_with_magnetized_and_two_lying(point_units(1000, 0), lying_spot);
+    let mut paused_twin = baseline.clone();
+    let baseline_progress = ExperienceProgress::new();
+    let mut paused_progress = ExperienceProgress::new();
+
+    let mut baseline_frame = baseline.begin_frame(hero);
+    let mut paused_frame = paused_twin.begin_frame(hero);
+    assert_eq!(
+        baseline_frame.spawn_gem(point_units(110, 0), 1, 1),
+        paused_frame.spawn_gem(point_units(110, 0), 1, 1)
+    );
+    let after_first = paused_frame.store().clone();
+
+    for blocked_state in [
+        MotionEligibility::Paused,
+        MotionEligibility::LevelUp,
+        MotionEligibility::Dead,
+    ] {
+        let result = paused_frame
+            .step(&mut paused_progress, blocked_state)
+            .expect("blocked result typed");
+        assert!(!result.advanced);
+        assert_eq!(result.blocked, Some(blocked_state));
+        assert!(result.collected_gems.is_empty());
+        assert_eq!(result.collected_xp, 0);
+        assert_eq!(result.progress, paused_progress);
+        assert!(result.levelled.is_empty());
+        assert_eq!(paused_frame.store(), &after_first);
+        assert_eq!(paused_progress, ExperienceProgress::new());
+    }
+
+    // Both frames continue the same-frame chain identically: paused blocked
+    // steps neither advanced the fold cursor nor rebuilt/reordered the queue.
+    let baseline_next = baseline_frame
+        .spawn_gem(lying_spot, 1, 1)
+        .expect("baseline spawn 252");
+    let paused_next = paused_frame
+        .spawn_gem(lying_spot, 1, 1)
+        .expect("paused twin spawn 252");
+    assert_eq!(baseline_next, paused_next);
+    assert_eq!(paused_frame.store(), baseline_frame.store());
+    let survivor = baseline_frame.store().get(gem_id(249)).expect("249");
+    assert_eq!(survivor.value_xp(), 3);
+    assert!(baseline_frame.store().get(gem_id(251)).is_none());
+    assert_eq!(baseline_progress, paused_progress);
+    assert_eq!(baseline_progress, ExperienceProgress::new());
+    drop(baseline_frame);
+    drop(paused_frame);
+    assert_eq!(baseline, paused_twin);
+}
+
+#[test]
+fn mid_pull_save_restore_then_step_collects_exactly_once() {
+    let hero = point_units(60, 0);
+    let mut store = ExperienceGemStore::new();
+    let mut progress = ExperienceProgress::new();
+    let id = {
+        let mut frame = store.begin_frame(hero);
+        let id = frame
+            .spawn_gem(point_units(0, 0), 3, 3)
+            .expect("spawn pull gem");
+        let first = frame
+            .step(&mut progress, allowed())
+            .expect("first pull tick");
+        assert!(first.collected_gems.is_empty());
+        id
+    };
+    let gem = store.get(id).expect("mid-pull gem");
+    assert!(gem.is_magnet());
+    assert_eq!(gem.position(), point_raw(BASE_PULL_STEP_RAW as i32, 0));
+    assert_eq!(progress, ExperienceProgress::new());
+
+    // Save strict raw mid-pull state, restore, and continue on fresh frames.
+    let store_json = serde_json::to_string(&store).expect("mid-pull store json");
+    let progress_json = serde_json::to_string(&progress).expect("mid-pull progress json");
+    assert!(!store_json.contains("merge"));
+    let mut restored: ExperienceGemStore =
+        serde_json::from_str(&store_json).expect("restore mid-pull store");
+    let mut restored_progress: ExperienceProgress =
+        serde_json::from_str(&progress_json).expect("restore mid-pull progress");
+    assert_eq!(restored, store);
+    assert_eq!(restored_progress, progress);
+
+    // Pull ticks 2..=4 keep moving (collection is checked before that tick's
+    // pull, source order); tick 5 sees the gem 611_668 raw (< 16 units) from
+    // the hero and collects exactly once.
+    for tick in 2..=4 {
+        let mut frame = restored.begin_frame(hero);
+        let result = frame
+            .step(&mut restored_progress, allowed())
+            .expect("continued pull");
+        assert!(result.collected_gems.is_empty(), "tick {tick}");
+        assert_eq!(result.collected_xp, 0);
+        let gem = frame.store().get(id).expect("still mid-pull");
+        assert_eq!(
+            gem.position(),
+            point_raw(tick * BASE_PULL_STEP_RAW as i32, 0)
+        );
+    }
+    let mut frame = restored.begin_frame(hero);
+    let collected = frame
+        .step(&mut restored_progress, allowed())
+        .expect("collect tick");
+    assert_eq!(collected.collected_gems, vec![id]);
+    assert_eq!(collected.collected_xp, 3);
+    assert_eq!(collected.progress, restored_progress);
+    assert_eq!(restored_progress.level(), 1);
+    assert_eq!(restored_progress.total_xp(), 3);
+    assert_eq!(restored_progress.pending_level_ups(), 0);
+    assert!(collected.levelled.is_empty());
+    assert!(frame.store().get(id).is_none());
+    assert_eq!(frame.store().gem_count(), 0);
+    drop(frame);
+
+    // Subsequent step never double-collects or replicates XP.
+    let mut frame = restored.begin_frame(hero);
+    let after = frame
+        .step(&mut restored_progress, allowed())
+        .expect("post-collect tick");
+    assert!(after.collected_gems.is_empty());
+    assert_eq!(after.collected_xp, 0);
+    assert_eq!(restored_progress.total_xp(), 3);
+    assert_eq!(restored_progress, collected.progress);
+    drop(frame);
+}
+
+#[test]
+fn pull_toward_negative_vertical_diagonal_and_reversal_no_overshoot() {
+    fn pull_single(hero: WorldPoint, gem_start: WorldPoint) -> (WorldPoint, ExperienceProgress) {
+        let mut store = ExperienceGemStore::new();
+        let mut progress = ExperienceProgress::new();
+        let id = {
+            let mut frame = store.begin_frame(hero);
+            let id = frame
+                .spawn_gem(gem_start, 1, 1)
+                .expect("spawn directional gem");
+            let result = frame.step(&mut progress, allowed()).expect("pull tick");
+            assert!(result.collected_gems.is_empty());
+            id
+        };
+        let gem = store.get(id).expect("directional gem");
+        assert!(gem.is_magnet());
+        (gem.position(), progress)
+    }
+
+    // Negative x.
+    let (negative_x, progress) = pull_single(point_units(-60, 0), point_units(0, 0));
+    assert_eq!(
+        negative_x,
+        point_raw(-i32::try_from(BASE_PULL_STEP_RAW).unwrap(), 0)
+    );
+    assert_eq!(progress, ExperienceProgress::new());
+
+    // Positive and negative vertical.
+    let (vertical_down, _) = pull_single(point_units(0, 60), point_units(0, 0));
+    assert_eq!(
+        vertical_down,
+        point_raw(0, i32::try_from(BASE_PULL_STEP_RAW).unwrap())
+    );
+    let (vertical_up, _) = pull_single(point_units(0, -60), point_units(0, 0));
+    assert_eq!(
+        vertical_up,
+        point_raw(0, -i32::try_from(BASE_PULL_STEP_RAW).unwrap())
+    );
+
+    // Diagonal positive: (40,40) is 56.57 units < 70 magnet range; the
+    // bounded geometry advance gives equal x/y components toward the hero.
+    let hero_diag = point_units(40, 40);
+    let (diag, progress) = pull_single(hero_diag, point_units(0, 0));
+    let step_coord =
+        WorldCoord::from_raw(i32::try_from(BASE_PULL_STEP_RAW).unwrap()).expect("step coord");
+    let expected_diag = point_units(0, 0)
+        .advance_towards_point(hero_diag, step_coord)
+        .expect("diag advance")
+        .position;
+    assert_eq!(diag, expected_diag);
+    assert!(diag.x.raw() > 0 && diag.y.raw() > 0);
+    assert_eq!(diag.x.raw(), diag.y.raw());
+    assert!(diag.x.raw() <= hero_diag.x.raw());
+    assert!(diag.y.raw() <= hero_diag.y.raw());
+    assert!(
+        point_units(0, 0).squared_distance(hero_diag) > diag.squared_distance(hero_diag),
+        "pull must reduce distance without passing the hero"
+    );
+    assert_eq!(progress, ExperienceProgress::new());
+
+    // Diagonal negative.
+    let hero_diag_neg = point_units(-40, -40);
+    let (diag_neg, _) = pull_single(hero_diag_neg, point_units(0, 0));
+    assert!(diag_neg.x.raw() < 0 && diag_neg.y.raw() < 0);
+    assert_eq!(diag_neg.x.raw(), diag_neg.y.raw());
+    assert_eq!(
+        diag_neg,
+        point_units(0, 0)
+            .advance_towards_point(hero_diag_neg, step_coord)
+            .expect("negative diag advance")
+            .position
+    );
+    assert!(diag_neg.x.raw() >= hero_diag_neg.x.raw());
+    assert!(diag_neg.y.raw() >= hero_diag_neg.y.raw());
+
+    // Reversal: gem pulled east, then hero jumps west of the gem. The next
+    // pull reverses immediately, returns to origin, then moves west; it never
+    // passes the hero and never overshoots.
+    let mut store = ExperienceGemStore::new();
+    let mut progress = ExperienceProgress::new();
+    let id = {
+        let mut frame = store.begin_frame(point_units(60, 0));
+        let id = frame
+            .spawn_gem(point_units(0, 0), 1, 1)
+            .expect("reversal gem");
+        let result = frame.step(&mut progress, allowed()).expect("east pull");
+        assert!(result.collected_gems.is_empty());
+        id
+    };
+    let east_hero = point_units(60, 0);
+    let west_hero = point_units(-60, 0);
+    let gem_east = store.get(id).expect("east moved");
+    assert_eq!(gem_east.position().x.raw(), BASE_PULL_STEP_RAW as i32);
+    assert!(gem_east.position().x.raw() <= east_hero.x.raw());
+    let before_reverse = gem_east.position();
+
+    {
+        let mut frame = store.begin_frame(west_hero);
+        let result = frame.step(&mut progress, allowed()).expect("reverse pull");
+        assert!(result.collected_gems.is_empty());
+    }
+    let gem_reversed = store.get(id).expect("reversed");
+    assert_eq!(gem_reversed.position(), point_units(0, 0));
+    assert!(gem_reversed.is_magnet());
+    assert!(gem_reversed.position().x.raw() >= west_hero.x.raw());
+    assert!(gem_reversed.position().x.raw() < before_reverse.x.raw());
+    assert!(
+        before_reverse.squared_distance(west_hero)
+            > gem_reversed.position().squared_distance(west_hero)
+    );
+
+    {
+        let mut frame = store.begin_frame(west_hero);
+        let result = frame.step(&mut progress, allowed()).expect("west pull");
+        assert!(result.collected_gems.is_empty());
+    }
+    let gem_west = store.get(id).expect("west moved");
+    assert_eq!(
+        gem_west.position(),
+        point_raw(-i32::try_from(BASE_PULL_STEP_RAW).unwrap(), 0)
+    );
+    assert!(gem_west.position().x.raw() >= west_hero.x.raw());
+    assert_eq!(progress, ExperienceProgress::new());
+}
+
+#[test]
+fn xp_overflow_total_one_plus_max_gem_rolls_back_atomically_and_preserves_rng() {
+    let hero = point_units(0, 0);
+    let mut store = ExperienceGemStore::new();
+    let mut progress = ExperienceProgress::from_parts(1, 1, 0).expect("valid one-XP progress");
+    let before_progress = progress;
+    let rng = RngStreams::new(0x5eed).expect("rng");
+    let rng_before = rng.snapshots();
+
+    let mut frame = store.begin_frame(hero);
+    let small = frame.spawn_gem(hero, 1, 1).expect("small gem");
+    let huge = frame
+        .spawn_gem(hero, MAX_SAFE_INTEGER - 1, 7)
+        .expect("huge gem");
+    assert_eq!(small.get(), 1);
+    assert_eq!(huge.get(), 2);
+    let before_store = frame.store().clone();
+    // Collected total is 1 + (MAX_SAFE_INTEGER - 1) = MAX_SAFE_INTEGER, which
+    // passes the collected-sum bound; adding progress.total_xp = 1 must hit
+    // XpOverflow after both staged removals and roll everything back.
+    let error = frame
+        .step(&mut progress, allowed())
+        .expect_err("1 + MAX_SAFE_INTEGER overflows total_xp");
+    assert_eq!(error, PickupError::XpOverflow);
+    assert_eq!(frame.store(), &before_store);
+    assert_eq!(progress, before_progress);
+    assert_eq!(progress.level(), 1);
+    assert_eq!(progress.total_xp(), 1);
+    assert_eq!(progress.pending_level_ups(), 0);
+    assert_eq!(frame.store().gem_count(), 2);
+    assert_eq!(frame.store().next_id(), 3);
+    let kept_small = frame.store().get(small).expect("small rolled back");
+    assert_eq!(kept_small.position(), hero);
+    assert!(!kept_small.is_magnet());
+    assert_eq!(kept_small.value_xp(), 1);
+    let kept_huge = frame.store().get(huge).expect("huge rolled back");
+    assert_eq!(kept_huge.position(), hero);
+    assert!(!kept_huge.is_magnet());
+    assert_eq!(kept_huge.value_xp(), MAX_SAFE_INTEGER - 1);
+    assert_eq!(rng.snapshots(), rng_before);
+    drop(frame);
+
+    // Direct gain path also rejects atomically and preserves the state.
+    assert_eq!(
+        progress.gain_xp(MAX_SAFE_INTEGER),
+        Err(PickupError::XpOverflow)
+    );
+    assert_eq!(progress, before_progress);
+
+    // No ID was consumed by the rollback; next spawn issues id 3.
+    let next = store
+        .begin_frame(hero)
+        .spawn_gem(point_units(10, 0), 1, 1)
+        .expect("post-rollback spawn");
+    assert_eq!(next.get(), 3);
+    assert_eq!(progress, before_progress);
+    assert_eq!(rng.snapshots(), rng_before);
+}
+
+#[test]
+fn gems_never_expire_at_5000_tick_normal_boundary() {
+    let hero = point_units(0, 0);
+    let mut store = ExperienceGemStore::new();
+    let mut progress = ExperienceProgress::new();
+    let id = {
+        let mut frame = store.begin_frame(hero);
+        frame
+            .spawn_gem(point_units(71, 0), 2, 5)
+            .expect("spawn just outside pickup radius")
+    };
+    let initial_store = store.clone();
+    for tick in 0..5_000 {
+        let result =
+            step_pickups(&mut store, &mut progress, hero, allowed()).expect("normal pickup tick");
+        assert!(result.advanced, "tick {tick}");
+        assert!(result.collected_gems.is_empty(), "tick {tick}");
+        assert_eq!(result.collected_xp, 0);
+        assert_eq!(result.progress, progress);
+    }
+    assert_eq!(store, initial_store);
+    assert_eq!(progress, ExperienceProgress::new());
+    let gem = store.get(id).expect("gem must not expire");
+    assert_eq!(gem.position(), point_units(71, 0));
+    assert_eq!(gem.value_xp(), 2);
+    assert_eq!(gem.worth_xp(), 5);
+    assert!(!gem.is_magnet());
+    assert_eq!(store.gem_count(), 1);
+}
+
+#[test]
+fn over_cap_soft_cap_validation_accepts_reachable_shapes_and_rejects_multi_lying() {
+    let hero = point_units(0, 0);
+    let mut store = ExperienceGemStore::new();
+    for index in 0..MAX_GEMS {
+        let x = 500 + i32::try_from(index).expect("index fits i32");
+        store
+            .spawn_gem(hero, point_units(x, 0), 1, 1)
+            .expect("fill gem");
+    }
+    // Restore the legitimate all-magnet at-cap shape, then spawn once: the
+    // source soft cap adds one new lying gem -> 251 gems with 1 lying.
+    let mut value = serde_json::to_value(&store).expect("store json");
+    for gem in value["gems"].as_array_mut().expect("gems array") {
+        gem["magnet"] = json!(true);
+    }
+    let mut over: ExperienceGemStore =
+        serde_json::from_value(value).expect("valid all-magnet cap floor");
+    let first_new = over
+        .begin_frame(point_units(6000, 0))
+        .spawn_gem(point_units(6000, 0), 1, 1)
+        .expect("spawn over all-magnet cap");
+    assert_eq!(first_new.get(), 251);
+    assert_eq!(over.gem_count(), MAX_GEMS + 1);
+    assert!(!over.get(first_new).expect("new gem").is_magnet());
+    over.validate().expect("251 with one lying is reachable");
+
+    // Mid-range magnetize the new lying gem (distance 30 -> >16 after pull)
+    // producing a legitimate all-magnet over-cap floor (251 magnetized).
+    let mut progress = ExperienceProgress::new();
+    {
+        let mut frame = over.begin_frame(point_units(6030, 0));
+        let result = frame.step(&mut progress, allowed()).expect("magnetize");
+        assert!(result.collected_gems.is_empty());
+        assert_eq!(result.collected_xp, 0);
+    }
+    assert_eq!(progress, ExperienceProgress::new());
+    assert!(
+        over.gems().iter().all(|gem| gem.is_magnet()),
+        "all 251 gems should be magnetized before collection"
+    );
+    over.validate().expect("all-magnet 251 is reachable");
+    let all_magnet_json = serde_json::to_string(&over).expect("all-magnet over-cap json");
+    assert_eq!(
+        serde_json::from_str::<ExperienceGemStore>(&all_magnet_json).expect("roundtrip over-cap"),
+        over
+    );
+
+    // Another capped spawn on the all-magnet over-cap floor adds one lying
+    // gem: 252 gems with 1 lying is still reachable and valid.
+    let second_new = over
+        .begin_frame(point_units(7000, 0))
+        .spawn_gem(point_units(7000, 0), 1, 1)
+        .expect("spawn beyond all-magnet over-cap");
+    assert_eq!(second_new.get(), 252);
+    assert_eq!(over.gem_count(), MAX_GEMS + 2);
+    assert_eq!(over.gems().iter().filter(|gem| !gem.is_magnet()).count(), 1);
+    over.validate().expect("252 with one lying is reachable");
+
+    // Untrusted snapshot with >250 count and two lying gems is rejected even
+    // though IDs/order/amounts/counter are all otherwise valid.
+    let mut two_lying = serde_json::to_value(&over).expect("over json");
+    two_lying["gems"][0]["magnet"] = json!(false);
+    two_lying["gems"][1]["magnet"] = json!(false);
+    assert!(serde_json::from_value::<ExperienceGemStore>(two_lying).is_err());
+
+    let mut two_lying_251 = serde_json::from_str::<Value>(&all_magnet_json).expect("value");
+    for gem in two_lying_251["gems"].as_array_mut().expect("gems") {
+        gem["magnet"] = json!(true);
+    }
+    two_lying_251["gems"][10]["magnet"] = json!(false);
+    two_lying_251["gems"][20]["magnet"] = json!(false);
+    assert!(serde_json::from_value::<ExperienceGemStore>(two_lying_251).is_err());
+
+    // At the cap itself (250) many lying gems are ordinary unreduced floor
+    // state and remain valid; the soft-cap rule applies only above 250.
+    let at_cap_many_lying: ExperienceGemStore = serde_json::from_value(
+        serde_json::to_value(gems_at_cap_lying_store()).expect("cap store json"),
+    )
+    .expect("250 lying gems valid at cap");
+    assert_eq!(at_cap_many_lying.gem_count(), MAX_GEMS);
+}
+
+fn gems_at_cap_lying_store() -> ExperienceGemStore {
+    let mut store = ExperienceGemStore::new();
+    for index in 0..MAX_GEMS {
+        let x = 500 + i32::try_from(index).expect("index fits i32");
+        store
+            .spawn_gem(point_units(0, 0), point_units(x, 0), 1, 1)
+            .expect("cap lying gem");
+    }
+    store
 }
 
 #[test]

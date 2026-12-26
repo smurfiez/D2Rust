@@ -13,13 +13,22 @@
 //!   - `spawnGem(world, x, y, value, worth = value)` (lines 704-727)
 //!     rejects `value <= 0`, folds when `world.gemCount >= MAX_GEMS`,
 //!     appends the gem to `world.pickups` and increments `gemCount`;
-//!   - `foldGem` / `nearestGem` / `take` / `lyingGem` (lines 729-806):
-//!     a gem is "lying" when it is not dead and not magnetized; the
-//!     farthest-from-hero lying gem with another lying gem within
-//!     `MERGE_REACH` takes that neighbor's value and worth (inclusive
-//!     `<=` on squared distance, ties take the later list entry), and when
-//!     every gem lies alone the farthest goes into its nearest lying
-//!     neighbor, or into the newly spawned gem when no lying gem remains;
+//!   - `foldGem` / `nearestGem` / `take` / `lyingGem` / `mergeQueue`
+//!     (lines 698-806): a gem is "lying" when it is not dead and not
+//!     magnetized. `mergeQueue` is ephemeral module state keyed by
+//!     `(world, world.time)`, built once per frame from the lying gems
+//!     sorted farthest-from-hero first (stable, insertion order on ties).
+//!     Its `next` cursor walks candidates; a candidate with a lying neighbor
+//!     within inclusive `MERGE_REACH` takes that nearest neighbor's value and
+//!     worth (inclusive `<=`, later list entry on ties) and the cursor stays
+//!     at the same candidate, while a dead/magnetized/neighborless candidate
+//!     advances the cursor. New gems become nearest targets immediately but
+//!     are not queue candidates until the next-frame rebuild. Once the queue
+//!     is exhausted, fallback scans all current lying gems for the farthest
+//!     from the hero (`d2 > most`, earliest insertion on ties) and lets its
+//!     nearest other lying gem at any distance absorb it (`<=`, later on
+//!     ties), or removes it so the newly spawned gem absorbs its value/worth
+//!     when no other lying gem exists;
 //!   - `addPickup` field defaults `magnet: false`, `dead: false` (lines
 //!     653-691); gem drops have no `flippy` landing animation because
 //!     `floorLook("xp", ...)` returns a static gem look (lines 328-330,
@@ -113,20 +122,54 @@
 //! are strictly increasing checked `u64` values in `1..=MAX_SAFE_INTEGER`,
 //! allocated from an explicit `next_id` counter (never random, never reused,
 //! restored with checkpoints). Spawned gems append at the stable end of the
-//! sorted map, which is insertion order because IDs increase. `MAX_GEMS = 250`
-//! triggers source-style folding when spawning at or above the cap: among
-//! non-magnetized gems only, the farthest-from-hero gem with a lying gem
-//! within inclusive `MERGE_REACH = 160` takes that nearest neighbor's value
-//! and worth; otherwise the farthest lying gem goes into its nearest lying
-//! neighbor; if it is the only lying gem, the new gem absorbs it. The source
-//! `mergeQueue` is a same-frame performance memo; rebuilding the
-//! deterministic farthest-first selection for each spawn produces the same
-//! pair because folds only remove/reduce the lying set. If every gem is
-//! magnetized there is no lying gem to fold: the source fold returns nothing
-//! and the count can rise above `MAX_GEMS` until those gems are collected;
-//! this store preserves that policy rather than inventing a hard rejection.
-//! Value and worth merges use checked additions bounded by
-//! `MAX_SAFE_INTEGER`; overflow fails atomically.
+//! sorted map, which is insertion order because IDs increase.
+//!
+//! `MAX_GEMS = 250` triggers the exact source `spawnGem`/`foldGem` sequence.
+//! The source `mergeQueue` is ephemeral module state keyed by
+//! `(world, world.time)`, so D2Rust exposes it through a typed per-tick
+//! [`PickupFrame`] guard returned by [`ExperienceGemStore::begin_frame`].
+//! There is no direct spawn entry point on the store: constructing one frame
+//! per `Playing` tick (and dropping it at tick end, on pause/level-up/dead
+//! and across save/load) makes the queue lifetime explicit and impossible to
+//! carry accidentally across ticks or states. The queue is **not** part of
+//! the serialized store; a loaded store starts a fresh frame exactly like
+//! the source's new `world` object forcing a queue rebuild.
+//!
+//! Within one frame, the first capped spawn builds the merge queue once from
+//! the gems lying (non-magnetized) at that moment, ordered farthest from the
+//! frame's hero position first with insertion/ID order breaking ties. The
+//! queue keeps a cursor:
+//!
+//! - While the cursor is before the queue end, the candidate at the cursor is
+//!   the source. If it is still lying (present and not magnetized), the
+//!   nearest currently lying gem within inclusive `MERGE_REACH = 160` takes
+//!   its XP and worth (the candidate keeps its ID and position); the cursor
+//!   is **not** advanced, matching the source `return null` after `take`.
+//!   If the candidate has no neighbor or is no longer lying, the cursor
+//!   advances to the next candidate.
+//! - Newly spawned gems are in the floor immediately, so they can be nearest
+//!   merge *targets* for queue candidates, but they are never appended to the
+//!   frame's captured queue and therefore cannot be queue *sources* until the
+//!   next frame rebuilds it.
+//! - Once the cursor reaches the queue end, the source fallback scans every
+//!   currently lying gem (including gems spawned earlier in the same frame)
+//!   for the farthest from the frame hero position (`>` tie: earliest ID),
+//!   then merges it into its nearest other lying gem at any distance (inclusive
+//!   `<=` tie: later ID). If no other lying gem exists, that farthest gem is
+//!   removed and its value/worth are absorbed by the newly spawned gem.
+//!
+//! If the floor contains no lying gem at all (for example all gems are
+//! magnetized), the fold does nothing and the new lying gem raises the count
+//! above `MAX_GEMS`; this soft cap is preserved rather than inventing a hard
+//! rejection. `validate` accepts over-cap floors with at most one unmagnetized
+//! lying gem (the source-reachable soft-cap shape, including all-magnet
+//! states) and rejects arbitrary multi-lying over-cap snapshots. Value and
+//! worth merges use checked additions bounded by `MAX_SAFE_INTEGER`; overflow
+//! fails atomically with the store, progress and frame cursor unchanged.
+//! Source `spawnGem` silently returns for `value <= 0`; this typed API rejects
+//! non-positive value/worth with [`PickupError::InvalidAmount`] as the explicit
+//! validated-flow deviation. Source `MAX_LEVEL = 99` and craft-won guards are
+//! outside this bounded slice.
 //!
 //! # Explicitly unsupported boundaries
 //!
@@ -252,6 +295,8 @@ pub enum PickupError {
     InvalidExperienceTotal,
     /// Pending level-ups exceeded the levels gained for that progress.
     InvalidPendingLevelUps,
+    /// An over-cap gem floor snapshot had more than one unmagnetized lying gem.
+    LyingGemSoftCapExceeded,
     /// Caller tried to consume a level-up when none is pending.
     NoPendingLevelUp,
     /// A checked `total_xp` addition crossed `MAX_SAFE_INTEGER`.
@@ -288,6 +333,9 @@ impl fmt::Display for PickupError {
             }
             Self::InvalidPendingLevelUps => {
                 f.write_str("pending level-ups exceed the levels gained")
+            }
+            Self::LyingGemSoftCapExceeded => {
+                f.write_str("over-cap gem floor has more than one unmagnetized lying gem")
             }
             Self::NoPendingLevelUp => f.write_str("no pending level-up to consume"),
             Self::XpOverflow => f.write_str("experience total would exceed MAX_SAFE_INTEGER"),
@@ -441,7 +489,8 @@ impl ExperienceGemStore {
         self.gems.get(&id)
     }
 
-    /// Validate all stored IDs, ordering, amounts and counter invariants.
+    /// Validate all stored IDs, ordering, amounts, soft-cap reachability and
+    /// counter invariants.
     pub fn validate(&self) -> Result<(), PickupError> {
         if self.next_id == 0 || self.next_id > MAX_SAFE_INTEGER {
             return Err(PickupError::InvalidNextGemId);
@@ -466,101 +515,30 @@ impl ExperienceGemStore {
             validate_amount("stored value_xp", gem.value_xp)?;
             validate_amount("stored worth_xp", gem.worth_xp)?;
         }
+        if self.gems.len() > MAX_GEMS {
+            let lying = self.gems.values().filter(|gem| !gem.magnet).count();
+            if lying > 1 {
+                return Err(PickupError::LyingGemSoftCapExceeded);
+            }
+        }
         Ok(())
     }
 
-    /// Spawn an XP gem at `position`, using `hero_position` only for the
-    /// source `MAX_GEMS` fold ordering. Atomically validates positive bounded
-    /// `value_xp`/`worth_xp`, allocates the next checked stable ID, applies
-    /// source folding at the cap and appends at the stable end. Spawning never
-    /// grants experience; only a later [`step_pickups`] collection does.
-    pub fn spawn_gem(
-        &mut self,
-        hero_position: WorldPoint,
-        position: WorldPoint,
-        value_xp: u64,
-        worth_xp: u64,
-    ) -> Result<GemId, PickupError> {
-        validate_amount("value_xp", value_xp)?;
-        validate_amount("worth_xp", worth_xp)?;
-        self.validate()?;
-
-        let mut staged = self.clone();
-        let mut spawned_value = value_xp;
-        let mut spawned_worth = worth_xp;
-        if staged.gems.len() >= MAX_GEMS
-            && let Some(folded) = staged.fold_lying(hero_position)?
-        {
-            spawned_value = checked_add_amount(spawned_value, folded.value_xp)?;
-            spawned_worth = checked_add_amount(spawned_worth, folded.worth_xp)?;
+    /// Begin one authoritative pickup frame (one `Playing` tick) at
+    /// `hero_position`.
+    ///
+    /// The returned [`PickupFrame`] owns the source `mergeQueue` lifetime:
+    /// capped-spawn folding uses one lazily built candidate list and cursor
+    /// for this frame only. Dropping the frame clears it; callers start a new
+    /// frame for the next tick and do not create frames for paused/level-up/
+    /// dead ticks or across load. Spawning and pickup steps while the frame
+    /// is alive go through its methods.
+    pub fn begin_frame(&mut self, hero_position: WorldPoint) -> PickupFrame<'_> {
+        PickupFrame {
+            store: self,
+            hero_position,
+            merge_queue: None,
         }
-
-        let raw_id = staged.next_id;
-        let next_id = raw_id
-            .checked_add(1)
-            .filter(|value| *value <= MAX_SAFE_INTEGER)
-            .ok_or(PickupError::MaxSafeIdOverflow)?;
-        validate_amount("spawned value_xp", spawned_value)?;
-        validate_amount("spawned worth_xp", spawned_worth)?;
-        let id = GemId(raw_id);
-        if staged.gems.contains_key(&id) {
-            return Err(PickupError::DuplicateGemId);
-        }
-        staged.gems.insert(
-            id,
-            ExperienceGem {
-                id,
-                position,
-                value_xp: spawned_value,
-                worth_xp: spawned_worth,
-                magnet: false,
-            },
-        );
-        staged.next_id = next_id;
-        staged.validate()?;
-        *self = staged;
-        Ok(id)
-    }
-
-    /// Apply the public monster-phase [`PickupCommand::SpawnGem`] output,
-    /// preserving its `position`, `value_xp` and `worth_xp` unchanged.
-    pub fn spawn_from_pickup_command(
-        &mut self,
-        hero_position: WorldPoint,
-        command: PickupCommand,
-    ) -> Result<GemId, PickupError> {
-        match command {
-            PickupCommand::SpawnGem {
-                position,
-                value_xp,
-                worth_xp,
-            } => self.spawn_gem(
-                hero_position,
-                position,
-                u64::from(value_xp),
-                u64::from(worth_xp),
-            ),
-        }
-    }
-
-    /// Apply an ordinary kill's public [`KillNotice`] as the source
-    /// `spawnGem(world, e.x, e.y, xp, xp)` row: `spot` position and
-    /// `experience_points` as both value and worth. No XP is awarded directly.
-    pub fn spawn_from_kill_notice(
-        &mut self,
-        hero_position: WorldPoint,
-        notice: &KillNotice,
-    ) -> Result<GemId, PickupError> {
-        let xp = u64::from(notice.experience_points);
-        self.spawn_gem(hero_position, notice.spot, xp, xp)
-    }
-
-    fn lying_ids(&self) -> Vec<GemId> {
-        self.gems
-            .values()
-            .filter(|gem| !gem.magnet)
-            .map(|gem| gem.id)
-            .collect()
     }
 
     fn nearest_lying_from(&self, to: GemId, reach_squared: Option<u128>) -> Option<GemId> {
@@ -596,77 +574,231 @@ impl ExperienceGemStore {
         slot.worth_xp = worth_xp;
         Ok(())
     }
+}
 
-    /// Source `foldGem` over this bounded floor's lying (non-magnetized)
-    /// gems. Returns the lone farthest gem when it is the only lying gem and
-    /// must be absorbed by the newly spawned gem (already removed here);
-    /// returns `None` when a merge happened or no lying gem existed.
-    fn fold_lying(
-        &mut self,
-        hero_position: WorldPoint,
-    ) -> Result<Option<ExperienceGem>, PickupError> {
-        let mut queue = self.lying_ids();
-        if queue.is_empty() {
-            return Ok(None);
-        }
-        // Source sorts by distance from the hero descending with a stable
-        // sort over world.pickups; explicit ID tie-break preserves insertion
-        // order without relying on sort stability.
-        queue.sort_by(|left, right| {
-            let left_d2 = self
-                .gems
-                .get(left)
-                .map_or(0, |gem| gem.position.squared_distance(hero_position));
-            let right_d2 = self
-                .gems
-                .get(right)
-                .map_or(0, |gem| gem.position.squared_distance(hero_position));
-            right_d2.cmp(&left_d2).then_with(|| left.cmp(right))
-        });
-        for far in queue {
-            let far_gem = match self.gems.get(&far) {
-                Some(gem) => *gem,
-                None => continue,
-            };
-            if far_gem.magnet {
-                continue;
-            }
-            if let Some(near) = self.nearest_lying_from(far, Some(MERGE_REACH_SQUARED_RAW)) {
-                self.fold_take(far, near)?;
-                return Ok(None);
-            }
-        }
+/// Ephemeral source `mergeQueue`: candidate gem IDs captured at the first
+/// capped spawn of a frame, sorted farthest-first from the frame hero, plus
+/// the source `next` cursor. Never serialized and never part of the store.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MergeQueue {
+    candidates: Vec<GemId>,
+    cursor: usize,
+}
 
-        // Every gem lies alone: source `farthest` picks the greatest squared
-        // distance from the hero, keeping the earlier insertion order on ties
-        // (`d2 > most` walking world.pickups).
-        let mut farthest: Option<(GemId, u128)> = None;
-        for gem in self.gems.values() {
-            if gem.magnet {
-                continue;
-            }
-            let d2 = gem.position.squared_distance(hero_position);
-            let replace = match farthest {
-                None => true,
-                Some((_, best)) => d2 > best,
-            };
-            if replace {
-                farthest = Some((gem.id, d2));
-            }
-        }
-        let Some((farthest_id, _)) = farthest else {
-            return Ok(None);
-        };
-        if let Some(into) = self.nearest_lying_from(farthest_id, None) {
-            self.fold_take(into, farthest_id)?;
-            return Ok(None);
-        }
-        let removed = self
-            .gems
-            .remove(&farthest_id)
-            .ok_or(PickupError::InvalidGemId)?;
-        Ok(Some(removed))
+/// Typed guard owning one `Playing` tick's ephemeral merge queue.
+///
+/// Borrows the gem store mutably so spawns and pickup steps in the same frame
+/// cannot bypass the shared cursor or retain it after the frame ends. The
+/// source `world.time` boundary is the frame boundary: create one
+/// `PickupFrame` at the start of a Playing tick, route all kill
+/// `PickupCommand::SpawnGem` / `KillNotice` spawns and the pickup step
+/// through it, then drop it at tick end. Paused, level-up and dead ticks do
+/// not create a frame; a restored store always begins a fresh frame just like
+/// source's new `world` object forcing `mergeQueue` rebuild.
+pub struct PickupFrame<'a> {
+    store: &'a mut ExperienceGemStore,
+    hero_position: WorldPoint,
+    merge_queue: Option<MergeQueue>,
+}
+
+impl PickupFrame<'_> {
+    /// Hero world position captured at frame start (used for source fold
+    /// ordering and fallback farthest-from-hero selection, and for the
+    /// pickup step).
+    pub const fn hero_position(&self) -> WorldPoint {
+        self.hero_position
     }
+
+    /// Read-only view of the authoritative store.
+    pub const fn store(&self) -> &ExperienceGemStore {
+        self.store
+    }
+
+    /// Spawn an XP gem at `position` within this frame, using the frame's
+    /// hero position for source `MAX_GEMS` fold ordering.
+    ///
+    /// Atomically validates positive bounded `value_xp`/`worth_xp`, allocates
+    /// the next checked stable ID, applies source `foldGem` (with the frame's
+    /// retained queue/cursor) at the cap, and appends at the stable end.
+    /// Spawning never grants experience; only a later [`Self::step`]
+    /// collection does. Any failure leaves the store and frame cursor
+    /// unchanged.
+    pub fn spawn_gem(
+        &mut self,
+        position: WorldPoint,
+        value_xp: u64,
+        worth_xp: u64,
+    ) -> Result<GemId, PickupError> {
+        validate_amount("value_xp", value_xp)?;
+        validate_amount("worth_xp", worth_xp)?;
+        self.store.validate()?;
+
+        let mut staged_store = self.store.clone();
+        let mut staged_queue = self.merge_queue.clone();
+        let mut spawned_value = value_xp;
+        let mut spawned_worth = worth_xp;
+        if staged_store.gems.len() >= MAX_GEMS
+            && let Some(folded) =
+                fold_gem_in_frame(&mut staged_store, &mut staged_queue, self.hero_position)?
+        {
+            spawned_value = checked_add_amount(spawned_value, folded.value_xp)?;
+            spawned_worth = checked_add_amount(spawned_worth, folded.worth_xp)?;
+        }
+
+        let raw_id = staged_store.next_id;
+        let next_id = raw_id
+            .checked_add(1)
+            .filter(|value| *value <= MAX_SAFE_INTEGER)
+            .ok_or(PickupError::MaxSafeIdOverflow)?;
+        validate_amount("spawned value_xp", spawned_value)?;
+        validate_amount("spawned worth_xp", spawned_worth)?;
+        let id = GemId(raw_id);
+        if staged_store.gems.contains_key(&id) {
+            return Err(PickupError::DuplicateGemId);
+        }
+        staged_store.gems.insert(
+            id,
+            ExperienceGem {
+                id,
+                position,
+                value_xp: spawned_value,
+                worth_xp: spawned_worth,
+                magnet: false,
+            },
+        );
+        staged_store.next_id = next_id;
+        staged_store.validate()?;
+        *self.store = staged_store;
+        self.merge_queue = staged_queue;
+        Ok(id)
+    }
+
+    /// Apply the public monster-phase [`PickupCommand::SpawnGem`] output
+    /// within this frame, preserving its `position`, `value_xp` and
+    /// `worth_xp` unchanged.
+    pub fn spawn_from_pickup_command(
+        &mut self,
+        command: PickupCommand,
+    ) -> Result<GemId, PickupError> {
+        match command {
+            PickupCommand::SpawnGem {
+                position,
+                value_xp,
+                worth_xp,
+            } => self.spawn_gem(position, u64::from(value_xp), u64::from(worth_xp)),
+        }
+    }
+
+    /// Apply an ordinary kill's public [`KillNotice`] as the source
+    /// `spawnGem(world, e.x, e.y, xp, xp)` row within this frame: `spot`
+    /// position and `experience_points` as both value and worth. No XP is
+    /// awarded directly.
+    pub fn spawn_from_kill_notice(&mut self, notice: &KillNotice) -> Result<GemId, PickupError> {
+        let xp = u64::from(notice.experience_points);
+        self.spawn_gem(notice.spot, xp, xp)
+    }
+
+    /// Advance the pickup/XP phase for this frame using its hero position.
+    /// See [`step_pickups`] for exact eligibility, magnet, collection and
+    /// level-progress rules; blocked play states leave the store, progress
+    /// and this frame's fold queue untouched.
+    pub fn step(
+        &mut self,
+        progress: &mut ExperienceProgress,
+        eligibility: MotionEligibility,
+    ) -> Result<PickupStepResult, PickupError> {
+        step_pickups(self.store, progress, self.hero_position, eligibility)
+    }
+}
+
+fn build_merge_queue(store: &ExperienceGemStore, hero_position: WorldPoint) -> MergeQueue {
+    let mut candidates: Vec<GemId> = store
+        .gems
+        .values()
+        .filter(|gem| !gem.magnet)
+        .map(|gem| gem.id)
+        .collect();
+    // Source `gems.sort((a, b) => d2(b) - d2(a))` over world.pickups order:
+    // descending hero distance, stable so insertion/ascending-ID order breaks
+    // ties.
+    candidates.sort_by(|left, right| {
+        let left_d2 = store
+            .gems
+            .get(left)
+            .map_or(0, |gem| gem.position.squared_distance(hero_position));
+        let right_d2 = store
+            .gems
+            .get(right)
+            .map_or(0, |gem| gem.position.squared_distance(hero_position));
+        right_d2.cmp(&left_d2).then_with(|| left.cmp(right))
+    });
+    MergeQueue {
+        candidates,
+        cursor: 0,
+    }
+}
+
+/// Exact source `foldGem` over a frame's retained [`MergeQueue`]. Returns the
+/// lone farthest gem when it must be absorbed by the newly spawned gem (it
+/// has already been removed from `store`), or `None` when a merge happened or
+/// no lying gem existed.
+fn fold_gem_in_frame(
+    store: &mut ExperienceGemStore,
+    queue_slot: &mut Option<MergeQueue>,
+    hero_position: WorldPoint,
+) -> Result<Option<ExperienceGem>, PickupError> {
+    if queue_slot.is_none() {
+        *queue_slot = Some(build_merge_queue(store, hero_position));
+    }
+    let Some(queue) = queue_slot.as_mut() else {
+        return Err(PickupError::InvalidGemId);
+    };
+
+    while queue.cursor < queue.candidates.len() {
+        let far_id = queue.candidates[queue.cursor];
+        let is_lying = store.gems.get(&far_id).is_some_and(|gem| !gem.magnet);
+        if is_lying
+            && let Some(near_id) = store.nearest_lying_from(far_id, Some(MERGE_REACH_SQUARED_RAW))
+        {
+            // Source take(world, far, near): the far candidate absorbs
+            // the nearer gem and the cursor is NOT advanced.
+            store.fold_take(far_id, near_id)?;
+            return Ok(None);
+        }
+        queue.cursor += 1;
+    }
+
+    // Queue exhausted: source fallback scans every currently lying gem
+    // (including any spawned earlier in this frame) for the farthest from the
+    // hero, keeping the earliest insertion/ID on ties (`d2 > most`).
+    let mut farthest: Option<(GemId, u128)> = None;
+    for gem in store.gems.values() {
+        if gem.magnet {
+            continue;
+        }
+        let d2 = gem.position.squared_distance(hero_position);
+        let replace = match farthest {
+            None => true,
+            Some((_, best)) => d2 > best,
+        };
+        if replace {
+            farthest = Some((gem.id, d2));
+        }
+    }
+    let Some((farthest_id, _)) = farthest else {
+        return Ok(None);
+    };
+    if let Some(into_id) = store.nearest_lying_from(farthest_id, None) {
+        // Source take(world, into, farthest): the nearest gem absorbs the
+        // farthest gem, which leaves the floor.
+        store.fold_take(into_id, farthest_id)?;
+        return Ok(None);
+    }
+    let removed = store
+        .gems
+        .remove(&farthest_id)
+        .ok_or(PickupError::InvalidGemId)?;
+    Ok(Some(removed))
 }
 
 impl Serialize for ExperienceGemStore {
@@ -1012,6 +1144,11 @@ impl PickupStepResult {
 /// removals) and progress unchanged. A non-`Allowed` state returns an
 /// `advanced = false` blocked result without validating or mutating state,
 /// matching the controller loop that never calls `stepWorld` outside Playing.
+///
+/// Spawning in the same tick should go through [`ExperienceGemStore::begin_frame`]
+/// and [`PickupFrame::step`] so the ephemeral fold queue shares the tick
+/// lifetime; this free function advances only pickup/XP state and does not
+/// inspect or mutate any frame queue.
 pub fn step_pickups(
     store: &mut ExperienceGemStore,
     progress: &mut ExperienceProgress,
