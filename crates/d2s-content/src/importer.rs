@@ -290,7 +290,7 @@ fn load_verified_source(
                 BuildPin::Found { build, commit } => SourceBuild::from_game_build(&build, &commit)?,
             };
             let source = spec.bind_verified_source(bytes.as_slice(), build)?;
-            let normalized = normalize_text(&text);
+            let normalized = normalize_text(&text, &label)?;
             Ok(LoadedSource {
                 source,
                 html: Some(text),
@@ -371,7 +371,7 @@ fn source_html<'a>(source: &'a LoadedSource, label: &str) -> Result<&'a str, Con
     })
 }
 
-fn find_class_row(
+pub(crate) fn find_class_row(
     tables: &[Vec<Vec<String>>],
     header_prefix: &[&str],
     class_id: &str,
@@ -437,7 +437,7 @@ fn find_class_row(
     Ok(matches[0].clone())
 }
 
-fn parse_integer_cell(value: &str, label: &str) -> Result<u64, ContentError> {
+pub(crate) fn parse_integer_cell(value: &str, label: &str) -> Result<u64, ContentError> {
     if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
         return Err(importer_error(
             "EXTRACTOR_VALUE_NOT_INTEGER",
@@ -541,7 +541,7 @@ fn combined_text(sources: &[&LoadedSource], label: &str) -> Result<String, Conte
     Ok(texts.join(" \u{0001} "))
 }
 
-fn require_unique_sentence(
+pub(crate) fn require_unique_sentence(
     text: &str,
     needle: &str,
     label: &str,
@@ -712,6 +712,19 @@ fn extract_initial_skills(
     })
 }
 
+fn source_evidence_list<'a>(
+    sources: &'a [&'a LoadedSource],
+    label: &str,
+) -> Result<Vec<(&'a str, &'a str)>, ContentError> {
+    let mut list = Vec::with_capacity(sources.len());
+    for source in sources {
+        let id = source.source.id().as_str();
+        let html = source_html(source, label)?;
+        list.push((id, html));
+    }
+    Ok(list)
+}
+
 fn extract_record_data(
     spec: &RecordSpec,
     sources: &[&LoadedSource],
@@ -719,6 +732,16 @@ fn extract_record_data(
     match spec.extractor() {
         Extractor::WikiClassTableAttributes => extract_class_attributes(spec, sources),
         Extractor::WikiClassTableStartingLife => extract_class_starting_life(spec, sources),
+        Extractor::WikiClassTableMana => {
+            let label = source_label(sources);
+            let html_sources = source_evidence_list(sources, &label)?;
+            crate::sorceress::extract_class_mana(spec, &html_sources)
+        }
+        Extractor::WikiSkillPagesOpeningSkills => {
+            let label = source_label(sources);
+            let html_sources = source_evidence_list(sources, &label)?;
+            crate::sorceress::extract_opening_skills(spec, &html_sources)
+        }
         Extractor::WikiRunFirstHand => {
             let label = source_label(sources);
             extract_first_hand(sources, &label)

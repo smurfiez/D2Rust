@@ -1,0 +1,85 @@
+{
+  "schema": "d2rust.content-input/1",
+  "mode": "normalize",
+  "description": "Dedicated Sorceress opening-evidence input for build 20261224.1 (commit b9cdbd537): class-scoped initial mana (class.initial_mana) from the pinned wiki attributes and stats pages, and the three basic normal opening skills (class.opening_skills: Fire Bolt, Charged Bolt, Ice Bolt) from the pinned Sorceress skills index and skill pages. The typed extractors verify page headers, level rows and caption claims against source-verified Sorceress rules; sourced decimals are kept as canonical decimal strings with an explicit evidence tag and source-double match flag. No tick rounding, modifiers, gear, synergies, boss modes, Energy Shield, debug pool or Diablo II mana cost metadata is in scope. This manifest is validated by the Rust d2s-content crate only; the legacy four-record Node helper does not support these record types.",
+  "reference": {
+    "product": "D2 Survivors",
+    "build": "20261224.1",
+    "commit": "b9cdbd537",
+    "kit_id": "20261224.1-b9cdbd537-2cb7169d4143",
+    "kit_sha256": "2cb7169d4143b226bd4b7f2990aecbb0a39fbad4cf5343d2d342413217ac7b98"
+  },
+  "require_build_match": true,
+  "sources": [
+    {
+      "id": "wiki.attributes",
+      "kind": "wiki-html",
+      "uri": "d2-survivors-web/extracted/desktop/dist/web/wiki/attributes/index.html",
+      "sha256": "363331ae49aa848e967d9ed50fd3657a1e1237ab51386beb88527e66dfffc9db",
+      "bytes": 84299
+    },
+    {
+      "id": "wiki.stats",
+      "kind": "wiki-html",
+      "uri": "d2-survivors-web/extracted/desktop/dist/web/wiki/stats/index.html",
+      "sha256": "d2c3ce31091471ff9f71d36423d8eb79ba7f945b06faae0192d24c1007d4c332",
+      "bytes": 107229
+    },
+    {
+      "id": "wiki.sorceress-skills",
+      "kind": "wiki-html",
+      "uri": "d2-survivors-web/extracted/desktop/dist/web/wiki/skills/sorceress/index.html",
+      "sha256": "038cf72c722a912d8fcf8e281af5e1502d65fad8ab91bc8b4b1e6a65beec18a3",
+      "bytes": 93743
+    },
+    {
+      "id": "wiki.fire-bolt",
+      "kind": "wiki-html",
+      "uri": "d2-survivors-web/extracted/desktop/dist/web/wiki/skills/sorceress/fire-bolt/index.html",
+      "sha256": "f56142a511c86c0f4938cc73513efbc31eb19adbdb09462528a11a6ba055b4b2",
+      "bytes": 73861
+    },
+    {
+      "id": "wiki.charged-bolt",
+      "kind": "wiki-html",
+      "uri": "d2-survivors-web/extracted/desktop/dist/web/wiki/skills/sorceress/charged-bolt/index.html",
+      "sha256": "b5d066c7d6014c2a14d4a793a9d84f1fb284ed7ee92c1dc55b1c2ba2c7887c56",
+      "bytes": 74256
+    },
+    {
+      "id": "wiki.ice-bolt",
+      "kind": "wiki-html",
+      "uri": "d2-survivors-web/extracted/desktop/dist/web/wiki/skills/sorceress/ice-bolt/index.html",
+      "sha256": "4597d7d281abf1712ec1f96b69a57e6048604bb89621736ed328a135f0584c4e",
+      "bytes": 74704
+    }
+  ],
+  "records": [
+    {
+      "id": "sorceress.initial_mana",
+      "type": "class.initial_mana",
+      "extractor": "wiki.class_table.initial_mana",
+      "sources": [
+        "wiki.attributes",
+        "wiki.stats"
+      ],
+      "args": {
+        "class_id": "sorceress"
+      }
+    },
+    {
+      "id": "sorceress.opening_skills",
+      "type": "class.opening_skills",
+      "extractor": "wiki.skill_pages.opening_skills",
+      "sources": [
+        "wiki.sorceress-skills",
+        "wiki.fire-bolt",
+        "wiki.charged-bolt",
+        "wiki.ice-bolt"
+      ],
+      "args": {
+        "class_id": "sorceress"
+      }
+    }
+  ]
+}

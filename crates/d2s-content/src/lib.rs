@@ -53,6 +53,7 @@ pub mod native_fs;
 pub mod pin;
 pub mod policy;
 pub mod records;
+pub mod sorceress;
 pub mod types;
 pub(crate) mod wiki;
 
@@ -93,6 +94,12 @@ pub use policy::{
 };
 pub use records::{
     ContentRecord, Extractor, RecordData, RecordFact, RecordSpec, RecordType, compute_record_hash,
+};
+pub use sorceress::{
+    CLASS_MANA_RECORD_SUFFIX, CLASS_OPENING_SKILLS_RECORD_SUFFIX, CastRng, ChargedBoltRng,
+    ClassManaData, CollisionRule, DecimalEvidence, ManaGlobeBehavior, OpeningSkillData,
+    OpeningSkillId, OpeningSkillsData, SORCERESS_CLASS_ID, SimulationStream, SkillTree,
+    SorceressOpeningContent, SourcedDecimal, TARGET_RANGE_UNITS, TargetRangeComparison,
 };
 pub use types::{
     ClassId, MAX_SAFE_INTEGER, RecordId, Sha256Hex, SourceId, is_valid_class_id,
