@@ -11,7 +11,7 @@
 //! grounded projection are rejected typed and never become Normal actors.
 //!
 //! Animation is transported as the typed client [`ClientAnimation`] availability
-//! contract (frame protocol v5):
+//! contract (frame protocol v6; animation availability carried from v5):
 //! - the hero has no authoritative animation timeline and reports
 //!   `ProjectionField::Unavailable(AnimationStateNotModelled)`, mapped honestly to
 //!   `ClientAnimation::Unavailable(AnimationUnavailable::HeroAnimationNotModelled)`;
@@ -65,13 +65,16 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::sync::Arc;
 
+use d2s_client_api::normal_offer::NormalOfferIdentity;
 use d2s_client_api::{
     AnimState, AnimationUnavailable, Appearance, CANONICAL_TICK_DURATION, CardOfferUi,
     ClientAnimation, ClientTimedAttackState, Facing, FacingError, FixedCoord, GenerationId, HudUi,
-    LevelUpUi, MAX_TIMED_PROJECTILE_CLOCK_UNITS, Position, ProjectedEntity, ReadOnlyProjectionView,
-    SessionId, Tick, TickDuration, TimedAttackError, TimedAttackFrameRate, TimedAttackMode,
-    TimedProjectileError, UiSchemaError, UiScreen, UiSnapshot, UiTextId, VisualId,
+    LevelUpUi, MAX_TIMED_PROJECTILE_CLOCK_UNITS, Position, ProjectedEntity, ProtocolError,
+    ReadOnlyProjectionView, SessionId, SnapshotId, Tick, TickDuration, TimedAttackError,
+    TimedAttackFrameRate, TimedAttackMode, TimedProjectileError, UiSchemaError, UiScreen,
+    UiSnapshot, UiTextId, VisualId, validate_ui_snapshot,
 };
 use d2s_sim::game::{
     GameModeKind, LevelUpOffer, NormalFixtureOpening, NormalProfileIdentity,
@@ -95,6 +98,10 @@ use d2s_sim::{
     TIME_UNITS_PER_TICK,
 };
 
+use crate::normal_offer_presentation::{
+    NormalOfferNotPresentReason, NormalOfferPresentation, NormalOfferPresentationError,
+    NormalOfferPresentationOutcome, map_normal_offer_presentation,
+};
 use crate::projectile_projection::{
     NormalProjectileBoundary, NormalProjectileBoundaryItem, NormalProjectileProjectionError,
     project_normal_world_view, timed_projectile_state,
@@ -234,66 +241,6 @@ impl NormalLevelUpOfferFacts {
     /// Look up one offered card by its exact zero-based index.
     pub fn card(&self, index: u8) -> Option<&NormalLevelUpCardFacts> {
         self.cards.iter().find(|card| card.index == index)
-    }
-}
-
-/// Immutable captured unsupported-presentation scene for a bounded Normal level-2
-/// offer: exact same-view offer facts plus frame metadata (session, generation, tick,
-/// canonical tick duration) and UI revision of the attempted publication.
-///
-/// The sealed client UI protocol (`UiScreen::LevelUp(LevelUpUi { offers })` with
-/// [`CardOfferUi`]) has no normal-offer kind, epoch or canonical card-key fields and the
-/// host owns no visual/title/description catalog for the ten level-2 card identities, so
-/// publication returns this typed unsupported presentation rather than fabricating an
-/// ambiguous empty/opening-looking frame. No frame is sealed or published.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct NormalLevelUpOfferPresentation {
-    meta: NormalFrameMeta,
-    ui_revision: u64,
-    offer: NormalLevelUpOfferFacts,
-}
-
-impl NormalLevelUpOfferPresentation {
-    pub(crate) const fn new(
-        meta: NormalFrameMeta,
-        ui_revision: u64,
-        offer: NormalLevelUpOfferFacts,
-    ) -> Self {
-        Self {
-            meta,
-            ui_revision,
-            offer,
-        }
-    }
-
-    /// Exact same-view frame metadata of the unsupported publication attempt.
-    pub const fn meta(&self) -> NormalFrameMeta {
-        self.meta
-    }
-
-    /// Exact same-view session identity.
-    pub const fn session(&self) -> SessionId {
-        self.meta.session
-    }
-
-    /// Exact same-view generation identity.
-    pub const fn generation(&self) -> GenerationId {
-        self.meta.generation
-    }
-
-    /// Exact same-view authoritative tick.
-    pub const fn tick(&self) -> Tick {
-        self.meta.tick
-    }
-
-    /// Exact same-view authoritative UI revision (the revision an input event must carry).
-    pub const fn ui_revision(&self) -> u64 {
-        self.ui_revision
-    }
-
-    /// The immutable bounded Normal level-2 offer facts captured from that same view.
-    pub const fn offer(&self) -> &NormalLevelUpOfferFacts {
-        &self.offer
     }
 }
 
@@ -505,14 +452,22 @@ pub enum NormalProjectionError {
     ProjectileClockOutOfRange {
         tick: u64,
     },
-    /// Explicit typed unsupported presentation for a bounded Normal level-2 offer:
-    /// the sealed client UI protocol has no offer-kind/epoch/canonical card-key fields
-    /// and the host owns no visual/title/description catalog for the ten level-2 card
-    /// identities. No frame is fabricated or published; immutable same-view offer facts,
-    /// metadata and UI revision are carried here.
-    UnsupportedNormalLevelUpPresentation(Box<NormalLevelUpOfferPresentation>),
+    /// A bounded Normal level-2 offer cannot be projected without the real
+    /// publisher's next snapshot sequence: forming a checked `NormalOfferIdentity`
+    /// requires that exact sequence (or an exhausted publisher has no next frame),
+    /// and inspection outside a publication context must not fabricate one.
+    NormalOfferSnapshotSequenceUnavailable,
+    /// Typed failure from the checked same-view Normal offer mapping
+    /// (`capture_normal_offer_authority` / `map_normal_offer_presentation`).
+    NormalOffer(Box<NormalOfferPresentationError>),
+    /// The checked same-view mapping reported no normal offer even though the
+    /// authoritative UI projection was a normal level-up screen (for example a
+    /// dead hero or incoherent state). Never collapsed into an opening/HUD screen.
+    NormalOfferNotPresent(NormalOfferNotPresentReason),
+    /// Complete embedded Normal offer UI failed full frame/UI v6 validation.
+    InvalidNormalOfferUi(Box<ProtocolError>),
     /// A bounded Normal level-2 offer's authoritative hand/runtime/application state was
-    /// incoherent; it is never defaulted or guessed.
+    /// incoherent in the legacy read-only fact capture; never defaulted or guessed.
     InvalidNormalLevelUpOffer(NormalOfferError),
 }
 
@@ -614,14 +569,19 @@ impl fmt::Display for NormalProjectionError {
                 f,
                 "authoritative tick {tick} absolute clock exceeds the bounded projectile clock domain"
             ),
-            Self::UnsupportedNormalLevelUpPresentation(presentation) => write!(
-                f,
-                "normal level-2 offer presentation is explicitly unsupported at tick {} (epoch {}, {} immutable offered cards, skip remaining {}): the sealed client UI protocol has no normal-offer kind/epoch/canonical card-key mapping; no frame is fabricated or published",
-                presentation.tick().0,
-                presentation.offer().offer_epoch().get(),
-                presentation.offer().len(),
-                presentation.offer().skip_remaining()
+            Self::NormalOfferSnapshotSequenceUnavailable => f.write_str(
+                "normal level-2 offer projection requires the real publisher's next snapshot sequence; no checked NormalOfferIdentity is fabricated",
             ),
+            Self::NormalOffer(error) => {
+                write!(f, "normal level-2 offer mapping failed: {error}")
+            }
+            Self::NormalOfferNotPresent(reason) => write!(
+                f,
+                "normal level-2 offer mapping reported no present offer for a level-up screen: {reason:?}"
+            ),
+            Self::InvalidNormalOfferUi(error) => {
+                write!(f, "embedded normal level-2 offer UI failed full v6 validation: {error}")
+            }
             Self::InvalidNormalLevelUpOffer(error) => {
                 write!(f, "invalid normal level-up offer: {error}")
             }
@@ -643,7 +603,7 @@ impl From<NormalProjectileProjectionError> for NormalProjectionError {
 /// and action clock come from the public read-only `MonsterDefinition` timing
 /// and `NormalWorldActorView` at this tick (source time is 30,000 units per
 /// second). These are the same exact facts carried losslessly by frame protocol
-/// v5 `ClientAnimation::TimedAttack`; this sidecar boundary remains available
+/// v6 `ClientAnimation::TimedAttack` (availability carries from v5); this sidecar boundary remains available
 /// for host inspection and is never a rounded `AnimState`. Protocol/host
 /// presentation availability only — not live Classic attack rendering
 /// acceptance.
@@ -900,8 +860,23 @@ pub fn frame_meta(view: &GameView<'_>) -> Result<NormalFrameMeta, NormalProjecti
 /// converted, and a non-hero input without a genuine
 /// `NormalWorldActorProjection` fails typed.
 pub fn inspect_view(view: &GameView<'_>) -> Result<NormalInspection, NormalProjectionError> {
+    inspect_view_with_sequence(view, None)
+}
+
+/// Same read-only inspection with an optional next publisher snapshot
+/// sequence. A bounded Normal level-2 offer requires that exact sequence to
+/// form a checked `NormalOfferIdentity`; callers with a real host publisher
+/// pass `publisher.next_sequence()`. Without one (or when exhausted) the
+/// inspection fails typed with
+/// [`NormalProjectionError::NormalOfferSnapshotSequenceUnavailable`] instead
+/// of fabricating an identity. Non-offer screens ignore the sequence.
+pub(crate) fn inspect_view_with_sequence(
+    view: &GameView<'_>,
+    next_sequence: Option<u64>,
+) -> Result<NormalInspection, NormalProjectionError> {
     let meta = frame_meta(view)?;
-    let ui = client_ui(view)?;
+    let mapped_ui = client_ui_with_sequence(view, next_sequence)?;
+    let ui = mapped_ui.ui;
     let (mut entity_views, actors) = collect_entity_views(view, None)?;
     let hero_index = entity_views
         .iter()
@@ -960,6 +935,7 @@ pub struct NormalProjectionView<'a> {
     entities: Vec<(DomainEntityKey, ProjectedEntity)>,
     ui: UiSnapshot,
     actors: NormalActorBoundary,
+    normal_offer: Option<NormalOfferPresentation>,
 }
 
 impl fmt::Debug for NormalProjectionView<'_> {
@@ -983,8 +959,31 @@ impl<'a> NormalProjectionView<'a> {
         view: GameView<'a>,
         animation_facts: &NormalAnimationFacts,
     ) -> Result<Self, NormalProjectionError> {
+        Self::try_new_with_sequence(view, animation_facts, None)
+    }
+
+    /// Publication-only projection with the real host publisher's next
+    /// snapshot sequence. Used by [`crate::NormalController`] immediately
+    /// before publication so a bounded Normal level-2 offer is mapped once from
+    /// this same `GameView` borrow into a checked `NormalOfferFrame` bound to
+    /// that exact sequence/tick/UI revision. The returned view carries the
+    /// same-view immutable `NormalOfferPresentation` for sealed-frame binding
+    /// after the publisher commits.
+    pub(crate) fn try_new_for_publication(
+        view: GameView<'a>,
+        animation_facts: &NormalAnimationFacts,
+        next_sequence: u64,
+    ) -> Result<Self, NormalProjectionError> {
+        Self::try_new_with_sequence(view, animation_facts, Some(next_sequence))
+    }
+
+    fn try_new_with_sequence(
+        view: GameView<'a>,
+        animation_facts: &NormalAnimationFacts,
+        next_sequence: Option<u64>,
+    ) -> Result<Self, NormalProjectionError> {
         let meta = frame_meta(&view)?;
-        let ui = client_ui(&view)?;
+        let mapped_ui = client_ui_with_sequence(&view, next_sequence)?;
         let (entity_views, actors) = collect_entity_views(&view, Some(animation_facts))?;
         let mut entities = Vec::with_capacity(entity_views.len());
         for (key, entity) in entity_views {
@@ -1003,9 +1002,23 @@ impl<'a> NormalProjectionView<'a> {
             view,
             meta,
             entities,
-            ui,
+            ui: mapped_ui.ui,
             actors,
+            normal_offer: mapped_ui.normal_offer,
         })
+    }
+
+    /// Same-view checked Normal offer presentation constructed for this
+    /// publication attempt, if the authoritative state is a bounded Normal
+    /// level-2 offer.
+    pub(crate) fn normal_offer_presentation(&self) -> Option<&NormalOfferPresentation> {
+        self.normal_offer.as_ref()
+    }
+
+    /// Consume the projection and take the same-view Normal offer presentation
+    /// for post-publication sealed-frame binding.
+    pub(crate) fn into_normal_offer_presentation(self) -> Option<NormalOfferPresentation> {
+        self.normal_offer
     }
 
     pub fn meta(&self) -> NormalFrameMeta {
@@ -1073,7 +1086,7 @@ pub(crate) fn absolute_clock_units_for_tick(tick_raw: u64) -> Result<i64, Normal
 
 /// Build the canonical projected entity for one authoritative mapped projectile
 /// at `tick`: exact raw position/facing, closed semantic projectile appearance
-/// (never hero/monster) and strict frame protocol v5 `TimedProjectile` timing.
+/// (never hero/monster) and strict frame protocol v6 `TimedProjectile` timing.
 pub(crate) fn projectile_projected_entity(
     item: &NormalProjectileBoundaryItem,
     tick: d2s_sim::Tick,
@@ -1349,7 +1362,8 @@ fn convert_actor(
             }
             // Preserve the exact verified source timing (definition fps/event
             // frame and read-only world action clock) and carry it losslessly as
-            // the frame protocol v5 source-timed attack variant.
+            // the frame protocol v6 source-timed attack availability variant
+            // (animation tags carried from v5).
             let timing = actor_attack_timing(
                 combat_world,
                 key,
@@ -1437,7 +1451,7 @@ fn actor_attack_timing(
 }
 
 /// Map exact preserved authoritative attack timing into the strictly validated
-/// client frame protocol v5 timed-attack state. No timing is rounded, clamped
+/// client frame protocol v6 timed-attack state. No timing is rounded, clamped
 /// or inferred: genuine incompatibilities are typed errors.
 fn map_actor_attack_animation(
     key: DomainEntityKey,
@@ -1526,41 +1540,102 @@ fn convert_hero(
     })
 }
 
-fn client_ui(view: &GameView<'_>) -> Result<UiSnapshot, NormalProjectionError> {
+struct MappedUi {
+    ui: UiSnapshot,
+    normal_offer: Option<NormalOfferPresentation>,
+}
+
+/// Map the authoritative UI projection into a complete client snapshot.
+///
+/// `next_sequence` is required only for a bounded Normal level-2 offer: its
+/// `UiScreen::NormalOffer` payload must carry a checked `NormalOfferIdentity`
+/// bound to that exact publication sequence, the authoritative canonical tick
+/// metadata and the actual view UI revision. Inspection without a publisher
+/// sequence (or an exhausted publisher) fails typed instead of fabricating an
+/// identity. Every other screen is independent of the sequence.
+fn client_ui_with_sequence(
+    view: &GameView<'_>,
+    next_sequence: Option<u64>,
+) -> Result<MappedUi, NormalProjectionError> {
     let input = view.ui_projection();
     let revision = input.revision.get();
-    let screen = match input.screen {
-        UiProjectionScreen::Hud(hud) => UiScreen::Hud(HudUi {
-            life: hud.life,
-            max_life: hud.max_life,
-            mana: require_ui_field(hud.mana, "mana")?,
-            max_mana: require_ui_field(hud.max_mana, "max_mana")?,
-            level: require_ui_field(hud.level, "level")?,
-            experience: require_ui_field(hud.experience, "experience")?,
-            experience_to_next: require_ui_field(hud.experience_to_next, "experience_to_next")?,
-            gold: require_ui_field(hud.gold, "gold")?,
-            kills: require_ui_field(hud.kills, "kills")?,
-            elapsed_ticks: hud.elapsed_ticks,
-        }),
+    match input.screen {
+        UiProjectionScreen::Hud(hud) => {
+            let screen = UiScreen::Hud(HudUi {
+                life: hud.life,
+                max_life: hud.max_life,
+                mana: require_ui_field(hud.mana, "mana")?,
+                max_mana: require_ui_field(hud.max_mana, "max_mana")?,
+                level: require_ui_field(hud.level, "level")?,
+                experience: require_ui_field(hud.experience, "experience")?,
+                experience_to_next: require_ui_field(hud.experience_to_next, "experience_to_next")?,
+                gold: require_ui_field(hud.gold, "gold")?,
+                kills: require_ui_field(hud.kills, "kills")?,
+                elapsed_ticks: hud.elapsed_ticks,
+            });
+            let snapshot = UiSnapshot::new(revision, screen);
+            snapshot
+                .validate()
+                .map_err(NormalProjectionError::UiSchema)?;
+            Ok(MappedUi {
+                ui: snapshot,
+                normal_offer: None,
+            })
+        }
+        UiProjectionScreen::Pause => {
+            let snapshot = UiSnapshot::new(revision, UiScreen::Pause);
+            snapshot
+                .validate()
+                .map_err(NormalProjectionError::UiSchema)?;
+            Ok(MappedUi {
+                ui: snapshot,
+                normal_offer: None,
+            })
+        }
+        UiProjectionScreen::LevelUp(level) if level.offer == LevelUpOffer::NormalLevelUp => {
+            let sequence = next_sequence
+                .ok_or(NormalProjectionError::NormalOfferSnapshotSequenceUnavailable)?;
+            let meta = frame_meta(view)?;
+            let ui_revision = view.ui_revision().get();
+            let identity = NormalOfferIdentity::new(
+                SnapshotId::new(meta.session, meta.generation, sequence),
+                meta.tick,
+                ui_revision,
+            )
+            .map_err(|error| {
+                NormalProjectionError::NormalOffer(Box::new(
+                    NormalOfferPresentationError::InvalidIdentity(error),
+                ))
+            })?;
+            let presentation = match map_normal_offer_presentation(identity, view)
+                .map_err(|error| NormalProjectionError::NormalOffer(Box::new(error)))?
+            {
+                NormalOfferPresentationOutcome::Presentation(presentation) => *presentation,
+                NormalOfferPresentationOutcome::NotNormalOffer(reason) => {
+                    return Err(NormalProjectionError::NormalOfferNotPresent(reason));
+                }
+            };
+            let embedded = Arc::new(presentation.frame().clone());
+            let snapshot = UiSnapshot::new(ui_revision, UiScreen::NormalOffer(embedded));
+            snapshot
+                .validate()
+                .map_err(NormalProjectionError::UiSchema)?;
+            // Full frame/UI v6 validation: checked offer DTO invariants and
+            // identity.ui_revision == UiSnapshot.revision.
+            validate_ui_snapshot(&snapshot)
+                .map_err(|error| NormalProjectionError::InvalidNormalOfferUi(Box::new(error)))?;
+            Ok(MappedUi {
+                ui: snapshot,
+                normal_offer: Some(presentation),
+            })
+        }
         UiProjectionScreen::LevelUp(level) => {
-            if level.offer == LevelUpOffer::NormalLevelUp {
-                // No complete bounded mapping exists: the sealed Client UI LevelUp screen
-                // cannot encode the offer kind, immutable epoch or canonical card keys, and
-                // the host has no owned visual/title/description catalog for the ten level-2
-                // card identities. Return explicit typed unsupported presentation with the
-                // same-view immutable facts rather than publishing a misleading empty or
-                // opening-looking LevelUp screen.
-                let meta = frame_meta(view)?;
-                let offer = capture_normal_level_up_offer(view)?.ok_or(
-                    NormalProjectionError::InvalidNormalLevelUpOffer(
-                        NormalOfferError::NoOpenNormalOffer,
-                    ),
-                )?;
-                return Err(NormalProjectionError::UnsupportedNormalLevelUpPresentation(
-                    Box::new(NormalLevelUpOfferPresentation::new(meta, revision, offer)),
-                ));
-            }
-            UiScreen::LevelUp(LevelUpUi {
+            // Opening first-pick and the explicit legacy unsupported
+            // non-opening level-up keep their exact `UiScreen::LevelUp`
+            // mapping (opening cards unchanged; canonical empty offers list for
+            // the legacy unsupported state). Only the bounded Normal level-2
+            // offer maps to `UiScreen::NormalOffer` above.
+            let screen = UiScreen::LevelUp(LevelUpUi {
                 offers: level
                     .offers
                     .iter()
@@ -1571,15 +1646,17 @@ fn client_ui(view: &GameView<'_>) -> Result<UiSnapshot, NormalProjectionError> {
                         description: opening_skill_description_text_id(offer.skill),
                     })
                     .collect(),
+            });
+            let snapshot = UiSnapshot::new(revision, screen);
+            snapshot
+                .validate()
+                .map_err(NormalProjectionError::UiSchema)?;
+            Ok(MappedUi {
+                ui: snapshot,
+                normal_offer: None,
             })
         }
-        UiProjectionScreen::Pause => UiScreen::Pause,
-    };
-    let snapshot = UiSnapshot::new(revision, screen);
-    snapshot
-        .validate()
-        .map_err(NormalProjectionError::UiSchema)?;
-    Ok(snapshot)
+    }
 }
 
 fn require_ui_field<T: Copy>(

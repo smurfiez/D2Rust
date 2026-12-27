@@ -22,7 +22,8 @@ use bevy::render::render_resource::TextureFormat;
 use bevy::time::TimeUpdateStrategy;
 use d2s_bevy::classic::live_scene::{
     ClassicTimedAttackError, FALLEN1_ATTACK1_EVENT_FRAME, FALLEN1_ATTACK1_FRAMES_PER_DIRECTION,
-    FALLEN1_ATTACK2_EVENT_FRAME, FALLEN1_ATTACK2_FRAMES_PER_DIRECTION,
+    FALLEN1_ATTACK2_EVENT_FRAME, FALLEN1_ATTACK2_FRAMES_PER_DIRECTION, MAX_LIVE_ACTORS,
+    MAX_LIVE_FALLEN1_ACTORS,
 };
 use d2s_bevy::classic::visual::{
     ClassicFallen1Mode, ClassicFrameDiagnostics, ClassicHeroMode, ClassicLiveAnimationMetadata,
@@ -32,9 +33,9 @@ use d2s_bevy::classic::visual::{
 use d2s_bevy::presentation::view::{
     AnimSemanticView, AnimStateView, AnimationUnavailableView, AppearanceView, ClientAnimationView,
     DeltaView, EntityUpdateView, FacingView, GenerationId, KeyframeView, PositionView,
-    PresentationEntityId, PresentationEntityView, PresentationFrameView, ProjectileSkillView,
-    SessionId, SnapshotId, Tick, TickDurationView, TimedAttackModeView, TimedAttackView,
-    TimedProjectileView, UiSnapshotView, VerifiedPayloadDigest,
+    PresentationEntityId, PresentationEntityView, PresentationFrameView, PresentationPayloadView,
+    ProjectileSkillView, SessionId, SnapshotId, Tick, TickDurationView, TimedAttackModeView,
+    TimedAttackView, TimedProjectileView, UiSnapshotView, VerifiedPayloadDigest,
 };
 use d2s_bevy::{
     CLASSIC_LIVE_FLOOR_CELLS, CLASSIC_LIVE_PREPARED_PROFILES, ClassicDepthKey, ClassicFloorReport,
@@ -5178,4 +5179,298 @@ fn timed_projectile_animation_is_typed_atomically_unsupported_never_a_fake_pose(
             if *state == projectile_view
     ));
     assert_eq!(h3.actor_snaps().len(), 0);
+}
+
+fn cohort_frame(fallen_count: usize, seq: u64) -> PresentationFrameView {
+    let generation = GenerationId(0);
+    let mut entities = vec![hero_entity(
+        0,
+        generation,
+        0.0,
+        0.0,
+        FacingView::new(1.0, 0.0),
+        hero_unavailable(),
+    )];
+    let positions: [(f32, f32); 6] = [
+        (1.5, 4.0),
+        (2.5, -7.0),
+        (3.5, 3.0),
+        (4.5, 14.0),
+        (5.5, -3.0),
+        (6.5, 22.0),
+    ];
+    let facings = [
+        FacingView::new(0.0, 1.0),
+        FacingView::new(1.0, 0.0),
+        FacingView::new(0.0, -1.0),
+        FacingView::new(-1.0, 0.0),
+        FacingView::new(0.0, 1.0),
+        FacingView::new(1.0, 0.0),
+    ];
+    entities.extend((1..=fallen_count).map(|slot| {
+        if slot == 1 {
+            fallen_timed_entity(
+                slot as u32,
+                generation,
+                positions[slot - 1].0,
+                positions[slot - 1].1,
+                facings[slot - 1],
+                a1_view(0),
+            )
+        } else {
+            fallen_entity(
+                slot as u32,
+                generation,
+                positions[slot - 1].0,
+                positions[slot - 1].1,
+                facings[slot - 1],
+                fallen_unavailable(),
+            )
+        }
+    }));
+    keyframe_frame(
+        snapshot(9, 0, seq),
+        seq as u8,
+        entities,
+        UiSnapshotView::none(),
+    )
+}
+
+fn cohort_actor_infos(app: &mut App) -> Vec<ClassicLiveActorInfo> {
+    let world = app.world_mut();
+    let mut actors: Vec<_> = world
+        .query::<&ClassicLiveActorInfo>()
+        .iter(world)
+        .cloned()
+        .collect();
+    actors.sort_by_key(|actor| actor.presentation_id.slot);
+    actors
+}
+
+fn cohort_update(h: &mut LiveHarness, frame: PresentationFrameView) {
+    let snap = frame.header.snapshot;
+    h.push_pair(
+        frame,
+        staged_sidecar(snap, ClassicHeroMode::Neutral, ClassicFallen1Mode::Nu),
+    );
+}
+
+fn cohort_initial(count: usize) -> LiveHarness {
+    let mut h = LiveHarness::stub();
+    cohort_update(&mut h, cohort_frame(count, 1));
+    h.update(ZERO);
+    assert!(h.status().error().is_none());
+    assert_eq!(h.status().active().unwrap().actor_count, count + 1);
+    h
+}
+
+fn assert_cohort_immutable_positions(h: &mut LiveHarness, expected_actors: usize) {
+    let mut provider = StubProvider::new(live_metadata());
+    let positions = [
+        (1.5f32, 4.0f32),
+        (2.5, -7.0),
+        (3.5, 3.0),
+        (4.5, 14.0),
+        (5.5, -3.0),
+        (6.5, 22.0),
+    ];
+    let facings = [
+        (0.0, 1.0),
+        (1.0, 0.0),
+        (0.0, -1.0),
+        (-1.0, 0.0),
+        (0.0, 1.0),
+        (1.0, 0.0),
+    ];
+    let world = h.app.world_mut();
+    let mut actual: Vec<_> = world
+        .query::<(&ClassicLiveActorInfo, &Transform)>()
+        .iter(world)
+        .map(|(info, transform)| (info.clone(), transform.translation))
+        .collect();
+    actual.sort_by_key(|(info, _)| info.presentation_id.slot);
+    assert_eq!(actual.len(), expected_actors);
+    for (info, actual_position) in actual
+        .into_iter()
+        .filter(|(info, _)| info.role == ClassicLiveActorRole::Fallen1)
+    {
+        let index = info.presentation_id.slot as usize;
+        let (x, y) = positions[index - 1];
+        let (fx, fy) = facings[index - 1];
+        let facing = classic_facing(8, fx, fy).unwrap();
+        assert_eq!(info.direction, facing.sprite_direction);
+        let resolved = provider
+            .resolve_live_frame(info.profile, info.direction, info.frame)
+            .expect("explicit cohort resolved frame");
+        let expected = sprite_bevy_translation(
+            LogicalPoint::new(x, y),
+            resolved.center_offset,
+            actor_depth_z(y).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            actual_position,
+            Vec3::new(expected[0], expected[1], expected[2]),
+            "immutable placement for Fallen ID {index}"
+        );
+    }
+}
+
+#[test]
+fn cohort_representation_renders_every_immutable_actor_and_retires_per_id() {
+    let mut h = cohort_initial(5);
+    assert_eq!(MAX_LIVE_ACTORS, 6);
+    assert_eq!(MAX_LIVE_FALLEN1_ACTORS, 5);
+    let info = h.status().active().unwrap();
+    assert_eq!(
+        info.fallen1_profile,
+        Some(ClassicLiveProfile::fallen1(ClassicFallen1Mode::Attack1))
+    );
+    assert_cohort_immutable_positions(&mut h, 6);
+    let slots: Vec<_> = cohort_actor_infos(&mut h.app)
+        .into_iter()
+        .map(|actor| actor.presentation_id.slot)
+        .collect();
+    assert_eq!(slots, vec![0, 1, 2, 3, 4, 5]);
+    assert_eq!(h.bridge().entity_count(), 6);
+
+    // Retirement is strictly by immutable ID, never by appearance/role. Slot 2
+    // disappears while the other individual pose/placement identities survive.
+    let mut frame = cohort_frame(5, 2);
+    let PresentationPayloadView::Keyframe(ref mut keyframe) = frame.payload else {
+        panic!("complete cohort keyframe")
+    };
+    keyframe.entities.retain(|entity| entity.id.slot != 2);
+    cohort_update(&mut h, frame);
+    h.update(ZERO);
+    assert_eq!(h.status().active().unwrap().actor_count, 5);
+    let slots: Vec<_> = cohort_actor_infos(&mut h.app)
+        .into_iter()
+        .map(|actor| actor.presentation_id.slot)
+        .collect();
+    assert_eq!(slots, vec![0, 1, 3, 4, 5]);
+    assert_eq!(h.bridge().entity_count(), 5);
+    assert_cohort_immutable_positions(&mut h, 5);
+
+    // A hero-only frame is valid and removes the rest of the cohort. It does not
+    // collapse/collect or misuse the optional compact Fallen summary.
+    let mut frame = cohort_frame(5, 3);
+    let PresentationPayloadView::Keyframe(ref mut keyframe) = frame.payload else {
+        panic!("complete cohort keyframe")
+    };
+    keyframe.entities.retain(|entity| entity.id.slot == 0);
+    cohort_update(&mut h, frame);
+    h.update(ZERO);
+    assert_eq!(h.status().active().unwrap().actor_count, 1);
+    assert_eq!(cohort_actor_infos(&mut h.app).len(), 1);
+    assert!(h.status().active().unwrap().fallen1_profile.is_none());
+}
+
+#[test]
+fn cohort_cap_rejects_six_without_partial_actor_scene() {
+    let mut h = LiveHarness::stub();
+    cohort_update(&mut h, cohort_frame(6, 1));
+    h.update(ZERO);
+    let error = h.status().error().expect("declared cohort cap is typed");
+    assert!(
+        matches!(
+            error,
+            ClassicLiveSceneError::TooManyLiveActors {
+                role: ClassicLiveActorRole::Fallen1,
+                count: 6,
+                max: MAX_LIVE_FALLEN1_ACTORS,
+            }
+        ),
+        "unexpected cohort overflow error: {error:?}"
+    );
+    assert!(cohort_actor_infos(&mut h.app).is_empty());
+}
+
+#[test]
+fn normal_offer_pauses_fractional_clip_time_exactly_like_level_up() {
+    let mut h = LiveHarness::stub();
+    h.push_pair(
+        keyframe_frame(
+            snapshot(28, 0, 1),
+            1,
+            vec![
+                hero_entity(
+                    0,
+                    GenerationId(0),
+                    0.0,
+                    0.0,
+                    FacingView::new(1.0, 0.0),
+                    hero_unavailable(),
+                ),
+                fallen_entity(
+                    1,
+                    GenerationId(0),
+                    140.0,
+                    40.0,
+                    FacingView::new(0.0, 1.0),
+                    fallen_unavailable(),
+                ),
+            ],
+            UiSnapshotView::none(),
+        ),
+        staged_sidecar(
+            snapshot(28, 0, 1),
+            ClassicHeroMode::Neutral,
+            ClassicFallen1Mode::Nu,
+        ),
+    );
+    h.update(ZERO);
+    h.update(MS_100);
+    let before = h
+        .actor(ClassicLiveActorRole::Fallen1)
+        .expect("active Fallen before Normal offer")
+        .info
+        .frame;
+
+    // The normal-offer class is UI screen id 6, distinct from opening id 3.
+    // It pauses only this presentation clock, with no controller/RNG use.
+    cohort_update(
+        &mut h,
+        delta_frame(
+            snapshot(28, 0, 2),
+            snapshot(28, 0, 1),
+            2,
+            DeltaView {
+                ui: Some(UiSnapshotView::screen(2, 6)),
+                ..DeltaView::empty()
+            },
+        ),
+    );
+    h.update(ZERO);
+    assert_eq!(
+        h.actor(ClassicLiveActorRole::Fallen1).unwrap().info.frame,
+        before
+    );
+    h.update(MS_1000);
+    assert_eq!(
+        h.actor(ClassicLiveActorRole::Fallen1).unwrap().info.frame,
+        before
+    );
+    assert!(h.status().error().is_none());
+
+    // Returning to the ordinary HUD class retains the per-ID clip playhead and
+    // allows time to advance again from that retained point.
+    h.push_pair(
+        delta_frame(
+            snapshot(28, 0, 3),
+            snapshot(28, 0, 2),
+            3,
+            DeltaView {
+                ui: Some(UiSnapshotView::screen(3, 2)),
+                ..DeltaView::empty()
+            },
+        ),
+        staged_sidecar(
+            snapshot(28, 0, 3),
+            ClassicHeroMode::Neutral,
+            ClassicFallen1Mode::Nu,
+        ),
+    );
+    h.update(ZERO);
+    assert!(h.status().error().is_none());
 }

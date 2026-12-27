@@ -40,7 +40,7 @@
 //! [`prepare_classic_live_scene`], and
 //! [`ClassicBrowserPackPlan::from_live_provenance_bytes`] /
 //! [`ClassicBrowserPackPlan::finish_live`]) for a bounded Normal staged fixture
-//! with one Sorceress hero and at most one `fallen1` actor. It consumes the
+//! with one Sorceress hero and up to five distinct accepted `fallen1` actors. It consumes the
 //! validated presentation frame stream plus a typed motion sidecar and never
 //! mounts the procedural colored-square presentation systems. It is an
 //! explicit bounded fixture (not a source director, full game, attack/timing
@@ -156,14 +156,14 @@ pub use presentation::{
     CosmeticEventView, DEFAULT_SEALED_QUEUE_CAPACITY, DeltaView, EntitySection, EntityUpdateView,
     FacingView, FrameHeaderView, FrameOutcome, FrameRejection, GenerationId, HudUiView,
     KeyframeRecoveryAdvice, KeyframeView, MAX_FRAMES_PER_UPDATE, MAX_SEALED_QUEUE_CAPACITY,
-    PRESENTATION_VIEW_SCHEMA_VERSION, PositionView, PresentationAnimation, PresentationAppearance,
-    PresentationBridge, PresentationEntityId, PresentationEntityRef, PresentationEntityState,
-    PresentationEntityView, PresentationFacing, PresentationFrameCursor, PresentationFrameSource,
-    PresentationFrameView, PresentationPayloadView, PresentationPlugin, PresentationSystems,
-    SealedFrameSource, SealedQueueError, SessionId, SnapshotId, Tick, TickDurationView,
-    UI_SEMANTIC_VIEW_VERSION, UiScreenClass, UiScreenSemanticView, UiScreenView, UiSnapshotView,
-    UiTextIdView, UnknownUiScreenId, VerifiedPayloadDigest, VisualIdView, canonical_ui_text_id,
-    decode_ui_screen_class, map_tick,
+    NormalOfferView, PRESENTATION_VIEW_SCHEMA_VERSION, PositionView, PresentationAnimation,
+    PresentationAppearance, PresentationBridge, PresentationEntityId, PresentationEntityRef,
+    PresentationEntityState, PresentationEntityView, PresentationFacing, PresentationFrameCursor,
+    PresentationFrameSource, PresentationFrameView, PresentationPayloadView, PresentationPlugin,
+    PresentationSystems, SealedFrameSource, SealedQueueError, SessionId, SnapshotId, Tick,
+    TickDurationView, UI_SEMANTIC_VIEW_VERSION, UiScreenClass, UiScreenSemanticView, UiScreenView,
+    UiSnapshotView, UiTextIdView, UnknownUiScreenId, VerifiedPayloadDigest, VisualIdView,
+    canonical_ui_text_id, decode_ui_screen_class, map_tick,
 };
 
 /// Application name used by hosts for logical session/save identification.

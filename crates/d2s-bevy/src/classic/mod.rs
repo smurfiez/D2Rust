@@ -25,8 +25,8 @@
 //!   [`ClassicBrowserPackPlan`] driver (probe and live-scene scopes).
 //! * [`live_scene`] — bounded real Classic live-scene Bevy plugin over the
 //!   validated presentation frame stream plus a typed motion sidecar for an
-//!   explicit Normal staged fixture (one Sorceress hero and at most one
-//!   `fallen1` actor). It never mounts the procedural colored-square systems;
+//!   explicit Normal staged fixture (one Sorceress hero and up to five distinct
+//!   accepted `fallen1` actors). It never mounts the procedural colored-square systems;
 //!   the static [`ClassicScenePlugin`] probe above is unchanged. Native hosts use `LocalClassicPack`
 //!   through `ClassicFrameResolver::open`; browser hosts derive the exact
 //!   bounded requests from Rust, stage immutable bytes into
@@ -52,6 +52,7 @@ pub mod normal_offer;
 pub mod normal_offer_assets;
 pub mod normal_offer_pixels;
 pub mod normal_offer_text;
+pub mod normal_offer_ui;
 pub mod placement;
 pub mod prepared;
 pub mod projectile_material;

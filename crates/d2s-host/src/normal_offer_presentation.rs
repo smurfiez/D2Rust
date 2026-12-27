@@ -21,10 +21,13 @@
 //!   actions (never a direct `ClientCommand`);
 //! - defines a narrow sealed-publication candidate that requires a real
 //!   `Arc<PublishedFrame>` from the publisher and verifies snapshot sequence, tick,
-//!   tick-duration and UI revision against the immutable identity. The current
-//!   frame-protocol v5 UI has no normal-offer carrier, so binding fails explicitly
-//!   with a typed UI-protocol prerequisite rather than accepting a HUD/opening/empty
-//!   UI as a normal offer frame.
+//!   tick-duration and UI revision against the immutable identity. Frame protocol
+//!   v6 / UI schema v2 carries the checked offer directly as
+//!   `UiScreen::NormalOffer(Arc<NormalOfferFrame>)`; binding succeeds only when the
+//!   sealed frame's embedded offer is exactly equal to this mapping's checked frame
+//!   (exact header snapshot, tick, canonical duration and UI revision). HUD,
+//!   opening, empty-opening, pause, death, none and main-menu screens remain
+//!   explicit typed failures and are never accepted as a normal offer frame.
 //!
 //! Nothing here mutates authority, advances ticks, consumes RNG, allocates an epoch,
 //! writes a save, fabricates a hand/frame/card key or broadens gameplay to Frozen
@@ -50,8 +53,8 @@ use d2s_client_api::normal_offer::{
     NormalOfferSlotOccupancy, NormalOfferTextRole, NormalOfferUnsupportedEffect,
 };
 use d2s_client_api::{
-    CANONICAL_TICK_DURATION, FrameBody, PublishedFrame, SnapshotId, Tick, UiSchemaError, UiScreen,
-    UiSnapshot,
+    CANONICAL_TICK_DURATION, FrameBody, ProtocolError, PublishedFrame, SnapshotId, Tick,
+    UiSchemaError, UiScreen, UiSnapshot, validate_ui_snapshot,
 };
 use d2s_sim::game::{GameModeKind, GameView, LevelUpOffer, PlayState};
 use d2s_sim::normal_offers::{
@@ -1177,6 +1180,10 @@ pub enum NormalOfferPresentationError {
     },
     PublishedFrameMissingUi,
     PublishedFrameUiSchema(UiSchemaError),
+    /// Complete embedded Normal offer UI failed full frame/UI v6 validation
+    /// (checked DTO invariants or identity UI-revision agreement). Boxed to keep
+    /// the error payload compact.
+    PublishedFrameInvalidUi(Box<ProtocolError>),
     PublishedFrameUiRevisionMismatch {
         expected: u64,
         found: u64,
@@ -1188,8 +1195,17 @@ pub enum NormalOfferPresentationError {
         revision: u64,
         offers: usize,
     },
+    /// The sealed frame's UI is a valid non-offer screen (HUD, pause, death,
+    /// none, main menu) that is not a NormalOffer carrier; it is never accepted
+    /// as a normal offer frame.
     SealedFrameUiProtocolUnsupported {
         screen: &'static str,
+        revision: u64,
+    },
+    /// The sealed frame does carry a `UiScreen::NormalOffer`, but its embedded
+    /// offer frame is not exactly equal to the same-publication checked mapping
+    /// (tampered, rebound or otherwise mismatched identity/hand/content).
+    SealedFrameUiOfferNotExact {
         revision: u64,
     },
 }
@@ -1215,6 +1231,7 @@ impl std::error::Error for NormalOfferPresentationError {
             | Self::InvalidIdentity(error)
             | Self::InvalidFrame(error) => Some(error),
             Self::PublishedFrameUiSchema(error) => Some(error),
+            Self::PublishedFrameInvalidUi(error) => Some(error),
             _ => None,
         }
     }
@@ -2339,6 +2356,7 @@ fn ui_screen_label(screen: &UiScreen) -> &'static str {
         UiScreen::LevelUp(_) => "level_up",
         UiScreen::Pause => "pause",
         UiScreen::Death => "death",
+        UiScreen::NormalOffer(_) => "normal_offer",
     }
 }
 
@@ -2373,6 +2391,12 @@ fn verify_published_frame_identity_impl(
         published_frame_ui(frame).ok_or(NormalOfferPresentationError::PublishedFrameMissingUi)?;
     ui.validate()
         .map_err(NormalOfferPresentationError::PublishedFrameUiSchema)?;
+    validate_ui_snapshot(ui).map_err(|error| match error {
+        ProtocolError::UnsupportedUiSchema { found, expected } => {
+            NormalOfferPresentationError::PublishedFrameUiSchema(UiSchemaError { found, expected })
+        }
+        other => NormalOfferPresentationError::PublishedFrameInvalidUi(Box::new(other)),
+    })?;
     if ui.revision != identity.ui_revision() {
         return Err(
             NormalOfferPresentationError::PublishedFrameUiRevisionMismatch {
@@ -2408,11 +2432,11 @@ pub fn verify_published_frame_identity(
 /// tick, canonical tick duration and UI revision match the immutable offer
 /// identity and the frame UI is a versioned normal-offer carrier.
 ///
-/// Current frame protocol v5 has no normal-offer UI carrier: binding a matching
-/// real frame therefore fails explicitly with a typed UI-protocol prerequisite
-/// (empty opening-only level-up, opening card list, or any other screen). This is
-/// reported to the integrator as the remaining host publication/protocol work; no
-/// HUD/opening/empty screen is accepted as a normal offer frame.
+/// Frame protocol v6 / UI schema v2 carries the checked offer directly as
+/// `UiScreen::NormalOffer`; binding succeeds only on exact embedded-offer
+/// equality with the mapping's checked frame and exact header identity
+/// (snapshot, tick, canonical tick duration, UI revision). Opening, empty
+/// opening, HUD and other screens remain typed negative paths.
 #[derive(Clone, Debug)]
 pub struct SealedNormalOfferPresentation {
     frame: Arc<PublishedFrame>,
@@ -2472,36 +2496,68 @@ impl SealedNormalOfferPresentation {
     }
 }
 
-/// Bind a real publisher-sealed frame to a same-publication mapping. Requires
-/// exact frame snapshot/tick/duration/UI revision identity first, then an approved
-/// versioned normal-offer UI carrier. Current protocol v5 screens return a typed
-/// protocol-prerequisite error instead of accepting an opening/HUD/empty UI.
+/// Bind a real publisher-sealed frame to a same-publication mapping.
+///
+/// Success requires all of:
+/// - the mapping's checked frame still matches its same-view immutable facts;
+/// - the sealed frame header snapshot, tick and canonical tick duration exactly
+///   match the mapping identity;
+/// - the complete UI snapshot passes full frame/UI v6 validation (checked
+///   `NormalOfferFrame` invariants and `identity.ui_revision == revision`);
+/// - the frame carries `UiScreen::NormalOffer` and its embedded offer is
+///   exactly equal to the mapping's checked `NormalOfferFrame` (strict DTO
+///   equality including identity, epoch, opened tick, ordered cards, ranks,
+///   applications, support, visuals, controls, text/locale/source keys/detail).
+///
+/// Any other screen (HUD, pause, death, none, main menu, opening first-pick,
+/// empty opening level-up) or any identity/hand/content mismatch returns the
+/// existing typed negative errors; no frame is rewritten or fabricated.
 pub fn bind_sealed_normal_offer(
     frame: Arc<PublishedFrame>,
     presentation: NormalOfferPresentation,
 ) -> Result<SealedNormalOfferPresentation, NormalOfferPresentationError> {
     let identity = presentation.frame().identity();
     verify_frame_matches_facts(presentation.frame(), presentation.facts())?;
-    let (_verified, ui) = verify_published_frame_identity_impl(&frame, identity)?;
-    match &ui.screen {
-        UiScreen::LevelUp(level_up) if level_up.offers.is_empty() => Err(
-            NormalOfferPresentationError::SealedFrameUiEmptyOpeningOnly {
-                revision: ui.revision,
-            },
-        ),
-        UiScreen::LevelUp(level_up) => {
-            Err(NormalOfferPresentationError::SealedFrameUiOpeningCards {
-                revision: ui.revision,
-                offers: level_up.offers.len(),
-            })
+    let (verified, revision) = {
+        let (verified, ui) = verify_published_frame_identity_impl(&frame, identity)?;
+        let revision = ui.revision;
+        match &ui.screen {
+            UiScreen::NormalOffer(embedded) => {
+                if embedded.as_ref() != presentation.frame() {
+                    return Err(NormalOfferPresentationError::SealedFrameUiOfferNotExact {
+                        revision,
+                    });
+                }
+            }
+            UiScreen::LevelUp(level_up) if level_up.offers.is_empty() => {
+                return Err(
+                    NormalOfferPresentationError::SealedFrameUiEmptyOpeningOnly { revision },
+                );
+            }
+            UiScreen::LevelUp(level_up) => {
+                return Err(NormalOfferPresentationError::SealedFrameUiOpeningCards {
+                    revision,
+                    offers: level_up.offers.len(),
+                });
+            }
+            other => {
+                return Err(
+                    NormalOfferPresentationError::SealedFrameUiProtocolUnsupported {
+                        screen: ui_screen_label(other),
+                        revision,
+                    },
+                );
+            }
         }
-        other => Err(
-            NormalOfferPresentationError::SealedFrameUiProtocolUnsupported {
-                screen: ui_screen_label(other),
-                revision: ui.revision,
-            },
-        ),
-    }
+        (verified, revision)
+    };
+    Ok(SealedNormalOfferPresentation {
+        frame,
+        snapshot: verified.snapshot,
+        tick: verified.tick,
+        ui_revision: revision,
+        presentation,
+    })
 }
 
 impl NormalOfferPresentation {

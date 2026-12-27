@@ -12,7 +12,7 @@ use d2s_host::{
     NormalController, NormalHostError, NormalInputDrainFn, NormalInputError, NormalInputOutcome,
     NormalInputRejectReason, NormalInputTransitionFn, NormalLiveInputReceiver, NormalMoveInput,
     drain_pending_commands, opening_skill_title_text_id, opening_skill_visual_id,
-    pause_host_controller, resume_host_controller,
+    pause_host_controller, publish_normal_presentation, resume_host_controller,
 };
 use d2s_sim::Tick;
 use d2s_sim::game::{
@@ -1915,10 +1915,11 @@ fn normal_level_two_offer_input_requires_ui_revision_epoch_and_canonical_card_ke
         );
     }
 
-    // A host save bundle for the still-open Normal level-2 offer state is explicitly
-    // unsupported (no frame/checkpoint can be published for it); loading a save at that
-    // offer against a valid earlier checkpoint fails typed unsupported before any cursor
-    // mutation instead of resurrecting an opening hand or stale epoch.
+    // Frame v6 / UI v2 can now inspect and export a save bundle at the still-open
+    // Normal level-2 offer state. The saved checkpoint remains the real prior
+    // published boundary (tick 0 HUD); loading resumes at the offer tick and the
+    // first required keyframe publishes the current-bound NormalOffer without
+    // resurrecting an opening hand, stale epoch or pre-offer UI.
     let content = normal_static_content().unwrap();
     let open_game = Game::new_normal_staged(
         NormalGameInit::fresh_start(0x1234_5678, session()),
@@ -1935,40 +1936,104 @@ fn normal_level_two_offer_input_requires_ui_revision_epoch_and_canonical_card_ke
     let pre_offer_checkpoint = open_host
         .export_presentation_checkpoint()
         .expect("pre-offer checkpoint");
-    let _open_hand = drive_host_to_normal_offer(&mut open_host);
+    let open_hand = drive_host_to_normal_offer(&mut open_host);
     let open_save = open_host.export_save().unwrap();
-    assert!(matches!(
-        open_host.export_save_bundle().unwrap_err(),
-        NormalHostError::Projection(
-            d2s_host::NormalProjectionError::UnsupportedNormalLevelUpPresentation(_)
-        )
-    ));
-    let bundle = d2s_host::NormalSaveBundle::new(open_save, pre_offer_checkpoint)
+    let bundle = open_host
+        .export_save_bundle()
+        .expect("v6 export_save_bundle supports the open NormalOffer boundary");
+    assert_eq!(bundle.save(), &open_save);
+    assert_eq!(open_host.export_save().unwrap(), open_save);
+    // Loading the pre-offer presentation checkpoint with this v6 save is also a
+    // valid exact prior accepted boundary: the cursor is resumed at the saved
+    // header but remains empty/latched until the first required keyframe, which
+    // publishes the current-bound NormalOffer at the offer tick (no opening-hand
+    // resurrection or stale epoch/UI).
+    let stale_bundle = d2s_host::NormalSaveBundle::new(open_save.clone(), pre_offer_checkpoint)
         .expect("early structural pairing accepts metadata");
+    stale_bundle
+        .validate()
+        .expect("v6 open-offer save pairs with the prior boundary");
     let mut untouched_cursor = d2s_client_api::FrameCursor::new();
-    assert!(matches!(
-        NormalController::load_normal_staged_save_resuming_cursor(
-            bundle.clone(),
-            &mut untouched_cursor,
-            content.base_manifest(),
-            content.opening_manifest(),
-            content.encounter_manifest(),
-        ),
-        Err(NormalHostError::Projection(
-            d2s_host::NormalProjectionError::UnsupportedNormalLevelUpPresentation(_)
-        ))
-    ));
+    let mut pre_offer_resumed = NormalController::load_normal_staged_save_resuming_cursor(
+        stale_bundle,
+        &mut untouched_cursor,
+        content.base_manifest(),
+        content.opening_manifest(),
+        content.encounter_manifest(),
+    )
+    .expect("pre-offer checkpoint resumes the v6 open offer at the authoritative tick");
     assert_eq!(untouched_cursor.snapshot(), None);
+    assert!(untouched_cursor.needs_keyframe());
+    assert_eq!(pre_offer_resumed.view().offer_hand(), Some(&open_hand));
+    assert_eq!(pre_offer_resumed.view().tick(), open_host.view().tick());
+    let pre_offer_recovery = publish_normal_presentation(&mut pre_offer_resumed)
+        .expect("resumed pre-offer boundary publishes current-bound NormalOffer keyframe");
+    assert!(pre_offer_recovery.frame().is_keyframe());
+    let pre_offer_sealed = pre_offer_recovery
+        .sealed_normal_offer()
+        .expect("recovery keyframe embeds current-bound NormalOffer");
+    assert_eq!(
+        pre_offer_sealed.offer().epoch().get(),
+        open_hand.offer_epoch.get()
+    );
+    assert_eq!(
+        pre_offer_sealed.offer().opened_tick().get(),
+        open_hand.opened_tick.get()
+    );
+    untouched_cursor
+        .apply(pre_offer_recovery.frame().clone())
+        .expect("resumed cursor accepts first current-bound NormalOffer keyframe");
     assert!(matches!(
-        NormalController::load_normal_staged_save(
-            bundle,
-            content.base_manifest(),
-            content.opening_manifest(),
-            content.encounter_manifest(),
-        ),
-        Err(NormalHostError::Projection(
-            d2s_host::NormalProjectionError::UnsupportedNormalLevelUpPresentation(_)
-        ))
+        untouched_cursor.ui().unwrap().screen,
+        UiScreen::NormalOffer(_)
+    ));
+    assert_eq!(
+        untouched_cursor
+            .ui()
+            .unwrap()
+            .normal_offer()
+            .unwrap()
+            .unwrap()
+            .epoch()
+            .get(),
+        open_hand.offer_epoch.get()
+    );
+    // The actual exported bundle loads with the current presentation boundary and
+    // resumes the immutable hand without a cursor history reset.
+    let mut resumed_cursor = d2s_client_api::FrameCursor::new();
+    let mut resumed = NormalController::load_normal_staged_save_resuming_cursor(
+        bundle,
+        &mut resumed_cursor,
+        content.base_manifest(),
+        content.opening_manifest(),
+        content.encounter_manifest(),
+    )
+    .expect("v6 bundle loads at the open NormalOffer boundary");
+    assert_eq!(resumed.view().offer_hand(), Some(&open_hand));
+    assert_eq!(resumed.view().tick(), open_host.view().tick());
+    assert_eq!(resumed.view().ui_revision(), open_host.view().ui_revision());
+    assert!(resumed.publisher().requires_keyframe());
+    let recovered = publish_normal_presentation(&mut resumed)
+        .expect("first resumed keyframe publishes current-bound NormalOffer");
+    assert!(recovered.frame().is_keyframe());
+    assert_eq!(
+        recovered.opening_offer(),
+        &d2s_host::NormalOpeningOfferFacts::NormalLevelUp
+    );
+    let sealed = recovered
+        .sealed_normal_offer()
+        .expect("resumed recovery keyframe embeds current-bound sealed NormalOffer");
+    assert_eq!(sealed.offer().epoch().get(), open_hand.offer_epoch.get());
+    assert_eq!(
+        sealed.offer().opened_tick().get(),
+        open_hand.opened_tick.get()
+    );
+    resumed_cursor
+        .apply(recovered.frame().clone())
+        .expect("resumed cold-compatible cursor accepts recovery keyframe");
+    assert!(matches!(
+        resumed_cursor.ui().unwrap().screen,
+        UiScreen::NormalOffer(_)
     ));
     let _ = (planned, other_index);
 }

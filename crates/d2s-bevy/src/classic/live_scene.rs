@@ -212,9 +212,12 @@ use crate::presentation::view::{
     TimedAttackModeView, TimedAttackView, TimedProjectileView, UiScreenClass, UnknownUiScreenId,
 };
 
+/// Maximum distinct `fallen1` actors in the bounded Normal-offer fixture.
+/// This is an explicit presentation-fixture cap, not a director or enemy bound.
+pub const MAX_LIVE_FALLEN1_ACTORS: usize = 5;
 /// Maximum live actor sprites in the bounded staged fixture (one Sorceress and
-/// one `fallen1`).
-pub const MAX_LIVE_ACTORS: usize = 2;
+/// up to five distinct `fallen1` actors).
+pub const MAX_LIVE_ACTORS: usize = 1 + MAX_LIVE_FALLEN1_ACTORS;
 /// Maximum cached resolved-frame Bevy visual assets (keyed by profile/mode,
 /// direction and frame) in the live scene.
 pub const MAX_LIVE_CACHED_FRAMES: usize = MAX_CACHED_FRAMES;
@@ -384,8 +387,15 @@ pub enum ClassicLiveSceneError {
     MotionStageNotStagedFixture { snapshot: SnapshotId },
     /// Accepted appearance does not map to a bounded actor role.
     UnsupportedLiveActor { visual: u32, variant: u16 },
-    /// More than one actor mapped to the same bounded actor role.
+    /// A real duplicate `PresentationEntityId` was received for this role.
     DuplicateLiveActor { role: ClassicLiveActorRole },
+    /// A bounded same-role cohort exceeded its declared capacity without any
+    /// entity being filtered out or renumbered.
+    TooManyLiveActors {
+        role: ClassicLiveActorRole,
+        count: usize,
+        max: usize,
+    },
     /// The bounded fixture has no Sorceress hero actor.
     MissingHeroActor,
     /// The motion sidecar requested an attacking Fallen1 mode. The bounded
@@ -488,6 +498,12 @@ impl std::fmt::Display for ClassicLiveSceneError {
                 write!(
                     f,
                     "live scene received more than one bounded {role:?} actor"
+                )
+            }
+            Self::TooManyLiveActors { role, count, max } => {
+                write!(
+                    f,
+                    "live scene received {count} distinct {role:?} actors; the bounded fixture allows at most {max}"
                 )
             }
             Self::MissingHeroActor => {
@@ -1683,7 +1699,8 @@ pub struct ClassicLiveActiveInfo {
     pub snapshot: SnapshotId,
     /// Bridge renderer epoch the display belongs to.
     pub render_epoch: u64,
-    /// Number of live actor sprites rendered (1 or 2).
+    /// `fallen1_profile` is a summary of the lowest stable rendered Fallen ID,
+    /// not the whole actor cohort. `actor_count` always counts all actors.
     pub actor_count: usize,
     /// Hero closed live profile.
     pub hero_profile: ClassicLiveProfile,
@@ -1691,7 +1708,8 @@ pub struct ClassicLiveActiveInfo {
     pub hero_direction: u8,
     /// Hero displayed frame.
     pub hero_frame: u32,
-    /// Fallen1 closed live profile, if rendered.
+    /// Summary of the lowest stable rendered Fallen ID, if any. It is not a
+    /// filter, selection target or claim that only one Fallen is rendered.
     pub fallen1_profile: Option<ClassicLiveProfile>,
     /// Fallen1 sprite direction, if rendered.
     pub fallen1_direction: Option<u8>,
@@ -2778,7 +2796,7 @@ fn preflight_live_render(
     let mut desired_projectiles = Vec::new();
     let mut staged_pages: BTreeMap<ClassicProjectilePageKey, Image> = BTreeMap::new();
     let mut seen_hero: Option<PresentationEntityId> = None;
-    let mut seen_fallen: Option<PresentationEntityId> = None;
+    let mut seen_fallen: BTreeSet<PresentationEntityId> = BTreeSet::new();
 
     for entity in bridge.entities() {
         let id = entity.id();
@@ -2929,8 +2947,15 @@ fn preflight_live_render(
                 }
             }
             ClassicLiveActorRole::Fallen1 => {
-                if seen_fallen.replace(id).is_some() {
+                if !seen_fallen.insert(id) {
                     return Err(ClassicLiveSceneError::DuplicateLiveActor { role });
+                }
+                if seen_fallen.len() > MAX_LIVE_FALLEN1_ACTORS {
+                    return Err(ClassicLiveSceneError::TooManyLiveActors {
+                        role,
+                        count: seen_fallen.len(),
+                        max: MAX_LIVE_FALLEN1_ACTORS,
+                    });
                 }
             }
         }
@@ -3095,9 +3120,14 @@ fn preflight_live_render(
     let hero_profile = desired_actors[hero_index].profile;
     let hero_direction = desired_actors[hero_index].direction;
     let hero_frame = desired_actors[hero_index].frame;
-    let fallen = desired_actors
-        .iter()
-        .find(|actor| actor.role == ClassicLiveActorRole::Fallen1);
+    // Backward-compatible summary only. The lowest stable immutable ID selects
+    // this compact Fallen summary, never which Fallen actors are rendered or
+    // retired; all cohort actors are already present above with their own IDs.
+    let fallen = seen_fallen.first().and_then(|id| {
+        desired_actors
+            .iter()
+            .find(|actor| actor.presentation_id == *id)
+    });
     let fallen1_profile = fallen.map(|actor| actor.profile);
     let fallen1_direction = fallen.map(|actor| actor.direction);
     let fallen1_frame = fallen.map(|actor| actor.frame);
@@ -3392,7 +3422,10 @@ fn render_live_scene_with_sidecar(
 ) -> Result<ClassicLiveActiveInfo, ClassicLiveSceneError> {
     let screen_class = UiScreenClass::from_screen_view(&bridge.ui().screen)
         .map_err(|error| ClassicLiveSceneError::UnknownUiScreen { error })?;
-    let paused_by_ui = matches!(screen_class, UiScreenClass::Pause | UiScreenClass::LevelUp);
+    let paused_by_ui = matches!(
+        screen_class,
+        UiScreenClass::Pause | UiScreenClass::LevelUp | UiScreenClass::NormalOffer
+    );
     let elapsed_seconds = if paused_by_ui || time.is_paused() {
         0.0
     } else {

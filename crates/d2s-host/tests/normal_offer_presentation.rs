@@ -2,10 +2,9 @@
 //!
 //! All controllers are built from the verified Normal runtime bundle and real
 //! `d2s_sim::Game` constructors/commands; no test fabricates a hand or a published
-//! frame. The offer frame itself is not yet publishable through the current frame
-//! protocol v5 UI (see the sealed-binding prerequisite tests), so pure mapping tests
-//! use the real publisher's next sequence only as the checked identity value while
-//! sealed-frame checks always use frames actually published by the controller.
+//! frame. Frame protocol v6 / UI schema v2 carries the checked Normal offer in
+//! `UiScreen::NormalOffer`; sealed-frame checks use frames actually published by
+//! the controller and typed negative paths use prior/HUD/opening frames.
 
 use d2s_client_api as api;
 use d2s_client_api::normal_offer::{
@@ -1646,12 +1645,64 @@ fn non_normal_states_are_explicit_and_sealed_binding_requires_real_frame_identit
         Err(NormalOfferPresentationError::PublishedFrameSnapshotMismatch { .. })
             | Err(NormalOfferPresentationError::PublishedFrameTickMismatch { .. })
     ));
-    // Existing host behavior for the normal offer remains explicit unsupported
-    // publication, not a fabricated empty/opening frame.
-    assert!(matches!(
-        publish_normal_presentation(&mut offer_host),
-        Err(d2s_host::NormalHostError::Projection(
-            d2s_host::NormalProjectionError::UnsupportedNormalLevelUpPresentation(_)
-        ))
-    ));
+    // Frame protocol v6 / UI schema v2 publishes the real checked
+    // `UiScreen::NormalOffer` at the publisher's next sequence; the sealed frame
+    // binds exactly to the same-publication mapping and matches the pre-computed
+    // presentation identity (same sequence/tick/UI revision and immutable hand).
+    let save_before_publish = offer_host.export_save().expect("save before publish");
+    let rng_before_publish = offer_host.view().rng_snapshots();
+    let tick_before_publish = offer_host.view().tick();
+    let step = publish_normal_presentation(&mut offer_host)
+        .expect("normal level-2 offer publishes sealed v6 frame");
+    assert_eq!(step.tick(), api_tick(103));
+    assert_eq!(step.snapshot().seq, 2);
+    assert_eq!(
+        step.opening_offer(),
+        &NormalOpeningOfferFacts::NormalLevelUp
+    );
+    assert!(step.opening_choices().is_none());
+    let sealed = step
+        .sealed_normal_offer()
+        .expect("current-bound sealed normal offer presentation");
+    assert_eq!(sealed.snapshot(), step.snapshot());
+    assert_eq!(sealed.tick(), step.tick());
+    assert_eq!(sealed.ui_revision(), offer_host.view().ui_revision().get());
+    assert_eq!(sealed.presentation(), &presentation);
+    assert_eq!(step.normal_offer(), Some(&presentation));
+    assert_eq!(sealed.offer(), presentation.frame());
+    let ui = published_ui(step.frame()).expect("normal offer delta carries UI");
+    assert_eq!(ui.revision, offer_host.view().ui_revision().get());
+    let api::UiScreen::NormalOffer(embedded) = &ui.screen else {
+        panic!("sealed frame UI must be UiScreen::NormalOffer");
+    };
+    assert_eq!(embedded.as_ref(), presentation.frame());
+    // Publication never mutates authority, save bytes, RNG or tick.
+    assert_eq!(offer_host.export_save().unwrap(), save_before_publish);
+    assert_eq!(offer_host.view().rng_snapshots(), rng_before_publish);
+    assert_eq!(offer_host.view().tick(), tick_before_publish);
+    // A compatible cursor that accepted the prior HUD keyframe applies the
+    // sealed NormalOffer delta and exposes the checked offer UI.
+    let mut cold = api::FrameCursor::new();
+    cold.apply(_initial.frame().clone())
+        .expect("prior HUD keyframe applies");
+    cold.apply(step.frame().clone())
+        .expect("compatible cursor applies NormalOffer delta");
+    assert_eq!(cold.ui(), Some(ui));
+    assert_eq!(
+        cold.ui()
+            .unwrap()
+            .normal_offer()
+            .expect("checked UI")
+            .expect("normal offer")
+            .epoch()
+            .get(),
+        1
+    );
+}
+
+fn published_ui(frame: &api::PublishedFrame) -> Option<&d2s_client_api::UiSnapshot> {
+    match frame.body() {
+        api::FrameBody::Keyframe(keyframe) => Some(&keyframe.ui),
+        api::FrameBody::Delta(delta) => delta.ui.as_ref(),
+    }
 }

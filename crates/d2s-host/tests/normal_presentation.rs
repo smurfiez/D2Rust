@@ -7,14 +7,18 @@
 
 use d2s_client_api as api;
 use d2s_content::normal_runtime::normal_static_content;
+use d2s_host::normal_offer_presentation::{
+    NORMAL_OFFER_SOURCE_LOCALE, normal_offer_card_key_from_authority, normal_offer_source_key,
+    normal_offer_source_text_roles,
+};
 use d2s_host::{
-    NormalActorAttackBoundary, NormalAnimationFacts, NormalCombatPresentationError,
-    NormalCommandAction, NormalCommandInput, NormalController, NormalHostError, NormalInputError,
-    NormalInputRejectReason, NormalLiveInputReceiver, NormalOpeningOfferFacts,
-    NormalPresentationStep, NormalProjectionError, NormalStagedFixtureFacts,
-    capture_normal_level_up_offer, hero_appearance, normal_actor_appearance, normal_combat_status,
-    opening_skill_description_text_id, opening_skill_title_text_id, opening_skill_visual_id,
-    publish_normal_presentation, publish_normal_presentation_with_combat_status,
+    NormalActorAttackBoundary, NormalAnimationFacts, NormalCommandAction, NormalCommandInput,
+    NormalController, NormalHostError, NormalInputError, NormalInputRejectReason,
+    NormalLiveInputReceiver, NormalOpeningOfferFacts, NormalPresentationStep,
+    NormalStagedFixtureFacts, capture_normal_level_up_offer, hero_appearance,
+    normal_actor_appearance, normal_combat_status, opening_skill_description_text_id,
+    opening_skill_title_text_id, opening_skill_visual_id, publish_normal_presentation,
+    publish_normal_presentation_with_combat_status,
 };
 use d2s_sim as sim;
 use d2s_sim::game::{
@@ -771,7 +775,7 @@ fn spaced_fourteen_spawns() -> Vec<StagedSpawnRequest> {
 }
 
 #[test]
-fn normal_level_two_offer_is_explicit_typed_unsupported_presentation_with_immutable_facts() {
+fn normal_level_two_offer_publishes_checked_normal_offer_with_same_view_facts() {
     // Test-only staged fixture: five nearby Fallen give 5 XP via real pickup
     // collection (no XP on kill); pinned Fire Bolt reaches level 2 at tick 103 and
     // the bounded Normal level-2 offer opens with epoch 1, three canonical cards in
@@ -853,9 +857,7 @@ fn normal_level_two_offer_is_explicit_typed_unsupported_presentation_with_immuta
         assert_eq!(view.normal_offer_runtime().unwrap().skip_remaining, 2);
     }
 
-    // Paired publication returns explicit typed unsupported presentation with the
-    // immutable same-view offer facts/metadata; no frame is fabricated or sealed and
-    // no authority/publication state changes.
+    // Pre-publish authority/publication baseline.
     let before_save = host.export_save().expect("save export");
     let before_rng = host.view().rng_snapshots();
     let before_draws = host.view().gameplay_draws();
@@ -863,150 +865,374 @@ fn normal_level_two_offer_is_explicit_typed_unsupported_presentation_with_immuta
     let before_ui = host.view().ui_revision();
     let before_seq = host.view().next_expected_seq();
     let before_frame = host.latest_frame().expect("initial frame retained");
-    let publication_error = publish_normal_presentation(&mut host)
-        .expect_err("normal level-2 offer presentation is explicitly unsupported");
-    let presentation = match publication_error {
-        NormalHostError::Projection(
-            NormalProjectionError::UnsupportedNormalLevelUpPresentation(presentation),
-        ) => *presentation,
-        other => panic!("expected typed unsupported normal offer presentation, got {other:?}"),
-    };
-    assert_eq!(presentation.tick(), api::Tick::new(103));
-    assert_eq!(presentation.meta().tick, api::Tick::new(103));
-    assert_eq!(presentation.session(), api::SessionId::new(SESSION));
+
+    // Frame v6 / UI v2 publishes the real checked `UiScreen::NormalOffer` at the
+    // publisher's next sequence, bound from the same-view mapping with the
+    // canonical metadata tick and actual UI revision.
+    let step = publish_normal_presentation(&mut host)
+        .expect("normal level-2 offer publishes sealed v6 frame");
+    assert_eq!(step.tick(), api_tick(103));
+    assert_eq!(step.snapshot_seq(), 2);
+    assert_eq!(step.session(), api::SessionId::new(SESSION));
+    assert_eq!(step.generation(), api::GenerationId::new(GENERATION));
     assert_eq!(
-        presentation.generation(),
+        step.opening_offer(),
+        &NormalOpeningOfferFacts::NormalLevelUp
+    );
+    assert!(step.opening_choices().is_none());
+    let sealed = step
+        .sealed_normal_offer()
+        .expect("current-bound sealed normal offer presentation");
+    assert_eq!(sealed.snapshot(), step.snapshot());
+    assert_eq!(sealed.tick(), step.tick());
+    assert_eq!(sealed.ui_revision(), before_ui.get());
+    let presentation = sealed.presentation();
+    assert_eq!(step.normal_offer(), Some(presentation));
+    let frame = presentation.frame();
+    assert_eq!(sealed.offer(), frame);
+    let carried_ui = match step.frame().body() {
+        api::FrameBody::Keyframe(keyframe) => Some(&keyframe.ui),
+        api::FrameBody::Delta(delta) => delta.ui.as_ref(),
+    }
+    .expect("first normal offer publication carries UI");
+    assert_eq!(carried_ui.revision, before_ui.get());
+    assert_eq!(
+        carried_ui
+            .normal_offer()
+            .expect("checked complete UI")
+            .expect("embedded normal offer"),
+        frame
+    );
+    let api::UiScreen::NormalOffer(embedded) = &carried_ui.screen else {
+        panic!("sealed normal offer frame displays UiScreen::NormalOffer");
+    };
+    assert_eq!(embedded.as_ref(), frame);
+
+    // Exact same-view immutable identity, hand order, application and source text.
+    assert_eq!(frame.identity().tick(), api_tick(103));
+    assert_eq!(frame.identity().session(), api::SessionId::new(SESSION));
+    assert_eq!(
+        frame.identity().generation(),
         api::GenerationId::new(GENERATION)
     );
-    assert_eq!(presentation.ui_revision(), before_ui.get());
-    assert_eq!(presentation.meta().session, presentation.session());
-    assert_eq!(presentation.meta().generation, presentation.generation());
-    let offer = presentation.offer();
+    assert_eq!(frame.identity().ui_revision(), before_ui.get());
+    let facts = presentation.facts();
+    assert_eq!(facts.session_id(), host.view().session_id());
+    assert_eq!(facts.generation_id(), host.view().generation_id());
+    assert_eq!(facts.authority_tick(), host.view().tick());
+    assert_eq!(facts.ui_revision(), before_ui);
     assert_eq!(
-        offer.creation(),
+        facts.creation(),
         sim::normal_offers::OfferCreationKind::NormalLevelUp
     );
-    assert_eq!(offer.offer_epoch(), hand.offer_epoch);
-    assert_eq!(offer.opened_tick(), sim_tick(103));
-    assert_eq!(offer.opener(), OpeningSkill::FireBolt);
-    assert_eq!(offer.skip_remaining(), 2);
-    assert_eq!(offer.len(), 3);
-    assert!(!offer.is_empty());
-    for (position, card) in offer.cards().iter().enumerate() {
+    assert_eq!(frame.epoch().get(), 1);
+    assert_eq!(frame.opened_tick(), api_tick(103));
+    assert_eq!(facts.opened_tick(), sim_tick(103));
+    assert_eq!(facts.opener(), OpeningSkill::FireBolt);
+    assert_eq!(
+        frame.opener().card_key(),
+        normal_offer_card_key_from_authority(hand.offered_card_keys[0])
+    );
+    assert_eq!(frame.controls().skip_remaining(), 2);
+    assert_eq!(facts.skip_remaining(), 2);
+    assert_eq!(facts.controls(), frame.controls());
+    assert_eq!(frame.offers().len(), 3);
+    assert_eq!(facts.cards().len(), 3);
+    assert_eq!(
+        facts.status(),
+        &normal_combat_status(&host.view()).expect("same-view bounded status")
+    );
+    assert_eq!(facts.status().progress().level(), 2);
+    assert_eq!(facts.status().progress().total_xp(), 5);
+    assert_eq!(facts.status().progress().pending_level_ups(), 0);
+    for (position, card) in frame.offers().iter().enumerate() {
         let index = position as u8;
-        assert_eq!(card.index(), index);
-        assert_eq!(card.card_key(), hand.offered_card_keys[position]);
+        let authority_key = hand.offered_card_keys[position];
+        let dto_key = normal_offer_card_key_from_authority(authority_key);
+        let facts_card = &facts.cards()[position];
+        assert_eq!(card.position().get(), index);
+        assert_eq!(card.key(), dto_key);
+        assert_eq!(facts_card.position(), card.position());
+        assert_eq!(facts_card.key(), dto_key);
+        assert_eq!(facts_card.authority_key(), authority_key);
+        assert_eq!(card.application(), facts_card.application());
+        assert_eq!(card.support(), facts_card.support());
         assert_eq!(
-            card.application(),
+            facts_card.authority_application(),
             host.view().normal_offer_card_application(index).unwrap()
         );
-        assert_eq!(offer.card(index), Some(card));
+        if position == 0 {
+            assert_eq!(
+                dto_key,
+                normal_offer_card_key_from_authority(hand.offered_card_keys[0])
+            );
+            assert_eq!(card.ranks().current(), 1);
+            assert_eq!(card.ranks().target(), 2);
+            assert_eq!(card.ranks().max(), 8);
+            assert_eq!(
+                card.support(),
+                api::normal_offer::NormalOfferCardSupport::Selectable
+            );
+            assert!(matches!(
+                card.application(),
+                api::normal_offer::NormalOfferApplication::SupportedHeldSkillLevelTwo { .. }
+            ));
+        } else {
+            assert_eq!(card.ranks().current(), 0);
+            assert_eq!(card.ranks().target(), 1);
+            assert_eq!(card.ranks().max(), dto_key.expected_max_rank());
+            assert!(!card.selectable());
+            assert!(matches!(
+                card.application(),
+                api::normal_offer::NormalOfferApplication::Unsupported(_)
+            ));
+            assert_eq!(
+                card.support(),
+                api::normal_offer::NormalOfferCardSupport::Unsupported(match card.application() {
+                    api::normal_offer::NormalOfferApplication::Unsupported(reason) => reason,
+                    _ => unreachable!(),
+                })
+            );
+        }
+        let api::normal_offer::NormalOfferCardContent::SourceBacked(text) = card.content() else {
+            panic!("all offered cards have source-backed content");
+        };
+        let expected = normal_offer_source_text_roles(
+            dto_key,
+            card.ranks().target(),
+            NORMAL_OFFER_SOURCE_LOCALE,
+        )
+        .expect("exact source roles");
+        assert_eq!(text.title().text(), expected.title());
+        assert_eq!(text.subtitle().text(), expected.subtitle());
+        assert_eq!(text.brief().text(), expected.brief());
+        assert_eq!(text.description().text(), expected.description());
+        assert_eq!(text.title().locale(), NORMAL_OFFER_SOURCE_LOCALE);
+        assert_eq!(
+            text.title().source_key(),
+            normal_offer_source_key(
+                facts_card.provenance(),
+                api::normal_offer::NormalOfferTextRole::Title
+            )
+        );
     }
-    assert_eq!(offer.card(3), None);
-    assert_eq!(offer.cards()[0].card_key().canonical(), "skill:fireBolt");
-    assert!(matches!(
-        offer.cards()[0].application(),
-        sim::normal_offers::OfferCardApplication::SupportedHeldSkillLevelTwo { .. }
-    ));
-    assert!(matches!(
-        offer.cards()[1].application(),
-        sim::normal_offers::OfferCardApplication::Unsupported(_)
-    ));
-    assert!(matches!(
-        offer.cards()[2].application(),
-        sim::normal_offers::OfferCardApplication::Unsupported(_)
-    ));
-    // The read-only same-view capture constructor returns identical facts.
+    // First card is the supported held Fire rank 1 -> 2 upgrade with exact source text.
+    assert_eq!(hand.offered_card_keys[0].canonical(), "skill:fireBolt");
+    let api::normal_offer::NormalOfferCardContent::SourceBacked(fire_text) =
+        frame.offers()[0].content()
+    else {
+        panic!("Fire source text");
+    };
+    assert_eq!(fire_text.title().text(), "Fire Bolt");
+    assert_eq!(fire_text.subtitle().text(), "Level 1 to 2");
+    assert_eq!(fire_text.brief().text(), "Level 2");
+    assert_eq!(
+        fire_text.description().text(),
+        "Fires 1 bolt at the nearest monsters for 25 damage."
+    );
+    // The legacy read-only same-view capture still reports identical hand facts.
     let captured = capture_normal_level_up_offer(&host.view())
         .expect("same-view capture")
         .expect("normal offer displayed");
-    assert_eq!(captured, *offer);
-    assert_eq!(captured.offer_epoch(), offer.offer_epoch());
+    assert_eq!(captured.offer_epoch().get(), frame.epoch().get());
+    assert_eq!(captured.opened_tick(), facts.opened_tick());
+    assert_eq!(captured.opener(), facts.opener());
+    assert_eq!(captured.skip_remaining(), frame.controls().skip_remaining());
+    assert_eq!(captured.len(), frame.offers().len());
+    assert_eq!(captured.cards().len(), facts.cards().len());
 
-    // Authority, publication history and controller metadata are unchanged.
+    // Publication never mutates authority, save bytes, RNG, draws, tick, UI
+    // revision or command sequence; only the presentation stream advances.
     assert_eq!(host.export_save().expect("save export"), before_save);
     assert_eq!(host.view().rng_snapshots(), before_rng);
     assert_eq!(host.view().gameplay_draws(), before_draws);
     assert_eq!(host.view().tick(), before_tick);
     assert_eq!(host.view().ui_revision(), before_ui);
     assert_eq!(host.view().next_expected_seq(), before_seq);
-    assert_eq!(
-        host.latest_frame().expect("latest frame").digest(),
-        before_frame.digest()
-    );
-    assert_eq!(
-        host.latest_frame().expect("latest frame").header().tick,
-        api_tick(0)
-    );
-    assert_eq!(cursor.snapshot().unwrap().seq, 1);
+    let latest = host.latest_frame().expect("published offer frame retained");
+    assert_eq!(latest.header().tick, api_tick(103));
+    assert_eq!(latest.header().snapshot.seq, 2);
+    assert_ne!(latest.digest(), before_frame.digest());
 
-    // Repeated publication attempts return identical immutable facts; a late view
-    // read cannot alter previously captured facts.
-    let repeated_error = publish_normal_presentation(&mut host)
-        .expect_err("repeated unsupported normal offer presentation");
-    match repeated_error {
-        NormalHostError::Projection(
-            NormalProjectionError::UnsupportedNormalLevelUpPresentation(repeated),
-        ) => assert_eq!(repeated.as_ref(), &presentation),
-        other => panic!("unexpected repeated error {other:?}"),
-    }
-    assert_eq!(captured, *offer);
+    // Compatible cursor applies the sealed NormalOffer frame.
+    let receipt = cursor
+        .apply(step.frame().clone())
+        .expect("compatible cursor applies sealed normal offer frame");
+    assert!(matches!(
+        receipt.outcome,
+        api::ApplyOutcome::KeyframeApplied | api::ApplyOutcome::DeltaApplied
+    ));
+    assert_eq!(cursor.snapshot(), Some(step.snapshot()));
+    assert_eq!(cursor.ui(), Some(carried_ui));
+    assert_eq!(cursor.ui().unwrap().revision, before_ui.get());
     assert_eq!(
-        host.latest_frame().expect("latest frame").digest(),
-        before_frame.digest()
+        cursor
+            .ui()
+            .unwrap()
+            .normal_offer()
+            .unwrap()
+            .unwrap()
+            .identity()
+            .snapshot()
+            .seq,
+        2
     );
+
+    // Re-publishing the unchanged hand at the same tick/UI revision emits a
+    // delta with `ui: None`, preserving the exact accepted NormalOffer UI and
+    // fabricating no new identity, epoch or UI revision.
+    let repeat = publish_normal_presentation(&mut host)
+        .expect("unchanged hand republishes without fabricating revision/epoch");
+    assert_eq!(repeat.snapshot_seq(), 3);
+    assert_eq!(repeat.tick(), api_tick(103));
+    assert_eq!(
+        repeat.opening_offer(),
+        &NormalOpeningOfferFacts::NormalLevelUp
+    );
+    assert!(repeat.sealed_normal_offer().is_none());
+    assert!(repeat.normal_offer().is_none());
+    let api::FrameBody::Delta(repeat_delta) = repeat.frame().body() else {
+        panic!("unchanged hand publishes delta with inherited UI");
+    };
+    assert!(repeat_delta.ui.is_none());
+    let repeat_receipt = cursor
+        .apply(repeat.frame().clone())
+        .expect("delta.ui None applies to compatible cursor");
+    assert_eq!(repeat_receipt.outcome, api::ApplyOutcome::DeltaApplied);
+    assert_eq!(cursor.ui(), Some(carried_ui));
+    assert_eq!(cursor.ui().unwrap().revision, before_ui.get());
+    let accepted_offer = cursor.ui().unwrap().normal_offer().unwrap().unwrap();
+    assert_eq!(accepted_offer.epoch().get(), 1);
+    assert_eq!(accepted_offer.identity().snapshot().seq, 2);
+    assert_eq!(accepted_offer.identity().tick(), api_tick(103));
     assert_eq!(host.export_save().expect("save export"), before_save);
 
-    // Inspection, actor boundary and save-bundle export fail with the same typed
-    // unsupported presentation (no misleading empty/opening-looking frame or bundle).
-    for error in [
-        host.inspect().expect_err("inspect explicit unsupported"),
-        host.actor_boundary()
-            .expect_err("boundary explicit unsupported"),
-        host.export_save_bundle()
-            .expect_err("bundle explicit unsupported"),
-    ] {
-        match error {
-            NormalHostError::Projection(
-                NormalProjectionError::UnsupportedNormalLevelUpPresentation(p),
-            ) => assert_eq!(p.as_ref(), &presentation),
-            other => panic!("expected unsupported presentation, got {other:?}"),
-        }
-    }
-    // Bounded companion pairs the same-view facts with the validated same-view status.
-    let bounded_error = publish_normal_presentation_with_combat_status(&mut host)
-        .expect_err("bounded companion reports unsupported normal offer presentation");
-    match bounded_error {
-        NormalCombatPresentationError::UnsupportedNormalLevelUpPresentation {
-            presentation: paired,
-            status,
-        } => {
-            assert_eq!(paired.as_ref(), &presentation);
-            assert_eq!(status.progress().level(), 2);
-            assert_eq!(status.progress().total_xp(), 5);
-            assert_eq!(status.progress().pending_level_ups(), 0);
-            assert_eq!(
-                *status,
-                normal_combat_status(&host.view()).expect("same-view bounded status")
-            );
-            assert_eq!(status.skill().known_skill(), Some(OpeningSkill::FireBolt));
-        }
-        other => panic!("expected bounded unsupported presentation, got {other:?}"),
-    }
+    // Forced keyframe recovery carries the exact same hand at the same revision
+    // bound current to the new keyframe sequence; epoch stays 1, revision 2.
+    host.request_keyframe();
+    let forced = publish_normal_presentation(&mut host)
+        .expect("forced keyframe recovery publishes current-bound NormalOffer");
+    assert!(forced.frame().is_keyframe());
+    assert_eq!(forced.snapshot_seq(), 4);
+    assert_eq!(forced.tick(), api_tick(103));
+    let forced_sealed = forced
+        .sealed_normal_offer()
+        .expect("forced keyframe embeds current-bound sealed NormalOffer");
+    assert_eq!(forced_sealed.ui_revision(), before_ui.get());
+    assert_eq!(forced_sealed.offer().epoch().get(), 1);
+    assert_eq!(forced_sealed.offer().identity().snapshot().seq, 4);
+    assert_eq!(forced_sealed.offer().identity().tick(), api_tick(103));
+    assert!(d2s_client_api::normal_offer_hand_eq(
+        forced_sealed.offer(),
+        frame
+    ));
+    let forced_receipt = cursor
+        .apply(forced.frame().clone())
+        .expect("forced recovery keyframe applies");
+    assert_eq!(forced_receipt.outcome, api::ApplyOutcome::KeyframeApplied);
+    assert_eq!(cursor.ui().unwrap().revision, before_ui.get());
     assert_eq!(
-        host.latest_frame().expect("latest frame").digest(),
-        before_frame.digest()
+        cursor
+            .ui()
+            .unwrap()
+            .normal_offer()
+            .unwrap()
+            .unwrap()
+            .identity()
+            .snapshot()
+            .seq,
+        4
     );
+    assert_eq!(
+        cursor
+            .ui()
+            .unwrap()
+            .normal_offer()
+            .unwrap()
+            .unwrap()
+            .epoch()
+            .get(),
+        1
+    );
+
+    // Read-only inspection and actor boundary now present the same NormalOffer
+    // using the real publisher's next sequence; bundle export remains available
+    // at the published boundary and does not alter authority/save bytes.
+    let inspection = host.inspect().expect("inspection supports v6 NormalOffer");
+    assert_eq!(inspection.ui.revision, before_ui.get());
+    let api::UiScreen::NormalOffer(inspected_offer) = &inspection.ui.screen else {
+        panic!("inspection UI is NormalOffer");
+    };
+    assert_eq!(inspected_offer.epoch().get(), 1);
+    assert_eq!(inspected_offer.identity().snapshot().seq, 5);
+    assert!(d2s_client_api::normal_offer_hand_eq(
+        inspected_offer.as_ref(),
+        frame
+    ));
+    let _ = host
+        .actor_boundary()
+        .expect("actor boundary supports NormalOffer");
+    let bundle = host
+        .export_save_bundle()
+        .expect("save bundle exports at published NormalOffer boundary");
+    assert_eq!(bundle.save(), &host.export_save().expect("save export"));
     assert_eq!(host.export_save().expect("save export"), before_save);
+
+    // Bounded companion factory publishes the same sealed offer with the
+    // same-view validated status on a fresh host at the offer tick.
+    let mut companion_host = staged_controller(
+        SESSION,
+        GENERATION,
+        SEED,
+        NormalStagedFixture::pinned_opening(OpeningSkill::FireBolt, natural_five_spawns()),
+    );
+    let mut companion_cursor = api::FrameCursor::new();
+    let companion_initial = paired_step(&mut companion_host, &mut companion_cursor, 1);
+    let _ = companion_initial;
+    for _ in 0..200 {
+        step_once(&mut companion_host);
+        if matches!(companion_host.view().state(), PlayState::LevelUp(_)) {
+            break;
+        }
+    }
+    assert_eq!(companion_host.view().tick(), sim_tick(103));
+    let companion = publish_normal_presentation_with_combat_status(&mut companion_host)
+        .expect("bounded companion publishes sealed NormalOffer with same-view status");
+    assert_eq!(
+        companion.presentation().opening_offer(),
+        &NormalOpeningOfferFacts::NormalLevelUp
+    );
+    assert_eq!(
+        companion.status(),
+        &normal_combat_status(&companion_host.view()).expect("same-view bounded status")
+    );
+    let companion_sealed = companion
+        .sealed_normal_offer()
+        .expect("companion frame embeds current-bound sealed NormalOffer");
+    assert_eq!(
+        companion.status(),
+        companion_sealed.presentation().facts().status()
+    );
+    assert_eq!(companion_sealed.offer().epoch().get(), 1);
+    assert_eq!(companion_sealed.offer().offers().len(), 3);
+    assert_eq!(companion_sealed.ui_revision(), before_ui.get());
+    companion_cursor
+        .apply(companion.frame().clone())
+        .expect("companion sealed frame applies to compatible cursor");
+    assert!(matches!(
+        companion_cursor.ui().unwrap().screen,
+        api::UiScreen::NormalOffer(_)
+    ));
 
     // Modal state is frozen: direct ticks do not advance, pause/resume are typed
     // invalid transitions and no card is auto-picked by publication attempts.
+    let before_modal_save = host.export_save().expect("save export");
     let TickOutcome::NoAdvance(no_advance) = host.step_tick().expect("frozen direct step") else {
         panic!("normal offer must freeze direct ticks");
     };
     assert_eq!(no_advance.tick, sim_tick(103));
     assert_eq!(no_advance.ui_revision, before_ui);
-    assert_eq!(host.export_save().expect("save export"), before_save);
+    assert_eq!(host.export_save().expect("save export"), before_modal_save);
     assert_eq!(
         host.pause().unwrap_err(),
         SimError::InvalidStateTransition {
@@ -1021,7 +1247,7 @@ fn normal_level_two_offer_is_explicit_typed_unsupported_presentation_with_immuta
             action: "resume",
         }
     );
-    assert_eq!(host.export_save().expect("save export"), before_save);
+    assert_eq!(host.export_save().expect("save export"), before_modal_save);
 
     // Direct authority roundtrip at the host boundary: the v3/v2 save with immutable hand,
     // runtime, ranks and pending restores exactly; export remains identical.
@@ -1057,11 +1283,10 @@ fn normal_level_two_offer_is_explicit_typed_unsupported_presentation_with_immuta
     assert_eq!(reloaded_hand.opened_tick, sim_tick(103));
     assert_eq!(reloaded_hand.roll_raw_draws.len(), 10);
     assert_eq!(reloaded_hand.offered_card_keys, hand.offered_card_keys);
-    // The restored offer still presents the same immutable facts.
     let restored_capture = capture_normal_level_up_offer(&sim_loaded.view())
         .expect("restored capture")
         .expect("restored offer displayed");
-    assert_eq!(&restored_capture, offer);
+    assert_eq!(&restored_capture, &captured);
     let _ = &mut sim_loaded;
 }
 
@@ -1090,22 +1315,24 @@ fn legacy_unsupported_after_rank_two_pick_is_explicit_and_never_consumed_by_skip
         }
     }
     assert_eq!(host.view().tick(), sim_tick(107));
-    let first_error = publish_normal_presentation(&mut host)
-        .expect_err("first offer is typed unsupported presentation");
-    let first_presentation = match first_error {
-        NormalHostError::Projection(
-            NormalProjectionError::UnsupportedNormalLevelUpPresentation(p),
-        ) => *p,
-        other => panic!("unexpected first offer error {other:?}"),
-    };
-    assert_eq!(first_presentation.offer().offer_epoch().get(), 1);
-    assert_eq!(first_presentation.offer().opened_tick(), sim_tick(107));
+    let first_step = paired_step(&mut host, &mut cursor, 2);
     assert_eq!(
-        first_presentation.offer().cards()[1].card_key().canonical(),
+        first_step.opening_offer(),
+        &NormalOpeningOfferFacts::NormalLevelUp
+    );
+    let first_presentation = first_step
+        .sealed_normal_offer()
+        .expect("first normal offer publishes current-bound sealed offer")
+        .presentation();
+    let first_frame = first_presentation.frame();
+    assert_eq!(first_frame.epoch().get(), 1);
+    assert_eq!(first_frame.opened_tick(), api_tick(107));
+    assert_eq!(
+        first_presentation.facts().cards()[1].key().canonical(),
         "skill:fireBolt"
     );
     assert!(matches!(
-        first_presentation.offer().cards()[1].application(),
+        first_presentation.facts().cards()[1].authority_application(),
         sim::normal_offers::OfferCardApplication::SupportedHeldSkillLevelTwo { .. }
     ));
     let cooldown_before_pick = host
@@ -1216,7 +1443,7 @@ fn legacy_unsupported_after_rank_two_pick_is_explicit_and_never_consumed_by_skip
 
     // The legacy unsupported branch still publishes its explicit sidecar fact and
     // the protocol's empty LevelUp offers list (never an opening hand, never normal).
-    let legacy_step = paired_step(&mut host, &mut cursor, 2);
+    let legacy_step = paired_step(&mut host, &mut cursor, 3);
     assert_eq!(legacy_step.tick(), api_tick(legacy_tick.get()));
     assert_eq!(
         legacy_step.opening_offer(),
@@ -1229,7 +1456,7 @@ fn legacy_unsupported_after_rank_two_pick_is_explicit_and_never_consumed_by_skip
         panic!("legacy branch displays LevelUp");
     };
     assert!(level_ui.offers.is_empty());
-    let repeated = paired_step(&mut host, &mut cursor, 3);
+    let repeated = paired_step(&mut host, &mut cursor, 4);
     assert_eq!(repeated.tick(), api_tick(legacy_tick.get()));
     assert_eq!(
         repeated.opening_offer(),

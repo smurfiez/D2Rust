@@ -277,6 +277,18 @@ fn encode_ui(out: &mut Encoder, ui: &UiSnapshot) {
         }
         UiScreen::Pause => out.u8(4),
         UiScreen::Death => out.u8(5),
+        UiScreen::NormalOffer(frame) => {
+            // Distinct UI tag 6. The complete canonical Normal offer payload,
+            // including identity, epoch, opened tick, ordered card keys,
+            // ranks, applications/support, visuals, controls and ALL
+            // source-backed text/locale/source-key/detail bytes, contributes
+            // verbatim (length-prefixed) to the payload digest. No shortened
+            // caption or hash-only substitute is encoded.
+            out.u8(6);
+            let bytes = frame.to_canonical_bytes();
+            out.len(bytes.len());
+            out.bytes.extend_from_slice(&bytes);
+        }
     }
 }
 

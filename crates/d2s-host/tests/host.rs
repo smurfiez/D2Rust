@@ -1692,7 +1692,7 @@ fn attacking_actor_projection_maps_timed_state_and_resumes_from_save_bundle() {
     // projection path mutates authoritative save, RNG, tick, UI or commands.
     let published = host.publish_frame(&empty).unwrap();
     assert_eq!(published.header().schema, api::FRAME_SCHEMA_VERSION);
-    assert_eq!(published.header().schema, 5);
+    assert_eq!(published.header().schema, 6);
     assert!(published.is_keyframe());
     let api::FrameBody::Keyframe(keyframe) = published.body() else {
         panic!("first staged publication is a keyframe");

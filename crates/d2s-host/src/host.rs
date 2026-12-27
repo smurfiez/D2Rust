@@ -26,7 +26,7 @@
 //! authoritative LIVE bounded Normal actor (generation-scoped `Foe(FoeId)` key,
 //! exact `MonsterKind` semantic appearance) and every authoritative LIVE Normal
 //! projectile (generation-scoped `DomainEntityId::Projectile(ProjectileId)` key,
-//! closed semantic projectile appearance and exact frame protocol v5
+//! closed semantic projectile appearance and exact frame protocol v6
 //! `TimedProjectile` position/facing/clock/lifetime/elapsed timing derived from
 //! the verified skill rule and current view). A dead boundary actor may remain
 //! in an earlier checkpoint's live map (historical death) without being
@@ -54,14 +54,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 
+use d2s_client_api::normal_offer::normal_offer_hand_eq;
 use d2s_client_api::{
-    Appearance, FrameCursor, FramePublisher, MAX_RETAINED_FRAMES, PresentationResumeCheckpoint,
-    PresentationResumeError, ProjectionAdapter, ProjectionCheckpoint, ProjectionPublishError,
-    PublishedFrame, PublisherCheckpoint,
+    Appearance, FrameBody, FrameCursor, FramePublisher, MAX_RETAINED_FRAMES,
+    PresentationResumeCheckpoint, PresentationResumeError, ProjectionAdapter, ProjectionCheckpoint,
+    ProjectionPublishError, PublishedFrame, PublisherCheckpoint, UiScreen, UiSnapshot,
 };
 use d2s_content::ContentManifest;
 use d2s_content::encounter::EncounterSliceManifest;
-use d2s_sim::game::{GameModeKind, NormalGameInit};
+use d2s_sim::game::{GameModeKind, LevelUpOffer, NormalGameInit, PlayState};
 use d2s_sim::movement::MovementModifier;
 use d2s_sim::{
     BetweenTickOutcome, ClientCommand, CommandEnvelope, CommandId, CommandReceipt,
@@ -70,10 +71,13 @@ use d2s_sim::{
     SimSavePayload, StateTransition, TickOutcome,
 };
 
+use crate::normal_offer_presentation::{
+    NormalOfferPresentation, SealedNormalOfferPresentation, bind_sealed_normal_offer,
+};
 use crate::normal_projection::{
     NormalActorBoundary, NormalAnimationFacts, NormalFrameMeta, NormalInspection,
     NormalProjectionError, NormalProjectionView, frame_meta as capture_frame_meta, hero_appearance,
-    inspect_view, normal_actor_appearance, projectile_projected_entity,
+    inspect_view, inspect_view_with_sequence, normal_actor_appearance, projectile_projected_entity,
 };
 use crate::projectile_projection::{NormalProjectileBoundary, project_normal_world_view};
 
@@ -431,10 +435,20 @@ impl NormalController {
     /// [`NormalHostError::WrongMode`] rather than being converted through the
     /// Normal flow.
     pub fn from_game(game: Game) -> Result<Self, NormalHostError> {
-        let inspection = inspect_view(&game.view()).map_err(|error| match error {
-            NormalProjectionError::WrongMode { found } => NormalHostError::WrongMode { found },
-            other => NormalHostError::Projection(other),
-        })?;
+        let inspection = match inspect_view(&game.view()) {
+            Ok(inspection) => inspection,
+            // A progressed controller already at a bounded Normal level-2
+            // offer cannot be inspected without a real publisher sequence; it
+            // is still a non-fresh controller, never adopted as fresh.
+            Err(NormalProjectionError::NormalOfferSnapshotSequenceUnavailable) => {
+                let meta = capture_frame_meta(&game.view()).map_err(map_projection_error)?;
+                return Err(NormalHostError::NotFreshController {
+                    tick: meta.tick.get(),
+                    ui_revision: game.view().ui_revision().get(),
+                });
+            }
+            Err(error) => return Err(map_projection_error(error)),
+        };
         let meta = inspection.meta;
         if meta.tick.get() != 0 || inspection.ui.revision != 1 {
             return Err(NormalHostError::NotFreshController {
@@ -624,7 +638,8 @@ impl NormalController {
         save_ui_revision: u64,
     ) -> Result<Self, NormalHostError> {
         let view = game.view();
-        let inspection = inspect_view(&view).map_err(map_projection_error)?;
+        let inspection = inspect_view_with_sequence(&view, publisher.next_sequence().ok())
+            .map_err(map_projection_error)?;
         if inspection.meta.session != checkpoint_publisher.session
             || inspection.meta.generation != checkpoint_publisher.generation
             || inspection.meta.tick.get() != save_tick.get()
@@ -687,7 +702,9 @@ impl NormalController {
     /// actors retain exact positions/facings and source timing in the actor
     /// boundary; synthetic Foe input and unsupported timing fail explicitly.
     pub fn inspect(&self) -> Result<NormalInspection, NormalHostError> {
-        inspect_view(&self.game.view()).map_err(NormalHostError::Projection)
+        let view = self.game.view();
+        let next_sequence = self.publisher.next_sequence().ok();
+        inspect_view_with_sequence(&view, next_sequence).map_err(NormalHostError::Projection)
     }
 
     /// Explicit boundary for additional Normal-world actor projections.
@@ -880,7 +897,8 @@ impl NormalController {
         let pair = PresentationResumeCheckpoint::new(publisher, projection)
             .map_err(|error| NormalHostError::Resume(Box::new(error)))?;
         let view = self.game.view();
-        let inspection = inspect_view(&view).map_err(map_projection_error)?;
+        let inspection = inspect_view_with_sequence(&view, self.publisher.next_sequence().ok())
+            .map_err(map_projection_error)?;
         validate_live_binding(&view, &inspection, &pair.projection, &pair.publisher)?;
         Ok((pair, inspection))
     }
@@ -898,7 +916,8 @@ impl NormalController {
         &mut self,
         animation_facts: &NormalAnimationFacts,
     ) -> Result<Arc<PublishedFrame>, NormalHostError> {
-        self.publish_inner(animation_facts, false)
+        self.publish_inner_with_capture(animation_facts, false, |_| Ok::<(), NormalHostError>(()))
+            .map(|(frame, _, ())| frame)
     }
 
     /// Force a fresh complete keyframe through the client-api resync path at
@@ -908,31 +927,94 @@ impl NormalController {
         &mut self,
         animation_facts: &NormalAnimationFacts,
     ) -> Result<Arc<PublishedFrame>, NormalHostError> {
-        self.publish_inner(animation_facts, true)
+        self.publish_inner_with_capture(animation_facts, true, |_| Ok::<(), NormalHostError>(()))
+            .map(|(frame, _, ())| frame)
     }
 
-    fn publish_inner(
+    /// Publication helper for the paired Normal presentation factories: capture
+    /// caller sidecar facts from the exact same immutable `GameView` borrow used
+    /// to build the projection/publication UI (no duplicate authoritative
+    /// capture), publish, and return the sealed frame plus the sealed
+    /// current-bound Normal offer presentation when this frame embedded one.
+    ///
+    /// Errors are fully typed; any failure before publication leaves the
+    /// publisher/adapter baseline and authoritative controller state unchanged
+    /// (the publisher/adapter remain transactional).
+    pub(crate) fn publish_presentation_frame<T, E>(
+        &mut self,
+        animation_facts: &NormalAnimationFacts,
+        capture: impl FnOnce(&GameView<'_>) -> Result<T, E>,
+    ) -> Result<
+        (
+            Arc<PublishedFrame>,
+            Option<SealedNormalOfferPresentation>,
+            T,
+        ),
+        E,
+    >
+    where
+        E: From<NormalHostError>,
+    {
+        self.publish_inner_with_capture(animation_facts, false, capture)
+    }
+
+    fn publish_inner_with_capture<T, E>(
         &mut self,
         animation_facts: &NormalAnimationFacts,
         force_keyframe: bool,
-    ) -> Result<Arc<PublishedFrame>, NormalHostError> {
+        capture: impl FnOnce(&GameView<'_>) -> Result<T, E>,
+    ) -> Result<
+        (
+            Arc<PublishedFrame>,
+            Option<SealedNormalOfferPresentation>,
+            T,
+        ),
+        E,
+    >
+    where
+        E: From<NormalHostError>,
+    {
         let requested = self.keyframe_requested;
         let view = self.game.view();
-        let projection = NormalProjectionView::try_new(view, animation_facts)
-            .map_err(NormalHostError::Projection)?;
+        let captured = capture(&view)?;
+        // A bounded Normal level-2 offer needs the real publisher's exact next
+        // sequence BEFORE publication to form its checked NormalOfferIdentity.
+        // Non-offer states never peek or depend on it, preserving all existing
+        // error ordering (for example projection/animation failures remain
+        // reported before an exhausted-sequence publication error).
+        let is_normal_offer = matches!(
+            view.state(),
+            PlayState::LevelUp(level) if level.offer == LevelUpOffer::NormalLevelUp
+        );
+        let projection = if is_normal_offer {
+            let next_sequence = self.publisher.next_sequence().map_err(|error| {
+                E::from(NormalHostError::Publish(ProjectionPublishError::Publish(
+                    error,
+                )))
+            })?;
+            NormalProjectionView::try_new_for_publication(view, animation_facts, next_sequence)
+        } else {
+            NormalProjectionView::try_new(view, animation_facts)
+        }
+        .map_err(|error| E::from(NormalHostError::Projection(error)))?;
         let meta = projection.meta();
         if meta.session != self.publisher.session()
             || meta.generation != self.publisher.generation()
         {
-            return Err(NormalHostError::MetaMismatch {
+            return Err(E::from(NormalHostError::MetaMismatch {
                 reason: "frame metadata does not match publisher session/generation",
-            });
+            }));
         }
         if meta.generation != self.adapter.generation() {
-            return Err(NormalHostError::MetaMismatch {
+            return Err(E::from(NormalHostError::MetaMismatch {
                 reason: "frame generation does not match projection adapter generation",
-            });
+            }));
         }
+        // Clone the incoming complete UI only for a same-view Normal offer
+        // projection; non-offer publications do not depend on it.
+        let incoming_offer_ui = projection
+            .normal_offer_presentation()
+            .map(|_| projection.ui().clone());
         let result = if force_keyframe || requested {
             self.adapter
                 .resync_and_publish(&mut self.publisher, meta.tick, &projection)
@@ -943,10 +1025,104 @@ impl NormalController {
         match result {
             Ok(frame) => {
                 self.keyframe_requested = false;
-                Ok(frame)
+                let sealed_normal_offer = match projection.into_normal_offer_presentation() {
+                    Some(presentation) => {
+                        let incoming_ui = incoming_offer_ui
+                            .expect("normal offer presentation always captures incoming UI");
+                        self.bind_or_verify_normal_offer(&frame, &incoming_ui, presentation)
+                            .map_err(E::from)?
+                    }
+                    None => None,
+                };
+                Ok((frame, sealed_normal_offer, captured))
             }
-            Err(error) => Err(NormalHostError::Publish(error)),
+            Err(error) => Err(E::from(NormalHostError::Publish(error))),
         }
+    }
+
+    /// Resolve the sealed Normal offer presentation for a just-published frame.
+    ///
+    /// - If this frame embeds the exact incoming current-bound `NormalOffer`
+    ///   UI, `bind_sealed_normal_offer` must succeed (exact header identity and
+    ///   exact embedded offer equality).
+    /// - A legal `delta.ui: None` or exact inherited accepted-UI keyframe
+    ///   (same hand and UI revision) carries no new current-bound offer
+    ///   identity: verify the accepted publisher UI is the same semantic hand
+    ///   at the same revision and return `None` rather than fabricating an
+    ///   identity or bumping revision/epoch.
+    /// - Any other mismatch is a typed error; no screen is fabricated.
+    fn bind_or_verify_normal_offer(
+        &self,
+        frame: &Arc<PublishedFrame>,
+        incoming_ui: &UiSnapshot,
+        presentation: NormalOfferPresentation,
+    ) -> Result<Option<SealedNormalOfferPresentation>, NormalHostError> {
+        let embedded_ui = published_frame_ui(frame);
+        if embedded_ui == Some(incoming_ui) {
+            return bind_sealed_normal_offer(frame.clone(), presentation)
+                .map(Some)
+                .map_err(|error| {
+                    NormalHostError::Projection(NormalProjectionError::NormalOffer(Box::new(error)))
+                });
+        }
+        // Inherited/no-UI publication: only legal when the adapter preserved the
+        // exact prior accepted semantic hand and revision without embedding a
+        // new current-bound identity.
+        let legal_inherited_shape = match (frame.body(), embedded_ui) {
+            (FrameBody::Delta(delta), None) => delta.ui.is_none(),
+            (FrameBody::Keyframe(_), Some(_)) => true,
+            _ => false,
+        };
+        let accepted_ui = self.publisher.current_ui();
+        let inherited_ok = legal_inherited_shape
+            && matches!(
+                (accepted_ui, embedded_ui),
+                (Some(accepted), Some(embedded)) if accepted == embedded
+            )
+            || matches!(
+                (frame.body(), accepted_ui, embedded_ui),
+                (FrameBody::Delta(delta), Some(_), None) if delta.ui.is_none()
+            );
+        if inherited_ok {
+            if let (Some(accepted), Some(incoming), Some(presentation)) =
+                (accepted_ui, Some(incoming_ui), Some(&presentation))
+            {
+                let (UiScreen::NormalOffer(accepted_offer), UiScreen::NormalOffer(incoming_offer)) =
+                    (&accepted.screen, &incoming.screen)
+                else {
+                    return Err(NormalHostError::MetaMismatch {
+                        reason: "inherited Normal offer UI is not a NormalOffer screen",
+                    });
+                };
+                if accepted.revision != incoming.revision
+                    || !normal_offer_hand_eq(accepted_offer.as_ref(), incoming_offer.as_ref())
+                    || presentation.frame() != incoming_offer.as_ref()
+                {
+                    return Err(NormalHostError::MetaMismatch {
+                        reason: "inherited Normal offer UI is not the exact same hand and UI revision",
+                    });
+                }
+            } else {
+                return Err(NormalHostError::MetaMismatch {
+                    reason: "inherited Normal offer publication has no accepted NormalOffer UI",
+                });
+            }
+            return Ok(None);
+        }
+        // Not a legal inherited shape: let the checked binder report the exact
+        // typed negative error (never fabricate a sealed offer).
+        bind_sealed_normal_offer(frame.clone(), presentation)
+            .map(Some)
+            .map_err(|error| {
+                NormalHostError::Projection(NormalProjectionError::NormalOffer(Box::new(error)))
+            })
+    }
+}
+
+fn published_frame_ui(frame: &Arc<PublishedFrame>) -> Option<&UiSnapshot> {
+    match frame.body() {
+        FrameBody::Keyframe(keyframe) => Some(&keyframe.ui),
+        FrameBody::Delta(delta) => delta.ui.as_ref(),
     }
 }
 
@@ -1002,9 +1178,12 @@ fn validate_checkpoint_inspection(
         });
     }
     // The first resumed keyframe must be a valid presentation transition from
-    // the saved baseline: same screen requires the same revision; a different
-    // screen requires a strictly newer revision.
-    if inspection.ui.screen == publisher.ui.screen {
+    // the saved baseline: the same semantic screen requires the same revision;
+    // a different screen requires a strictly newer revision. UI-revision
+    // continuity uses semantic screen equality (for a NormalOffer, the same
+    // immutable hand regardless of a publisher's next-sequence inspection
+    // identity; strict equality for every other screen).
+    if inspection.ui.screen.semantic_eq(&publisher.ui.screen) {
         if inspection.ui.revision != publisher.ui.revision {
             return Err(NormalHostError::IncompatibleCheckpoint {
                 reason: "authoritative UI revision changed without a screen change relative to the presentation checkpoint",
@@ -1205,7 +1384,7 @@ fn validate_projectile_entity_against_binding(
 ///   and liveness from the decoded boundary;
 /// - each authoritative live Normal projectile contributes its exact
 ///   generation-scoped `Projectile(ProjectileId)` key (`GameView::projectile_key`),
-///   closed projectile skill appearance and exact frame protocol v5
+///   closed projectile skill appearance and exact frame protocol v6
 ///   `TimedProjectile` timing derived from the verified skill rule and current
 ///   view at the authoritative tick.
 ///

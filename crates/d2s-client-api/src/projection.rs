@@ -27,11 +27,11 @@ use std::sync::Arc;
 use crate::entity::{
     AnimError, Appearance, ClientAnimation, EntityUpdate, PresentationEntity, PresentationEvent,
 };
-use crate::frame::{Delta, Keyframe, PublishedFrame};
+use crate::frame::{Delta, Keyframe, ProtocolError, PublishedFrame, validate_ui_snapshot};
 use crate::geometry::{Facing, Position};
 use crate::ids::{EntityIdError, GenerationId, PresentationEntityId, SlotAllocator, Tick};
 use crate::publisher::{FramePublisher, PublishError, PublisherCheckpoint};
-use crate::ui::{UI_SCHEMA_VERSION, UiSchemaError, UiSnapshot};
+use crate::ui::{UI_SCHEMA_VERSION, UiSchemaError, UiScreen, UiSnapshot};
 
 /// Projection data for one authoritative entity, derived read-only from the
 /// model/simulator view.
@@ -98,6 +98,10 @@ pub enum ProjectionError {
     DuplicateSourceKey,
     InvalidAnimation,
     UiSchema(UiSchemaError),
+    /// Complete UI snapshot validation failed inside an embedded Normal offer
+    /// screen (checked DTO frame invariants, identity UI revision agreement or
+    /// identity generation). Boxed so projection errors stay compact.
+    NormalOffer(Box<ProtocolError>),
     UiRevisionRegressed {
         previous: u64,
         incoming: u64,
@@ -126,6 +130,7 @@ impl fmt::Display for ProjectionError {
             Self::DuplicateSourceKey => write!(f, "duplicate authoritative entity key"),
             Self::InvalidAnimation => write!(f, "projected entity has invalid animation"),
             Self::UiSchema(error) => write!(f, "{error}"),
+            Self::NormalOffer(error) => write!(f, "invalid embedded Normal offer UI: {error}"),
             Self::UiRevisionRegressed { previous, incoming } => {
                 write!(f, "UI revision regressed from {previous} to {incoming}")
             }
@@ -341,7 +346,14 @@ impl<K: Copy + Ord> ProjectionCheckpoint<K> {
                     reason: "initialized checkpoint requires last UI snapshot",
                 });
             };
-            ui.validate().map_err(ProjectionError::UiSchema)?;
+            validate_projection_ui_snapshot(&ui)?;
+            if let UiScreen::NormalOffer(frame) = &ui.screen
+                && frame.identity().generation() != self.generation
+            {
+                return Err(ProjectionError::InvalidCheckpoint {
+                    reason: "normal offer identity generation does not match projection checkpoint generation",
+                });
+            }
             Ok(ValidatedProjectionCheckpoint {
                 generation: self.generation,
                 initialized: true,
@@ -365,6 +377,20 @@ impl<K: Copy + Ord> ProjectionCheckpoint<K> {
                 last_ui: None,
             })
         }
+    }
+}
+
+/// Validate a complete UI snapshot for projection checkpoint/reconciliation:
+/// schema errors keep the existing [`ProjectionError::UiSchema`], while an
+/// embedded Normal offer's checked DTO/identity failures surface typed as
+/// [`ProjectionError::NormalOffer`].
+fn validate_projection_ui_snapshot(ui: &UiSnapshot) -> Result<(), ProjectionError> {
+    match validate_ui_snapshot(ui) {
+        Ok(()) => Ok(()),
+        Err(ProtocolError::UnsupportedUiSchema { found, expected }) => {
+            Err(ProjectionError::UiSchema(UiSchemaError { found, expected }))
+        }
+        Err(error) => Err(ProjectionError::NormalOffer(Box::new(error))),
     }
 }
 
@@ -720,7 +746,7 @@ impl<K: Copy + Ord> ProjectionAdapter<K> {
         cosmetic_events: Vec<PresentationEvent>,
         force_keyframe: bool,
     ) -> Result<ProjectionOutput, ProjectionError> {
-        ui.validate().map_err(ProjectionError::UiSchema)?;
+        validate_projection_ui_snapshot(&ui)?;
 
         let mut sorted = BTreeMap::new();
         for (key, entity) in entities {
@@ -761,17 +787,30 @@ impl<K: Copy + Ord> ProjectionAdapter<K> {
             .last_ui
             .as_ref()
             .expect("initialized adapter has a previous UI snapshot");
-        let ui_change = if ui == *previous_ui {
-            None
-        } else {
-            if ui.revision < previous_ui.revision {
+        // Revision continuity uses semantic screen equality (embedded Normal
+        // offer same immutable hand vs strict equality for all other screens).
+        // A Normal offer with the same hand and same revision whose child
+        // publication identity was freshly rebound is not a visible screen
+        // change: emit no UI delta and retain the exact previously accepted
+        // complete `UiSnapshot` (no automatic post-seal identity rewrite).
+        let semantic_same = ui.screen.semantic_eq(&previous_ui.screen);
+        let ui_change = if semantic_same {
+            if ui.revision == previous_ui.revision {
+                None
+            } else if ui.revision < previous_ui.revision {
                 return Err(ProjectionError::UiRevisionRegressed {
                     previous: previous_ui.revision,
                     incoming: ui.revision,
                 });
-            }
-            if ui.screen == previous_ui.screen {
+            } else {
                 return Err(ProjectionError::UiRevisionWithoutScreenChange {
+                    previous: previous_ui.revision,
+                    incoming: ui.revision,
+                });
+            }
+        } else {
+            if ui.revision < previous_ui.revision {
+                return Err(ProjectionError::UiRevisionRegressed {
                     previous: previous_ui.revision,
                     incoming: ui.revision,
                 });
@@ -841,16 +880,23 @@ impl<K: Copy + Ord> ProjectionAdapter<K> {
         self.allocator = allocator;
         self.live = new_live;
         self.presentation = new_presentation;
-        if let Some(new_ui) = &ui_change {
-            self.last_ui = Some(new_ui.clone());
-        }
 
         if force_keyframe {
+            // A forced keyframe carries the incoming complete UI (which the
+            // publisher will validate as current-bound or exact inherited prior
+            // accepted UI). The staged adapter baseline records exactly the UI
+            // the accepted keyframe will carry, and only commits if publication
+            // succeeds.
+            self.last_ui = Some(ui.clone());
             return Ok(ProjectionOutput::Keyframe(Keyframe {
                 entities: self.presentation.values().cloned().collect(),
                 ui,
                 cosmetic_events,
             }));
+        }
+
+        if let Some(new_ui) = &ui_change {
+            self.last_ui = Some(new_ui.clone());
         }
 
         Ok(ProjectionOutput::Delta(Delta {

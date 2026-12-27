@@ -305,7 +305,7 @@ fn timed_projectile_codec_round_trips_all_closed_skills_and_strict_rejects() {
             }
         ))
     );
-    assert_eq!(FRAME_SCHEMA_VERSION, 5);
+    assert_eq!(FRAME_SCHEMA_VERSION, 6);
 }
 
 #[test]
@@ -329,8 +329,8 @@ fn timed_projectile_digest_covers_every_timing_field_and_schema() {
     let base = make(base_state);
     assert_eq!(
         base.payload_digest().to_hex(),
-        "1eb6e2510257a220b553da2fb5a6168fd3c87f91ebba3d4ab36b501a5e07b465",
-        "canonical v5 TimedProjectile frame payload digest"
+        "da7f5613033b35f8821b8114f68161183cc080b46e1f45568da10f17b23e2436",
+        "canonical v6 TimedProjectile frame payload digest"
     );
     assert_eq!(base.payload_digest(), base.clone().payload_digest());
     let variants = [
@@ -356,7 +356,7 @@ fn timed_projectile_digest_covers_every_timing_field_and_schema() {
         d2s_client_api::validate_header_shape(&old_schema.header, true),
         Err(ProtocolError::UnsupportedFrameSchema {
             found: 4,
-            expected: 5
+            expected: 6
         })
     );
     // Existing v4 codec tags stay valid and distinct from the new variant.

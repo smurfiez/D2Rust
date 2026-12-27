@@ -182,8 +182,8 @@ fn animation_availability_codec_round_trips_strictly_and_rejects_unknown_values(
 }
 
 #[test]
-fn frame_schema_v5_rejects_v4_keyframe_and_delta_atomically() {
-    assert_eq!(FRAME_SCHEMA_VERSION, 5);
+fn frame_schema_v6_rejects_v4_keyframe_and_delta_atomically() {
+    assert_eq!(FRAME_SCHEMA_VERSION, 6);
     let s = session(70);
     let g = generation(1);
     let initial_entity = with_animation(0, g, 1, known(AnimSemantic::Idle, 0, 5, 0, Some(10)));
@@ -197,7 +197,7 @@ fn frame_schema_v5_rejects_v4_keyframe_and_delta_atomically() {
     let mut cursor = FrameCursor::new();
     let receipt = cursor.apply(initial.clone()).unwrap();
     assert_eq!(receipt.outcome, ApplyOutcome::KeyframeApplied);
-    assert_eq!(initial.header().schema, 5);
+    assert_eq!(initial.header().schema, 6);
 
     let before_snapshot = cursor.snapshot();
     let before_digest = cursor.digest();
@@ -226,14 +226,14 @@ fn frame_schema_v5_rejects_v4_keyframe_and_delta_atomically() {
         d2s_client_api::validate_header_shape(&v4_header, true),
         Err(ProtocolError::UnsupportedFrameSchema {
             found: 4,
-            expected: 5
+            expected: 6
         })
     );
     assert_eq!(
         cursor.apply(v4_keyframe.clone()).unwrap_err(),
         CursorError::Protocol(ProtocolError::UnsupportedFrameSchema {
             found: 4,
-            expected: 5
+            expected: 6
         })
     );
     assert!(cursor.needs_keyframe());
@@ -253,7 +253,7 @@ fn frame_schema_v5_rejects_v4_keyframe_and_delta_atomically() {
         fresh.apply(v4_keyframe).unwrap_err(),
         CursorError::Protocol(ProtocolError::UnsupportedFrameSchema {
             found: 4,
-            expected: 5
+            expected: 6
         })
     );
     assert_eq!(fresh.active_session(), None);
@@ -284,14 +284,14 @@ fn frame_schema_v5_rejects_v4_keyframe_and_delta_atomically() {
         d2s_client_api::validate_header_shape(&v4_delta_header, false),
         Err(ProtocolError::UnsupportedFrameSchema {
             found: 4,
-            expected: 5
+            expected: 6
         })
     );
     assert_eq!(
         delta_cursor.apply(v4_delta).unwrap_err(),
         CursorError::Protocol(ProtocolError::UnsupportedFrameSchema {
             found: 4,
-            expected: 5
+            expected: 6
         })
     );
     assert!(delta_cursor.needs_keyframe());
@@ -724,15 +724,15 @@ fn payload_digest_vectors_and_held_arc_stay_stable_across_reason_changes() {
     let actor_frame = make_keyframe(actor_unavailable());
     assert_eq!(
         known_frame.payload_digest().to_hex(),
-        "3a5f4fbb7c1f780f467baf47e4fbb94f814560434b91a23ef6b164eccfc354d9"
+        "f27b32755926aa6fdaf5e85c30b634989627b89fdecb03c323241b18526ffd0d"
     );
     assert_eq!(
         hero_frame.payload_digest().to_hex(),
-        "cd6f1cb4cbfa0ab493df4f40fe5db0a7562540bce4fa54aa793755e5d4481f02"
+        "aae2c8af8e92dc67c848d58f88e89bf032011934065a65280339c1d8bb7a3591"
     );
     assert_eq!(
         actor_frame.payload_digest().to_hex(),
-        "ec191bbb7a93dec36f7b692c907c4c79e7384422697bbadf0bf9f318500fefb9"
+        "f27b67f381d663e26a6d563f633efcc681d750619957f3e8db82dfe641cb6e38"
     );
     assert_ne!(
         known_frame.payload_digest().to_hex(),

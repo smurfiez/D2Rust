@@ -1,10 +1,13 @@
 //! Additive, immutable Normal level-2 offer presentation contract.
 //!
-//! This is not a `Frame`, `UiScreen`, `OpeningFirstPick`, command, RNG or asset
-//! implementation. A host can later map authoritative facts into
-//! [`NormalOfferFrame`], retain the sealed frame alongside the existing UI, and
-//! generate only the typed selection intents validated here. Until then the
-//! native host may keep returning its explicit unsupported-presentation error.
+//! The DTO keeps its independent schema version 1. Frame schema v6 / UI schema
+//! v2 embed the complete checked [`NormalOfferFrame`] as
+//! `UiScreen::NormalOffer(Arc<...>)` inside the ordinary complete `UiSnapshot`
+//! (see this crate's `ui`, `frame` and `digest` modules); it is never encoded as
+//! an empty or opening-looking `UiScreen::LevelUp`. This module remains a
+//! data-only contract: it is not a command, RNG, authority state or asset
+//! implementation. A host maps authoritative facts into [`NormalOfferFrame`]
+//! and generates only the typed selection intents validated here.
 //!
 //! All constructors revalidate supplied facts and all mutation-capable fields
 //! are private. The canonical binary codec follows this crate's existing
@@ -1114,6 +1117,25 @@ impl NormalOfferFrame {
         Ok(frame)
     }
 
+    /// Construct a fresh, validated Normal offer frame carrying the exact
+    /// immutable hand and controls of this frame with a new publication
+    /// identity (`{session, generation, seq}`, tick and UI revision). All
+    /// non-identity fields are preserved verbatim and revalidated through the
+    /// checked constructor; the original frame is never mutated and remains
+    /// valid. The new identity must itself validate and cannot precede
+    /// `opened_tick` (`OpenedAfterSnapshot`).
+    pub fn rebind(&self, identity: NormalOfferIdentity) -> Result<Self, NormalOfferError> {
+        self.validate()?;
+        Self::new(
+            identity,
+            self.epoch,
+            self.opened_tick,
+            self.opener,
+            self.offers.to_vec(),
+            self.controls,
+        )
+    }
+
     pub fn validate(&self) -> Result<(), NormalOfferError> {
         self.identity.validate()?;
         if self.opened_tick.get() == 0 {
@@ -1443,6 +1465,26 @@ impl NormalOfferFrame {
         }
         Ok(frame)
     }
+}
+
+/// Compare the complete immutable hand semantics of two Normal offer frames:
+/// schema, epoch, creation kind, opened tick, opener, all three ordered cards
+/// (positions, keys, rank transitions, applications, support, visuals and full
+/// source-backed content/locale/source keys/detail) and controls. Only the
+/// publication identity triple `{SnapshotId, tick, ui_revision}` is excluded.
+///
+/// This is the UI-revision continuity/semantic-screen relation only. It is NOT
+/// frame payload identity: the strict derived `PartialEq`/`Hash` remain the
+/// full frame identity used for exact replay/digest comparison, and a changed
+/// rebuilt identity may change the payload digest while the hand is equal.
+pub fn normal_offer_hand_eq(a: &NormalOfferFrame, b: &NormalOfferFrame) -> bool {
+    a.schema == b.schema
+        && a.epoch == b.epoch
+        && a.creation == b.creation
+        && a.opened_tick == b.opened_tick
+        && a.opener == b.opener
+        && a.offers == b.offers
+        && a.controls == b.controls
 }
 
 /// Complete validation/construction failure. Cross-field errors deliberately

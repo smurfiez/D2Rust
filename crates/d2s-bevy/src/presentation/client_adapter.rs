@@ -106,10 +106,11 @@ use super::view::{
     AnimSemanticView, AnimStateView, AnimationUnavailableView, AppearanceView, CardOfferView,
     ClientAnimationView, CosmeticEventKind, CosmeticEventPayloadView, CosmeticEventView, DeltaView,
     EntityUpdateView, FacingView, FrameHeaderView, GenerationId, HudUiView, KeyframeView,
-    PositionView, PresentationEntityId, PresentationEntityView, PresentationFrameView,
-    PresentationPayloadView, ProjectileSkillView, SessionId, SnapshotId, Tick, TickDurationView,
-    TimedAttackModeView, TimedAttackView, TimedProjectileView, UiScreenClass, UiScreenSemanticView,
-    UiSnapshotView, UiTextIdView, UnknownUiScreenId, VerifiedPayloadDigest, VisualIdView,
+    NormalOfferView, PositionView, PresentationEntityId, PresentationEntityView,
+    PresentationFrameView, PresentationPayloadView, ProjectileSkillView, SessionId, SnapshotId,
+    Tick, TickDurationView, TimedAttackModeView, TimedAttackView, TimedProjectileView,
+    UiScreenClass, UiScreenSemanticView, UiSnapshotView, UiTextIdView, UnknownUiScreenId,
+    VerifiedPayloadDigest, VisualIdView,
 };
 
 /// Maximum number of sealed frame handles accepted by
@@ -216,6 +217,8 @@ pub enum ClientMapError {
         /// Client UI schema supported by this adapter.
         expected: u16,
     },
+    /// A checked Normal offer embedded in a UI snapshot failed validation.
+    InvalidNormalOfferUi(Box<d2s_client_api::ProtocolError>),
     /// An opaque view screen id does not decode to a canonical screen class.
     UnknownUiScreenId(UnknownUiScreenId),
 }
@@ -280,12 +283,23 @@ impl fmt::Display for ClientMapError {
                     "unsupported client UI schema {found}, expected {expected}"
                 )
             }
+            Self::InvalidNormalOfferUi(error) => {
+                write!(f, "invalid Normal offer UI snapshot: {error}")
+            }
             Self::UnknownUiScreenId(error) => write!(f, "{error}"),
         }
     }
 }
 
-impl std::error::Error for ClientMapError {}
+impl std::error::Error for ClientMapError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::InvalidNormalOfferUi(error) => Some(error.as_ref()),
+            Self::UnknownUiScreenId(error) => Some(error),
+            _ => None,
+        }
+    }
+}
 
 impl From<UnknownUiScreenId> for ClientMapError {
     fn from(error: UnknownUiScreenId) -> Self {
@@ -1201,9 +1215,10 @@ fn map_ui_snapshot(ui: &UiSnapshot) -> Result<UiSnapshotView, ClientMapError> {
             expected: UI_SCHEMA_VERSION,
         });
     }
-    // Exhaustive by value: the current client-api UI contract has exactly the
-    // six screens below. Any future client variant must be mapped explicitly
-    // here and cannot silently collapse into `UiScreenView::None`.
+    ui.normal_offer()
+        .map_err(|error| ClientMapError::InvalidNormalOfferUi(Box::new(error)))?;
+    // Exhaustive by value: every current client-api screen is mapped
+    // explicitly and can never collapse into `UiScreenView::None`.
     let semantic = match &ui.screen {
         UiScreen::None => UiScreenSemanticView::None,
         UiScreen::MainMenu => UiScreenSemanticView::MainMenu,
@@ -1213,6 +1228,9 @@ fn map_ui_snapshot(ui: &UiSnapshot) -> Result<UiSnapshotView, ClientMapError> {
         },
         UiScreen::Pause => UiScreenSemanticView::Pause,
         UiScreen::Death => UiScreenSemanticView::Death,
+        UiScreen::NormalOffer(frame) => {
+            UiScreenSemanticView::NormalOffer(NormalOfferView::from_checked(frame.clone()))
+        }
     };
     // The canonical class table assigns the deterministic opaque screen id;
     // no present screen is ever conflated with the explicit empty screen.
@@ -1571,7 +1589,7 @@ mod tests {
             ),
         );
         assert_eq!(source_frame.header().schema, FRAME_SCHEMA_VERSION);
-        assert_eq!(FRAME_SCHEMA_VERSION, 5);
+        assert_eq!(FRAME_SCHEMA_VERSION, 6);
         assert_eq!(PRESENTATION_VIEW_SCHEMA_VERSION, 1);
 
         let (source, _state) = QueueSource::new(vec![source_frame.clone()]);
@@ -1781,7 +1799,7 @@ mod tests {
                 expected: UI_SCHEMA_VERSION,
             })
         );
-        assert_eq!(UI_SEMANTIC_VIEW_VERSION, 1);
+        assert_eq!(UI_SEMANTIC_VIEW_VERSION, 2);
     }
 
     #[test]

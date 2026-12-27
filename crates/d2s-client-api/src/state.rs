@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::digest::PayloadDigest;
 use crate::frame::{
     Delta, FrameHeader, Keyframe, ProtocolError, validate_delta_shape, validate_header_shape,
-    validate_keyframe_shape,
+    validate_keyframe_shape, validate_normal_offer_keyframe_lineage,
 };
 use crate::ids::{PresentationEntityId, SnapshotId, Tick};
 use crate::ui::UiSnapshot;
@@ -35,14 +35,37 @@ impl PresentationState {
 
 /// Validate a keyframe against the previously accepted presentation state (if
 /// any) and build the complete next state. Nothing is mutated on failure.
+///
+/// `previous` supplies both the monotonic tick/UI baseline and the prior
+/// accepted complete UI snapshot for exact Normal-offer inheritance. With no
+/// previous accepted state (fresh/reset) an embedded Normal offer must be
+/// exactly current-bound to this keyframe header/UI revision.
 pub(crate) fn accept_keyframe(
     previous: Option<&PresentationState>,
     header: &FrameHeader,
     digest: PayloadDigest,
     keyframe: &Keyframe,
 ) -> Result<PresentationState, ProtocolError> {
+    let accepted_prior = previous.map(|state| (state.snapshot, &state.ui));
+    accept_keyframe_with_lineage(previous, accepted_prior, header, digest, keyframe)
+}
+
+/// Keyframe acceptance with an explicit prior accepted complete UI snapshot for
+/// Normal-offer inheritance. Fence-only cursor paths pass the retained fence UI
+/// here while `previous` is `None`; the exact same lineage rule applies:
+/// current-bound keyframe identity or an exact copy of the prior accepted
+/// complete UI snapshot in the same session/generation. Nothing is mutated on
+/// failure.
+pub(crate) fn accept_keyframe_with_lineage(
+    previous: Option<&PresentationState>,
+    accepted_prior: Option<(SnapshotId, &UiSnapshot)>,
+    header: &FrameHeader,
+    digest: PayloadDigest,
+    keyframe: &Keyframe,
+) -> Result<PresentationState, ProtocolError> {
     validate_header_shape(header, true)?;
     validate_keyframe_shape(header, keyframe)?;
+    validate_normal_offer_keyframe_lineage(header, &keyframe.ui, accepted_prior)?;
 
     // Stream-level monotonicity is per session, not per presentation
     // generation: an authoritative generation increase restarts snapshot
@@ -66,7 +89,11 @@ pub(crate) fn accept_keyframe(
                 incoming: keyframe.ui.revision,
             });
         }
-        if keyframe.ui.screen != prior.ui.screen {
+        // UI revision continuity uses semantic screen equality: a NormalOffer
+        // with the same immutable hand (even when freshly rebound to a new
+        // identity sequence/tick) is the same visible screen and must keep the
+        // exact revision. Every other screen compares strictly.
+        if !keyframe.ui.screen.semantic_eq(&prior.ui.screen) {
             if keyframe.ui.revision <= prior.ui.revision {
                 return Err(ProtocolError::UiRevisionNotIncreased {
                     previous: prior.ui.revision,
@@ -156,7 +183,7 @@ pub(crate) fn validate_delta(
                 incoming: ui.revision,
             });
         }
-        if ui.screen == current.ui.screen {
+        if ui.screen.semantic_eq(&current.ui.screen) {
             return Err(ProtocolError::UiUnchangedInDelta {
                 revision: ui.revision,
             });

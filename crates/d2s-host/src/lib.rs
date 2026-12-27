@@ -21,18 +21,27 @@
 //!   identities and half-health through [`NormalActorBoundary::StagedFixture`];
 //!   hero-only movement/opening-hand flow reports
 //!   [`NormalActorBoundary::NoActiveWorld`]. Verified actor `Attack` timing is
-//!   carried as exact frame protocol v5 `ClientAnimation::TimedAttack` source
+//!   carried as exact frame protocol v6 `ClientAnimation::TimedAttack` source
 //!   metadata (presentation protocol/host availability only, not live Classic
 //!   attack rendering acceptance). Live authoritative Normal projectiles from
 //!   exact `NormalCombatWorld::view()` objects are projected as generation-scoped
 //!   `DomainEntityId::Projectile` presentation entities carrying frame protocol
-//!   v5 `ClientAnimation::TimedProjectile` (closed opening skill, exact raw
+//!   v6 `ClientAnimation::TimedProjectile` (closed opening skill, exact raw
 //!   `Turn`, absolute source clock, initial rule lifetime and completed elapsed
 //!   age), closed semantic projectile appearance and exact raw position/facing;
 //!   host-side speed/damage/radius/hits/chill/timer/residuals remain read-only
 //!   observations on the staged boundary, never renderer control. Gems remain
 //!   counted only; Classic live projectile flight/impact rendering and Charged
 //!   Bolt loop/secondary effects stay explicitly unsupported;
+//! - bounded Normal level-2 offers publish as frame protocol v6 / UI schema v2
+//!   `UiScreen::NormalOffer(Arc<NormalOfferFrame>)` built from the same immutable
+//!   authoritative view and the real publisher's next sequence; the paired
+//!   presentation factories expose the sealed current-bound offer presentation
+//!   (`sealed_normal_offer()` / `normal_offer()`) with same-view validated status.
+//!   Opening first-pick, legacy unsupported non-opening, HUD, pause and dead
+//!   states keep their existing typed screens and are never coerced into a
+//!   normal offer; unchanged-hand republication preserves `delta.ui: None` or
+//!   exact inherited accepted UI without fabricating revision/epoch;
 //! - a synthetic-mode controller is rejected with a typed wrong-mode error and
 //!   is never silently converted through the Normal flow;
 //! - resumable host saves are exported/loaded as a [`NormalSaveBundle`] pairing the
@@ -127,9 +136,9 @@ pub use crate::normal_input::{
 };
 pub use crate::normal_presentation::{
     NormalCombatPresentationError, NormalCombatPresentationStep, NormalHeroMotionFacts,
-    NormalLevelUpCardFacts, NormalLevelUpOfferFacts, NormalLevelUpOfferPresentation,
-    NormalOpeningChoice, NormalOpeningChoiceFacts, NormalOpeningOfferFacts, NormalPresentationStep,
-    NormalStagedFixtureFacts, capture_normal_level_up_offer, publish_normal_presentation,
+    NormalLevelUpCardFacts, NormalLevelUpOfferFacts, NormalOpeningChoice, NormalOpeningChoiceFacts,
+    NormalOpeningOfferFacts, NormalPresentationStep, NormalStagedFixtureFacts,
+    capture_normal_level_up_offer, publish_normal_presentation,
     publish_normal_presentation_with_combat_status,
 };
 pub use crate::normal_projection::{

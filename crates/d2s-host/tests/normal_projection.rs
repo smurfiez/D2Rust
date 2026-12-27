@@ -734,7 +734,7 @@ fn unavailable_animation_is_typed_and_publishes_without_fake_idle() {
     // Without caller clip facts the host publishes an honest frame carrying
     // explicit typed `Unavailable` (never fabricated `Idle`) under frame schema
     // v3, without mutating Game state or RNG authority.
-    assert_eq!(api::FRAME_SCHEMA_VERSION, 5);
+    assert_eq!(api::FRAME_SCHEMA_VERSION, 6);
     let frame = host.publish_frame(&empty).unwrap();
     assert!(frame.is_keyframe());
     assert_eq!(
@@ -3580,7 +3580,7 @@ fn staged_normal_world_actor_attack_maps_losslessly_to_timed_attack_v4() {
 
     let frame_out = host.publish_frame(&empty).expect("attack frame publishes");
     assert_eq!(host_authority(&host), before);
-    assert_eq!(frame_out.header().schema, 5);
+    assert_eq!(frame_out.header().schema, 6);
     assert_eq!(frame_out.header().schema, api::FRAME_SCHEMA_VERSION);
     assert_eq!(
         api::validate_header_shape(frame_out.header(), frame_out.is_keyframe()),

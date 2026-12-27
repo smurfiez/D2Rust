@@ -120,14 +120,13 @@
 //!   by calling [`NormalSession::clear_pending_inputs`] (which returns the
 //!   discarded events for inspection) and then retrying the transition. Delayed
 //!   controls are permitted; only the caller discards input.
-//! - The bounded Normal level-2 offer is displayed as explicit typed unsupported
-//!   presentation: the sealed client UI protocol has no normal-offer kind/epoch/card-key
-//!   mapping, so publication returns `NormalProjectionError::UnsupportedNormalLevelUpPresentation`
-//!   carrying immutable same-view offer facts/metadata (and the paired same-view
-//!   `NormalCombatStatus` through the bounded companion factory) instead of an ambiguous
-//!   empty/opening-looking frame. Authority stays frozen at the tick boundary and the
-//!   canonical between-tick `PickCard`/`SkipCards` path resolves the supportable held
-//!   Fire/Ice rank upgrade or bounded skip.
+//! - The bounded Normal level-2 offer publishes `UiScreen::NormalOffer` with its
+//!   immutable epoch, ordered card keys, ranks and explicit support status from
+//!   the same authoritative view. The companion factory carries the paired
+//!   same-view `NormalCombatStatus`; no opening-looking or empty substitute is
+//!   fabricated. Authority stays frozen at the tick boundary while the canonical
+//!   between-tick `PickCard`/`SkipCards` path resolves a supported held Fire/Ice
+//!   rank upgrade or bounded skip.
 //! - The explicit unsupported non-opening level-up offer (legacy states and a held rank-2
 //!   skill whose next pending level would need the unsupported level-3 pool) stays a frozen
 //!   typed state: the world does not advance, `opening_choices()` is `None` (never an

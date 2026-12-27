@@ -9,22 +9,26 @@ use crate::entity::{EntityUpdate, PresentationEntity, PresentationEvent};
 use crate::ids::{
     CANONICAL_TICK_DURATION, GenerationId, PresentationEntityId, SnapshotId, Tick, TickDuration,
 };
-use crate::ui::UiSnapshot;
+use crate::normal_offer::{NormalOfferError, NormalOfferFrame};
+use crate::ui::{UiScreen, UiSnapshot};
 
 /// Current frame protocol schema. Incompatible changes require a new version
 /// and review; there is no implicit migration.
 ///
-/// Version 5 extends the typed [`crate::ClientAnimation`] availability
-/// contract with the strictly validated source-timed projectile variant
-/// [`crate::ClientAnimation::TimedProjectile`] carrying the closed opening
-/// skill, exact raw `Turn`, absolute source clock, initial lifetime and
-/// completed elapsed age in the explicit 30,000-units/second clock domain.
-/// Version 4's `Known`, `Unavailable` and `TimedAttack` tags and canonical
-/// payloads are unchanged in v5. Version 4 and earlier frames are explicitly
-/// unsupported by [`validate_header_shape`] and rejected by the
-/// cursor/publisher; their payload meanings are never silently reinterpreted
-/// or migrated.
-pub const FRAME_SCHEMA_VERSION: u16 = 5;
+/// Version 6 extends the complete UI with UI schema 2's embedded
+/// [`UiScreen::NormalOffer`] immutable Normal level-2 offer hand carried inside
+/// the ordinary complete [`UiSnapshot`] of keyframes/`Delta::ui`. The full
+/// [`crate::normal_offer::NormalOfferFrame`] canonical payload (publication
+/// identity, ordered cards, ranks, applications, support, visuals, controls and
+/// all source text/locale/source keys/detail) is covered by the frame payload
+/// digest under UI screen tag 6. Opening first-pick `LevelUp`, `Hud`, `Pause`,
+/// `Death`, `MainMenu` and `None` screens keep their canonical digest tags
+/// 0..5 and meanings. Version 5 and earlier frames (and UI schema 1 snapshots)
+/// are explicitly unsupported by [`validate_header_shape`] /
+/// [`validate_ui_snapshot`] and rejected by the cursor/publisher; no implicit
+/// migration, legacy transport compatibility or payload reinterpretation is
+/// claimed.
+pub const FRAME_SCHEMA_VERSION: u16 = 6;
 
 /// The frame header shared by keyframes and deltas.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -328,6 +332,52 @@ pub enum ProtocolError {
         previous: u64,
         incoming: u64,
     },
+    /// Embedded `UiScreen::NormalOffer` frame failed its checked DTO
+    /// validation. Boxed to keep `ProtocolError` compact; the full typed
+    /// reason is preserved.
+    InvalidNormalOffer(Box<NormalOfferError>),
+    /// NormalOffer publication identity UI revision differs from the enclosing
+    /// complete `UiSnapshot.revision`.
+    NormalOfferUiRevisionMismatch {
+        offer_revision: u64,
+        ui_revision: u64,
+    },
+    /// NormalOffer identity session differs from the enclosing frame header.
+    NormalOfferSessionMismatch {
+        offer_session: u64,
+        frame_session: u64,
+    },
+    /// NormalOffer identity generation differs from the enclosing frame header.
+    NormalOfferGenerationMismatch {
+        offer_generation: u32,
+        frame_generation: u32,
+    },
+    /// NormalOffer identity sequence is later than the enclosing frame header
+    /// (keyframe shape bound; inherited identities may be older).
+    NormalOfferSequenceAfterHeader {
+        offer_seq: u64,
+        header_seq: u64,
+    },
+    /// NormalOffer identity tick is later than the enclosing frame header tick.
+    NormalOfferTickAfterHeader {
+        offer_tick: u64,
+        header_tick: u64,
+    },
+    /// A NormalOffer binding is neither exactly current-bound to this frame
+    /// header/UI revision nor an exact inherited accepted complete UI snapshot.
+    NormalOfferBindingNotCurrent {
+        offer_seq: u64,
+        header_seq: u64,
+        offer_tick: u64,
+        header_tick: u64,
+    },
+    /// A keyframe's NormalOffer binding is not exactly inherited from the prior
+    /// accepted complete UI snapshot (strict inequality), though it is also not
+    /// current-bound.
+    NormalOfferInheritedUiMismatch {
+        offer_seq: u64,
+        header_seq: u64,
+    },
 }
 
 impl fmt::Display for ProtocolError {
@@ -447,6 +497,60 @@ impl fmt::Display for ProtocolError {
             Self::TickRegression { previous, incoming } => {
                 write!(f, "tick regressed from {previous} to {incoming}")
             }
+            Self::InvalidNormalOffer(error) => {
+                write!(f, "invalid embedded Normal offer frame: {error}")
+            }
+            Self::NormalOfferUiRevisionMismatch {
+                offer_revision,
+                ui_revision,
+            } => write!(
+                f,
+                "Normal offer identity UI revision {offer_revision} does not match UiSnapshot revision {ui_revision}"
+            ),
+            Self::NormalOfferSessionMismatch {
+                offer_session,
+                frame_session,
+            } => write!(
+                f,
+                "Normal offer identity session {offer_session} does not match frame header session {frame_session}"
+            ),
+            Self::NormalOfferGenerationMismatch {
+                offer_generation,
+                frame_generation,
+            } => write!(
+                f,
+                "Normal offer identity generation {offer_generation} does not match frame header generation {frame_generation}"
+            ),
+            Self::NormalOfferSequenceAfterHeader {
+                offer_seq,
+                header_seq,
+            } => write!(
+                f,
+                "Normal offer identity sequence {offer_seq} is later than frame header sequence {header_seq}"
+            ),
+            Self::NormalOfferTickAfterHeader {
+                offer_tick,
+                header_tick,
+            } => write!(
+                f,
+                "Normal offer identity tick {offer_tick} is later than frame header tick {header_tick}"
+            ),
+            Self::NormalOfferBindingNotCurrent {
+                offer_seq,
+                header_seq,
+                offer_tick,
+                header_tick,
+            } => write!(
+                f,
+                "Normal offer identity (seq {offer_seq}, tick {offer_tick}) is neither current (seq {header_seq}, tick {header_tick}) nor an exact inherited accepted complete UI snapshot"
+            ),
+            Self::NormalOfferInheritedUiMismatch {
+                offer_seq,
+                header_seq,
+            } => write!(
+                f,
+                "Normal offer identity sequence {offer_seq} at header sequence {header_seq} is not an exact copy of the prior accepted complete UI snapshot"
+            ),
         }
     }
 }
@@ -454,9 +558,9 @@ impl fmt::Display for ProtocolError {
 impl std::error::Error for ProtocolError {}
 
 /// Validate schema, tick duration and base/snapshot shape independent of a
-/// reader's current state. Only frame schema v5 is accepted; v4 and earlier
-/// frames are explicitly rejected and never migrated into known/idle, timed
-/// attack or timed projectile animation.
+/// reader's current state. Only frame schema v6 is accepted; v5 and earlier
+/// frames are explicitly rejected and never migrated into v6 UI/Normal offer
+/// semantics.
 pub fn validate_header_shape(header: &FrameHeader, is_keyframe: bool) -> Result<(), ProtocolError> {
     if header.schema != FRAME_SCHEMA_VERSION {
         return Err(ProtocolError::UnsupportedFrameSchema {
@@ -516,13 +620,158 @@ pub fn validate_header_shape(header: &FrameHeader, is_keyframe: bool) -> Result<
     }
 }
 
-/// Validate a UI snapshot schema version.
+/// Validate a complete UI snapshot in isolation: current UI schema, and for
+/// `UiScreen::NormalOffer` the checked DTO frame invariants plus
+/// `identity.ui_revision == ui.revision`. Frame-header session/generation and
+/// inner sequence/tick bounds are checked by the keyframe/delta shape
+/// validators (or by the accepted-state/fence lineage validation).
 pub fn validate_ui_snapshot(ui: &UiSnapshot) -> Result<(), ProtocolError> {
     ui.validate()
         .map_err(|error| ProtocolError::UnsupportedUiSchema {
             found: error.found,
             expected: error.expected,
-        })
+        })?;
+    validate_normal_offer_ui(ui)?;
+    Ok(())
+}
+
+/// Validate the embedded Normal offer DTO and its UI-revision identity, if any.
+pub(crate) fn validate_normal_offer_ui(
+    ui: &UiSnapshot,
+) -> Result<Option<&NormalOfferFrame>, ProtocolError> {
+    let UiScreen::NormalOffer(frame) = &ui.screen else {
+        return Ok(None);
+    };
+    frame
+        .validate()
+        .map_err(|error| ProtocolError::InvalidNormalOffer(Box::new(error)))?;
+    let identity = frame.identity();
+    if identity.ui_revision() != ui.revision {
+        return Err(ProtocolError::NormalOfferUiRevisionMismatch {
+            offer_revision: identity.ui_revision(),
+            ui_revision: ui.revision,
+        });
+    }
+    Ok(Some(frame.as_ref()))
+}
+
+/// Keyframe structural bound for an embedded Normal offer: its immutable
+/// identity belongs to the same session/generation and its sequence/tick are
+/// not later than the enclosing keyframe header. Exact current binding or exact
+/// inherited accepted UI equality is enforced at accepted-state/fence time.
+fn validate_normal_offer_keyframe_bounds(
+    header: &FrameHeader,
+    frame: &NormalOfferFrame,
+) -> Result<(), ProtocolError> {
+    let identity = frame.identity();
+    if identity.session().get() != header.snapshot.session.get() {
+        return Err(ProtocolError::NormalOfferSessionMismatch {
+            offer_session: identity.session().get(),
+            frame_session: header.snapshot.session.get(),
+        });
+    }
+    if identity.generation().get() != header.snapshot.generation.get() {
+        return Err(ProtocolError::NormalOfferGenerationMismatch {
+            offer_generation: identity.generation().get(),
+            frame_generation: header.snapshot.generation.get(),
+        });
+    }
+    if identity.snapshot().seq > header.snapshot.seq {
+        return Err(ProtocolError::NormalOfferSequenceAfterHeader {
+            offer_seq: identity.snapshot().seq,
+            header_seq: header.snapshot.seq,
+        });
+    }
+    if identity.tick().get() > header.tick.get() {
+        return Err(ProtocolError::NormalOfferTickAfterHeader {
+            offer_tick: identity.tick().get(),
+            header_tick: header.tick.get(),
+        });
+    }
+    Ok(())
+}
+
+/// Exact current publication binding for `Delta::ui: Some(NormalOffer)` and
+/// for current-bound keyframes: the embedded identity session/generation/seq
+/// and tick must equal the enclosing header snapshot/tick, the identity UI
+/// revision must equal the complete `UiSnapshot.revision`, and the DTO must
+/// validate.
+pub(crate) fn validate_normal_offer_current_binding(
+    header: &FrameHeader,
+    ui: &UiSnapshot,
+) -> Result<(), ProtocolError> {
+    let Some(frame) = validate_normal_offer_ui(ui)? else {
+        return Ok(());
+    };
+    let identity = frame.identity();
+    if identity.session().get() != header.snapshot.session.get() {
+        return Err(ProtocolError::NormalOfferSessionMismatch {
+            offer_session: identity.session().get(),
+            frame_session: header.snapshot.session.get(),
+        });
+    }
+    if identity.generation().get() != header.snapshot.generation.get() {
+        return Err(ProtocolError::NormalOfferGenerationMismatch {
+            offer_generation: identity.generation().get(),
+            frame_generation: header.snapshot.generation.get(),
+        });
+    }
+    if identity.snapshot().seq != header.snapshot.seq || identity.tick() != header.tick {
+        return Err(ProtocolError::NormalOfferBindingNotCurrent {
+            offer_seq: identity.snapshot().seq,
+            header_seq: header.snapshot.seq,
+            offer_tick: identity.tick().get(),
+            header_tick: header.tick.get(),
+        });
+    }
+    Ok(())
+}
+
+/// Accepted-state/fence lineage rule for a keyframe's embedded Normal offer:
+/// either exactly current-bound to this keyframe header/complete UI revision,
+/// or exactly inherited from the prior accepted complete `UiSnapshot` (strict
+/// equality, same session and generation, with bounded inner sequence/tick and
+/// prior outer sequence/tick). No stale historical alias, wrong generation,
+/// wrong hand or forged identity can pass.
+pub(crate) fn validate_normal_offer_keyframe_lineage(
+    header: &FrameHeader,
+    ui: &UiSnapshot,
+    prior_accepted: Option<(SnapshotId, &UiSnapshot)>,
+) -> Result<(), ProtocolError> {
+    let Some(frame) = validate_normal_offer_ui(ui)? else {
+        return Ok(());
+    };
+    let identity = frame.identity();
+    if identity.session().get() == header.snapshot.session.get()
+        && identity.generation().get() == header.snapshot.generation.get()
+        && identity.snapshot().seq == header.snapshot.seq
+        && identity.tick() == header.tick
+    {
+        return Ok(());
+    }
+    if let Some((prior_snapshot, prior_ui)) = prior_accepted {
+        if prior_snapshot.session == header.snapshot.session
+            && prior_snapshot.generation == header.snapshot.generation
+            && prior_snapshot.seq <= header.snapshot.seq
+            && *ui == *prior_ui
+            && identity.snapshot().seq <= header.snapshot.seq
+            && identity.tick().get() <= header.tick.get()
+        {
+            return Ok(());
+        }
+        if *ui != *prior_ui {
+            return Err(ProtocolError::NormalOfferInheritedUiMismatch {
+                offer_seq: identity.snapshot().seq,
+                header_seq: header.snapshot.seq,
+            });
+        }
+    }
+    Err(ProtocolError::NormalOfferBindingNotCurrent {
+        offer_seq: identity.snapshot().seq,
+        header_seq: header.snapshot.seq,
+        offer_tick: identity.tick().get(),
+        header_tick: header.tick.get(),
+    })
 }
 
 /// Validate one presentation entity's frame generation and animation.
@@ -551,6 +800,9 @@ pub fn validate_keyframe_shape(
     keyframe: &Keyframe,
 ) -> Result<(), ProtocolError> {
     validate_ui_snapshot(&keyframe.ui)?;
+    if let UiScreen::NormalOffer(frame) = &keyframe.ui.screen {
+        validate_normal_offer_keyframe_bounds(header, frame.as_ref())?;
+    }
     let mut previous_slot: Option<u32> = None;
     for entity in &keyframe.entities {
         validate_entity(entity, header.snapshot.generation)?;
@@ -588,6 +840,11 @@ pub fn validate_cosmetic_events(events: &[PresentationEvent]) -> Result<(), Prot
 pub fn validate_delta_shape(header: &FrameHeader, delta: &Delta) -> Result<(), ProtocolError> {
     if let Some(ui) = &delta.ui {
         validate_ui_snapshot(ui)?;
+        // A delta carrying Some(NormalOffer) must be exactly current-bound to
+        // this frame header and complete UI revision. Delta.ui None means the
+        // previously accepted complete UI snapshot (including any inherited
+        // Normal offer identity) is preserved unchanged.
+        validate_normal_offer_current_binding(header, ui)?;
     }
 
     validate_sorted_entities("delta.spawns", &delta.spawns, header.snapshot.generation)?;

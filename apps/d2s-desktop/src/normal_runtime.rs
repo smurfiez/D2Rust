@@ -56,8 +56,15 @@ use d2s_bevy::{
     SnapshotId as PresentSnapshotId, Tick as PresentTick, UiScreenClass, UiScreenSemanticView,
 };
 use d2s_client_api::PublishedFrame;
+use d2s_client_api::normal_offer::{
+    NormalOfferCardKey, NormalOfferFrame, NormalOfferPosition, NormalOfferSelectionError,
+    NormalOfferSelectionIntent,
+};
 use d2s_content::normal_runtime::{
     NormalRuntimeError as ContentBundleError, ValidatedNormalContentBundle, normal_static_content,
+};
+use d2s_host::normal_offer_presentation::{
+    NormalOfferPresentation, NormalOfferSelectionRejection, NormalOfferSkipIntent,
 };
 use d2s_host::{
     NormalCombatStatus, NormalCommandAction, NormalCommandInput, NormalHostError, NormalMoveInput,
@@ -168,6 +175,7 @@ pub enum PrototypeKey {
     Digit2,
     Digit3,
     Escape,
+    Space,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -193,7 +201,7 @@ impl PrototypeKey {
             Self::ArrowDown => Some(PhysicalDirKey::Down),
             Self::ArrowLeft => Some(PhysicalDirKey::Left),
             Self::ArrowRight => Some(PhysicalDirKey::Right),
-            Self::Digit1 | Self::Digit2 | Self::Digit3 | Self::Escape => None,
+            Self::Digit1 | Self::Digit2 | Self::Digit3 | Self::Escape | Self::Space => None,
         }
     }
 }
@@ -278,6 +286,9 @@ impl HeldDirectionState {
 pub enum NormalUiAction {
     Move,
     PickOpeningCard,
+    PickNormalOfferCard,
+    #[allow(dead_code)]
+    SkipNormalOffer,
     PauseResume,
 }
 
@@ -286,6 +297,8 @@ impl NormalUiAction {
         match self {
             Self::Move => "move",
             Self::PickOpeningCard => "pick opening card",
+            Self::PickNormalOfferCard => "pick normal offer card",
+            Self::SkipNormalOffer => "skip normal offer",
             Self::PauseResume => "pause/resume",
         }
     }
@@ -360,6 +373,19 @@ pub enum NormalRuntimeError {
     OpeningUiMismatch {
         snapshot: PresentSnapshotId,
     },
+    NormalOfferFactsMissing {
+        snapshot: PresentSnapshotId,
+    },
+    NormalOfferUiMismatch {
+        snapshot: PresentSnapshotId,
+    },
+    NormalOfferSelectionRejected(NormalOfferSelectionError),
+    NormalOfferRejected(NormalOfferSelectionRejection),
+    NormalOfferCommandPending {
+        revision: u64,
+        command_id: CommandId,
+        action: &'static str,
+    },
     PresentedMetaMissing {
         snapshot: PresentSnapshotId,
     },
@@ -424,6 +450,11 @@ impl NormalRuntimeError {
             Self::ChoiceUnavailable { .. } => "NORMAL_CHOICE_UNAVAILABLE",
             Self::OpeningFactsMissing { .. } => "NORMAL_OPENING_FACTS_MISSING",
             Self::OpeningUiMismatch { .. } => "NORMAL_OPENING_UI_MISMATCH",
+            Self::NormalOfferFactsMissing { .. } => "NORMAL_OFFER_FACTS_MISSING",
+            Self::NormalOfferUiMismatch { .. } => "NORMAL_OFFER_UI_MISMATCH",
+            Self::NormalOfferSelectionRejected(_) => "NORMAL_OFFER_SELECTION_REJECTED",
+            Self::NormalOfferRejected(_) => "NORMAL_OFFER_REJECTED",
+            Self::NormalOfferCommandPending { .. } => "NORMAL_OFFER_COMMAND_PENDING",
             Self::PresentedMetaMissing { .. } => "NORMAL_PRESENTED_META_MISSING",
             Self::CommandIdExhausted => "NORMAL_COMMAND_ID_EXHAUSTED",
             Self::UiRevisionInvalid { .. } => "NORMAL_UI_REVISION_INVALID",
@@ -546,6 +577,32 @@ impl std::fmt::Display for NormalRuntimeError {
             Self::OpeningUiMismatch { snapshot } => write!(
                 f,
                 "accepted opening UI and paired opening-offer facts disagree for snapshot {snapshot:?}"
+            ),
+            Self::NormalOfferFactsMissing { snapshot } => write!(
+                f,
+                "no paired sealed Normal offer sidecar exists for accepted snapshot {snapshot:?}"
+            ),
+            Self::NormalOfferUiMismatch { snapshot } => write!(
+                f,
+                "accepted Normal offer UI does not exactly match its sealed same-publication offer sidecar for snapshot {snapshot:?}"
+            ),
+            Self::NormalOfferSelectionRejected(error) => {
+                write!(f, "Normal offer card selection was rejected: {error}")
+            }
+            Self::NormalOfferRejected(error) => {
+                write!(
+                    f,
+                    "Normal offer intent was rejected against current authority: {error}"
+                )
+            }
+            Self::NormalOfferCommandPending {
+                revision,
+                command_id,
+                action,
+            } => write!(
+                f,
+                "a Normal offer {action} (command id {}) is already pending for ui revision {revision}; no duplicate command was enqueued",
+                command_id.get()
             ),
             Self::PresentedMetaMissing { snapshot } => write!(
                 f,
@@ -724,6 +781,11 @@ impl ClassicLiveMotionCursor for SharedMotionCursor {
 struct PresentedMeta {
     tick_raw: u64,
     opening: NormalOpeningOfferFacts,
+    /// Immutable same-publication checked Normal offer (`frame` + same-view
+    /// facts/status) when this published frame embedded or legally inherited a
+    /// Normal level-2 offer (for example delta.ui None with the unchanged hand).
+    /// `None` for every non-offer frame.
+    normal_offer: Option<NormalOfferPresentation>,
     /// Validated read-only status captured from the *same* immutable
     /// authoritative borrow as the sealed frame at publication time. This copy
     /// is the only status source for the corresponding accepted HUD frame;
@@ -751,6 +813,10 @@ enum InputBoundary {
         accepted: AcceptedUi,
         choices: NormalOpeningChoiceFacts,
     },
+    NormalOffer {
+        accepted: AcceptedUi,
+        presentation: Box<NormalOfferPresentation>,
+    },
     UnsupportedOpeningOffer,
     Dead,
 }
@@ -761,6 +827,7 @@ impl InputBoundary {
             Self::Hud { .. } => UiScreenClass::Hud,
             Self::Pause => UiScreenClass::Pause,
             Self::OpeningFirstPick { .. } | Self::UnsupportedOpeningOffer => UiScreenClass::LevelUp,
+            Self::NormalOffer { .. } => UiScreenClass::NormalOffer,
             Self::Dead => UiScreenClass::Death,
         }
     }
@@ -1066,6 +1133,30 @@ impl NormalRuntime {
             .map(|action| action.skill)
     }
 
+    /// Read-only accepted immutable Normal level-2 offer presentation (checked
+    /// DTO frame plus same-publication facts/status), available only when the
+    /// adapter-accepted UI snapshot is `UiScreenSemanticView::NormalOffer` and
+    /// exactly matches its sealed app sidecar at the accepted UI revision.
+    ///
+    /// This accessor is for read-only presentation/focus (for example the
+    /// view-only `FocusCard` UI action); it never selects a card, enqueues a
+    /// command or mutates authority. Input must use the typed
+    /// [`Self::handle_normal_offer_pick`] / [`Self::handle_normal_offer_skip`]
+    /// paths.
+    #[allow(dead_code)]
+    pub fn accepted_normal_offer_presentation(&self) -> Option<&NormalOfferPresentation> {
+        let status = self.adapter_shared.snapshot();
+        let snapshot = status.accepted_snapshot?;
+        let ui = status.last_ui?;
+        let UiScreenSemanticView::NormalOffer(offer) = ui.semantic? else {
+            return None;
+        };
+        let presentation = self.presented.get(&snapshot)?.normal_offer.as_ref()?;
+        (presentation.frame() == offer.frame().as_ref()
+            && presentation.frame().identity().ui_revision() == ui.revision)
+            .then_some(presentation)
+    }
+
     /// Current authoritative projectile count in the bounded staged world.
     #[cfg(test)]
     pub fn world_projectile_count(&self) -> usize {
@@ -1358,12 +1449,45 @@ impl NormalRuntime {
     ) -> Result<PresentSnapshotId, NormalRuntimeError> {
         let motion = Self::motion_sidecar_from_step(step)?;
         let snapshot = Self::base_snapshot_from_step(step);
+        let opening = step.opening_offer().clone();
+        // Current-bound sealed offer presentation when this exact frame embeds
+        // UiScreen::NormalOffer. For a legal delta.ui None / exact inherited
+        // keyframe preserving the same hand, the host deliberately exposes no
+        // new identity; retain the previously accepted same-hand presentation
+        // instead of fabricating an epoch/identity/revision.
+        let sealed_normal_offer = step
+            .sealed_normal_offer()
+            .map(|sealed| sealed.presentation().clone());
+        let normal_offer = match (&opening, sealed_normal_offer) {
+            (NormalOpeningOfferFacts::NormalLevelUp, Some(presentation)) => Some(presentation),
+            (NormalOpeningOfferFacts::NormalLevelUp, None) => {
+                // Regular delta.ui None / inherited keyframe: the sealed step
+                // exposes no new identity because the cursor keeps the last
+                // complete accepted UI Arc unchanged. Retain the matching
+                // previously published complete NormalOffer presentation (in
+                // FIFO order that is the complete UI the delta preserves; a
+                // drained runtime's last published meta is the accepted one)
+                // rather than fabricating an epoch/identity/revision.
+                Some(
+                    self.presented
+                        .values()
+                        .rev()
+                        .find_map(|meta| meta.normal_offer.clone())
+                        .ok_or(NormalRuntimeError::NormalOfferFactsMissing { snapshot })?,
+                )
+            }
+            (_, None) => None,
+            (_, Some(_)) => {
+                return Err(NormalRuntimeError::NormalOfferUiMismatch { snapshot });
+            }
+        };
         self.try_push_pair(step, motion)?;
         self.presented.insert(
             snapshot,
             PresentedMeta {
                 tick_raw: step.tick().0,
-                opening: step.opening_offer().clone(),
+                opening,
+                normal_offer,
                 combat_status,
             },
         );
@@ -1462,7 +1586,9 @@ impl NormalRuntime {
                         NormalUiAction::Move | NormalUiAction::PauseResume => {
                             Err(self.input_error(NormalRuntimeError::HeroDead))
                         }
-                        NormalUiAction::PickOpeningCard => Err(self.input_error(
+                        NormalUiAction::PickOpeningCard
+                        | NormalUiAction::PickNormalOfferCard
+                        | NormalUiAction::SkipNormalOffer => Err(self.input_error(
                             NormalRuntimeError::CurrentScreenUnavailable {
                                 action,
                                 screen: UiScreenClass::Hud,
@@ -1528,6 +1654,58 @@ impl NormalRuntime {
                         snapshot: accepted.snapshot,
                     })),
                 }
+            }
+            UiScreenSemanticView::NormalOffer(offer) => {
+                let authority_normal_offer = matches!(
+                    self.session.view().state(),
+                    d2s_sim::game::PlayState::LevelUp(level)
+                        if level.offer == d2s_sim::game::LevelUpOffer::NormalLevelUp
+                );
+                if !authority_normal_offer {
+                    return Err(deferred(self));
+                }
+                let Some(meta) = self.presented.get(&accepted.snapshot).cloned() else {
+                    return Err(self.input_error(NormalRuntimeError::PresentedMetaMissing {
+                        snapshot: accepted.snapshot,
+                    }));
+                };
+                match &meta.opening {
+                    NormalOpeningOfferFacts::NormalLevelUp => {}
+                    NormalOpeningOfferFacts::NotDisplayed => {
+                        return Err(self.input_error(
+                            NormalRuntimeError::NormalOfferFactsMissing {
+                                snapshot: accepted.snapshot,
+                            },
+                        ));
+                    }
+                    _ => {
+                        return Err(self.input_error(NormalRuntimeError::NormalOfferUiMismatch {
+                            snapshot: accepted.snapshot,
+                        }));
+                    }
+                }
+                let Some(presentation) = meta.normal_offer else {
+                    return Err(
+                        self.input_error(NormalRuntimeError::NormalOfferFactsMissing {
+                            snapshot: accepted.snapshot,
+                        }),
+                    );
+                };
+                if presentation.frame() != offer.frame().as_ref()
+                    || presentation.frame().identity().ui_revision() != accepted.revision
+                    || presentation.frame().identity().session().get()
+                        != self.session.view().session_id().get()
+                    || presentation.frame().identity().generation().get()
+                        != self.session.view().generation_id().get()
+                {
+                    return Err(self.input_error(NormalRuntimeError::NormalOfferUiMismatch {
+                        snapshot: accepted.snapshot,
+                    }));
+                }
+                Ok(InputBoundary::NormalOffer {
+                    accepted,
+                    presentation: Box::new(presentation),
+                })
             }
             UiScreenSemanticView::Death => {
                 if !matches!(
@@ -1724,6 +1902,13 @@ impl NormalRuntime {
                     Ok(())
                 }
             }
+            PrototypeKey::Space => {
+                if pressed {
+                    self.handle_normal_offer_skip()
+                } else {
+                    Ok(())
+                }
+            }
             PrototypeKey::W
             | PrototypeKey::A
             | PrototypeKey::S
@@ -1894,22 +2079,54 @@ impl NormalRuntime {
         if let Some(fault) = &self.fault {
             return Err(fault.clone());
         }
-        let (accepted, choices) =
-            match self.classify_input_boundary(NormalUiAction::PickOpeningCard) {
-                Ok(InputBoundary::OpeningFirstPick { accepted, choices }) => (accepted, choices),
-                Ok(InputBoundary::UnsupportedOpeningOffer) => {
-                    return Err(self.input_error(NormalRuntimeError::UnsupportedOpeningOffer));
-                }
-                Ok(other) => {
-                    return Err(
-                        self.input_error(NormalRuntimeError::CurrentScreenUnavailable {
-                            action: NormalUiAction::PickOpeningCard,
-                            screen: other.screen(),
-                        }),
-                    );
-                }
-                Err(error) => return Err(error),
-            };
+        let action = match self.accepted_ui() {
+            Some(accepted) if accepted.semantic.class() == UiScreenClass::NormalOffer => {
+                NormalUiAction::PickNormalOfferCard
+            }
+            _ => NormalUiAction::PickOpeningCard,
+        };
+        let boundary = self.classify_input_boundary(action)?;
+        match boundary {
+            InputBoundary::OpeningFirstPick { accepted, choices } => {
+                self.handle_opening_pick(&accepted, &choices, requested_index)
+            }
+            InputBoundary::NormalOffer {
+                accepted,
+                presentation,
+            } => {
+                let offered = presentation.frame().offers().len();
+                let position_raw = u8::try_from(requested_index).map_err(|_| {
+                    self.input_error(NormalRuntimeError::ChoiceUnavailable {
+                        requested: requested_index,
+                        offered,
+                    })
+                })?;
+                let position = NormalOfferPosition::try_new(position_raw).map_err(|_| {
+                    self.input_error(NormalRuntimeError::ChoiceUnavailable {
+                        requested: requested_index,
+                        offered,
+                    })
+                })?;
+                self.submit_normal_offer_pick(&accepted, &presentation, position)
+            }
+            InputBoundary::UnsupportedOpeningOffer => {
+                Err(self.input_error(NormalRuntimeError::UnsupportedOpeningOffer))
+            }
+            other => Err(
+                self.input_error(NormalRuntimeError::CurrentScreenUnavailable {
+                    action,
+                    screen: other.screen(),
+                }),
+            ),
+        }
+    }
+
+    fn handle_opening_pick(
+        &mut self,
+        accepted: &AcceptedUi,
+        choices: &NormalOpeningChoiceFacts,
+        requested_index: usize,
+    ) -> Result<(), NormalRuntimeError> {
         let revision = UiRevision::new(accepted.revision).map_err(|_| {
             self.input_error(NormalRuntimeError::UiRevisionInvalid {
                 raw: accepted.revision,
@@ -1937,11 +2154,262 @@ impl NormalRuntime {
             }));
         };
         self.dispatch_action(
-            &accepted,
+            accepted,
             NormalCommandAction::PickOpeningCard {
                 skill: choice.skill(),
             },
         )
+    }
+
+    /// Submit a typed Normal level-2 offer card pick by immutable card
+    /// position (for example from the view-only `FocusCard` action or an
+    /// explicit native click). This read-only-denied path allocates a command
+    /// id only after the checked DTO selection intent and the host guard
+    /// (`NormalOfferPresentation::validate_pick_intent`) both accept against
+    /// the current authoritative view; it then enqueues the existing canonical
+    /// `PickNormalLevelUpCard` action through the ordered receiver. Unsupported
+    /// cards, stale UI/epoch, key/position mismatches and missing or stale
+    /// sidecars fail typed with no queue, RNG, save or authority mutation.
+    #[allow(dead_code)]
+    pub fn handle_normal_offer_pick(
+        &mut self,
+        position: NormalOfferPosition,
+    ) -> Result<(), NormalRuntimeError> {
+        if let Some(fault) = &self.fault {
+            return Err(fault.clone());
+        }
+        self.ensure_queues_healthy()?;
+        let boundary = self.classify_input_boundary(NormalUiAction::PickNormalOfferCard)?;
+        match boundary {
+            InputBoundary::NormalOffer {
+                accepted,
+                presentation,
+            } => self.submit_normal_offer_pick(&accepted, &presentation, position),
+            other => Err(
+                self.input_error(NormalRuntimeError::CurrentScreenUnavailable {
+                    action: NormalUiAction::PickNormalOfferCard,
+                    screen: other.screen(),
+                }),
+            ),
+        }
+    }
+
+    /// Submit an explicit typed `NormalOfferSelectionIntent` (epoch, exact
+    /// immutable card position/key and expected UI revision). The checked DTO
+    /// frame and host guard revalidate it against the current authoritative
+    /// view; stale epoch/UI revision/card key/unsupported cards fail typed
+    /// before any command is queued or id allocated.
+    #[allow(dead_code)]
+    pub fn handle_normal_offer_pick_intent(
+        &mut self,
+        intent: NormalOfferSelectionIntent,
+    ) -> Result<(), NormalRuntimeError> {
+        if let Some(fault) = &self.fault {
+            return Err(fault.clone());
+        }
+        self.ensure_queues_healthy()?;
+        let boundary = self.classify_input_boundary(NormalUiAction::PickNormalOfferCard)?;
+        match boundary {
+            InputBoundary::NormalOffer {
+                accepted,
+                presentation,
+            } => self.submit_normal_offer_pick_intent(&accepted, &presentation, &intent),
+            other => Err(
+                self.input_error(NormalRuntimeError::CurrentScreenUnavailable {
+                    action: NormalUiAction::PickNormalOfferCard,
+                    screen: other.screen(),
+                }),
+            ),
+        }
+    }
+
+    fn submit_normal_offer_pick(
+        &mut self,
+        accepted: &AcceptedUi,
+        presentation: &NormalOfferPresentation,
+        position: NormalOfferPosition,
+    ) -> Result<(), NormalRuntimeError> {
+        let frame = presentation.frame();
+        let offered = frame.offers().len();
+        if position.index() >= offered {
+            return Err(self.input_error(NormalRuntimeError::ChoiceUnavailable {
+                requested: position.index(),
+                offered,
+            }));
+        }
+        let key: NormalOfferCardKey = frame.card(position).key();
+        let intent: NormalOfferSelectionIntent =
+            frame.selection_intent(position, key).map_err(|error| {
+                self.input_error(NormalRuntimeError::NormalOfferSelectionRejected(error))
+            })?;
+        self.submit_normal_offer_pick_intent(accepted, presentation, &intent)
+    }
+
+    fn submit_normal_offer_pick_intent(
+        &mut self,
+        accepted: &AcceptedUi,
+        presentation: &NormalOfferPresentation,
+        intent: &NormalOfferSelectionIntent,
+    ) -> Result<(), NormalRuntimeError> {
+        let validated = {
+            let view = self.session.view();
+            presentation.validate_pick_intent(intent, &view)
+        };
+        let request = match validated {
+            Ok(request) => request,
+            Err(rejection) => {
+                return Err(self.input_error(NormalRuntimeError::NormalOfferRejected(rejection)));
+            }
+        };
+        if request.expected_ui_revision().get() != accepted.revision {
+            return Err(self.input_error(NormalRuntimeError::NormalOfferUiMismatch {
+                snapshot: accepted.snapshot,
+            }));
+        }
+        let revision = request.expected_ui_revision();
+        let pending = self
+            .session
+            .pending_inputs()
+            .find(|input| {
+                matches!(
+                    input.action,
+                    NormalCommandAction::PickNormalLevelUpCard { .. }
+                ) && input.expected_ui_revision == Some(revision)
+            })
+            .map(|input| input.command_id);
+        if let Some(command_id) = pending {
+            return Err(
+                self.input_error(NormalRuntimeError::NormalOfferCommandPending {
+                    revision: revision.get(),
+                    command_id,
+                    action: "pick",
+                }),
+            );
+        }
+        let command_id = self.allocate_command_id()?;
+        let input = request.to_command_input(command_id);
+        match self.session.enqueue_input(input) {
+            Ok(()) => {
+                self.visible_error = None;
+                Ok(())
+            }
+            Err(error) => Err(self.input_error(NormalRuntimeError::Input(error))),
+        }
+    }
+
+    /// Submit a typed Normal level-2 offer skip for the currently accepted
+    /// offer epoch/UI revision through the checked host skip guard. Skip is
+    /// only allowed for an accepted current-revision NormalOffer with available
+    /// authoritative skip runtime; reroll/banish have no authority command and
+    /// are never invented. Authority/time/RNG/cooldown are untouched here; the
+    /// existing canonical `SkipCards` command resolves between ticks on the
+    /// next ordered window.
+    #[allow(dead_code)]
+    pub fn handle_normal_offer_skip(&mut self) -> Result<(), NormalRuntimeError> {
+        if let Some(fault) = &self.fault {
+            return Err(fault.clone());
+        }
+        self.ensure_queues_healthy()?;
+        let boundary = self.classify_input_boundary(NormalUiAction::SkipNormalOffer)?;
+        match boundary {
+            InputBoundary::NormalOffer {
+                accepted,
+                presentation,
+            } => {
+                let intent =
+                    NormalOfferSkipIntent::new(presentation.frame().epoch(), accepted.revision)
+                        .map_err(|error| {
+                            self.input_error(NormalRuntimeError::NormalOfferSelectionRejected(
+                                error,
+                            ))
+                        })?;
+                self.submit_normal_offer_skip(&accepted, &presentation, &intent)
+            }
+            other => Err(
+                self.input_error(NormalRuntimeError::CurrentScreenUnavailable {
+                    action: NormalUiAction::SkipNormalOffer,
+                    screen: other.screen(),
+                }),
+            ),
+        }
+    }
+
+    /// Submit an explicit typed skip intent (for example from a UI skip
+    /// control carrying the displayed epoch/UI revision). The intent and the
+    /// authoritative skip runtime are revalidated against the current view.
+    #[allow(dead_code)]
+    pub fn handle_normal_offer_skip_intent(
+        &mut self,
+        intent: NormalOfferSkipIntent,
+    ) -> Result<(), NormalRuntimeError> {
+        if let Some(fault) = &self.fault {
+            return Err(fault.clone());
+        }
+        self.ensure_queues_healthy()?;
+        let boundary = self.classify_input_boundary(NormalUiAction::SkipNormalOffer)?;
+        match boundary {
+            InputBoundary::NormalOffer {
+                accepted,
+                presentation,
+            } => self.submit_normal_offer_skip(&accepted, &presentation, &intent),
+            other => Err(
+                self.input_error(NormalRuntimeError::CurrentScreenUnavailable {
+                    action: NormalUiAction::SkipNormalOffer,
+                    screen: other.screen(),
+                }),
+            ),
+        }
+    }
+
+    #[allow(dead_code)]
+    fn submit_normal_offer_skip(
+        &mut self,
+        accepted: &AcceptedUi,
+        presentation: &NormalOfferPresentation,
+        intent: &NormalOfferSkipIntent,
+    ) -> Result<(), NormalRuntimeError> {
+        let validated = {
+            let view = self.session.view();
+            presentation.validate_skip_intent(intent, &view)
+        };
+        let request = match validated {
+            Ok(request) => request,
+            Err(rejection) => {
+                return Err(self.input_error(NormalRuntimeError::NormalOfferRejected(rejection)));
+            }
+        };
+        if request.expected_ui_revision().get() != accepted.revision {
+            return Err(self.input_error(NormalRuntimeError::NormalOfferUiMismatch {
+                snapshot: accepted.snapshot,
+            }));
+        }
+        let revision = request.expected_ui_revision();
+        let pending = self
+            .session
+            .pending_inputs()
+            .find(|input| {
+                matches!(input.action, NormalCommandAction::SkipNormalLevelUp { .. })
+                    && input.expected_ui_revision == Some(revision)
+            })
+            .map(|input| input.command_id);
+        if let Some(command_id) = pending {
+            return Err(
+                self.input_error(NormalRuntimeError::NormalOfferCommandPending {
+                    revision: revision.get(),
+                    command_id,
+                    action: "skip",
+                }),
+            );
+        }
+        let command_id = self.allocate_command_id()?;
+        let input = request.to_command_input(command_id);
+        match self.session.enqueue_input(input) {
+            Ok(()) => {
+                self.visible_error = None;
+                Ok(())
+            }
+            Err(error) => Err(self.input_error(NormalRuntimeError::Input(error))),
+        }
     }
 
     fn handle_escape(&mut self) -> Result<(), NormalRuntimeError> {
@@ -2088,6 +2556,26 @@ impl NormalRuntime {
             ClassicHudScreenKind::PlayingHud | ClassicHudScreenKind::OpeningFirstHand => {
                 !plan.paint.is_empty() && hud.root_entity().is_some() && hud.page_assets().is_some()
             }
+            ClassicHudScreenKind::NormalOffer => {
+                let status = self.adapter_shared.snapshot();
+                let ui = status.last_ui?;
+                let Some(UiScreenSemanticView::NormalOffer(accepted)) = ui.semantic.as_ref() else {
+                    return None;
+                };
+                let coherent = plan
+                    .normal_offer
+                    .as_ref()
+                    .is_some_and(|installed| installed.frame() == accepted.frame().as_ref())
+                    && hud.root_entity().is_some()
+                    && hud.page_assets().is_some()
+                    && hud
+                        .normal_offer_scene()
+                        .is_some_and(|scene| scene.cards().len() == 3);
+                if coherent {
+                    return status.accepted_snapshot;
+                }
+                return None;
+            }
             ClassicHudScreenKind::PausedEmpty | ClassicHudScreenKind::HiddenEmpty => {
                 plan.paint.is_empty() && hud.root_entity().is_none()
             }
@@ -2143,6 +2631,11 @@ impl NormalRuntime {
         let Some(ui) = adapter.last_ui else {
             return Ok(None);
         };
+        if matches!(ui.semantic, Some(UiScreenSemanticView::NormalOffer(_))) {
+            // Existing Classic world rendering still renders the frozen
+            // simulation scene. The normal offer HUD is installed separately
+            // through the checked frame adapter below.
+        }
         let Some(active) = live.active() else {
             return Ok(None);
         };
@@ -2154,7 +2647,23 @@ impl NormalRuntime {
             self.set_fault(error.clone());
             return Err(error);
         };
-        let hud_meta = match classic_hud_frame_meta(accepted, meta.tick_raw, ui.revision) {
+        let hud_meta_input = match &ui.semantic {
+            Some(UiScreenSemanticView::NormalOffer(offer)) => {
+                let identity = offer.frame().identity();
+                let source = identity.snapshot();
+                (
+                    PresentSnapshotId::new(
+                        PresentSessionId(source.session.0),
+                        PresentGenerationId(source.generation.0),
+                        source.seq,
+                    ),
+                    identity.tick().get(),
+                )
+            }
+            _ => (accepted, meta.tick_raw),
+        };
+        let hud_meta = match classic_hud_frame_meta(hud_meta_input.0, hud_meta_input.1, ui.revision)
+        {
             Ok(meta) => meta,
             Err(error) => {
                 let error = NormalRuntimeError::Hud {
@@ -2242,6 +2751,10 @@ impl NormalRuntime {
                     semantic_supports_ready(
                         semantic,
                         presented_meta_for_ready.as_ref().map(|meta| &meta.opening),
+                        presented_meta_for_ready
+                            .as_ref()
+                            .and_then(|meta| meta.normal_offer.as_ref()),
+                        ui.revision,
                     )
                 });
                 match ui.semantic.clone() {
@@ -2337,6 +2850,59 @@ impl NormalRuntime {
                                 NormalOpeningOfferFacts::NotDisplayed => {
                                     let fault =
                                         NormalRuntimeError::OpeningFactsMissing { snapshot };
+                                    error_description =
+                                        Some(format!("{}: {}", fault.code(), fault));
+                                    self.set_fault(fault.clone());
+                                    ready = false;
+                                    body = format!("ERROR {}: {}", fault.code(), fault);
+                                }
+                                NormalOpeningOfferFacts::NormalLevelUp => {
+                                    let fault =
+                                        NormalRuntimeError::NormalOfferUiMismatch { snapshot };
+                                    error_description =
+                                        Some(format!("{}: {}", fault.code(), fault));
+                                    self.set_fault(fault.clone());
+                                    ready = false;
+                                    body = format!("ERROR {}: {}", fault.code(), fault);
+                                }
+                            },
+                        }
+                    }
+                    Some(UiScreenSemanticView::NormalOffer(offer)) => {
+                        screen_class = Some(UiScreenClass::NormalOffer);
+                        match presented_meta_for_ready {
+                            None => {
+                                let fault = NormalRuntimeError::PresentedMetaMissing { snapshot };
+                                error_description = Some(format!("{}: {}", fault.code(), fault));
+                                self.set_fault(fault.clone());
+                                ready = false;
+                                body = format!("ERROR {}: {}", fault.code(), fault);
+                            }
+                            Some(meta) => match (&meta.opening, &meta.normal_offer) {
+                                (NormalOpeningOfferFacts::NormalLevelUp, Some(presentation))
+                                    if presentation.frame() == offer.frame().as_ref()
+                                        && presentation.frame().identity().ui_revision()
+                                            == ui.revision =>
+                                {
+                                    body = normal_offer_body(
+                                        offer.frame().as_ref(),
+                                        meta.tick_raw,
+                                        ui.revision,
+                                    );
+                                    ready = hud.is_none() && live.active().is_some();
+                                }
+                                (NormalOpeningOfferFacts::NotDisplayed, _) => {
+                                    let fault =
+                                        NormalRuntimeError::NormalOfferFactsMissing { snapshot };
+                                    error_description =
+                                        Some(format!("{}: {}", fault.code(), fault));
+                                    self.set_fault(fault.clone());
+                                    ready = false;
+                                    body = format!("ERROR {}: {}", fault.code(), fault);
+                                }
+                                _ => {
+                                    let fault =
+                                        NormalRuntimeError::NormalOfferUiMismatch { snapshot };
                                     error_description =
                                         Some(format!("{}: {}", fault.code(), fault));
                                     self.set_fault(fault.clone());
@@ -2506,6 +3072,8 @@ pub const fn hero_mode_for_stage(stage: MotionStage) -> ClassicHeroMode {
 fn semantic_supports_ready(
     semantic: &UiScreenSemanticView,
     opening: Option<&NormalOpeningOfferFacts>,
+    normal_offer: Option<&NormalOfferPresentation>,
+    ui_revision: u64,
 ) -> bool {
     match semantic {
         UiScreenSemanticView::Hud(_)
@@ -2516,8 +3084,67 @@ fn semantic_supports_ready(
             Some(NormalOpeningOfferFacts::OpeningFirstPick(choices))
                 if opening_choices_match_offers(choices, offers)
         ),
+        UiScreenSemanticView::NormalOffer(offer) => {
+            matches!(opening, Some(NormalOpeningOfferFacts::NormalLevelUp))
+                && normal_offer.is_some_and(|presentation| {
+                    presentation.frame() == offer.frame().as_ref()
+                        && presentation.frame().identity().ui_revision() == ui_revision
+                })
+                && offer.frame().identity().ui_revision() == ui_revision
+        }
         UiScreenSemanticView::MainMenu | UiScreenSemanticView::None => false,
     }
+}
+
+/// Diagnostic body for the accepted checked Normal offer: exact card order,
+/// canonical keys, rank transitions, application/support and source-backed
+/// text come only from the immutable DTO. Unsupported cards are explicit.
+fn normal_offer_body(frame: &NormalOfferFrame, tick_raw: u64, ui_revision: u64) -> String {
+    let cards = frame
+        .offers()
+        .iter()
+        .map(|card| {
+            let (title, subtitle, description) = match card.content() {
+                d2s_client_api::normal_offer::NormalOfferCardContent::SourceBacked(text) => (
+                    text.title().text().to_owned(),
+                    text.subtitle().text().to_owned(),
+                    text.description().text().to_owned(),
+                ),
+                d2s_client_api::normal_offer::NormalOfferCardContent::Unsupported(reason) => (
+                    format!("source_text_unsupported:{reason:?}"),
+                    String::new(),
+                    String::new(),
+                ),
+            };
+            let support = match card.support() {
+                d2s_client_api::normal_offer::NormalOfferCardSupport::Selectable => "selectable",
+                d2s_client_api::normal_offer::NormalOfferCardSupport::Unsupported(_) => {
+                    "unsupported"
+                }
+            };
+            format!(
+                "[{}] {} key={} ranks={}->{} max={} {support} application={:?} title={:?} subtitle={:?} description={:?}",
+                card.position().get() + 1,
+                card.key().canonical(),
+                card.key().canonical(),
+                card.ranks().current(),
+                card.ranks().target(),
+                card.ranks().max(),
+                card.application(),
+                title,
+                subtitle,
+                description
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "NORMAL LEVEL-UP OFFER tick={tick_raw} ui_rev={ui_revision} epoch={} opened_tick={} opener={:?} skip_remaining={} cards=[{cards}] (press 1/2/3 for selectable cards; unsupported cards are inspect-only)",
+        frame.epoch().get(),
+        frame.opened_tick().get(),
+        frame.opener(),
+        frame.controls().skip_remaining()
+    )
 }
 
 /// Whether paired opening-choice/offer/card counts can represent a real
@@ -2876,19 +3503,35 @@ mod tests {
         let unsupported_screen = UiScreenSemanticView::LevelUp { offers: Vec::new() };
         assert!(!semantic_supports_ready(
             &unsupported_screen,
-            Some(&NormalOpeningOfferFacts::UnsupportedNonOpeningLevelUp)
+            Some(&NormalOpeningOfferFacts::UnsupportedNonOpeningLevelUp),
+            None,
+            0
         ));
         assert!(!semantic_supports_ready(
             &unsupported_screen,
-            Some(&NormalOpeningOfferFacts::NotDisplayed)
+            Some(&NormalOpeningOfferFacts::NotDisplayed),
+            None,
+            0
         ));
-        assert!(!semantic_supports_ready(&unsupported_screen, None));
-        assert!(!semantic_supports_ready(&UiScreenSemanticView::None, None));
+        assert!(!semantic_supports_ready(&unsupported_screen, None, None, 0));
+        assert!(!semantic_supports_ready(
+            &UiScreenSemanticView::None,
+            None,
+            None,
+            0
+        ));
         assert!(!semantic_supports_ready(
             &UiScreenSemanticView::MainMenu,
-            None
+            None,
+            None,
+            0
         ));
-        assert!(semantic_supports_ready(&UiScreenSemanticView::Pause, None));
+        assert!(semantic_supports_ready(
+            &UiScreenSemanticView::Pause,
+            None,
+            None,
+            0
+        ));
         assert!(semantic_supports_ready(
             &UiScreenSemanticView::Hud(d2s_bevy::HudUiView {
                 life: 80,
@@ -2902,7 +3545,9 @@ mod tests {
                 kills: 0,
                 elapsed_ticks: 0,
             }),
-            None
+            None,
+            None,
+            0
         ));
 
         // The actual canonical first-hand step produces matching choices,
@@ -2941,7 +3586,9 @@ mod tests {
         };
         assert!(semantic_supports_ready(
             &semantic,
-            Some(step.opening_offer())
+            Some(step.opening_offer()),
+            None,
+            0
         ));
         // Bounded nonempty opening-hand guard: an empty/empty paired hand can
         // never match vacuously; the real canonical three-card hand does.
@@ -3217,5 +3864,1044 @@ mod tests {
             }
         );
         assert_eq!(runtime.session_play_state_name(), "playing");
+    }
+
+    use d2s_client_api::normal_offer::{
+        NormalOfferCardUnsupported, NormalOfferEpoch, NormalOfferPosition,
+        NormalOfferSelectionError, NormalOfferSelectionIntent, NormalOfferUnsupportedEffect,
+    };
+    use d2s_host::normal_offer_presentation::{
+        NormalOfferSelectionRejection, NormalOfferSkipIntent,
+    };
+    use d2s_sim::game::{LevelUpOffer, PlayState};
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct DesktopAuthoritySnapshot {
+        state: PlayState,
+        tick: d2s_sim::Tick,
+        ui_revision: UiRevision,
+        rng: [d2s_sim::StreamSnapshot; 3],
+        draws: u64,
+        action: Option<d2s_sim::ActionState>,
+        pending_commands: usize,
+        ledger: d2s_sim::CommandLedger,
+        position: Option<(i32, i32)>,
+    }
+
+    fn authority_snapshot(runtime: &NormalRuntime) -> DesktopAuthoritySnapshot {
+        let view = runtime.session_view();
+        DesktopAuthoritySnapshot {
+            state: view.state().clone(),
+            tick: view.tick(),
+            ui_revision: view.ui_revision(),
+            rng: view.rng_snapshots(),
+            draws: view.gameplay_draws(),
+            action: view.hero().action.clone(),
+            pending_commands: view.pending_command_count(),
+            ledger: view.command_ledger().clone(),
+            position: view.normal().map(|normal| {
+                (
+                    normal.movement.position().x.raw(),
+                    normal.movement.position().y.raw(),
+                )
+            }),
+        }
+    }
+
+    const NATIVE_OFFER_TEST_SEED: u32 = 0x1234_5678;
+
+    struct NativeOfferHarness {
+        runtime: NormalRuntime,
+        source: PresentationFrameSource,
+        motion: d2s_bevy::ClassicLiveMotionSource,
+        live: ClassicLiveRuntimeStatus,
+    }
+
+    impl NativeOfferHarness {
+        fn new(fixture: NormalStagedFixture) -> Self {
+            let mut runtime =
+                NormalRuntime::new_with_fixture_for_test(NATIVE_OFFER_TEST_SEED, fixture)
+                    .expect("five-Fallen native runtime fixture");
+            let source = runtime
+                .take_presentation_frame_source()
+                .expect("single presentation source");
+            let motion = runtime.motion_source();
+            Self {
+                runtime,
+                source,
+                motion,
+                live: ClassicLiveRuntimeStatus::default(),
+            }
+        }
+
+        fn drain(&mut self) -> usize {
+            let mut frames = 0usize;
+            while self.source.next_validated_frame().is_some() {
+                assert!(
+                    self.motion.next_motion().is_some(),
+                    "paired hero motion sidecar"
+                );
+                frames += 1;
+                assert!(frames <= 16, "bounded per-window frame drain");
+            }
+            while self.motion.next_motion().is_some() {}
+            frames
+        }
+
+        fn advance(&mut self, seconds: f64) -> Result<NormalWindowReport, NormalRuntimeError> {
+            let result = self.runtime.advance_frame(seconds, &self.live);
+            let _ = self.drain();
+            result
+        }
+    }
+
+    fn native_five_fallen_fixture(opener: OpeningSkill) -> NormalStagedFixture {
+        let spawns = [
+            (1u32, 45, -6),
+            (2, 45, 6),
+            (3, 52, -3),
+            (4, 52, 3),
+            (5, 60, 0),
+        ]
+        .into_iter()
+        .map(|(id, x, y)| {
+            StagedSpawnRequest::new(
+                MonsterId::new(id),
+                MonsterKind::Fallen1,
+                WorldPosition::from_units(x, y).expect("bounded spawn"),
+                WorldFacing::WEST,
+            )
+        })
+        .collect();
+        NormalStagedFixture::pinned_opening(opener, spawns)
+    }
+
+    fn reach_native_normal_offer(opener: OpeningSkill) -> NativeOfferHarness {
+        let mut h = NativeOfferHarness::new(native_five_fallen_fixture(opener));
+        h.advance(0.0).expect("tick-0 HUD window");
+        let mut reached = false;
+        for _ in 0..240 {
+            h.advance(1.0 / 30.0).expect("canonical tick window");
+            if matches!(
+                h.runtime.session_view().state(),
+                PlayState::LevelUp(level) if level.offer == LevelUpOffer::NormalLevelUp
+            ) {
+                reached = true;
+                break;
+            }
+        }
+        assert!(
+            reached,
+            "five-Fallen fixture reaches the Normal level-2 offer"
+        );
+        assert!(h.runtime.session_view().tick().get() >= 1);
+        assert!(
+            h.runtime.accepted_normal_offer_presentation().is_some(),
+            "accepted adapter UI carries the sealed checked Normal offer"
+        );
+        h
+    }
+
+    fn accepted_normal_offer_semantic(h: &NativeOfferHarness) -> d2s_bevy::NormalOfferView {
+        match h
+            .runtime
+            .adapter_status()
+            .last_ui
+            .and_then(|ui| ui.semantic)
+        {
+            Some(UiScreenSemanticView::NormalOffer(offer)) => offer,
+            other => panic!("expected accepted NormalOffer semantic, got {other:?}"),
+        }
+    }
+
+    fn positions_by_selectability(
+        frame: &NormalOfferFrame,
+    ) -> (NormalOfferPosition, NormalOfferPosition) {
+        let mut supported = None;
+        let mut unsupported = None;
+        for position in [
+            NormalOfferPosition::FIRST,
+            NormalOfferPosition::SECOND,
+            NormalOfferPosition::THIRD,
+        ] {
+            let card = frame.card(position);
+            if card.selectable() {
+                supported = Some(position);
+            } else {
+                unsupported = Some(position);
+            }
+        }
+        (
+            supported.expect("one selectable held Fire/Ice card"),
+            unsupported.expect("at least one unsupported offered card"),
+        )
+    }
+
+    fn digit_for_position(position: NormalOfferPosition) -> PrototypeKey {
+        match position.get() {
+            0 => PrototypeKey::Digit1,
+            1 => PrototypeKey::Digit2,
+            2 => PrototypeKey::Digit3,
+            other => panic!("unexpected card position {other}"),
+        }
+    }
+
+    fn source_text(
+        card: &d2s_client_api::normal_offer::NormalOfferCard,
+    ) -> (&str, &str, &str, &str) {
+        let d2s_client_api::normal_offer::NormalOfferCardContent::SourceBacked(text) =
+            card.content()
+        else {
+            panic!("all bounded Normal level-2 cards have source-backed content");
+        };
+        (
+            text.title().text(),
+            text.subtitle().text(),
+            text.brief().text(),
+            text.description().text(),
+        )
+    }
+
+    fn assert_desktop_offer_matches_accepted(h: &NativeOfferHarness) -> NormalOfferPresentation {
+        let accepted = accepted_normal_offer_semantic(h);
+        let presentation = h
+            .runtime
+            .accepted_normal_offer_presentation()
+            .expect("accepted sealed NormalOffer presentation")
+            .clone();
+        assert_eq!(accepted.frame().as_ref(), presentation.frame());
+        let frame = presentation.frame();
+        assert_eq!(frame.epoch().get(), 1);
+        assert_eq!(frame.opened_tick(), frame.identity().tick());
+        assert_eq!(frame.offers().len(), 3);
+        assert_eq!(frame.controls().skip_remaining(), 2);
+        for (position, card) in frame.offers().iter().enumerate() {
+            assert_eq!(card.position().get(), position as u8);
+        }
+        presentation
+    }
+
+    #[test]
+    fn native_fire_normal_offer_is_displayed_frozen_and_mouse_pick_upgrades_rank_two() {
+        let mut h = reach_native_normal_offer(OpeningSkill::FireBolt);
+        let presentation = assert_desktop_offer_matches_accepted(&h);
+        let frame = presentation.frame();
+        assert_eq!(h.runtime.session_view().tick().get(), 103);
+        assert_eq!(frame.opened_tick().get(), 103);
+        assert_eq!(frame.identity().tick().get(), 103);
+        let accepted = h
+            .runtime
+            .adapter_status()
+            .accepted_snapshot
+            .expect("accepted snapshot");
+        let accepted_ui = h.runtime.adapter_status().last_ui.expect("accepted UI");
+        let accepted_revision = accepted_ui.revision;
+        assert_eq!(frame.identity().ui_revision(), accepted_revision);
+        assert_eq!(frame.identity().snapshot().seq, accepted.seq);
+        assert_eq!(frame.identity().session().get(), 1);
+        assert_eq!(frame.identity().generation().get(), 0);
+        assert_eq!(frame.opener().card_key().canonical(), "skill:fireBolt");
+        assert_eq!(frame.offers()[0].key().canonical(), "skill:fireBolt");
+        let (supported, unsupported) = positions_by_selectability(frame);
+        assert_eq!(supported, NormalOfferPosition::FIRST);
+        let (title, subtitle, brief, description) = source_text(frame.card(supported));
+        assert_eq!(title, "Fire Bolt");
+        assert_eq!(subtitle, "Level 1 to 2");
+        assert_eq!(brief, "Level 2");
+        assert_eq!(
+            description,
+            "Fires 1 bolt at the nearest monsters for 25 damage."
+        );
+        let unsupported_card = frame.card(unsupported);
+        assert!(!unsupported_card.selectable());
+        let (_, _, _, unsupported_description) = source_text(unsupported_card);
+        assert!(!unsupported_description.is_empty());
+
+        // Read-only display/focus and UI model expose the exact NormalOffer and
+        // never select or mutate authority; no HUD paint is claimed.
+        let model = h.runtime.ui_model(&h.live);
+        assert_eq!(model.screen_class, Some(UiScreenClass::NormalOffer));
+        assert!(model.error_description.is_none());
+        assert!(model.title.contains("NORMAL LEVEL-UP OFFER"));
+        assert!(model.title.contains("skill:fireBolt"));
+        assert!(model.title.contains("25 damage"));
+        assert!(model.title.contains("epoch=1"));
+        assert!(model.title.contains("skip_remaining=2"));
+        assert!(
+            !model.ready,
+            "no active live scene in this direct runtime test"
+        );
+        assert!(
+            semantic_supports_ready(
+                accepted_ui.semantic.as_ref().unwrap(),
+                Some(&h.runtime.presented[&accepted].opening),
+                h.runtime.presented[&accepted].normal_offer.as_ref(),
+                accepted_revision,
+            ),
+            "matching NormalOffer semantic + sidecar is ready-capable"
+        );
+        assert!(h.runtime.fatal_error().is_none());
+        let frozen_save = authority_snapshot(&h.runtime);
+        let frozen_rng = h.runtime.session_view().rng_snapshots();
+        let frozen_draws = h.runtime.gameplay_draws();
+        let frozen_tick = h.runtime.session_view().tick();
+        let frozen_ui = h.runtime.session_view().ui_revision();
+        let frozen_pending = h.runtime.pending_input_count();
+        let frozen_next_id = h.runtime.next_command_id_raw();
+        let frozen_accepted = h.runtime.adapter_status().accepted_snapshot;
+        let frozen_presentation = h
+            .runtime
+            .accepted_normal_offer_presentation()
+            .expect("read-only offer")
+            .clone();
+        for _ in 0..3 {
+            let _ = h.runtime.accepted_normal_offer_presentation();
+            let _ = h.runtime.ui_model(&h.live);
+        }
+        assert_eq!(authority_snapshot(&h.runtime), frozen_save);
+        assert_eq!(h.runtime.session_view().rng_snapshots(), frozen_rng);
+        assert_eq!(h.runtime.gameplay_draws(), frozen_draws);
+        assert_eq!(h.runtime.session_view().tick(), frozen_tick);
+        assert_eq!(h.runtime.session_view().ui_revision(), frozen_ui);
+        assert_eq!(h.runtime.pending_input_count(), frozen_pending);
+        assert_eq!(h.runtime.next_command_id_raw(), frozen_next_id);
+        assert_eq!(
+            h.runtime.adapter_status().accepted_snapshot,
+            frozen_accepted
+        );
+        assert_eq!(
+            h.runtime.accepted_normal_offer_presentation(),
+            Some(&frozen_presentation)
+        );
+
+        // Modal freeze: wall/update time passes but no sim tick, RNG, draw, UI,
+        // accepted snapshot or frame publication happens while choosing.
+        for seconds in [1.0 / 30.0, 0.2] {
+            let report = h.advance(seconds).expect("frozen modal window");
+            assert_eq!(report.ticks_executed, 0);
+            assert_eq!(report.tick, frozen_tick.get());
+            assert!(report.published_snapshot.is_none());
+            assert_eq!(h.runtime.queue_lengths_for_test().unwrap(), (0, 0));
+            assert_eq!(authority_snapshot(&h.runtime), frozen_save);
+            assert_eq!(h.runtime.session_view().rng_snapshots(), frozen_rng);
+            assert_eq!(h.runtime.gameplay_draws(), frozen_draws);
+            assert_eq!(h.runtime.session_view().tick(), frozen_tick);
+            assert_eq!(h.runtime.session_view().ui_revision(), frozen_ui);
+            assert_eq!(
+                h.runtime.adapter_status().accepted_snapshot,
+                frozen_accepted
+            );
+            assert_eq!(
+                h.runtime.accepted_normal_offer_presentation(),
+                Some(&frozen_presentation)
+            );
+        }
+        assert_eq!(
+            h.runtime.handle_key_event(PrototypeKey::Escape, true),
+            Err(NormalRuntimeError::CurrentScreenUnavailable {
+                action: NormalUiAction::PauseResume,
+                screen: UiScreenClass::NormalOffer,
+            })
+        );
+        assert_eq!(h.runtime.session_play_state_name(), "level_up_normal");
+        assert_eq!(
+            h.runtime.handle_key_event(PrototypeKey::ArrowRight, true),
+            Err(NormalRuntimeError::CurrentScreenUnavailable {
+                action: NormalUiAction::Move,
+                screen: UiScreenClass::NormalOffer,
+            })
+        );
+        h.runtime
+            .handle_key_event(PrototypeKey::ArrowRight, false)
+            .expect("direction release while modal emits nothing");
+        assert_eq!(h.runtime.pending_input_count(), 0);
+        assert_eq!(authority_snapshot(&h.runtime), frozen_save);
+
+        // Unsupported card is present/readable but never selectable: no command
+        // id, queue entry, authority, save or RNG mutation.
+        let unsupported_err = h
+            .runtime
+            .handle_normal_offer_pick(unsupported)
+            .expect_err("unsupported card cannot be selected");
+        assert_eq!(
+            unsupported_err,
+            NormalRuntimeError::NormalOfferSelectionRejected(
+                NormalOfferSelectionError::CardNotSelectable {
+                    position: unsupported,
+                    key: frame.card(unsupported).key(),
+                }
+            )
+        );
+        assert_eq!(h.runtime.pending_input_count(), 0);
+        assert_eq!(h.runtime.next_command_id_raw(), frozen_next_id);
+        assert_eq!(authority_snapshot(&h.runtime), frozen_save);
+        assert_eq!(h.runtime.session_view().rng_snapshots(), frozen_rng);
+        assert_eq!(h.runtime.session_view().tick(), frozen_tick);
+
+        // Stale epoch / card key / UI revision and explicit unsupported intent
+        // fail typed at the host guard before any canonical command is queued.
+        let stale_epoch = NormalOfferSelectionIntent::new(
+            NormalOfferEpoch::try_new(frame.epoch().get() + 1).unwrap(),
+            supported,
+            frame.card(supported).key(),
+            accepted_revision,
+        )
+        .unwrap();
+        assert!(matches!(
+            h.runtime.handle_normal_offer_pick_intent(stale_epoch),
+            Err(NormalRuntimeError::NormalOfferRejected(
+                NormalOfferSelectionRejection::Selection(
+                    NormalOfferSelectionError::StaleEpoch { .. }
+                )
+            ))
+        ));
+        let wrong_key = NormalOfferSelectionIntent::new(
+            frame.epoch(),
+            supported,
+            frame.card(unsupported).key(),
+            accepted_revision,
+        )
+        .unwrap();
+        assert!(matches!(
+            h.runtime.handle_normal_offer_pick_intent(wrong_key),
+            Err(NormalRuntimeError::NormalOfferRejected(
+                NormalOfferSelectionRejection::Selection(
+                    NormalOfferSelectionError::CardKeyMismatch { .. }
+                )
+            ))
+        ));
+        let wrong_revision = NormalOfferSelectionIntent::new(
+            frame.epoch(),
+            supported,
+            frame.card(supported).key(),
+            accepted_revision + 1,
+        )
+        .unwrap();
+        assert!(matches!(
+            h.runtime.handle_normal_offer_pick_intent(wrong_revision),
+            Err(NormalRuntimeError::NormalOfferRejected(
+                NormalOfferSelectionRejection::Selection(
+                    NormalOfferSelectionError::UiRevisionMismatch { .. }
+                )
+            ))
+        ));
+        let unsupported_intent = NormalOfferSelectionIntent::new(
+            frame.epoch(),
+            unsupported,
+            frame.card(unsupported).key(),
+            accepted_revision,
+        )
+        .unwrap();
+        assert!(matches!(
+            h.runtime
+                .handle_normal_offer_pick_intent(unsupported_intent),
+            Err(NormalRuntimeError::NormalOfferRejected(
+                NormalOfferSelectionRejection::Selection(
+                    NormalOfferSelectionError::CardNotSelectable { .. }
+                )
+            ))
+        ));
+        assert_eq!(h.runtime.pending_input_count(), 0);
+        assert_eq!(h.runtime.next_command_id_raw(), frozen_next_id);
+        assert_eq!(authority_snapshot(&h.runtime), frozen_save);
+        assert_eq!(h.runtime.session_view().rng_snapshots(), frozen_rng);
+        assert_eq!(h.runtime.session_view().tick(), frozen_tick);
+
+        // Valid mouse-style pick by exact immutable card position (read-only
+        // FocusCard action does not itself pick) enqueues one canonical host
+        // intent; duplicate press before resolution is rejected with no repeat.
+        let cooldown_before = h
+            .runtime
+            .session_view()
+            .normal_world()
+            .unwrap()
+            .skills()
+            .cooldown(d2s_sim::skill_casts::SkillKind::FireBolt)
+            .remaining_units();
+        h.runtime
+            .handle_normal_offer_pick(supported)
+            .expect("supported Fire card pick enqueues");
+        let pending = h.runtime.pending_inputs_for_test();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(
+            pending[0].command_id,
+            CommandId::new(frozen_next_id).unwrap()
+        );
+        assert_eq!(
+            pending[0].expected_ui_revision,
+            Some(UiRevision::new(accepted_revision).unwrap())
+        );
+        assert_eq!(
+            pending[0].action,
+            NormalCommandAction::PickNormalLevelUpCard {
+                expected_offer_epoch: d2s_sim::normal_offers::OfferEpoch::try_new(1).unwrap(),
+                index: supported.get(),
+                expected_card_key: d2s_sim::normal_offers::OfferCardKey::parse("skill:fireBolt")
+                    .unwrap(),
+            }
+        );
+        assert_eq!(h.runtime.next_command_id_raw(), frozen_next_id + 1);
+        assert_eq!(authority_snapshot(&h.runtime), frozen_save);
+        assert_eq!(h.runtime.session_view().rng_snapshots(), frozen_rng);
+        assert_eq!(h.runtime.session_view().tick(), frozen_tick);
+        let duplicate = h
+            .runtime
+            .handle_normal_offer_pick(supported)
+            .expect_err("duplicate pending pick rejected");
+        assert_eq!(
+            duplicate,
+            NormalRuntimeError::NormalOfferCommandPending {
+                revision: accepted_revision,
+                command_id: CommandId::new(frozen_next_id).unwrap(),
+                action: "pick",
+            }
+        );
+        assert_eq!(h.runtime.pending_input_count(), 1);
+        assert_eq!(h.runtime.next_command_id_raw(), frozen_next_id + 1);
+
+        // The next canonical zero-second host window resolves the between-tick
+        // pick, publishes the upgraded HUD and preserves tick/RNG/draws/cooldown.
+        let pick_window = h
+            .advance(0.0)
+            .expect("between-tick NormalOffer pick window");
+        assert!(pick_window.had_between_tick);
+        assert_eq!(pick_window.ticks_executed, 0);
+        assert_eq!(pick_window.tick, frozen_tick.get());
+        assert!(pick_window.published_snapshot.is_some());
+        let view = h.runtime.session_view();
+        assert_eq!(view.tick(), frozen_tick);
+        assert_eq!(view.state(), &PlayState::Playing);
+        assert!(view.offer_hand().is_none());
+        let world = view.normal_world().unwrap();
+        assert_eq!(
+            world
+                .skills()
+                .rank_of_skill(d2s_sim::skill_casts::SkillKind::FireBolt),
+            Some(d2s_sim::skill_casts::SkillRank::LEVEL_TWO)
+        );
+        assert_eq!(
+            world
+                .skills()
+                .cooldown(d2s_sim::skill_casts::SkillKind::FireBolt)
+                .remaining_units(),
+            cooldown_before,
+            "supported rank 1->2 upgrade preserves the existing cooldown exactly"
+        );
+        assert_eq!(world.pending_level_ups(), 0);
+        assert_eq!(
+            view.normal_offer_runtime().unwrap().next_offer_epoch.get(),
+            2
+        );
+        assert_eq!(view.normal_offer_runtime().unwrap().skip_remaining, 2);
+        assert_eq!(h.runtime.session_view().rng_snapshots(), frozen_rng);
+        assert_eq!(h.runtime.gameplay_draws(), frozen_draws);
+        assert!(h.runtime.accepted_normal_offer_presentation().is_none());
+        let hud_ui = h
+            .runtime
+            .adapter_status()
+            .last_ui
+            .expect("post-pick HUD UI");
+        assert!(matches!(
+            hud_ui.semantic,
+            Some(UiScreenSemanticView::Hud(_))
+        ));
+        assert_eq!(hud_ui.revision, view.ui_revision().get());
+        assert!(h.runtime.fatal_error().is_none());
+        // A repeated selection after closure is a typed screen rejection, no queue.
+        assert_eq!(
+            h.runtime.handle_normal_offer_pick(supported),
+            Err(NormalRuntimeError::CurrentScreenUnavailable {
+                action: NormalUiAction::PickNormalOfferCard,
+                screen: UiScreenClass::Hud,
+            })
+        );
+        assert_eq!(h.runtime.pending_input_count(), 0);
+    }
+
+    #[test]
+    fn native_ice_normal_offer_digit_key_picks_and_never_repeats() {
+        let mut h = reach_native_normal_offer(OpeningSkill::IceBolt);
+        let presentation = assert_desktop_offer_matches_accepted(&h);
+        let frame = presentation.frame();
+        let accepted = h.runtime.adapter_status().accepted_snapshot.unwrap();
+        let accepted_revision = h.runtime.adapter_status().last_ui.unwrap().revision;
+        let (supported, _) = positions_by_selectability(frame);
+        let card = frame.card(supported);
+        assert_eq!(card.key().canonical(), "skill:iceBolt");
+        let (title, subtitle, brief, description) = source_text(card);
+        assert_eq!(title, "Ice Bolt");
+        assert_eq!(subtitle, "Level 1 to 2");
+        assert_eq!(brief, "Level 2");
+        assert_eq!(
+            description,
+            "Fires 1 bolt of ice that pierces 1 and chills, for 21 damage."
+        );
+        assert_eq!(frame.identity().snapshot().seq, accepted.seq);
+        let save_before = authority_snapshot(&h.runtime);
+        let rng_before = h.runtime.session_view().rng_snapshots();
+        let draws_before = h.runtime.gameplay_draws();
+        let tick_before = h.runtime.session_view().tick();
+        let cooldown_before = h
+            .runtime
+            .session_view()
+            .normal_world()
+            .unwrap()
+            .skills()
+            .cooldown(d2s_sim::skill_casts::SkillKind::IceBolt)
+            .remaining_units();
+        let key = digit_for_position(supported);
+        h.runtime
+            .handle_key_event(key, true)
+            .expect("digit key selects displayed supported Ice card");
+        assert_eq!(h.runtime.pending_input_count(), 1);
+        assert_eq!(h.runtime.next_command_id_raw(), 2);
+        assert_eq!(
+            h.runtime
+                .handle_key_event(key, true)
+                .expect_err("held/repeated digit before resolution rejected"),
+            NormalRuntimeError::NormalOfferCommandPending {
+                revision: accepted_revision,
+                command_id: CommandId::new(1).unwrap(),
+                action: "pick",
+            }
+        );
+        assert_eq!(h.runtime.pending_input_count(), 1);
+        assert_eq!(h.runtime.next_command_id_raw(), 2);
+        h.runtime
+            .handle_key_event(key, false)
+            .expect("digit release is inert");
+        assert_eq!(authority_snapshot(&h.runtime), save_before);
+        assert_eq!(h.runtime.session_view().rng_snapshots(), rng_before);
+        assert_eq!(h.runtime.gameplay_draws(), draws_before);
+        assert_eq!(h.runtime.session_view().tick(), tick_before);
+        let window = h.advance(0.0).expect("between-tick Ice pick window");
+        assert!(window.had_between_tick);
+        assert!(window.published_snapshot.is_some());
+        let view = h.runtime.session_view();
+        assert_eq!(view.tick(), tick_before);
+        assert_eq!(view.state(), &PlayState::Playing);
+        assert_eq!(
+            view.normal_world()
+                .unwrap()
+                .skills()
+                .rank_of_skill(d2s_sim::skill_casts::SkillKind::IceBolt),
+            Some(d2s_sim::skill_casts::SkillRank::LEVEL_TWO)
+        );
+        assert_eq!(
+            view.normal_world()
+                .unwrap()
+                .skills()
+                .cooldown(d2s_sim::skill_casts::SkillKind::IceBolt)
+                .remaining_units(),
+            cooldown_before
+        );
+        assert_eq!(view.rng_snapshots(), rng_before);
+        assert_eq!(h.runtime.gameplay_draws(), draws_before);
+        assert!(matches!(
+            h.runtime.adapter_status().last_ui.unwrap().semantic,
+            Some(UiScreenSemanticView::Hud(_))
+        ));
+        // Repeating the digit on the resulting HUD is a typed screen rejection.
+        assert_eq!(
+            h.runtime.handle_key_event(key, true),
+            Err(NormalRuntimeError::CurrentScreenUnavailable {
+                action: NormalUiAction::PickOpeningCard,
+                screen: UiScreenClass::Hud,
+            })
+        );
+        assert_eq!(h.runtime.pending_input_count(), 0);
+    }
+
+    #[test]
+    fn native_normal_offer_forced_keyframe_recovery_rebinds_identity_without_authority_mutation() {
+        let mut h = reach_native_normal_offer(OpeningSkill::FireBolt);
+        let accepted_old = h.runtime.adapter_status().accepted_snapshot.unwrap();
+        let presentation_old = h
+            .runtime
+            .accepted_normal_offer_presentation()
+            .expect("accepted presentation")
+            .clone();
+        let before = authority_snapshot(&h.runtime);
+        h.runtime.session.request_keyframe();
+        assert!(h.runtime.session.keyframe_requested());
+        let report = h.advance(0.0).expect("forced keyframe recovery window");
+        assert_eq!(report.ticks_executed, 0);
+        assert_eq!(report.tick, before.tick.get());
+        assert!(report.published_snapshot.is_some());
+        let accepted_new = h.runtime.adapter_status().accepted_snapshot.unwrap();
+        assert!(accepted_new.seq > accepted_old.seq);
+        let ui = h.runtime.adapter_status().last_ui.expect("recovered UI");
+        let UiScreenSemanticView::NormalOffer(offer_new) =
+            ui.semantic.expect("NormalOffer semantic")
+        else {
+            panic!("recovered NormalOffer UI");
+        };
+        let presentation_new = h
+            .runtime
+            .accepted_normal_offer_presentation()
+            .expect("recovered presentation")
+            .clone();
+        assert_eq!(offer_new.frame().as_ref(), presentation_new.frame());
+        assert_eq!(
+            presentation_new.frame().identity().snapshot().seq,
+            accepted_new.seq
+        );
+        assert_eq!(
+            presentation_new.frame().identity().tick(),
+            presentation_old.frame().identity().tick()
+        );
+        assert_eq!(
+            presentation_new.frame().identity().ui_revision(),
+            ui.revision
+        );
+        assert_ne!(
+            presentation_new.frame().identity(),
+            presentation_old.frame().identity()
+        );
+        assert!(d2s_client_api::normal_offer_hand_eq(
+            presentation_new.frame(),
+            presentation_old.frame()
+        ));
+        assert_eq!(
+            presentation_new.frame().epoch(),
+            presentation_old.frame().epoch()
+        );
+        assert_eq!(
+            presentation_new.frame().opened_tick(),
+            presentation_old.frame().opened_tick()
+        );
+        assert_eq!(
+            presentation_new.frame().controls(),
+            presentation_old.frame().controls()
+        );
+        assert_eq!(authority_snapshot(&h.runtime), before);
+        assert!(h.runtime.fatal_error().is_none());
+        // Recovered frame remains selectable via the same typed host path.
+        let (supported, _) = positions_by_selectability(presentation_new.frame());
+        h.runtime
+            .handle_normal_offer_pick(supported)
+            .expect("pick on recovered keyframe enqueues");
+        let pick = h.advance(0.0).expect("between-tick pick window");
+        assert!(pick.had_between_tick);
+        assert!(pick.published_snapshot.is_some());
+        let view = h.runtime.session.view();
+        assert_eq!(view.tick(), before.tick);
+        assert_eq!(
+            view.normal_world()
+                .unwrap()
+                .skills()
+                .rank_of_skill(d2s_sim::skill_casts::SkillKind::FireBolt),
+            Some(d2s_sim::skill_casts::SkillRank::LEVEL_TWO)
+        );
+        assert_eq!(view.rng_snapshots(), before.rng);
+        assert_eq!(view.gameplay_draws(), before.draws);
+    }
+
+    #[test]
+    fn native_normal_offer_maps_checked_classic_hud_frame_without_fault() {
+        let mut h = reach_native_normal_offer(OpeningSkill::FireBolt);
+        let ui = h.runtime.adapter_status().last_ui.expect("accepted UI");
+        // Classic HUD opening mapping preserves legacy/opening variants.
+        // A separately mapped checked NormalOffer has its own complete frame;
+        // no authority fault is latched when its HUD assets are still pending.
+        assert!(matches!(
+            normal_hud::classic_hud_opening_offer(&NormalOpeningOfferFacts::NotDisplayed),
+            Ok(d2s_bevy::classic::hud::ClassicHudOpeningOffer::NotDisplayed)
+        ));
+        assert!(matches!(
+            normal_hud::classic_hud_opening_offer(
+                &NormalOpeningOfferFacts::UnsupportedNonOpeningLevelUp
+            ),
+            Ok(d2s_bevy::classic::hud::ClassicHudOpeningOffer::UnsupportedNonOpeningLevelUp)
+        ));
+        assert!(matches!(
+            normal_hud::classic_hud_opening_offer(&NormalOpeningOfferFacts::NormalLevelUp),
+            Err(d2s_bevy::classic::hud::ClassicHudError::UnsupportedScreen {
+                screen: "normal_offer"
+            })
+        ));
+        let snapshot = h.runtime.adapter_status().accepted_snapshot.unwrap();
+        let meta = classic_hud_frame_meta(
+            PresentSnapshotId::new(
+                PresentSessionId(snapshot.session.0),
+                PresentGenerationId(snapshot.generation.0),
+                snapshot.seq,
+            ),
+            103,
+            ui.revision,
+        )
+        .expect("HUD frame meta");
+        let typed = classic_hud_accepted_frame(
+            meta,
+            &h.runtime.presented[&snapshot].combat_status,
+            ui.clone(),
+            &NormalOpeningOfferFacts::NormalLevelUp,
+        )
+        .expect("checked Normal-offer HUD frame");
+        assert!(typed.normal_offer_frame().is_some());
+        // With the bounded Classic HUD gate, a NormalOffer is honestly pending
+        // (not ready, not a runtime/authority fault, not stale paint).
+        let hud = ClassicHudRuntime::new();
+        let model = h.runtime.ui_model_with_hud(&h.live, &hud);
+        assert_eq!(model.screen_class, Some(UiScreenClass::NormalOffer));
+        assert!(!model.ready);
+        assert!(!model.hud_ready);
+        assert!(model.hud_pending);
+        assert!(model.error_description.is_none());
+        assert!(model.title.contains("NORMAL_HUD_PENDING"));
+        assert!(model.title.contains("NORMAL LEVEL-UP OFFER"));
+        assert!(model.title.contains("Fire Bolt"));
+        assert!(h.runtime.fatal_error().is_none());
+        // The accepted NormalOffer remains fully readable independent of the
+        // Classic HUD paint limitation.
+        assert!(h.runtime.accepted_normal_offer_presentation().is_some());
+    }
+
+    #[test]
+    fn native_charged_offer_is_inspect_only_and_checked_skip_resolves_between_ticks() {
+        let mut h = reach_native_normal_offer(OpeningSkill::ChargedBolt);
+        let presentation = assert_desktop_offer_matches_accepted(&h);
+        let frame = presentation.frame();
+        let accepted_revision = h.runtime.adapter_status().last_ui.unwrap().revision;
+        for position in [
+            NormalOfferPosition::FIRST,
+            NormalOfferPosition::SECOND,
+            NormalOfferPosition::THIRD,
+        ] {
+            assert!(
+                !frame.card(position).selectable(),
+                "Charged Bolt level-2 and all new cards are inspect-only"
+            );
+        }
+        let held = frame.card(NormalOfferPosition::FIRST);
+        assert_eq!(held.key().canonical(), "skill:chargedBolt");
+        assert_eq!(
+            held.support(),
+            d2s_client_api::normal_offer::NormalOfferCardSupport::Unsupported(
+                NormalOfferCardUnsupported::Catalog(
+                    NormalOfferUnsupportedEffect::ChargedBoltLevelTwoRechargeNotExactIntegerTimeUnits
+                )
+            )
+        );
+        let (title, subtitle, brief, description) = source_text(held);
+        assert_eq!(title, "Charged Bolt");
+        assert_eq!(subtitle, "Level 1 to 2");
+        assert_eq!(brief, "Level 2");
+        assert_eq!(
+            description,
+            "Fires 7 sparks of lightning for 12 damage each."
+        );
+        assert!(h.runtime.fatal_error().is_none());
+        assert_eq!(
+            h.runtime
+                .handle_normal_offer_pick(NormalOfferPosition::FIRST),
+            Err(NormalRuntimeError::NormalOfferSelectionRejected(
+                NormalOfferSelectionError::CardNotSelectable {
+                    position: NormalOfferPosition::FIRST,
+                    key: held.key(),
+                }
+            ))
+        );
+        assert_eq!(h.runtime.pending_input_count(), 0);
+        assert_eq!(h.runtime.next_command_id_raw(), 1);
+        let save_before = authority_snapshot(&h.runtime);
+        let rng_before = h.runtime.session_view().rng_snapshots();
+        let draws_before = h.runtime.gameplay_draws();
+        let tick_before = h.runtime.session_view().tick();
+        let cooldown_before = h
+            .runtime
+            .session_view()
+            .normal_world()
+            .unwrap()
+            .skills()
+            .cooldown(d2s_sim::skill_casts::SkillKind::ChargedBolt)
+            .remaining_units();
+        // Stale skip epoch and stale UI revision reject before any command.
+        let stale_epoch = NormalOfferSkipIntent::new(
+            NormalOfferEpoch::try_new(frame.epoch().get() + 1).unwrap(),
+            accepted_revision,
+        )
+        .unwrap();
+        assert!(matches!(
+            h.runtime.handle_normal_offer_skip_intent(stale_epoch),
+            Err(NormalRuntimeError::NormalOfferRejected(
+                NormalOfferSelectionRejection::Selection(
+                    NormalOfferSelectionError::StaleEpoch { .. }
+                )
+            ))
+        ));
+        let stale_rev = NormalOfferSkipIntent::new(frame.epoch(), accepted_revision + 1).unwrap();
+        assert!(matches!(
+            h.runtime.handle_normal_offer_skip_intent(stale_rev),
+            Err(NormalRuntimeError::NormalOfferRejected(
+                NormalOfferSelectionRejection::Selection(
+                    NormalOfferSelectionError::UiRevisionMismatch { .. }
+                )
+            ))
+        ));
+        assert_eq!(h.runtime.pending_input_count(), 0);
+        assert_eq!(authority_snapshot(&h.runtime), save_before);
+        // Valid skip uses authoritative runtime/epoch/UI revision and enqueues
+        // the existing canonical SkipNormalLevelUp action once.
+        h.runtime
+            .handle_key_event(PrototypeKey::Space, true)
+            .expect("valid skip enqueues");
+        let pending = h.runtime.pending_inputs_for_test();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(
+            pending[0].action,
+            NormalCommandAction::SkipNormalLevelUp {
+                expected_offer_epoch: d2s_sim::normal_offers::OfferEpoch::try_new(1).unwrap(),
+            }
+        );
+        assert_eq!(
+            pending[0].expected_ui_revision,
+            Some(UiRevision::new(accepted_revision).unwrap())
+        );
+        assert_eq!(
+            h.runtime
+                .handle_key_event(PrototypeKey::Space, true)
+                .expect_err("duplicate pending skip rejected"),
+            NormalRuntimeError::NormalOfferCommandPending {
+                revision: accepted_revision,
+                command_id: CommandId::new(1).unwrap(),
+                action: "skip",
+            }
+        );
+        assert_eq!(h.runtime.pending_input_count(), 1);
+        assert_eq!(h.runtime.next_command_id_raw(), 2);
+        let skip_window = h.advance(0.0).expect("between-tick skip window");
+        assert!(skip_window.had_between_tick);
+        assert!(skip_window.published_snapshot.is_some());
+        let view = h.runtime.session_view();
+        assert_eq!(view.tick(), tick_before);
+        assert!(matches!(view.state(), PlayState::Playing));
+        let world = view.normal_world().unwrap();
+        assert_eq!(
+            world
+                .skills()
+                .rank_of_skill(d2s_sim::skill_casts::SkillKind::ChargedBolt),
+            Some(d2s_sim::skill_casts::SkillRank::LEVEL_ONE),
+            "skip never grants or upgrades a card"
+        );
+        assert_eq!(
+            world
+                .skills()
+                .cooldown(d2s_sim::skill_casts::SkillKind::ChargedBolt)
+                .remaining_units(),
+            cooldown_before
+        );
+        assert_eq!(world.pending_level_ups(), 0);
+        assert_eq!(view.normal_offer_runtime().unwrap().skip_remaining, 1);
+        assert_eq!(
+            view.normal_offer_runtime().unwrap().next_offer_epoch.get(),
+            2
+        );
+        assert_eq!(view.rng_snapshots(), rng_before);
+        assert_eq!(h.runtime.gameplay_draws(), draws_before);
+        assert!(matches!(
+            h.runtime.adapter_status().last_ui.unwrap().semantic,
+            Some(UiScreenSemanticView::Hud(_))
+        ));
+        assert_eq!(
+            h.runtime.handle_normal_offer_skip(),
+            Err(NormalRuntimeError::CurrentScreenUnavailable {
+                action: NormalUiAction::SkipNormalOffer,
+                screen: UiScreenClass::Hud,
+            })
+        );
+        assert_eq!(h.runtime.pending_input_count(), 0);
+    }
+
+    #[test]
+    fn native_normal_offer_stale_accepted_ui_and_missing_sidecar_reject_without_command() {
+        // Stale accepted UI: authority resolves a valid pick through the real
+        // canonical session while the app adapter still shows the old offer.
+        let mut h = reach_native_normal_offer(OpeningSkill::FireBolt);
+        let presentation = h
+            .runtime
+            .accepted_normal_offer_presentation()
+            .unwrap()
+            .clone();
+        let frame = presentation.frame();
+        let accepted_revision = h.runtime.adapter_status().last_ui.unwrap().revision;
+        let (supported, _) = positions_by_selectability(frame);
+        let intent = frame
+            .selection_intent(supported, frame.card(supported).key())
+            .unwrap();
+        let request = {
+            let view = h.runtime.session_view();
+            presentation.validate_pick_intent(&intent, &view).unwrap()
+        };
+        h.runtime
+            .enqueue_input_for_test(request.to_command_input(CommandId::new(50).unwrap()))
+            .expect("enqueue canonical pick directly for stale-boundary setup");
+        let _authority_advance = h
+            .runtime
+            .session
+            .advance_window(0.0)
+            .expect("canonical session resolves pick");
+        assert!(matches!(
+            h.runtime.session_view().state(),
+            PlayState::Playing
+        ));
+        assert_ne!(
+            h.runtime.session_view().ui_revision().get(),
+            accepted_revision
+        );
+        let stale_save = authority_snapshot(&h.runtime);
+        let stale_rng = h.runtime.session_view().rng_snapshots();
+        let stale_tick = h.runtime.session_view().tick();
+        let stale_id = h.runtime.next_command_id_raw();
+        let error = h
+            .runtime
+            .handle_normal_offer_pick(supported)
+            .expect_err("stale accepted NormalOffer UI defers input");
+        assert!(matches!(
+            error,
+            NormalRuntimeError::InputDeferred {
+                action: NormalUiAction::PickNormalOfferCard,
+                accepted_screen: UiScreenClass::NormalOffer,
+                ..
+            }
+        ));
+        assert_eq!(h.runtime.pending_input_count(), 0);
+        assert_eq!(h.runtime.next_command_id_raw(), stale_id);
+        assert_eq!(authority_snapshot(&h.runtime), stale_save);
+        assert_eq!(h.runtime.session_view().rng_snapshots(), stale_rng);
+        assert_eq!(h.runtime.session_view().tick(), stale_tick);
+
+        // Missing sidecar: append a valid accepted frame while removing the
+        // app's sealed sidecar; pick fails typed with no command/id/mutation.
+        let mut h2 = reach_native_normal_offer(OpeningSkill::FireBolt);
+        let accepted = h2.runtime.adapter_status().accepted_snapshot.unwrap();
+        let presentation2 = h2
+            .runtime
+            .accepted_normal_offer_presentation()
+            .unwrap()
+            .clone();
+        let (supported2, _) = positions_by_selectability(presentation2.frame());
+        h2.runtime
+            .presented
+            .get_mut(&accepted)
+            .expect("accepted presented meta")
+            .normal_offer = None;
+        assert!(h2.runtime.accepted_normal_offer_presentation().is_none());
+        let save_before = authority_snapshot(&h2.runtime);
+        let rng_before = h2.runtime.session_view().rng_snapshots();
+        let draws_before = h2.runtime.gameplay_draws();
+        let tick_before = h2.runtime.session_view().tick();
+        let id_before = h2.runtime.next_command_id_raw();
+        assert_eq!(
+            h2.runtime.handle_normal_offer_pick(supported2),
+            Err(NormalRuntimeError::NormalOfferFactsMissing { snapshot: accepted })
+        );
+        assert_eq!(h2.runtime.pending_input_count(), 0);
+        assert_eq!(h2.runtime.next_command_id_raw(), id_before);
+        assert_eq!(authority_snapshot(&h2.runtime), save_before);
+        assert_eq!(h2.runtime.session_view().rng_snapshots(), rng_before);
+        assert_eq!(h2.runtime.gameplay_draws(), draws_before);
+        assert_eq!(h2.runtime.session_view().tick(), tick_before);
+        assert!(h2.runtime.fatal_error().is_none());
     }
 }

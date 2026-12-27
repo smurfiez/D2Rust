@@ -13,6 +13,7 @@ use crate::entity::PresentationEntity;
 use crate::frame::{
     Delta, FRAME_SCHEMA_VERSION, Frame, FrameBody, FrameHeader, Keyframe, ProtocolError,
     PublishedFrame, validate_header_shape, validate_keyframe_shape,
+    validate_normal_offer_keyframe_lineage,
 };
 use crate::ids::{CANONICAL_TICK_DURATION, GenerationId, SessionId, SnapshotId, Tick};
 use crate::state::{PresentationState, accept_keyframe, apply_validated_delta, validate_delta};
@@ -615,6 +616,8 @@ impl FramePublisher {
         };
         validate_delta(current, &header, &delta).map_err(PublishError::Protocol)?;
 
+        let prior_snapshot = current.snapshot;
+        let prior_ui = current.ui.clone();
         let routine_due = self.routine_next_tick.is_some_and(|due| tick.0 >= due);
         let would_evict = usize::from(self.history.len() >= self.capacity);
         let old_retained_has_keyframe = self
@@ -625,28 +628,42 @@ impl FramePublisher {
         let promote = routine_due || !old_retained_has_keyframe;
 
         let published = if promote {
-            // The delta passed full validation, so applying it cannot fail.
-            let state_mut = self.current.as_mut().expect("current checked");
+            // The delta passed full validation. Stage the post-state on a
+            // private clone so a promoted-keyframe shape/lineage failure cannot
+            // leave the publisher's accepted state partially mutated or split
+            // from its retained UI/frame history.
+            let mut staged = self.current.as_ref().expect("current checked").clone();
             let placeholder = PayloadDigest::from_bytes([0u8; 32]);
-            apply_validated_delta(state_mut, &header, placeholder, &delta);
+            apply_validated_delta(&mut staged, &header, placeholder, &delta);
             // Preserve the promoted delta's cosmetic events in the
             // self-contained keyframe so no admitted event is silently lost.
             let keyframe = Keyframe {
-                entities: state_mut.entities.values().cloned().collect(),
-                ui: state_mut.ui.clone(),
+                entities: staged.entities.values().cloned().collect(),
+                ui: staged.ui.clone(),
                 cosmetic_events: delta.cosmetic_events,
             };
             let keyframe_header = FrameHeader {
                 base: None,
                 ..header
             };
+            // A promoted keyframe must itself satisfy keyframe shape and the
+            // Normal offer lineage rule: current-bound (delta.ui Some) or an
+            // exact inherited copy of the previously accepted complete UI
+            // (delta.ui None) in the same session/generation.
+            validate_keyframe_shape(&keyframe_header, &keyframe).map_err(PublishError::Protocol)?;
+            validate_normal_offer_keyframe_lineage(
+                &keyframe_header,
+                &keyframe.ui,
+                Some((prior_snapshot, &prior_ui)),
+            )
+            .map_err(PublishError::Protocol)?;
             let frame = Frame {
                 header: keyframe_header,
                 body: FrameBody::Keyframe(keyframe),
             };
             let digest = frame.payload_digest();
-            let state_mut = self.current.as_mut().expect("current checked");
-            state_mut.digest = digest;
+            staged.digest = digest;
+            *self.current.as_mut().expect("current checked") = staged;
             frame.seal()
         } else {
             let frame = Frame {

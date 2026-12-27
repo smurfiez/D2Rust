@@ -119,10 +119,14 @@ mod tests {
 
     use bevy::asset::AssetId;
     use bevy::ecs::schedule::IntoScheduleConfigs;
+    use bevy::input::ButtonState;
+    use bevy::input::keyboard::{Key, KeyboardInput, NativeKey};
     use bevy::prelude::{
-        App, Entity, GlobalTransform, Image, Res, Resource, Transform, Update, With,
+        App, Assets, ButtonInput, Entity, GlobalTransform, Image, KeyCode, Res, Resource, Sprite,
+        Transform, Update, With,
     };
     use bevy::time::TimeUpdateStrategy;
+    use bevy::window::{PrimaryWindow, Window};
     use d2s_bevy::classic::hud::{
         ClassicHudInbox, ClassicHudMarker, ClassicHudOverlayAnchor, ClassicHudRoot,
         ClassicHudRuntime, ClassicHudScreenKind, ClassicHudSpriteInfo, ClassicHudSystems,
@@ -146,6 +150,7 @@ mod tests {
         PreparedNormalRuntime, PreparedNormalStartup, build_normal_app_with_optional_hud,
         prepare_normal_startup,
     };
+    use crate::normal_app::NativeInputTelemetry;
     use crate::normal_runtime::{
         DEFAULT_PROTOTYPE_SEED, NormalRuntime, NormalRuntimeError, PrototypeKey,
         prototype_scene_profile, prototype_staged_fixture,
@@ -185,6 +190,7 @@ mod tests {
         let PreparedNormalRuntime {
             runtime,
             hud_assets,
+            normal_card_assets,
         } = startup.runtime;
         let mut app = build_normal_app_with_optional_hud(
             runtime,
@@ -192,6 +198,7 @@ mod tests {
             profile,
             true,
             Some(hud_assets),
+            Some(normal_card_assets),
         )
         .expect("headless app uses the real public HUD connector");
         app.add_plugins(bevy::transform::TransformPlugin);
@@ -668,5 +675,702 @@ mod tests {
         assert_eq!(hud_roots.iter(world).count(), 0);
         let mut hud_sprites = world.query::<&ClassicHudSpriteInfo>();
         assert_eq!(hud_sprites.iter(world).count(), 0);
+    }
+
+    use d2s_bevy::classic::normal_offer_ui::*;
+    use d2s_client_api::normal_offer::{
+        NormalOfferApplication, NormalOfferCardKey, NormalOfferFrame, NormalOfferOpenerSkill,
+        NormalOfferPosition,
+    };
+    use d2s_sim::game::{LevelUpOffer, PlayState};
+    use d2s_sim::opening::OpeningSkill;
+    use d2s_sim::skill_casts::SkillKind;
+    use d2s_sim::{CommandLedger, StreamSnapshot, Tick, UiRevision};
+
+    const NATIVE_OFFER_TEST_SEED: u32 = 0x1234_5678;
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct NativeAuthorityCheckpoint {
+        state: PlayState,
+        tick: Tick,
+        ui_revision: UiRevision,
+        rng: [StreamSnapshot; 3],
+        draws: u64,
+        pending_commands: usize,
+        ledger: CommandLedger,
+        next_command_id: u64,
+        position: Option<(i32, i32)>,
+    }
+
+    fn authority_checkpoint(app: &App) -> NativeAuthorityCheckpoint {
+        let runtime = app.world().resource::<NormalRuntime>();
+        let view = runtime.session_view();
+        NativeAuthorityCheckpoint {
+            state: view.state().clone(),
+            tick: view.tick(),
+            ui_revision: view.ui_revision(),
+            rng: view.rng_snapshots(),
+            draws: view.gameplay_draws(),
+            pending_commands: view.pending_command_count(),
+            ledger: view.command_ledger().clone(),
+            next_command_id: runtime.next_command_id_raw(),
+            position: view.normal().map(|normal| {
+                (
+                    normal.movement.position().x.raw(),
+                    normal.movement.position().y.raw(),
+                )
+            }),
+        }
+    }
+
+    fn typed_five_fallen_fixture(opener: OpeningSkill) -> NormalStagedFixture {
+        let spawns = [(1, 45, -6), (2, 45, 6), (3, 52, -3), (4, 52, 3), (5, 60, 0)]
+            .into_iter()
+            .map(|(id, x, y)| {
+                StagedSpawnRequest::new(
+                    MonsterId::new(id),
+                    MonsterKind::Fallen1,
+                    WorldPosition::from_units(x, y).expect("typed native fixture coordinate"),
+                    WorldFacing::WEST,
+                )
+            })
+            .collect();
+        NormalStagedFixture::pinned_opening(opener, spawns)
+    }
+    fn native_offer_app(opener: OpeningSkill) -> App {
+        let mut startup = real_prepared_startup().expect("required real validated pack/provenance");
+        startup.runtime.runtime = NormalRuntime::new_with_fixture_for_test(
+            NATIVE_OFFER_TEST_SEED,
+            typed_five_fallen_fixture(opener),
+        )
+        .expect("typed five-Fallen fixture");
+        let mut app = real_hud_app(startup, prototype_scene_profile());
+        app.init_resource::<NativeInputTelemetry>();
+        app
+    }
+
+    fn reach_installed_normal_offer(app: &mut App) {
+        for _ in 0..240 {
+            update(app, tick_duration());
+            if matches!(
+                app.world().resource::<NormalRuntime>().session_view().state(),
+                PlayState::LevelUp(level) if level.offer == LevelUpOffer::NormalLevelUp
+            ) {
+                return;
+            }
+            let fault = app
+                .world()
+                .resource::<NormalRuntime>()
+                .fatal_error()
+                .cloned();
+            assert!(
+                fault.is_none(),
+                "native producer/projection must not fail before Normal level-up: {fault:?}"
+            );
+        }
+        panic!("natural native windows must reach Normal level-up");
+    }
+
+    fn ordered_card_facts(app: &mut App) -> Vec<(NormalOfferPosition, NormalOfferCardKey)> {
+        let world = app.world_mut();
+        let mut cards: Vec<_> = world
+            .query::<&NormalOfferCardRoot>()
+            .iter(world)
+            .map(|card| (card.position(), card.key()))
+            .collect();
+        cards.sort_by_key(|(position, _)| position.get());
+        cards
+    }
+
+    fn supported_selected_skill(frame: &NormalOfferFrame) -> (NormalOfferPosition, SkillKind) {
+        for position in [
+            NormalOfferPosition::FIRST,
+            NormalOfferPosition::SECOND,
+            NormalOfferPosition::THIRD,
+        ] {
+            if let NormalOfferApplication::SupportedHeldSkillLevelTwo { skill } =
+                frame.card(position).application()
+                && frame.card(position).selectable()
+            {
+                let kind = match skill {
+                    NormalOfferOpenerSkill::FireBolt => SkillKind::FireBolt,
+                    NormalOfferOpenerSkill::ChargedBolt => SkillKind::ChargedBolt,
+                    NormalOfferOpenerSkill::IceBolt => SkillKind::IceBolt,
+                };
+                return (position, kind);
+            }
+        }
+        panic!("the native fixture must offer its held skill as supported")
+    }
+
+    fn digit_for_position(position: NormalOfferPosition) -> KeyCode {
+        match position.get() {
+            0 => KeyCode::Digit1,
+            1 => KeyCode::Digit2,
+            2 => KeyCode::Digit3,
+            other => panic!("unexpected offered position {other}"),
+        }
+    }
+
+    fn normal_entity_counts(app: &mut App) -> (usize, usize, usize, usize, usize) {
+        let world = app.world_mut();
+        let roots = world
+            .query_filtered::<Entity, With<NormalOfferUiRoot>>()
+            .iter(world)
+            .count();
+        let cards = world.query::<&NormalOfferCardRoot>().iter(world).count();
+        let glyphs = world.query::<&NormalOfferUiGlyph>().iter(world).count();
+        let lines = world.query::<&NormalOfferUiTextLine>().iter(world).count();
+        let icons = world.query::<&NormalOfferUiIcon>().iter(world).count();
+        (roots, cards, glyphs, lines, icons)
+    }
+
+    fn assert_native_offer_hierarchy(
+        app: &mut App,
+        frame: &NormalOfferFrame,
+    ) -> Vec<AssetId<Image>> {
+        let scene = app
+            .world()
+            .resource::<ClassicHudRuntime>()
+            .normal_offer_scene()
+            .expect("actual installed immutable Normal scene")
+            .clone();
+        assert_eq!(
+            app.world()
+                .get::<NormalOfferUiRoot>(scene.root())
+                .unwrap()
+                .frame(),
+            frame
+        );
+        assert!(app.world().get::<ClassicHudRoot>(scene.root()).is_none());
+        assert_eq!(hud_entity_counts(app), (0, 0, 0));
+        let expected_cards: Vec<_> = frame
+            .offers()
+            .iter()
+            .map(|card| (card.position(), card.key()))
+            .collect();
+        assert_eq!(ordered_card_facts(app), expected_cards);
+        let mut selectable = 0usize;
+        let mut inspect_only = 0usize;
+        for (position, _) in &expected_cards {
+            let expected = frame.card(*position);
+            let card_entity = scene.cards()[position.index()];
+            let actual = app.world().get::<NormalOfferCardRoot>(card_entity).unwrap();
+            assert_eq!(actual.facts().ranks(), expected.ranks());
+            assert_eq!(actual.application(), expected.application());
+            assert_eq!(actual.support(), expected.support());
+            assert_eq!(actual.visual(), expected.visual());
+            let button = app
+                .world()
+                .get::<NormalOfferCardButton>(card_entity)
+                .unwrap();
+            let NormalOfferUiAction::FocusCard { interaction, .. } = button.action() else {
+                panic!("card roots publish only view-only focus facts")
+            };
+            match interaction {
+                NormalOfferCardInteraction::Selectable => {
+                    assert!(expected.selectable());
+                    selectable += 1;
+                }
+                NormalOfferCardInteraction::InspectOnly => {
+                    assert!(!expected.selectable());
+                    inspect_only += 1;
+                }
+            }
+        }
+        assert_eq!(
+            selectable,
+            frame
+                .offers()
+                .iter()
+                .filter(|card| card.selectable())
+                .count()
+        );
+        assert_eq!(inspect_only, frame.offers().len() - selectable);
+
+        let world = app.world_mut();
+        for (glyph, sprite) in world.query::<(&NormalOfferUiGlyph, &Sprite)>().iter(world) {
+            assert_eq!(
+                scene.font_page(glyph.font()).map(|image| image.id()),
+                Some(sprite.image.id()),
+                "actual bitmap glyph references the immutable shared font cache"
+            );
+            assert!(glyph.source().width > 0 && glyph.source().height > 0);
+        }
+        let mut icons = Vec::new();
+        let mut icons_with_bytes: Vec<(NormalOfferUiIcon, AssetId<Image>, usize, u32, u32)> = world
+            .query::<(&NormalOfferUiIcon, &Sprite)>()
+            .iter(world)
+            .map(|(icon, sprite)| {
+                let image = world
+                    .resource::<Assets<Image>>()
+                    .get(sprite.image.id())
+                    .expect("real icon handle has actual decoded pixels");
+                assert_eq!(icon.rect().width, 48);
+                assert_eq!(icon.rect().height, 48);
+                (
+                    icon.clone(),
+                    sprite.image.id(),
+                    image.data.as_ref().unwrap().len(),
+                    image.width(),
+                    image.height(),
+                )
+            })
+            .collect();
+        icons_with_bytes.sort_by_key(|(icon, _, _, _, _)| icon.position().get());
+        for (icon, handle, byte_count, width, height) in icons_with_bytes.into_iter() {
+            assert_eq!(icon.position().get() as usize, icons.len());
+            assert_eq!(icon.key(), expected_cards[icon.position().index()].1);
+            assert_eq!(byte_count, 48 * 48 * 4);
+            assert_eq!((width, height), (48, 48));
+            icons.push(handle);
+        }
+        assert_eq!(
+            icons,
+            scene
+                .icon_images()
+                .iter()
+                .map(|image| image.id())
+                .collect::<Vec<_>>()
+        );
+        let mut labels: Vec<_> = world
+            .query::<&NormalOfferHotkeyLabel>()
+            .iter(world)
+            .collect();
+        labels.sort_by_key(|label| label.position().get());
+        assert_eq!(labels.len(), 3);
+        for (index, label) in labels.into_iter().enumerate() {
+            assert_eq!(label.text(), ["1", "2", "3"][index]);
+            assert_eq!(label.position().get() as usize, index);
+            assert_eq!(label.key(), expected_cards[index].1);
+        }
+        icons
+    }
+
+    fn native_focus_window(app: &mut App) -> Entity {
+        app.world_mut()
+            .spawn((
+                Window {
+                    focused: true,
+                    ..Window::default()
+                },
+                PrimaryWindow,
+            ))
+            .id()
+    }
+
+    fn send_key_event(app: &mut App, window: Entity, code: KeyCode, state: ButtonState) {
+        app.world_mut().write_message(KeyboardInput {
+            key_code: code,
+            logical_key: Key::Unidentified(NativeKey::Unidentified),
+            state,
+            text: None,
+            repeat: false,
+            window,
+        });
+    }
+
+    #[test]
+    fn native_real_pack_offer_keyboard_pick_preserves_ownership_and_authority_fences() {
+        let mut app = native_offer_app(OpeningSkill::FireBolt);
+        reach_installed_normal_offer(&mut app);
+        let frame = app
+            .world()
+            .resource::<NormalRuntime>()
+            .accepted_normal_offer_presentation()
+            .expect("accepted sealed NormalOffer")
+            .frame()
+            .clone();
+        let (position, skill) = supported_selected_skill(&frame);
+        let selection_key = digit_for_position(position);
+        let cooldown_before = app
+            .world()
+            .resource::<NormalRuntime>()
+            .session_view()
+            .normal_world()
+            .unwrap()
+            .skills()
+            .cooldown(skill)
+            .remaining_units();
+        let owned_icons = assert_native_offer_hierarchy(&mut app, &frame);
+        let cached_pages = cached_page_handles(&app);
+        let (_, cards, glyphs, lines, icons) = normal_entity_counts(&mut app);
+        assert_eq!(normal_entity_counts(&mut app).0, 1);
+        assert_eq!(cards, 3);
+        assert!(glyphs > 0);
+        assert_eq!(lines, 6);
+        assert_eq!(icons, 3);
+        let model = app
+            .world()
+            .resource::<NormalRuntime>()
+            .last_ui_model()
+            .cloned()
+            .expect("actual native Normal-offer readiness");
+        assert!(model.ready && model.hud_ready && !model.hud_pending);
+        assert!(
+            app.world()
+                .resource::<ClassicHudRuntime>()
+                .last_error()
+                .is_none()
+        );
+        let frozen = authority_checkpoint(&app);
+        let frozen_root = app
+            .world()
+            .resource::<ClassicHudRuntime>()
+            .root_entity()
+            .unwrap();
+        let apply_count = app.world().resource::<ClassicHudRuntime>().apply_count();
+        let image_count = app.world().resource::<Assets<Image>>().len();
+        let primary_window = native_focus_window(&mut app);
+        for duration in [Duration::ZERO, tick_duration(), tick_duration() * 2] {
+            update(&mut app, duration);
+            assert_eq!(authority_checkpoint(&app), frozen);
+            assert_eq!(
+                app.world().resource::<ClassicHudRuntime>().root_entity(),
+                Some(frozen_root)
+            );
+            assert_eq!(
+                app.world().resource::<ClassicHudRuntime>().apply_count(),
+                apply_count
+            );
+            assert_eq!(app.world().resource::<Assets<Image>>().len(), image_count);
+            assert_cached_pages_intact(&app, &cached_pages);
+        }
+
+        send_key_event(
+            &mut app,
+            primary_window,
+            selection_key,
+            ButtonState::Pressed,
+        );
+        let before_edge = {
+            let input = app.world().resource::<ButtonInput<KeyCode>>();
+            (
+                input.pressed(selection_key),
+                input.just_pressed(selection_key),
+            )
+        };
+        update(&mut app, Duration::ZERO);
+        let after_edge = {
+            let input = app.world().resource::<ButtonInput<KeyCode>>();
+            let runtime = app.world().resource::<NormalRuntime>();
+            (
+                input.pressed(selection_key),
+                input.just_pressed(selection_key),
+                runtime.accepts_new_key_presses(),
+            )
+        };
+        assert_eq!(
+            before_edge,
+            (false, false),
+            "message drives real InputPlugin"
+        );
+        assert_eq!(
+            after_edge,
+            (true, false, true),
+            "plugin created the edge and normal_input_system consumed it"
+        );
+        let input_diagnostic = {
+            let runtime = app.world().resource::<NormalRuntime>();
+            let view = runtime.session_view();
+            (
+                runtime.fatal_error().cloned(),
+                runtime.visible_error().cloned(),
+                runtime.session_play_state_name(),
+                runtime.session_ui_revision(),
+                runtime.next_command_id_raw(),
+                view.normal_world()
+                    .and_then(|world| world.skills().rank_of_skill(skill)),
+            )
+        };
+        let telemetry = app
+            .world()
+            .resource::<NativeInputTelemetry>()
+            .events
+            .clone();
+        assert_eq!(
+            app.world()
+                .resource::<NormalRuntime>()
+                .pending_input_count(),
+            0,
+            "pending pick is applied by the zero-time between-ticks window: {input_diagnostic:?}; telemetry: {telemetry:?}"
+        );
+        assert_eq!(
+            app.world()
+                .resource::<NormalRuntime>()
+                .last_window_report()
+                .map(|report| (report.had_between_tick, report.ticks_executed)),
+            Some((true, 0)),
+            "admitted keyboard pick resolves in a real between-ticks window; command ID increments exactly once"
+        );
+        assert_eq!(
+            authority_checkpoint(&app).next_command_id,
+            frozen.next_command_id + 1
+        );
+        assert!(
+            app.world()
+                .resource::<NormalRuntime>()
+                .fatal_error()
+                .is_none()
+        );
+        assert!(
+            app.world()
+                .resource::<NormalRuntime>()
+                .visible_error()
+                .is_none()
+        );
+        assert_eq!(
+            app.world()
+                .resource::<NormalRuntime>()
+                .session_play_state_name(),
+            "playing"
+        );
+
+        // Holding this same physical key is not a new edge; the one accepted
+        // command resolves between ticks with no duplicate selection.
+        update(&mut app, Duration::ZERO);
+        assert_eq!(
+            app.world()
+                .resource::<NormalRuntime>()
+                .session_play_state_name(),
+            "playing"
+        );
+        assert_eq!(
+            app.world()
+                .resource::<NormalRuntime>()
+                .pending_input_count(),
+            0
+        );
+        let runtime = app.world().resource::<NormalRuntime>();
+        assert_eq!(
+            runtime
+                .session_view()
+                .normal_world()
+                .unwrap()
+                .skills()
+                .rank_of_skill(skill),
+            Some(d2s_sim::skill_casts::SkillRank::LEVEL_TWO)
+        );
+        assert_eq!(
+            runtime
+                .session_view()
+                .normal_world()
+                .unwrap()
+                .skills()
+                .cooldown(skill)
+                .remaining_units(),
+            cooldown_before
+        );
+        assert_eq!(runtime.session_tick(), frozen.tick.get());
+        assert_eq!(runtime.gameplay_draws(), frozen.draws);
+        assert_eq!(
+            runtime
+                .session_view()
+                .normal_offer_runtime()
+                .unwrap()
+                .next_offer_epoch
+                .get(),
+            frame.epoch().get() + 1
+        );
+        assert!(runtime.fatal_error().is_none());
+        assert_ready_paint_propagated(&mut app);
+        assert_eq!(normal_entity_counts(&mut app), (0, 0, 0, 0, 0));
+        assert!(
+            app.world()
+                .resource::<ClassicHudRuntime>()
+                .normal_offer_scene()
+                .is_none()
+        );
+        for id in owned_icons {
+            assert!(app.world().resource::<Assets<Image>>().get(id).is_none());
+        }
+        assert_cached_pages_intact(&app, &cached_pages);
+        let after_pick = authority_checkpoint(&app);
+        send_key_event(
+            &mut app,
+            primary_window,
+            selection_key,
+            ButtonState::Released,
+        );
+        update(&mut app, Duration::ZERO);
+        assert_eq!(authority_checkpoint(&app), after_pick);
+        send_key_event(
+            &mut app,
+            primary_window,
+            selection_key,
+            ButtonState::Pressed,
+        );
+        update(&mut app, Duration::ZERO);
+        assert_eq!(
+            app.world()
+                .resource::<NormalRuntime>()
+                .pending_input_count(),
+            0
+        );
+        assert_eq!(authority_checkpoint(&app), after_pick);
+        assert_eq!(normal_entity_counts(&mut app).0, 0);
+        send_key_event(
+            &mut app,
+            primary_window,
+            selection_key,
+            ButtonState::Released,
+        );
+        update(&mut app, Duration::ZERO);
+    }
+
+    #[test]
+    fn native_real_pack_charged_inspection_and_space_skip_preserve_unchanged_held_rank() {
+        let mut app = native_offer_app(OpeningSkill::ChargedBolt);
+        reach_installed_normal_offer(&mut app);
+        let frame = app
+            .world()
+            .resource::<NormalRuntime>()
+            .accepted_normal_offer_presentation()
+            .expect("real validated native Charged hand")
+            .frame()
+            .clone();
+        assert_eq!(frame.opener(), NormalOfferOpenerSkill::ChargedBolt);
+        let position = frame
+            .offers()
+            .iter()
+            .find_map(|card| {
+                matches!(
+                    card.key(),
+                    d2s_client_api::normal_offer::NormalOfferCardKey::Skill(
+                        d2s_client_api::normal_offer::NormalOfferSkillKey::ChargedBolt
+                    )
+                )
+                .then_some(card.position())
+            })
+            .expect("actual ChargedBolt card key must be present");
+        assert!(
+            !frame.card(position).selectable(),
+            "Charged remains inspect-only"
+        );
+        assert_eq!(
+            frame
+                .offers()
+                .iter()
+                .filter(|card| card.selectable())
+                .count(),
+            0,
+            "this Charged pool publishes inspect-only offers; no selectable support is fabricated"
+        );
+        let owned_icons = assert_native_offer_hierarchy(&mut app, &frame);
+        let cached_pages = cached_page_handles(&app);
+        let frozen = authority_checkpoint(&app);
+        let (rank_before, cooldown_before, skip_before) = {
+            let runtime = app.world().resource::<NormalRuntime>();
+            let view = runtime.session_view();
+            let skills = view.normal_world().unwrap().skills();
+            (
+                skills.rank_of_skill(SkillKind::ChargedBolt),
+                skills.cooldown(SkillKind::ChargedBolt).remaining_units(),
+                view.normal_offer_runtime().unwrap().skip_remaining,
+            )
+        };
+        assert_eq!(skip_before, frame.controls().skip_remaining());
+        assert!(rank_before.is_some(), "hero really holds Charged");
+        assert!(skip_before > 0, "real DTO must make skip available");
+        let root = app
+            .world()
+            .resource::<ClassicHudRuntime>()
+            .root_entity()
+            .unwrap();
+        let primary_window = native_focus_window(&mut app);
+
+        // Attempting selection itself remains a checked rejection: no crafted
+        // effect or gateway is introduced by inspect-only card presentation.
+        send_key_event(
+            &mut app,
+            primary_window,
+            digit_for_position(position),
+            ButtonState::Pressed,
+        );
+        update(&mut app, Duration::ZERO);
+        assert_eq!(authority_checkpoint(&app), frozen);
+        assert_eq!(
+            app.world().resource::<ClassicHudRuntime>().root_entity(),
+            Some(root)
+        );
+        assert!(
+            app.world()
+                .resource::<NormalRuntime>()
+                .visible_error()
+                .is_some()
+        );
+        assert!(
+            app.world()
+                .resource::<NormalRuntime>()
+                .fatal_error()
+                .is_none()
+        );
+        send_key_event(
+            &mut app,
+            primary_window,
+            digit_for_position(position),
+            ButtonState::Released,
+        );
+        update(&mut app, Duration::ZERO);
+        assert_eq!(authority_checkpoint(&app), frozen);
+
+        // Space uses the same real input pipeline. Its zero-time command flush
+        // advances the offer epoch and decrements only the actual skip ledger;
+        // no unsupported Charged level-up grant is substituted.
+        send_key_event(
+            &mut app,
+            primary_window,
+            KeyCode::Space,
+            ButtonState::Pressed,
+        );
+        update(&mut app, Duration::ZERO);
+        let runtime = app.world().resource::<NormalRuntime>();
+        let view = runtime.session_view();
+        let skills = view.normal_world().unwrap().skills();
+        assert_eq!(skills.rank_of_skill(SkillKind::ChargedBolt), rank_before);
+        assert_eq!(
+            skills.cooldown(SkillKind::ChargedBolt).remaining_units(),
+            cooldown_before
+        );
+        assert_eq!(
+            view.normal_offer_runtime().unwrap().skip_remaining,
+            skip_before - 1
+        );
+        assert_eq!(
+            view.normal_offer_runtime().unwrap().next_offer_epoch.get(),
+            frame.epoch().get() + 1
+        );
+        assert_eq!(runtime.next_command_id_raw(), frozen.next_command_id + 1);
+        assert!(runtime.fatal_error().is_none());
+        assert!(runtime.visible_error().is_none());
+        let report = runtime.last_window_report().unwrap();
+        assert!(report.had_between_tick);
+        assert_eq!(report.ticks_executed, 0);
+        assert_eq!(runtime.pending_input_count(), 0);
+        assert_ready_paint_propagated(&mut app);
+        assert_eq!(normal_entity_counts(&mut app), (0, 0, 0, 0, 0));
+        for id in owned_icons {
+            assert!(app.world().resource::<Assets<Image>>().get(id).is_none());
+        }
+        assert_cached_pages_intact(&app, &cached_pages);
+        assert!(
+            app.world()
+                .resource::<ClassicHudRuntime>()
+                .normal_offer_scene()
+                .is_none()
+        );
+
+        let after_skip = authority_checkpoint(&app);
+        update(&mut app, Duration::ZERO);
+        assert_eq!(authority_checkpoint(&app), after_skip);
+        send_key_event(
+            &mut app,
+            primary_window,
+            KeyCode::Space,
+            ButtonState::Released,
+        );
+        update(&mut app, Duration::ZERO);
+        assert_eq!(authority_checkpoint(&app), after_skip);
+        assert_eq!(normal_entity_counts(&mut app).0, 0);
     }
 }

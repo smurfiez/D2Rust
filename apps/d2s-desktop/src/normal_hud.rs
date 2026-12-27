@@ -71,22 +71,32 @@ pub fn classic_hud_opening_choice(choice: NormalOpeningChoice) -> ClassicHudOpen
 /// Copy the explicit closed opening-offer facts. `UnsupportedNonOpeningLevelUp`
 /// is preserved as that explicit variant (never interpreted as an opening
 /// hand); the foundation rejects it typed if a frame tries to apply it.
-pub fn classic_hud_opening_offer(offer: &NormalOpeningOfferFacts) -> ClassicHudOpeningOffer {
+///
+/// A bounded `NormalLevelUp` offer is not a Classic HUD opening offer. Its
+/// complete immutable hand travels separately as `NormalOfferView` and is
+/// installed by `ClassicHudAcceptedFrame::from_normal_offer`; it is never
+/// translated into opening-card facts.
+pub fn classic_hud_opening_offer(
+    offer: &NormalOpeningOfferFacts,
+) -> Result<ClassicHudOpeningOffer, ClassicHudError> {
     match offer {
-        NormalOpeningOfferFacts::NotDisplayed => ClassicHudOpeningOffer::NotDisplayed,
+        NormalOpeningOfferFacts::NotDisplayed => Ok(ClassicHudOpeningOffer::NotDisplayed),
         NormalOpeningOfferFacts::OpeningFirstPick(choices) => {
-            ClassicHudOpeningOffer::OpeningFirstPick(
+            Ok(ClassicHudOpeningOffer::OpeningFirstPick(
                 choices
                     .choices()
                     .iter()
                     .copied()
                     .map(classic_hud_opening_choice)
                     .collect(),
-            )
+            ))
         }
         NormalOpeningOfferFacts::UnsupportedNonOpeningLevelUp => {
-            ClassicHudOpeningOffer::UnsupportedNonOpeningLevelUp
+            Ok(ClassicHudOpeningOffer::UnsupportedNonOpeningLevelUp)
         }
+        NormalOpeningOfferFacts::NormalLevelUp => Err(ClassicHudError::UnsupportedScreen {
+            screen: "normal_offer",
+        }),
     }
 }
 
@@ -203,6 +213,7 @@ pub fn classic_hud_preflight(
             require_not_displayed(offer, semantic_screen_name(semantic_class))
         }
         UiScreenSemanticView::Hud(_) => require_not_displayed(offer, "hud"),
+        UiScreenSemanticView::NormalOffer(_) => require_not_displayed(offer, "normal_offer"),
         UiScreenSemanticView::MainMenu => Err(ClassicHudError::UnsupportedScreen {
             screen: "main_menu",
         }),
@@ -228,6 +239,7 @@ const fn semantic_screen_name(class: UiScreenClass) -> &'static str {
         UiScreenClass::LevelUp => "level_up",
         UiScreenClass::Pause => "pause",
         UiScreenClass::Death => "death",
+        UiScreenClass::NormalOffer => "normal_offer",
     }
 }
 
@@ -269,7 +281,15 @@ pub fn classic_hud_accepted_frame(
         });
     }
     let hud_status = classic_hud_status(status)?;
-    let offer = classic_hud_opening_offer(opening);
+    if let Some(UiScreenSemanticView::NormalOffer(normal)) = &ui.semantic {
+        if matches!(opening, NormalOpeningOfferFacts::NormalLevelUp) {
+            return ClassicHudAcceptedFrame::from_normal_offer(meta, hud_status, normal.clone());
+        }
+        return Err(ClassicHudError::NormalOfferIdentity {
+            field: "normal level-up marker",
+        });
+    }
+    let offer = classic_hud_opening_offer(opening)?;
     classic_hud_preflight(&ui, &offer)?;
     Ok(ClassicHudAcceptedFrame::new(meta, hud_status, ui, offer))
 }
@@ -405,7 +425,11 @@ mod tests {
             .expect("accepted frame meta");
             let frame = classic_hud_accepted_frame(meta, &status, ui, step.opening_offer())
                 .expect("typed HUD accepted frame");
-            Some((frame, classic_hud_opening_offer(step.opening_offer())))
+            Some((
+                frame,
+                classic_hud_opening_offer(step.opening_offer())
+                    .expect("opening step maps to an opening-offer Classic HUD DTO"),
+            ))
         }
     }
 

@@ -6,12 +6,16 @@
 //! idempotent (and a replay of an accepted keyframe also clears a latch set
 //! after that keyframe).
 //!
-//! Frame schema v5 is validated before any state change: v4 and earlier frames
-//! and other unsupported schemas are rejected explicitly as
-//! `UnsupportedFrameSchema` (no implicit migration into known/idle, timed
-//! attack or timed projectile animation). Accepted entity animation is the typed
+//! Frame schema v6 (UI schema v2) is validated before any state change: v5 and
+//! earlier frames, UI schema 1 and other unsupported schemas are rejected
+//! explicitly as `UnsupportedFrameSchema`/`UnsupportedUiSchema` (no implicit
+//! migration). Accepted entity animation is the typed
 //! [`crate::ClientAnimation`] availability contract; a missing update facet
-//! preserves the previous exact `Known`, `Unavailable` or `TimedAttack` state.
+//! preserves the previous exact `Known`, `Unavailable`, `TimedAttack` or
+//! `TimedProjectile` state. An embedded `UiScreen::NormalOffer` keyframe must
+//! be exactly current-bound to the frame header/UI revision or an exact copy of
+//! the prior accepted complete `UiSnapshot` in the same session/generation;
+//! a fence-only path applies the same rule against the retained fence UI.
 //!
 //! Session switching is host-driven. A cursor is locked to the first session
 //! it binds (explicitly through [`FrameCursor::bind_session`] or by accepting
@@ -30,13 +34,17 @@ use crate::digest::PayloadDigest;
 use crate::entity::{PresentationEntity, PresentationEvent};
 use crate::frame::{
     FrameBody, FrameHeader, Keyframe, ProtocolError, PublishedFrame, validate_header_shape,
+    validate_keyframe_shape, validate_normal_offer_keyframe_lineage,
 };
 use crate::ids::{GenerationId, PresentationEntityId, SessionId, SnapshotId, Tick};
 use crate::publisher::{
     PublicationBaselineInput, PublishError, ValidatedPublicationBaseline,
     validate_publication_baseline,
 };
-use crate::state::{PresentationState, accept_keyframe, apply_validated_delta, validate_delta};
+use crate::state::{
+    PresentationState, accept_keyframe, accept_keyframe_with_lineage, apply_validated_delta,
+    validate_delta,
+};
 use crate::ui::UiSnapshot;
 
 /// Result of applying one sealed frame to a cursor.
@@ -695,8 +703,14 @@ impl FrameCursor {
                     None => {
                         validate_keyframe_against_fence(&fence, &header, keyframe)
                             .map_err(CursorError::Protocol)?;
-                        let next_state = accept_keyframe(None, &header, digest, keyframe)
-                            .map_err(CursorError::Protocol)?;
+                        let next_state = accept_keyframe_with_lineage(
+                            None,
+                            Some((fence.snapshot, &fence.ui)),
+                            &header,
+                            digest,
+                            keyframe,
+                        )
+                        .map_err(CursorError::Protocol)?;
                         return Ok(self.commit_keyframe(frame, next_state));
                     }
                 }
@@ -762,8 +776,14 @@ impl FrameCursor {
                 None => {
                     validate_keyframe_against_fence(&fence, &header, keyframe)
                         .map_err(CursorError::Protocol)?;
-                    let next_state = accept_keyframe(None, &header, digest, keyframe)
-                        .map_err(CursorError::Protocol)?;
+                    let next_state = accept_keyframe_with_lineage(
+                        None,
+                        Some((fence.snapshot, &fence.ui)),
+                        &header,
+                        digest,
+                        keyframe,
+                    )
+                    .map_err(CursorError::Protocol)?;
                     return Ok(self.commit_keyframe(frame, next_state));
                 }
             }
@@ -788,6 +808,21 @@ fn validate_keyframe_against_fence(
     header: &FrameHeader,
     keyframe: &Keyframe,
 ) -> Result<(), ProtocolError> {
+    // Structural keyframe validation (UI schema, Normal offer DTO/identity
+    // revision, same session/generation and bounded inner seq/tick) runs before
+    // the state-dependent fence checks; accept_keyframe(None/lineage) repeats
+    // the same shape validation.
+    validate_keyframe_shape(header, keyframe)?;
+    // A fence-only recovery has no applied local state, but the retained fence
+    // UI is the prior accepted complete snapshot: an embedded Normal offer must
+    // be exactly current-bound to this keyframe or exactly equal to that prior
+    // accepted UI in the same session/generation. No inherited alias from a
+    // different generation, older hand, epoch or tampered payload can pass.
+    validate_normal_offer_keyframe_lineage(
+        header,
+        &keyframe.ui,
+        Some((fence.snapshot, &fence.ui)),
+    )?;
     if header.tick.0 < fence.tick.0 {
         return Err(ProtocolError::TickRegression {
             previous: fence.tick.0,
@@ -800,7 +835,10 @@ fn validate_keyframe_against_fence(
             incoming: keyframe.ui.revision,
         });
     }
-    if keyframe.ui.screen != fence.ui.screen {
+    // Semantic screen equality: same Normal offer hand (even rebound identity)
+    // is not a visible change and must keep the exact revision; other screens
+    // compare strictly.
+    if !keyframe.ui.screen.semantic_eq(&fence.ui.screen) {
         if keyframe.ui.revision <= fence.ui.revision {
             return Err(ProtocolError::UiRevisionNotIncreased {
                 previous: fence.ui.revision,

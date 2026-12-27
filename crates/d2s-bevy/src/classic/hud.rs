@@ -141,16 +141,26 @@ use bevy::mesh::{Indices, Mesh, PrimitiveTopology, VertexAttributeValues};
 use bevy::prelude::*;
 use bevy::sprite::SpriteAlphaMode;
 use bevy::sprite_render::{AlphaMode2d, ColorMaterial, MeshMaterial2d};
+use d2s_classic_assets::ui::normal_card_assets::NormalCardAssets;
 use d2s_classic_assets::ui::{
     CLASSIC_UI_SKILL_ICON_SIZE, ClassicUiAssetId, ClassicUiAssets, ClassicUiError,
     ClassicUiFontKind, ClassicUiLayout, ClassicUiRgba, ClassicUiSkillIconId,
 };
 use d2s_classic_assets::{PixelSize, URect, to_hex};
 
+use d2s_client_api::normal_offer::NormalOfferFrame;
+
+use crate::classic::normal_offer::{
+    NormalOfferPreparationError, PreparedNormalOffer, prepare_normal_offer,
+};
+use crate::classic::normal_offer_ui::{
+    NormalOfferScreenRect, NormalOfferSharedFontPages, NormalOfferUiError, despawn_normal_offer_ui,
+    release_normal_offer_ui_images, spawn_normal_offer_ui_with_font_pages_and_anchor,
+};
 use crate::classic::scene::image_from_rgba8;
 use crate::presentation::view::{
-    CardOfferView, HudUiView, SnapshotId, Tick, UiScreenClass, UiScreenSemanticView, UiScreenView,
-    UiSnapshotView, UiTextIdView, VisualIdView,
+    CardOfferView, HudUiView, NormalOfferView, SnapshotId, Tick, UiScreenClass,
+    UiScreenSemanticView, UiScreenView, UiSnapshotView, UiTextIdView, VisualIdView,
 };
 
 /// Maximum number of paint items accepted for one prepared HUD frame.
@@ -469,11 +479,23 @@ pub enum ClassicHudError {
         accepted: u64,
         found: u64,
     },
+    StaleNormalOfferEpoch {
+        accepted: u32,
+        found: u32,
+    },
     /// A HUD resource required for the explicit lifecycle call is not
     /// installed (add [`ClassicHudPlugin`] first).
     NotInstalled {
         resource: &'static str,
     },
+    /// A Normal offer needs its validated optional source extension. Absence
+    /// never falls back to opening-only art.
+    MissingNormalCardAssets,
+    NormalOfferIdentity {
+        field: &'static str,
+    },
+    NormalOfferPreparation(NormalOfferPreparationError),
+    NormalOfferUi(NormalOfferUiError),
     /// The bounded frame inbox already holds its maximum.
     InboxFull {
         len: usize,
@@ -657,9 +679,21 @@ impl fmt::Display for ClassicHudError {
             Self::StaleUiRevision { accepted, found } => {
                 write!(f, "HUD UI revision regressed from {accepted} to {found}")
             }
+            Self::StaleNormalOfferEpoch { accepted, found } => {
+                write!(f, "Normal-offer epoch regressed from {accepted} to {found}")
+            }
             Self::NotInstalled { resource } => {
                 write!(f, "Classic HUD resource {resource} is not installed")
             }
+            Self::MissingNormalCardAssets => write!(
+                f,
+                "Normal-offer card assets are not installed; opening artwork is never substituted"
+            ),
+            Self::NormalOfferIdentity { field } => {
+                write!(f, "Normal-offer identity mismatch in {field}")
+            }
+            Self::NormalOfferPreparation(error) => error.fmt(f),
+            Self::NormalOfferUi(error) => error.fmt(f),
             Self::InboxFull { len, max } => {
                 write!(f, "Classic HUD frame inbox holds {len}/{max} frames")
             }
@@ -1183,6 +1217,36 @@ impl ClassicHudAcceptedFrame {
         }
     }
 
+    pub fn from_normal_offer(
+        meta: ClassicHudFrameMeta,
+        status: ClassicHudStatus,
+        offer: NormalOfferView,
+    ) -> HudResult<Self> {
+        let frame = Self::new(
+            meta,
+            status,
+            UiSnapshotView::from_semantic(
+                meta.ui_revision,
+                UiScreenSemanticView::NormalOffer(offer),
+            ),
+            ClassicHudOpeningOffer::NotDisplayed,
+        );
+        let normal = frame
+            .normal_offer_frame()
+            .ok_or(ClassicHudError::NormalOfferIdentity {
+                field: "semantic screen",
+            })?;
+        validate_normal_offer_identity(frame.meta, &frame.ui, normal)?;
+        Ok(frame)
+    }
+
+    pub fn normal_offer_frame(&self) -> Option<&Arc<NormalOfferFrame>> {
+        match &self.ui.semantic {
+            Some(UiScreenSemanticView::NormalOffer(offer)) => Some(offer.frame()),
+            _ => None,
+        }
+    }
+
     pub const fn meta(&self) -> ClassicHudFrameMeta {
         self.meta
     }
@@ -1539,6 +1603,8 @@ pub enum ClassicHudScreenKind {
     PlayingHud,
     /// Canonical first-hand opening card overlay over the HUD control panel.
     OpeningFirstHand,
+    /// Complete immutable Normal level-up offer, never an opening first hand.
+    NormalOffer,
     /// Explicit pause screen: the pause menu is outside the bounded bitmap
     /// slice, so no HUD entities are shown (never a stale playing HUD).
     PausedEmpty,
@@ -1563,6 +1629,8 @@ pub struct PreparedClassicHud {
     pub experience_into_level: Option<u64>,
     pub experience_to_next: Option<u64>,
     pub opening_modal_height: Option<u32>,
+    /// Complete prepared immutable Normal plan, when this is `NormalOffer`.
+    pub normal_offer: Option<PreparedNormalOffer>,
 }
 
 impl PreparedClassicHud {
@@ -1644,6 +1712,16 @@ pub fn prepare_classic_hud(
     assets: &ClassicUiAssets,
     frame: &ClassicHudAcceptedFrame,
 ) -> HudResult<PreparedClassicHud> {
+    prepare_classic_hud_with_normal(assets, None, frame)
+}
+
+/// As [`prepare_classic_hud`], with the optional validated Normal-card source
+/// supplied separately. No loader, file I/O or source installation occurs here.
+pub fn prepare_classic_hud_with_normal(
+    assets: &ClassicUiAssets,
+    normal_cards: Option<&NormalCardAssets>,
+    frame: &ClassicHudAcceptedFrame,
+) -> HudResult<PreparedClassicHud> {
     // Validate every source page binding (dimensions/RGBA bytes) before any
     // layout reads pixels. ClassicUiAssets was already validated by the
     // loader; this is a defense-in-depth fail-closed check.
@@ -1699,7 +1777,45 @@ pub fn prepare_classic_hud(
         }
         UiScreenSemanticView::Hud(hud) => prepare_playing(assets, frame, hud),
         UiScreenSemanticView::LevelUp { offers } => prepare_opening(assets, frame, offers),
+        UiScreenSemanticView::NormalOffer(offer) => {
+            if frame.opening_offer != ClassicHudOpeningOffer::NotDisplayed {
+                return Err(ClassicHudError::OpeningOfferMismatch {
+                    screen: "normal_offer",
+                    offer: "opening first-hand facts supplied",
+                });
+            }
+            validate_normal_offer_identity(frame.meta, &frame.ui, offer.frame())?;
+            let cards = normal_cards.ok_or(ClassicHudError::MissingNormalCardAssets)?;
+            let normal = prepare_normal_offer(Arc::clone(offer.frame()), assets, cards)
+                .map_err(ClassicHudError::NormalOfferPreparation)?;
+            let mut plan = empty_plan(frame.meta, ClassicHudScreenKind::NormalOffer);
+            plan.normal_offer = Some(normal);
+            Ok(plan)
+        }
     }
+}
+
+fn validate_normal_offer_identity(
+    meta: ClassicHudFrameMeta,
+    ui: &UiSnapshotView,
+    offer: &Arc<NormalOfferFrame>,
+) -> HudResult<()> {
+    let identity = offer.identity();
+    if identity.session().get() != meta.snapshot.session.0
+        || identity.generation().get() != meta.snapshot.generation.0
+        || identity.snapshot().seq != meta.snapshot.seq
+    {
+        return Err(ClassicHudError::NormalOfferIdentity { field: "snapshot" });
+    }
+    if identity.tick().get() != meta.tick.0 {
+        return Err(ClassicHudError::NormalOfferIdentity { field: "tick" });
+    }
+    if identity.ui_revision() != ui.revision {
+        return Err(ClassicHudError::NormalOfferIdentity {
+            field: "ui revision",
+        });
+    }
+    Ok(())
 }
 
 fn empty_plan(meta: ClassicHudFrameMeta, screen: ClassicHudScreenKind) -> PreparedClassicHud {
@@ -1718,6 +1834,7 @@ fn empty_plan(meta: ClassicHudFrameMeta, screen: ClassicHudScreenKind) -> Prepar
         experience_into_level: None,
         experience_to_next: None,
         opening_modal_height: None,
+        normal_offer: None,
     }
 }
 
@@ -2989,6 +3106,7 @@ impl<'a> HudPlanBuilder<'a> {
             experience_into_level: None,
             experience_to_next: None,
             opening_modal_height: None,
+            normal_offer: None,
         })
     }
 }
@@ -3482,17 +3600,31 @@ impl ClassicHudSpriteInfo {
 #[derive(Resource)]
 pub struct ClassicHudSource {
     assets: Arc<ClassicUiAssets>,
+    normal_cards: Option<Arc<NormalCardAssets>>,
 }
 
 impl ClassicHudSource {
     pub fn new(assets: ClassicUiAssets) -> Self {
         Self {
             assets: Arc::new(assets),
+            normal_cards: None,
         }
     }
 
     pub fn from_arc(assets: Arc<ClassicUiAssets>) -> Self {
-        Self { assets }
+        Self {
+            assets,
+            normal_cards: None,
+        }
+    }
+
+    pub fn with_normal_card_assets(mut self, cards: Arc<NormalCardAssets>) -> Self {
+        self.normal_cards = Some(cards);
+        self
+    }
+
+    pub fn normal_card_assets(&self) -> Option<&NormalCardAssets> {
+        self.normal_cards.as_deref()
     }
 
     pub fn assets(&self) -> &ClassicUiAssets {
@@ -3556,6 +3688,11 @@ struct AppliedClassicHud {
     entities: Vec<Entity>,
 }
 
+struct AppliedNormalOfferUi {
+    spawned: crate::classic::normal_offer_ui::SpawnedNormalOfferUi,
+    report: ClassicHudApplyReport,
+}
+
 /// Runtime state of the bounded HUD foundation.
 ///
 /// Owns only presentation state: last accepted frame metadata, the currently
@@ -3568,6 +3705,7 @@ pub struct ClassicHudRuntime {
     pages: Option<ClassicHudPageHandles>,
     xp_mesh: Option<Handle<Mesh>>,
     xp_material: Option<Handle<ColorMaterial>>,
+    normal_offer: Option<AppliedNormalOfferUi>,
     last_error: Option<String>,
     apply_count: u64,
 }
@@ -3586,6 +3724,7 @@ impl ClassicHudRuntime {
             pages: None,
             xp_mesh: None,
             xp_material: None,
+            normal_offer: None,
             last_error: None,
             apply_count: 0,
         }
@@ -3608,7 +3747,18 @@ impl ClassicHudRuntime {
     }
 
     pub fn root_entity(&self) -> Option<Entity> {
-        self.current.as_ref().and_then(|applied| applied.root)
+        self.normal_offer
+            .as_ref()
+            .map(|applied| applied.spawned.root())
+            .or_else(|| self.current.as_ref().and_then(|applied| applied.root))
+    }
+
+    /// Complete current immutable Normal scene, including source-backed pages
+    /// and renderer-local pagination actions, when one is installed.
+    pub fn normal_offer_scene(
+        &self,
+    ) -> Option<&crate::classic::normal_offer_ui::SpawnedNormalOfferUi> {
+        self.normal_offer.as_ref().map(|applied| &applied.spawned)
     }
 
     pub fn sprite_entities(&self) -> Vec<Entity> {
@@ -3647,6 +3797,7 @@ pub enum ClassicHudSystems {
 #[derive(Clone)]
 pub struct ClassicHudPlugin {
     source: Arc<ClassicUiAssets>,
+    normal_cards: Option<Arc<NormalCardAssets>>,
     anchor: ClassicHudOverlayAnchor,
 }
 
@@ -3654,12 +3805,24 @@ impl ClassicHudPlugin {
     pub fn new(source: ClassicUiAssets, anchor: ClassicHudOverlayAnchor) -> Self {
         Self {
             source: Arc::new(source),
+            normal_cards: None,
             anchor,
         }
     }
 
     pub fn from_arc(source: Arc<ClassicUiAssets>, anchor: ClassicHudOverlayAnchor) -> Self {
-        Self { source, anchor }
+        Self {
+            source,
+            normal_cards: None,
+            anchor,
+        }
+    }
+
+    /// Optional extension only; the normal `ClassicHudPlugin::new` and
+    /// `from_arc` legacy loading paths remain unchanged.
+    pub fn with_normal_card_assets(mut self, cards: Arc<NormalCardAssets>) -> Self {
+        self.normal_cards = Some(cards);
+        self
     }
 }
 
@@ -3667,6 +3830,7 @@ impl Plugin for ClassicHudPlugin {
     fn build(&self, app: &mut App) {
         app.insert_resource(ClassicHudSource {
             assets: self.source.clone(),
+            normal_cards: self.normal_cards.clone(),
         })
         .insert_resource(self.anchor)
         .insert_resource(ClassicHudInbox::new())
@@ -3709,6 +3873,13 @@ pub struct ClassicHudApplyReport {
     pub paint_count: usize,
     pub text_run_count: usize,
     pub opening_card_count: usize,
+    /// Exactly three actual Normal card roots when `screen == NormalOffer`,
+    /// otherwise zero. This is deliberately separate from opening facts.
+    pub normal_card_count: usize,
+    pub normal_line_count: usize,
+    /// Per-offer Icon images plus font images only when factory-owned. Shared
+    /// Classic font cache handles are never counted as newly owned images.
+    pub normal_image_count: usize,
     pub page_image_count: usize,
     pub min_z: f32,
     pub max_z: f32,
@@ -3798,9 +3969,9 @@ pub fn apply_classic_hud_frame(
     world: &mut World,
     frame: ClassicHudAcceptedFrame,
 ) -> HudResult<ClassicHudApplyReport> {
-    let source = world
+    let (source, normal_cards) = world
         .get_resource::<ClassicHudSource>()
-        .map(|source| source.assets.clone())
+        .map(|source| (source.assets.clone(), source.normal_cards.clone()))
         .ok_or(ClassicHudError::NotInstalled {
             resource: "ClassicHudSource",
         })?;
@@ -3822,7 +3993,7 @@ pub fn apply_classic_hud_frame(
         fail_classic_hud_apply(world, message);
         return Err(error);
     }
-    let plan = match prepare_classic_hud(&source, &frame) {
+    let plan = match prepare_classic_hud_with_normal(&source, normal_cards.as_deref(), &frame) {
         Ok(plan) => plan,
         Err(error) => {
             let message = error.to_string();
@@ -3831,10 +4002,21 @@ pub fn apply_classic_hud_frame(
         }
     };
 
+    if let Some(report) = unchanged_normal_offer_report(world, last_accepted, &frame, &plan) {
+        return Ok(report);
+    }
+    if plan.normal_offer.is_some()
+        && let Err(error) = validate_accepted_normal_epoch(world, &frame, &plan)
+    {
+        let message = error.to_string();
+        fail_classic_hud_apply(world, message);
+        return Err(error);
+    }
+
     // Empty bounded screens (Pause / explicit None) clear the previous HUD
     // without creating a root entity or adding page image assets: valid empty
     // frames must not mutate assets either.
-    if plan.paint.is_empty() {
+    if plan.paint.is_empty() && plan.normal_offer.is_none() {
         despawn_applied_hud(world);
         let page_image_count = world
             .get_resource::<ClassicHudRuntime>()
@@ -3848,6 +4030,9 @@ pub fn apply_classic_hud_frame(
             paint_count: 0,
             text_run_count: 0,
             opening_card_count: 0,
+            normal_card_count: 0,
+            normal_line_count: 0,
+            normal_image_count: 0,
             page_image_count,
             min_z: CLASSIC_HUD_Z_BASE,
             max_z: CLASSIC_HUD_Z_BASE,
@@ -3906,6 +4091,17 @@ pub fn apply_classic_hud_frame(
     }
 
     despawn_applied_hud(world);
+    if plan.normal_offer.is_some() {
+        let report = install_normal_offer_scene(world, &source, &pages, plan, frame.meta);
+        match report {
+            Ok(report) => return Ok(report),
+            Err(error) => {
+                let message = error.to_string();
+                fail_classic_hud_apply(world, message);
+                return Err(error);
+            }
+        }
+    }
     let xp_handles = xp_gradient_handles(world);
     let (root, entities) = match spawn_prepared_hud(world, &plan, &pages, xp_handles, anchor) {
         Ok(spawned) => spawned,
@@ -3923,6 +4119,9 @@ pub fn apply_classic_hud_frame(
         paint_count: plan.paint.len(),
         text_run_count: plan.text_runs.len(),
         opening_card_count: plan.cards.len(),
+        normal_card_count: 0,
+        normal_line_count: 0,
+        normal_image_count: 0,
         page_image_count: pages.len(),
         min_z: plan.min_z().unwrap_or(CLASSIC_HUD_Z_BASE),
         max_z: plan.max_z().unwrap_or(CLASSIC_HUD_Z_BASE),
@@ -3945,6 +4144,230 @@ pub fn apply_classic_hud_frame(
     Ok(report)
 }
 
+fn install_normal_offer_scene(
+    world: &mut World,
+    source: &ClassicUiAssets,
+    pages: &ClassicHudPageHandles,
+    plan: PreparedClassicHud,
+    meta: ClassicHudFrameMeta,
+) -> HudResult<ClassicHudApplyReport> {
+    let Some(normal) = plan.normal_offer.as_ref() else {
+        return Err(ClassicHudError::InvalidFrameMeta {
+            reason: "Normal installer requires a prepared Normal plan",
+        });
+    };
+    let font_pages = NormalOfferSharedFontPages::new(
+        pages
+            .image(ClassicUiAssetId::Font16)
+            .ok_or(ClassicHudError::MissingAsset {
+                id: ClassicUiAssetId::Font16,
+            })?
+            .clone(),
+        pages
+            .image(ClassicUiAssetId::Font42)
+            .ok_or(ClassicHudError::MissingAsset {
+                id: ClassicUiAssetId::Font42,
+            })?
+            .clone(),
+    );
+    let anchor = world
+        .get_resource::<ClassicHudOverlayAnchor>()
+        .copied()
+        .ok_or(ClassicHudError::NotInstalled {
+            resource: "ClassicHudOverlayAnchor",
+        })?;
+    let spawned = spawn_normal_offer_ui_with_font_pages_and_anchor(
+        world,
+        normal,
+        source,
+        &font_pages,
+        anchor,
+    )
+    .map_err(ClassicHudError::NormalOfferUi)?;
+    let (min_z, max_z) = normal_offer_z_bounds(world);
+    let normal_line_count = normal_line_count(normal);
+    let normal_image_count =
+        spawned.icon_images().len() + if spawned.owns_font_images() { 2 } else { 0 };
+    let root = spawned.root();
+    let report = ClassicHudApplyReport {
+        meta,
+        screen: ClassicHudScreenKind::NormalOffer,
+        root: Some(root),
+        sprite_count: spawned.sprite_count(),
+        paint_count: plan.paint.len(),
+        text_run_count: plan.text_runs.len(),
+        opening_card_count: 0,
+        normal_card_count: spawned.cards().len(),
+        normal_line_count,
+        normal_image_count,
+        page_image_count: pages.len(),
+        min_z,
+        max_z,
+    };
+    let mut runtime =
+        world
+            .get_resource_mut::<ClassicHudRuntime>()
+            .ok_or(ClassicHudError::NotInstalled {
+                resource: "ClassicHudRuntime",
+            })?;
+    runtime.pages = Some(pages.clone());
+    runtime.last_accepted = Some(meta);
+    runtime.last_error = None;
+    runtime.apply_count = runtime.apply_count.saturating_add(1);
+    runtime.current = Some(AppliedClassicHud {
+        plan,
+        root: None,
+        entities: Vec::new(),
+    });
+    runtime.normal_offer = Some(AppliedNormalOfferUi {
+        spawned,
+        report: report.clone(),
+    });
+    Ok(report)
+}
+
+fn normal_line_count(prepared: &PreparedNormalOffer) -> usize {
+    prepared
+        .cards()
+        .iter()
+        .map(|card| {
+            card.text()
+                .pages()
+                .first()
+                .map(|page| card.text().page_lines(*page).len())
+                .unwrap_or(0)
+        })
+        .sum()
+}
+
+fn normal_offer_z_bounds(world: &mut World) -> (f32, f32) {
+    let mut min = f32::INFINITY;
+    let mut max = f32::NEG_INFINITY;
+    for rect in world.query::<&NormalOfferScreenRect>().iter(world) {
+        min = min.min(rect.z);
+        max = max.max(rect.z);
+    }
+    if min.is_finite() && max.is_finite() {
+        (min, max)
+    } else {
+        (
+            crate::classic::normal_offer_ui::NORMAL_OFFER_UI_Z_BASE,
+            crate::classic::normal_offer_ui::NORMAL_OFFER_UI_Z_BASE,
+        )
+    }
+}
+
+fn unchanged_normal_offer_report(
+    world: &World,
+    previous: Option<ClassicHudFrameMeta>,
+    frame: &ClassicHudAcceptedFrame,
+    plan: &PreparedClassicHud,
+) -> Option<ClassicHudApplyReport> {
+    if plan.normal_offer.is_none()
+        || world.resource::<ClassicHudRuntime>().last_accepted != previous
+    {
+        return None;
+    }
+    let current = world
+        .resource::<ClassicHudRuntime>()
+        .normal_offer
+        .as_ref()?;
+    let expected = frame.normal_offer_frame()?;
+    if current.spawned.prepared().frame() != expected.as_ref() {
+        return None;
+    }
+    Some(current.report.clone())
+}
+
+fn validate_accepted_normal_epoch(
+    world: &World,
+    frame: &ClassicHudAcceptedFrame,
+    plan: &PreparedClassicHud,
+) -> HudResult<()> {
+    let Some(current) = world.resource::<ClassicHudRuntime>().normal_offer.as_ref() else {
+        return Ok(());
+    };
+    if plan.normal_offer.is_none() {
+        return Ok(());
+    }
+    let current_epoch = current.spawned.prepared().frame().epoch();
+    let current_identity = current.spawned.prepared().frame().identity();
+    let next = frame
+        .normal_offer_frame()
+        .ok_or(ClassicHudError::NormalOfferIdentity {
+            field: "semantic frame",
+        })?;
+    let identity = next.identity();
+    if current_identity.session() != identity.session()
+        || current_identity.generation() != identity.generation()
+    {
+        // Session/generation changes are handled by the generic frame identity
+        // fence and by replacement of the previous scene, not epoch arithmetic.
+        return Ok(());
+    }
+    if next.epoch() > current_epoch {
+        return Ok(());
+    }
+    if next.epoch() < current_epoch {
+        return Err(ClassicHudError::StaleNormalOfferEpoch {
+            accepted: current_epoch.get(),
+            found: next.epoch().get(),
+        });
+    }
+
+    // A forced authoritative/publication keyframe can legitimately rebind the
+    // complete same hand at the same epoch. The canonical hand relation excludes
+    // publication snapshot/tick/revision, so require non-regressing values here.
+    // Exact payload replay/idempotence is handled before this helper; a different
+    // hand at the reused epoch remains a typed rejection.
+    let same_hand = d2s_client_api::normal_offer_hand_eq(current.spawned.prepared().frame(), next);
+    let publication_advanced = identity.snapshot().seq >= current_identity.snapshot().seq
+        && identity.tick() >= current_identity.tick()
+        && identity.ui_revision() >= current_identity.ui_revision();
+    if same_hand && publication_advanced {
+        return Ok(());
+    }
+    Err(ClassicHudError::StaleNormalOfferEpoch {
+        accepted: current_epoch.get(),
+        found: next.epoch().get(),
+    })
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct HudEntityCleanup {
+    entities: usize,
+    normal_images: usize,
+}
+
+fn retire_normal_offer(world: &mut World, release_images: bool) -> HudEntityCleanup {
+    let Some(applied) = world
+        .get_resource_mut::<ClassicHudRuntime>()
+        .and_then(|mut runtime| runtime.normal_offer.take())
+    else {
+        return HudEntityCleanup::default();
+    };
+    let mut cleanup = HudEntityCleanup::default();
+    match despawn_normal_offer_ui(world, &applied.spawned) {
+        Ok(report) => cleanup.entities = report.despawned_entities,
+        Err(error) => {
+            if let Some(mut runtime) = world.get_resource_mut::<ClassicHudRuntime>() {
+                runtime.last_error = Some(error.to_string());
+            }
+        }
+    }
+    if release_images {
+        match release_normal_offer_ui_images(world, &applied.spawned) {
+            Ok(removed) => cleanup.normal_images = removed,
+            Err(error) => {
+                if let Some(mut runtime) = world.get_resource_mut::<ClassicHudRuntime>() {
+                    runtime.last_error = Some(error.to_string());
+                }
+            }
+        }
+    }
+    cleanup
+}
+
 /// Remove any currently spawned HUD entities/root while keeping installed
 /// page image assets cached for recovery. Clears the latched runtime error.
 pub fn clear_classic_hud(world: &mut World) -> HudResult<ClassicHudClearReport> {
@@ -3958,7 +4381,7 @@ pub fn clear_classic_hud(world: &mut World) -> HudResult<ClassicHudClearReport> 
         runtime.last_error = None;
     }
     Ok(ClassicHudClearReport {
-        despawned_entities: despawned,
+        despawned_entities: despawned.entities,
     })
 }
 
@@ -3976,13 +4399,14 @@ pub fn reset_classic_hud(world: &mut World) -> HudResult<ClassicHudResetReport> 
     let pages = world
         .get_resource_mut::<ClassicHudRuntime>()
         .and_then(|mut runtime| runtime.pages.take());
-    let removed_images = match pages {
-        Some(pages) => match world.get_resource_mut::<Assets<Image>>() {
-            Some(mut images) => pages.release(&mut images),
+    let removed_images = despawned.normal_images
+        + match pages {
+            Some(pages) => match world.get_resource_mut::<Assets<Image>>() {
+                Some(mut images) => pages.release(&mut images),
+                None => 0,
+            },
             None => 0,
-        },
-        None => 0,
-    };
+        };
     let (mesh_handle, material_handle) = world
         .get_resource_mut::<ClassicHudRuntime>()
         .map(|mut runtime| (runtime.xp_mesh.take(), runtime.xp_material.take()))
@@ -4011,7 +4435,7 @@ pub fn reset_classic_hud(world: &mut World) -> HudResult<ClassicHudResetReport> 
         runtime.apply_count = 0;
     }
     Ok(ClassicHudResetReport {
-        despawned_entities: despawned,
+        despawned_entities: despawned.entities,
         removed_images,
         removed_meshes,
         removed_materials,
@@ -4049,9 +4473,16 @@ pub fn set_classic_hud_overlay_anchor(
         .unwrap_or(ClassicHudOverlayAnchor::CALIBRATION);
     if current_anchor == anchor {
         let sprite_count = world
-            .get_resource::<ClassicHudRuntime>()
-            .and_then(|runtime| runtime.current.as_ref())
-            .map(|applied| applied.entities.len())
+            .resource::<ClassicHudRuntime>()
+            .normal_offer
+            .as_ref()
+            .map(|normal| normal.report.sprite_count)
+            .or_else(|| {
+                world
+                    .get_resource::<ClassicHudRuntime>()
+                    .and_then(|runtime| runtime.current.as_ref())
+                    .map(|applied| applied.entities.len())
+            })
             .unwrap_or(0);
         if let Some(mut runtime) = world.get_resource_mut::<ClassicHudRuntime>() {
             runtime.last_error = None;
@@ -4077,9 +4508,13 @@ pub fn set_classic_hud_overlay_anchor(
                 .ok_or(ClassicHudError::NotInstalled {
                     resource: "ClassicHudRuntime",
                 })?;
-        match runtime.current.as_ref() {
-            Some(applied) if !applied.plan.paint.is_empty() => AnchorAction::Respawn,
-            _ => AnchorAction::UpdateOnly,
+        if runtime.normal_offer.is_some() {
+            AnchorAction::Respawn
+        } else {
+            match runtime.current.as_ref() {
+                Some(applied) if !applied.plan.paint.is_empty() => AnchorAction::Respawn,
+                _ => AnchorAction::UpdateOnly,
+            }
         }
     };
     if matches!(action, AnchorAction::Respawn)
@@ -4115,6 +4550,14 @@ pub fn set_classic_hud_overlay_anchor(
             })
         }
         AnchorAction::Respawn => {
+            let normal_before = world
+                .get_resource::<ClassicHudRuntime>()
+                .and_then(|runtime| {
+                    runtime
+                        .normal_offer
+                        .as_ref()
+                        .map(|normal| normal.spawned.prepared().frame_arc().clone())
+                });
             let applied = world
                 .get_resource_mut::<ClassicHudRuntime>()
                 .and_then(|mut runtime| runtime.current.take());
@@ -4146,6 +4589,31 @@ pub fn set_classic_hud_overlay_anchor(
                     id: ClassicUiAssetId::ControlPanel,
                 });
             };
+            let meta = applied.plan.meta;
+            if normal_before.is_some() {
+                let _ = retire_normal_offer(world, true);
+                let source = world
+                    .get_resource::<ClassicHudSource>()
+                    .map(|source| source.assets.clone())
+                    .ok_or(ClassicHudError::NotInstalled {
+                        resource: "ClassicHudSource",
+                    })?;
+                match install_normal_offer_scene(world, &source, &pages, applied.plan, meta) {
+                    Ok(report) => {
+                        return Ok(ClassicHudAnchorReport {
+                            respawned: true,
+                            sprite_count: report.sprite_count,
+                        });
+                    }
+                    Err(error) => {
+                        let message = error.to_string();
+                        if let Some(mut runtime) = world.get_resource_mut::<ClassicHudRuntime>() {
+                            runtime.last_error = Some(message);
+                        }
+                        return Err(error);
+                    }
+                }
+            }
             despawn_entities(world, applied.entities);
             if let Some(root) = applied.root {
                 let _ = world.despawn(root);
@@ -4186,22 +4654,21 @@ fn fail_classic_hud_apply(world: &mut World, message: String) {
     }
 }
 
-fn despawn_applied_hud(world: &mut World) -> usize {
+fn despawn_applied_hud(world: &mut World) -> HudEntityCleanup {
+    let mut cleanup = retire_normal_offer(world, true);
     let applied = world
         .get_resource_mut::<ClassicHudRuntime>()
         .and_then(|mut runtime| runtime.current.take());
     let Some(applied) = applied else {
-        return 0;
+        return cleanup;
     };
     let entities_len = applied.entities.len();
     despawn_entities(world, applied.entities);
-    let root_despawned = if let Some(root) = applied.root {
+    if let Some(root) = applied.root {
         let _ = world.despawn(root);
-        1usize
-    } else {
-        0usize
-    };
-    entities_len + root_despawned
+    }
+    cleanup.entities += entities_len + usize::from(applied.root.is_some());
+    cleanup
 }
 
 fn despawn_entities(world: &mut World, entities: Vec<Entity>) {

@@ -126,18 +126,26 @@
 //! (not damage, trajectory or hit logic) and protocol availability, not live
 //! Classic attack or projectile rendering acceptance.
 //!
-//! [`FRAME_SCHEMA_VERSION`] is `5`. Version 4 and earlier frames are explicitly
-//! rejected as unsupported (no implicit migration to known/idle, guessed attack
-//! timing or projectile timing) and every v5 frame payload digest intentionally
-//! covers the complete availability tag/payload as well as the schema version.
-//! Strict canonical decoding ([`ClientAnimation::decode_canonical`]) rejects
-//! unknown availability tags, semantic/attack-mode/projectile-skill
-//! discriminants, clock-domain tags, event-flag bytes, duration tags, invalid
-//! timed attack/projectile states and unavailable reasons rather than
-//! defaulting. Known/unavailable/timed-attack tag values and canonical payloads
-//! are preserved from v4; only the frame schema version and the appended
-//! projectile variant change the digest. This is a new client protocol, not a
-//! legacy replay compatibility claim.
+//! [`FRAME_SCHEMA_VERSION`] is `6` and [`UI_SCHEMA_VERSION`] is `2`. Version 6
+//! embeds [`UiScreen::NormalOffer`] carrying the immutable checked
+//! [`normal_offer::NormalOfferFrame`] complete hand inside the ordinary
+//! complete [`UiSnapshot`]; its distinct UI digest tag is `6` and covers the
+//! complete child canonical payload (identity, ordered cards/ranks/application/
+//! support/visuals/controls and all source text/locale/source keys/detail).
+//! Opening first-pick `LevelUp`, `Hud`, `MainMenu`, `Pause`, `Death` and `None`
+//! screens keep their existing tags `0..5`, semantics and validation. Version 5
+//! and earlier frames, and UI schema 1 snapshots, are explicitly rejected as
+//! unsupported (no implicit migration or payload reinterpretation). There is
+//! no legacy frame serializer in this crate: a sealed frame is produced only by
+//! the real [`FramePublisher`] at its allocated next sequence, and a
+//! `NormalOffer` binding must be exactly current-bound to the frame header/UI
+//! revision for new keyframes/deltas or an exact inherited copy of the prior
+//! accepted complete UI for keyframe promotion/recovery within one
+//! session/generation. Strict canonical decoding of animation
+//! ([`ClientAnimation::decode_canonical`]) and the embedded offer payload
+//! rejects unknown tags, invalid values, truncation and trailing bytes rather
+//! than defaulting. This is a new client protocol, not a legacy replay
+//! compatibility claim.
 //!
 //! # Geometry/digest portability
 //!
@@ -186,6 +194,7 @@ pub use ids::{
     CANONICAL_TICK_DURATION, EntityIdError, GenerationId, PresentationEntityId, SessionId,
     SlotAllocator, SnapshotId, SnapshotSequenceError, Tick, TickDuration,
 };
+pub use normal_offer::normal_offer_hand_eq;
 pub use projection::{
     PresentationResumeCheckpoint, PresentationResumeError, ProjectedEntity, ProjectionAdapter,
     ProjectionCheckpoint, ProjectionError, ProjectionPublishError, ReadOnlyProjectionView,
@@ -194,7 +203,8 @@ pub use publisher::{
     FramePublisher, KEYFRAME_INTERVAL_TICKS, MAX_RETAINED_FRAMES, PublishError, PublisherCheckpoint,
 };
 pub use ui::{
-    CardOfferUi, HudUi, LevelUpUi, UI_SCHEMA_VERSION, UiSchemaError, UiScreen, UiSnapshot, UiTextId,
+    CardOfferUi, HudUi, LevelUpUi, UI_SCHEMA_VERSION, UiSchemaError, UiScreen, UiSnapshot,
+    UiTextId, ui_screen_semantic_eq,
 };
 
 /// Crate-facing schema revision. Kept for registration checks; frame and UI

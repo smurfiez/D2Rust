@@ -13,14 +13,13 @@
 //! system ordered before the advance, and window title/console diagnostics are
 //! refreshed after the live scene syncs its accepted snapshot.
 
-use std::path::Path;
-use std::time::Duration;
-
-use bevy::input::ButtonInput;
 use bevy::input::keyboard::KeyCode;
 use bevy::prelude::*;
 use bevy::time::{TimeUpdateStrategy, Virtual};
 use bevy::window::{PrimaryWindow, WindowResolution};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
 
 use d2s_bevy::classic::hud::{
     ClassicHudOverlayAnchor, ClassicHudPlugin, ClassicHudRuntime, ClassicHudSystems,
@@ -33,7 +32,10 @@ use d2s_bevy::{
 };
 use d2s_classic_assets::LocalClassicPack;
 use d2s_classic_assets::ui::ClassicUiAssets;
+use d2s_classic_assets::ui::normal_card_assets::NormalCardAssets;
 
+#[cfg(test)]
+use crate::normal_runtime::NormalRuntimeError;
 use crate::normal_runtime::{
     NormalRuntime, NormalStartupError, PROTOTYPE_WINDOW_TITLE, PrototypeKey,
     prototype_projectile_appearance, prototype_scene_profile,
@@ -56,6 +58,7 @@ pub struct PreparedNormalStartup {
 pub struct PreparedNormalRuntime {
     runtime: NormalRuntime,
     hud_assets: ClassicUiAssets,
+    normal_card_assets: Arc<NormalCardAssets>,
 }
 
 /// Validate verified Normal content/session and the real Classic pack/provenance
@@ -80,12 +83,17 @@ pub fn prepare_normal_startup(
         hud_assets.manifest_source_byte_len(),
         hud_assets.manifest_source_sha256_hex(),
     );
+    let normal_card_assets = Arc::new(
+        NormalCardAssets::from_reader(&hud_assets, &pack)
+            .map_err(|error| hud_prepare_error(format!("NORMAL_CARD_ASSET_LOAD_ERROR: {error}")))?,
+    );
     let prepared =
         prepare_classic_live_scene_from_pack(pack).map_err(NormalStartupError::ClassicLive)?;
     Ok(PreparedNormalStartup {
         runtime: PreparedNormalRuntime {
             runtime,
             hud_assets,
+            normal_card_assets,
         },
         prepared,
     })
@@ -106,6 +114,12 @@ pub enum NormalRuntimeSystems {
     Advance,
     /// Window title/console diagnostics from accepted UI + live status.
     Ui,
+}
+
+#[cfg(test)]
+#[derive(Resource, Default)]
+pub(crate) struct NativeInputTelemetry {
+    pub(crate) events: Vec<(PrototypeKey, bool, Result<(), NormalRuntimeError>)>,
 }
 
 /// Shared native window configuration reusing the engine shell's primary
@@ -160,6 +174,7 @@ pub fn build_normal_runtime_app(
     let PreparedNormalRuntime {
         runtime,
         hud_assets,
+        normal_card_assets,
     } = runtime;
     build_normal_app_with_optional_hud(
         runtime,
@@ -167,6 +182,7 @@ pub fn build_normal_runtime_app(
         prototype_scene_profile(),
         false,
         Some(hud_assets),
+        Some(normal_card_assets),
     )
 }
 
@@ -189,7 +205,7 @@ fn build_normal_app_with_plugins(
     profile: ClassicLiveSceneProfile,
     headless: bool,
 ) -> Result<App, NormalStartupError> {
-    build_normal_app_with_optional_hud(runtime, prepared, profile, headless, None)
+    build_normal_app_with_optional_hud(runtime, prepared, profile, headless, None, None)
 }
 
 fn build_normal_app_with_optional_hud(
@@ -198,10 +214,17 @@ fn build_normal_app_with_optional_hud(
     profile: ClassicLiveSceneProfile,
     headless: bool,
     hud_assets: Option<ClassicUiAssets>,
+    normal_card_assets: Option<Arc<NormalCardAssets>>,
 ) -> Result<App, NormalStartupError> {
     if !headless && hud_assets.is_none() {
         return Err(hud_prepare_error(
             "CLASSIC_UI_ASSET_LOAD_ERROR: native startup requires validated HUD source assets"
+                .to_owned(),
+        ));
+    }
+    if !headless && normal_card_assets.is_none() {
+        return Err(hud_prepare_error(
+            "NORMAL_CARD_ASSET_LOAD_ERROR: native startup requires validated Normal card assets"
                 .to_owned(),
         ));
     }
@@ -231,10 +254,11 @@ fn build_normal_app_with_optional_hud(
     }
     app.add_plugins(plugin);
     if let Some(hud_assets) = hud_assets {
-        app.add_plugins(ClassicHudPlugin::new(
-            hud_assets,
-            ClassicHudOverlayAnchor::CALIBRATION,
-        ));
+        let mut plugin = ClassicHudPlugin::new(hud_assets, ClassicHudOverlayAnchor::CALIBRATION);
+        if let Some(cards) = normal_card_assets {
+            plugin = plugin.with_normal_card_assets(cards);
+        }
+        app.add_plugins(plugin);
         // The single live camera is never duplicated. Accepted semantic frames
         // publish after live-camera/HUD-anchor sync, apply in the approved
         // foundation, then report/clear typed failures before window status.
@@ -270,6 +294,7 @@ fn normal_input_system(
     mut runtime: ResMut<NormalRuntime>,
     mut keys: Option<ResMut<ButtonInput<KeyCode>>>,
     windows: Query<&Window, With<PrimaryWindow>>,
+    #[cfg(test)] mut telemetry: Option<ResMut<NativeInputTelemetry>>,
 ) {
     if let Some(window) = windows.iter().next() {
         runtime.observe_focus(window.focused);
@@ -285,7 +310,7 @@ fn normal_input_system(
     // Fixed order makes same-frame edges deterministic. Direction edges are
     // processed first, then opening-card picks, then Escape so a same-frame
     // pick is admitted before any transition/flush consideration.
-    const INPUT_KEYS: [(KeyCode, PrototypeKey); 12] = [
+    const INPUT_KEYS: [(KeyCode, PrototypeKey); 13] = [
         (KeyCode::KeyW, PrototypeKey::W),
         (KeyCode::KeyA, PrototypeKey::A),
         (KeyCode::KeyS, PrototypeKey::S),
@@ -298,16 +323,27 @@ fn normal_input_system(
         (KeyCode::Digit2, PrototypeKey::Digit2),
         (KeyCode::Digit3, PrototypeKey::Digit3),
         (KeyCode::Escape, PrototypeKey::Escape),
+        (KeyCode::Space, PrototypeKey::Space),
     ];
     for (code, key) in INPUT_KEYS {
         if keys.just_pressed(code) {
             if allow_presses {
-                let _ = runtime.handle_key_event(key, true);
+                let result = runtime.handle_key_event(key, true);
+                #[cfg(test)]
+                if let Some(telemetry) = telemetry.as_deref_mut() {
+                    telemetry.events.push((key, true, result.clone()));
+                }
+                let _ = result;
             }
             keys.clear_just_pressed(code);
         }
         if keys.just_released(code) {
-            let _ = runtime.handle_key_event(key, false);
+            let result = runtime.handle_key_event(key, false);
+            #[cfg(test)]
+            if let Some(telemetry) = telemetry.as_deref_mut() {
+                telemetry.events.push((key, false, result.clone()));
+            }
+            let _ = result;
             keys.clear_just_released(code);
         }
     }

@@ -765,13 +765,13 @@ impl CosmeticEventPayloadView {
 /// This versions the representation of semantic screen data carried in
 /// [`UiSnapshotView::semantic`] and the canonical [`UiScreenClass`] ordinal
 /// table, independently of the client-api wire UI schema.
-pub const UI_SEMANTIC_VIEW_VERSION: u16 = 1;
+pub const UI_SEMANTIC_VIEW_VERSION: u16 = 2;
 
 /// Stable semantic UI screen class with deterministic canonical ordinals.
 ///
-/// All six client-api UI screens have an explicit entry in one canonical
+/// All seven client-api UI screens have an explicit entry in one canonical
 /// table. `None` is the explicit empty screen; every present screen uses a
-/// deterministic `UiScreenView::Present` id (`1..=5`) and is never conflated
+/// deterministic `UiScreenView::Present` id (`1..=6`) and is never conflated
 /// with `None`. Unknown present ids decode to a typed error rather than an
 /// empty screen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -782,12 +782,14 @@ pub enum UiScreenClass {
     MainMenu,
     /// In-run HUD screen.
     Hud,
-    /// Level-up card choice screen.
+    /// Opening level-up card choice screen.
     LevelUp,
     /// Pause screen.
     Pause,
     /// Death screen.
     Death,
+    /// Complete immutable Normal level-up offer.
+    NormalOffer,
 }
 
 /// Error decoding an unknown opaque UI screen id.
@@ -815,6 +817,7 @@ impl UiScreenClass {
             Self::LevelUp => 3,
             Self::Pause => 4,
             Self::Death => 5,
+            Self::NormalOffer => 6,
         }
     }
 
@@ -828,6 +831,7 @@ impl UiScreenClass {
             Self::LevelUp => Some(3),
             Self::Pause => Some(4),
             Self::Death => Some(5),
+            Self::NormalOffer => Some(6),
         }
     }
 
@@ -839,6 +843,7 @@ impl UiScreenClass {
             3 => Ok(Self::LevelUp),
             4 => Ok(Self::Pause),
             5 => Ok(Self::Death),
+            6 => Ok(Self::NormalOffer),
             other => Err(UnknownUiScreenId { screen_id: other }),
         }
     }
@@ -906,6 +911,43 @@ pub struct CardOfferView {
     pub description: UiTextIdView,
 }
 
+/// A complete checked Normal offer retained by the renderer adapter.
+///
+/// Only the sealed-frame client adapter constructs this wrapper. The complete
+/// validated DTO remains immutable in the `Arc`; no card keys, source text,
+/// support states or controls are discarded.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct NormalOfferView(std::sync::Arc<d2s_client_api::normal_offer::NormalOfferFrame>);
+
+impl NormalOfferView {
+    pub(crate) fn from_checked(
+        frame: std::sync::Arc<d2s_client_api::normal_offer::NormalOfferFrame>,
+    ) -> Self {
+        Self(frame)
+    }
+
+    /// The complete validated immutable offer from the accepted UI snapshot.
+    pub fn frame(&self) -> &std::sync::Arc<d2s_client_api::normal_offer::NormalOfferFrame> {
+        &self.0
+    }
+}
+
+impl PartialOrd for NormalOfferView {
+    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for NormalOfferView {
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+        let mut left = Vec::new();
+        let mut right = Vec::new();
+        self.0.encode_canonical(&mut left);
+        other.0.encode_canonical(&mut right);
+        left.cmp(&right)
+    }
+}
+
 /// Complete renderer-local semantic UI screen view.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum UiScreenSemanticView {
@@ -915,7 +957,7 @@ pub enum UiScreenSemanticView {
     MainMenu,
     /// In-run HUD with complete values.
     Hud(HudUiView),
-    /// Level-up card offers with opaque semantic text IDs.
+    /// Opening level-up card offers with opaque semantic text IDs.
     LevelUp {
         /// Card offers in projection order.
         offers: Vec<CardOfferView>,
@@ -924,6 +966,8 @@ pub enum UiScreenSemanticView {
     Pause,
     /// Death screen.
     Death,
+    /// Complete immutable Normal offer, distinct from opening `LevelUp`.
+    NormalOffer(NormalOfferView),
 }
 
 impl UiScreenSemanticView {
@@ -936,6 +980,7 @@ impl UiScreenSemanticView {
             Self::LevelUp { .. } => UiScreenClass::LevelUp,
             Self::Pause => UiScreenClass::Pause,
             Self::Death => UiScreenClass::Death,
+            Self::NormalOffer(_) => UiScreenClass::NormalOffer,
         }
     }
 }

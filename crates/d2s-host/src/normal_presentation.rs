@@ -42,32 +42,42 @@
 //!   distinguishes no offer displayed (HUD/playing, pause or dead), an actual
 //!   displayed `OpeningFirstPick` with its exact displayed cards in actual index
 //!   order (skill and level copied from the authoritative UI projection, never a
-//!   hardcoded Fire Bolt or fixed card order), and the explicit
-//!   [`NormalOpeningOfferFacts::UnsupportedNonOpeningLevelUp`] offer. An
-//!   unsupported non-opening level-up offer is never interpreted as an opening
-//!   hand: [`NormalPresentationStep::opening_choices`] is `None` for it while
-//!   [`NormalPresentationStep::opening_offer`] states which case holds. The
-//!   client-api UI frame still carries its actual `UiScreen::LevelUp` value with
-//!   the empty `offers` list because the UI protocol does not encode the offer
-//!   kind; the paired sidecar provides the explicit truth;
-//! - a bounded `LevelUpOffer::NormalLevelUp` offer is captured from the same
-//!   authoritative view as immutable [`NormalLevelUpOfferFacts`] / metadata
-//!   ([`capture_normal_level_up_offer`]) and publication fails explicitly typed
-//!   with [`NormalProjectionError::UnsupportedNormalLevelUpPresentation`]
-//!   instead of fabricating an empty/opening-looking sealed UI frame. The
-//!   sealed client UI protocol has no normal-offer kind, epoch or canonical card
-//!   key mapping and the host owns no visual/title/description catalog for the
-//!   ten level-2 identities; the bounded companion factory pairs the same-view
-//!   immutable presentation with the same-view validated
-//!   [`NormalCombatStatus`] in
-//!   [`NormalCombatPresentationError::UnsupportedNormalLevelUpPresentation`];
+//!   hardcoded Fire Bolt or fixed card order), the explicit legacy
+//!   [`NormalOpeningOfferFacts::UnsupportedNonOpeningLevelUp`] offer, and the
+//!   bounded [`NormalOpeningOfferFacts::NormalLevelUp`] offer. Opening first-pick
+//!   keeps its unchanged `UiScreen::LevelUp(LevelUpUi { offers })` cards. The
+//!   legacy unsupported non-opening branch still carries its empty
+//!   `UiScreen::LevelUp` offers list (it predates the v6 carrier), is never
+//!   interpreted as an opening or normal hand, and has no supported resume.
+//!   The bounded Normal level-2 offer is carried separately as
+//!   `UiScreen::NormalOffer` and never through `LevelUp`;
+//! - a bounded `LevelUpOffer::NormalLevelUp` offer is published as frame
+//!   protocol v6 / UI schema v2 `UiScreen::NormalOffer(Arc<NormalOfferFrame>)`
+//!   built once from the same immutable authoritative view via
+//!   `map_normal_offer_presentation` with the real publisher's
+//!   `next_sequence()`, canonical metadata tick and actual view UI revision.
+//!   `NormalOfferPresentation` pairs the checked immutable hand with the
+//!   same-view validated [`NormalCombatStatus`]; `bind_sealed_normal_offer`
+//!   succeeds only on exact embedded-offer equality and exact sealed header
+//!   identity (snapshot, tick, canonical duration, UI revision). The step
+//!   exposes `sealed_normal_offer()` / `normal_offer()` when this frame embeds
+//!   that current-bound offer. Re-publishing an unchanged hand (or a forced
+//!   inherited keyframe) can legitimately publish `delta.ui: None` / an exact
+//!   inherited accepted UI snapshot; no revision, epoch or identity is
+//!   fabricated in that case (`sealed_normal_offer()` is `None` for that frame
+//!   while the accepted cursor UI keeps the prior offer unchanged). Opening
+//!   first-pick, empty opening offers and legacy
+//!   `LevelUpOffer::UnsupportedNonOpeningLevelUp` keep their existing typed
+//!   paths unchanged; world-less Normal, paused, dead-hero and legacy states
+//!   are never coerced into a normal offer;
 //! - the fixture marker copies the actual
 //!   [`d2s_sim::projection::NormalStagedFixtureProjection`] fields
 //!   (`scenario`, `staged_fixture`, and `NormalFixtureOpening`), preserving
 //!   `CanonicalFirstHand` versus `PinnedOpeningSkill(_)`; it is absent when no
 //!   bounded staged world is active;
 //! - a Normal staged actor in verified `Attack` mode is published losslessly as
-//!   frame protocol v5 `ClientAnimation::TimedAttack` metadata (A1/A2, reduced
+//!   frame protocol v6 `ClientAnimation::TimedAttack` metadata (availability
+//!   contract carried from v5; A1/A2, reduced
 //!   25 fps rational, exact source action clock at 30,000 units/second, derived
 //!   frame, frames per direction, event frame and event-fired flag). The paired
 //!   factory carries that exact metadata through keyframes/deltas without
@@ -100,12 +110,12 @@ use d2s_sim::opening::OpeningSkill;
 use d2s_sim::projection::UiProjectionScreen;
 
 use crate::host::{NormalController, NormalHostError};
+use crate::normal_offer_presentation::{NormalOfferPresentation, SealedNormalOfferPresentation};
 use crate::normal_projection::{
     NormalAnimationFacts, NormalProjectionError, frame_meta as capture_frame_meta,
 };
 pub use crate::normal_projection::{
-    NormalLevelUpCardFacts, NormalLevelUpOfferFacts, NormalLevelUpOfferPresentation,
-    capture_normal_level_up_offer,
+    NormalLevelUpCardFacts, NormalLevelUpOfferFacts, capture_normal_level_up_offer,
 };
 use crate::normal_status::{NormalCombatStatus, NormalStatusError};
 
@@ -191,10 +201,11 @@ impl NormalOpeningChoiceFacts {
 /// Explicit closed presentation-only fact describing the authoritative opening
 /// offer state at the paired frame's tick.
 ///
-/// The client-api UI protocol carries `UiScreen::LevelUp(LevelUpUi { offers })`
-/// without an offer-kind tag, so an unsupported non-opening level-up offer and
-/// an opening offer with no displayed cards are indistinguishable in the sealed
-/// frame alone. This paired sidecar fact distinguishes them explicitly:
+/// The legacy unsupported non-opening branch predates the v6 carrier and still
+/// publishes `UiScreen::LevelUp(LevelUpUi { offers })` with an empty list. This
+/// paired sidecar fact distinguishes it explicitly; the bounded Normal level-2
+/// offer uses the separate typed `UiScreen::NormalOffer` carrier and is never
+/// inferred from empty `LevelUp` offers:
 ///
 /// - [`Self::NotDisplayed`]: no level-up offer is displayed at all (the
 ///   authoritative UI screen is HUD/playing, pause, or a dead hero);
@@ -207,13 +218,18 @@ impl NormalOpeningChoiceFacts {
 ///   the UI protocol cannot express this offer kind.
 ///
 /// Called `UnsupportedNonOpeningLevelUp` after the authoritative
-/// `LevelUpOffer` variant; the controller currently freezes at this offer and
-/// there is no supported resume or alternate interpretation.
+/// `LevelUpOffer` variant; the legacy state has no supported resume or
+/// alternate interpretation.
+///
+/// `NormalLevelUp` is the bounded Normal level-2 offer now carried by the
+/// sealed v6 `UiScreen::NormalOffer(Arc<NormalOfferFrame>)`; it is never an
+/// opening hand or the legacy unsupported branch.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NormalOpeningOfferFacts {
     NotDisplayed,
     OpeningFirstPick(NormalOpeningChoiceFacts),
     UnsupportedNonOpeningLevelUp,
+    NormalLevelUp,
 }
 
 /// Actual bounded staged-fixture marker copied from
@@ -276,6 +292,7 @@ pub struct NormalPresentationStep {
     hero_motion: NormalHeroMotionFacts,
     fixture: Option<NormalStagedFixtureFacts>,
     opening_offer: NormalOpeningOfferFacts,
+    sealed_normal_offer: Option<SealedNormalOfferPresentation>,
 }
 
 impl NormalPresentationStep {
@@ -349,8 +366,33 @@ impl NormalPresentationStep {
         match &self.opening_offer {
             NormalOpeningOfferFacts::OpeningFirstPick(choices) => Some(choices),
             NormalOpeningOfferFacts::NotDisplayed
-            | NormalOpeningOfferFacts::UnsupportedNonOpeningLevelUp => None,
+            | NormalOpeningOfferFacts::UnsupportedNonOpeningLevelUp
+            | NormalOpeningOfferFacts::NormalLevelUp => None,
         }
+    }
+
+    /// The sealed current-bound Normal level-2 offer presentation when THIS
+    /// frame embeds `UiScreen::NormalOffer` exactly matching the same-publication
+    /// checked mapping (snapshot sequence, tick, canonical duration and UI
+    /// revision all exact).
+    ///
+    /// `None` for non-offer frames and for a legal `delta.ui: None` or exact
+    /// inherited accepted-UI keyframe that preserves a previously accepted
+    /// normal offer without embedding a new current-bound identity; in those
+    /// cases the accepted cursor UI remains the immutable hand and no new
+    /// identity/epoch/revision is fabricated.
+    pub fn sealed_normal_offer(&self) -> Option<&SealedNormalOfferPresentation> {
+        self.sealed_normal_offer.as_ref()
+    }
+
+    /// The immutable same-view checked Normal offer presentation (`frame` +
+    /// `facts` including the same-view validated combat status) when this frame
+    /// embedded the current-bound sealed Normal offer; see
+    /// [`Self::sealed_normal_offer`].
+    pub fn normal_offer(&self) -> Option<&NormalOfferPresentation> {
+        self.sealed_normal_offer
+            .as_ref()
+            .map(SealedNormalOfferPresentation::presentation)
     }
 
     /// Validate that this step's sealed frame and sidecar identity match an
@@ -412,14 +454,6 @@ impl NormalController {
 pub enum NormalCombatPresentationError {
     Host(NormalHostError),
     Status(NormalStatusError),
-    /// Explicit typed unsupported client-UI presentation for a bounded Normal level-2
-    /// offer, paired with the immutable same-view offer presentation facts/metadata and
-    /// the validated [`NormalCombatStatus`] captured from that same view borrow. No frame
-    /// was published and authority is unchanged by publication.
-    UnsupportedNormalLevelUpPresentation {
-        presentation: Box<NormalLevelUpOfferPresentation>,
-        status: Box<NormalCombatStatus>,
-    },
 }
 
 impl fmt::Display for NormalCombatPresentationError {
@@ -430,19 +464,6 @@ impl fmt::Display for NormalCombatPresentationError {
                 f,
                 "bounded Normal presentation combat status failed: {error}"
             ),
-            Self::UnsupportedNormalLevelUpPresentation {
-                presentation,
-                status,
-            } => write!(
-                f,
-                "bounded Normal level-2 offer presentation is explicitly unsupported at tick {} (epoch {}, {} offered cards, skip remaining {}; status level {}, pending {}); no frame is fabricated or published",
-                presentation.tick().0,
-                presentation.offer().offer_epoch().get(),
-                presentation.offer().len(),
-                presentation.offer().skip_remaining(),
-                status.progress().level(),
-                status.progress().pending_level_ups()
-            ),
         }
     }
 }
@@ -452,7 +473,6 @@ impl std::error::Error for NormalCombatPresentationError {
         match self {
             Self::Host(error) => Some(error),
             Self::Status(error) => Some(error),
-            Self::UnsupportedNormalLevelUpPresentation { .. } => None,
         }
     }
 }
@@ -570,6 +590,20 @@ impl NormalCombatPresentationStep {
         self.presentation.opening_choices()
     }
 
+    /// The sealed current-bound Normal level-2 offer presentation when this
+    /// paired frame embeds the exact `UiScreen::NormalOffer`; see
+    /// [`NormalPresentationStep::sealed_normal_offer`].
+    pub fn sealed_normal_offer(&self) -> Option<&SealedNormalOfferPresentation> {
+        self.presentation.sealed_normal_offer()
+    }
+
+    /// The immutable same-view checked Normal offer presentation (`frame` +
+    /// `facts` incl. same-view status) when this paired frame embedded it; see
+    /// [`NormalPresentationStep::normal_offer`].
+    pub fn normal_offer(&self) -> Option<&NormalOfferPresentation> {
+        self.presentation.normal_offer()
+    }
+
     /// Validate that this companion's sealed frame, sidecar identity and
     /// snapshot/tick identity match an expected snapshot/tick, exactly as
     /// [`NormalPresentationStep::validate_expected_identity`]. The paired
@@ -588,7 +622,7 @@ impl NormalCombatPresentationStep {
 /// step: the sealed `Arc<PublishedFrame>` returned by
 /// `NormalController::publish_frame(&NormalAnimationFacts::new())` plus typed
 /// sidecar facts captured from the same immutable authoritative view before
-/// publication. Verified `Attack` actors carry exact frame protocol v5
+/// publication. Verified `Attack` actors carry exact frame protocol v6
 /// `ClientAnimation::TimedAttack` state (protocol/host availability only, not
 /// live Classic attack rendering acceptance).
 ///
@@ -610,14 +644,11 @@ impl NormalCombatPresentationStep {
 pub fn publish_normal_presentation(
     controller: &mut NormalController,
 ) -> Result<NormalPresentationStep, NormalHostError> {
-    // Capture every presentation fact from one immutable authoritative borrow
-    // before publication; the borrow is fully scoped so the mutable publish
-    // call below cannot observe a split view.
-    let captured = {
-        let view = controller.view();
-        capture_presentation_facts(&view)?
-    };
-    publish_captured_presentation(controller, captured)
+    let (frame, sealed_normal_offer, captured) = controller.publish_presentation_frame(
+        &NormalAnimationFacts::new(),
+        |view| -> Result<CapturedFacts, NormalHostError> { capture_presentation_facts(view) },
+    )?;
+    finish_presentation_step(controller, frame, sealed_normal_offer, captured)
 }
 
 /// Bounded Normal presentation companion factory: returns one immutable
@@ -643,6 +674,12 @@ pub fn publish_normal_presentation(
 ///   the legacy factory does; the defensive post-publish metadata checks do
 ///   not claim to roll back an already-published frame on mismatch. Status is
 ///   validated before publication so a status failure cannot emit a frame;
+/// - for a bounded Normal level-2 offer the sealed `UiScreen::NormalOffer`
+///   presentation captured from this same view carries the same validated
+///   status; [`NormalCombatPresentationStep::sealed_normal_offer`] exposes the
+///   exact current-bound offer frame when this publication embedded it, and
+///   [`NormalCombatPresentationStep::status`] remains the same-view validated
+///   status (equal to the sealed offer facts' status);
 /// - no authority, clock, RNG, input, UI revision, save bytes or frame
 ///   schema/payload rules change: reading status and the companion facts is
 ///   strictly read-only and the published frame is identical to the legacy
@@ -650,34 +687,31 @@ pub fn publish_normal_presentation(
 pub fn publish_normal_presentation_with_combat_status(
     controller: &mut NormalController,
 ) -> Result<NormalCombatPresentationStep, NormalCombatPresentationError> {
-    // Capture both the existing presentation facts and the validated bounded
-    // combat status from the exact same immutable authoritative borrow, before
-    // any publication call can change presentation history.
-    let (captured, status) = {
-        let view = controller.view();
-        // Capture the presentation attempt and bounded status from the exact same
-        // immutable authoritative borrow; a normal-offer unsupported presentation keeps
-        // its paired same-view status in the typed error below.
-        let captured = capture_presentation_facts(&view);
-        let status =
-            NormalCombatStatus::from_view(&view).map_err(NormalCombatPresentationError::Status)?;
-        match captured {
-            Ok(captured) => (captured, status),
-            Err(NormalHostError::Projection(
-                NormalProjectionError::UnsupportedNormalLevelUpPresentation(presentation),
-            )) => {
-                return Err(
-                    NormalCombatPresentationError::UnsupportedNormalLevelUpPresentation {
-                        presentation,
-                        status: Box::new(status),
-                    },
-                );
-            }
-            Err(error) => return Err(NormalCombatPresentationError::Host(error)),
-        }
-    };
-    let presentation = publish_captured_presentation(controller, captured)
+    // Capture the presentation sidecar facts and validated bounded combat
+    // status from the exact same immutable authoritative borrow used to build
+    // the projection/publication UI (single `GameView` capture inside the
+    // controller publication helper).
+    let (frame, sealed_normal_offer, (captured, status)) =
+        controller.publish_presentation_frame(&NormalAnimationFacts::new(), |view| {
+            let captured =
+                capture_presentation_facts(view).map_err(NormalCombatPresentationError::Host)?;
+            let status = NormalCombatStatus::from_view(view)
+                .map_err(NormalCombatPresentationError::Status)?;
+            Ok::<(CapturedFacts, NormalCombatStatus), NormalCombatPresentationError>((
+                captured, status,
+            ))
+        })?;
+    let presentation = finish_presentation_step(controller, frame, sealed_normal_offer, captured)
         .map_err(NormalCombatPresentationError::Host)?;
+    if let Some(sealed) = presentation.sealed_normal_offer()
+        && sealed.presentation().facts().status() != &status
+    {
+        return Err(NormalCombatPresentationError::Host(
+            NormalHostError::MetaMismatch {
+                reason: "normal offer same-view status does not match the sealed offer facts",
+            },
+        ));
+    }
     Ok(NormalCombatPresentationStep {
         presentation,
         status,
@@ -701,16 +735,13 @@ fn capture_presentation_facts(view: &GameView<'_>) -> Result<CapturedFacts, Norm
         )
     });
     let ui_projection = view.ui_projection();
-    let ui_revision = ui_projection.revision.get();
-    // Bounded Normal level-2 offer: capture the immutable offer facts from this same
-    // view borrow and fail publication explicitly typed (no sealed frame is fabricated
-    // because the client UI protocol has no normal-offer/card-identity mapping).
-    if let Some(offer) = capture_normal_level_up_offer(view).map_err(NormalHostError::Projection)? {
-        let presentation = NormalLevelUpOfferPresentation::new(meta, ui_revision, offer);
-        return Err(NormalHostError::Projection(
-            NormalProjectionError::UnsupportedNormalLevelUpPresentation(Box::new(presentation)),
-        ));
-    }
+    let ui_revision = ui_revision_of(&ui_projection);
+    // The bounded Normal level-2 offer is mapped once, from this same view
+    // borrow, inside the controller publication helper's projection mapping
+    // (`map_normal_offer_presentation` with the real publisher next sequence).
+    // Here we only classify the authoritative screen truthfully; no duplicate
+    // offer-authority capture is performed and no opening/unsupported fallback
+    // is substituted.
     let opening_offer = opening_offer_from_screen(&ui_projection.screen)?;
     Ok(CapturedFacts {
         meta,
@@ -721,16 +752,12 @@ fn capture_presentation_facts(view: &GameView<'_>) -> Result<CapturedFacts, Norm
     })
 }
 
-fn publish_captured_presentation(
-    controller: &mut NormalController,
+fn finish_presentation_step(
+    controller: &NormalController,
+    frame: Arc<PublishedFrame>,
+    sealed_normal_offer: Option<SealedNormalOfferPresentation>,
     captured: CapturedFacts,
 ) -> Result<NormalPresentationStep, NormalHostError> {
-    // Publication delegates entirely to the existing public Normal controller
-    // path with empty animation facts: hero animation stays the authoritative
-    // typed Unavailable(HeroAnimationNotModelled), while verified Attack actors
-    // carry exact v5 TimedAttack metadata; genuine source incompatibilities fail
-    // with their exact typed error before any frame is committed.
-    let frame = controller.publish_frame(&NormalAnimationFacts::new())?;
     let sealed_meta = controller.frame_meta()?;
 
     let header = frame.header();
@@ -766,6 +793,13 @@ fn publish_captured_presentation(
             reason: "published Normal frame UI revision does not match the captured authoritative UI",
         });
     }
+    if sealed_normal_offer.is_some()
+        && captured.opening_offer != NormalOpeningOfferFacts::NormalLevelUp
+    {
+        return Err(NormalHostError::MetaMismatch {
+            reason: "sealed Normal offer is present for a non-normal-offer opening sidecar",
+        });
+    }
 
     Ok(NormalPresentationStep {
         frame,
@@ -778,6 +812,7 @@ fn publish_captured_presentation(
         hero_motion: captured.hero_motion,
         fixture: captured.fixture,
         opening_offer: captured.opening_offer,
+        sealed_normal_offer,
     })
 }
 
@@ -804,23 +839,15 @@ fn opening_offer_from_screen(
     };
     match level.offer {
         LevelUpOffer::OpeningFirstPick if !level.unsupported_non_opening => {}
-        // The explicit unsupported non-opening level-up offer, and any
+        // The explicit legacy unsupported non-opening level-up offer, and any
         // defensive inconsistent OpeningFirstPick flagged unsupported, is never
         // interpreted as an opening hand; authoritative state is untouched and
-        // the published frame still carries the real UI screen (whose client
-        // protocol cannot encode the offer kind and carries its empty offer
-        // list verbatim).
+        // the published frame still carries the real empty `UiScreen::LevelUp`
+        // value. The bounded `NormalLevelUp` offer is not this legacy branch.
         LevelUpOffer::OpeningFirstPick | LevelUpOffer::UnsupportedNonOpeningLevelUp => {
             return Ok(NormalOpeningOfferFacts::UnsupportedNonOpeningLevelUp);
         }
-        LevelUpOffer::NormalLevelUp => {
-            // A bounded Normal level-2 offer must have been reported as explicit
-            // typed unsupported presentation with its immutable facts above; it is
-            // never converted into opening or unsupported non-opening facts.
-            return Err(NormalHostError::MetaMismatch {
-                reason: "normal level-up offer is not an opening first-pick hand",
-            });
-        }
+        LevelUpOffer::NormalLevelUp => return Ok(NormalOpeningOfferFacts::NormalLevelUp),
     }
     let mut choices = Vec::with_capacity(level.offers.len());
     for (position, offer) in level.offers.iter().enumerate() {
@@ -836,6 +863,10 @@ fn opening_offer_from_screen(
     Ok(NormalOpeningOfferFacts::OpeningFirstPick(
         NormalOpeningChoiceFacts { choices },
     ))
+}
+
+fn ui_revision_of(input: &d2s_sim::projection::UiProjectionInput) -> u64 {
+    input.revision.get()
 }
 
 fn carried_ui_revision(frame: &PublishedFrame) -> Option<u64> {
