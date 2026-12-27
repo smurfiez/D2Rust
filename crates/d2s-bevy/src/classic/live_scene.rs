@@ -26,10 +26,14 @@
 //!   [`ClassicFallen1Mode::Nu`] while the accepted animation contract is
 //!   `Unavailable(ActorModeDoesNotDistinguishIdleWalkOrStand)`. This is an
 //!   explicit bounded fixture policy, **not** a source fact for all monsters.
-//!   Attacking actors remain unsupported until an exact typed source attack
-//!   profile/FPS is provided by an accepted contract; requests for `A1`/`A2`
-//!   fail typed and never fall back to `NU`. Unknown actor appearances (for
-//!   example `zombie1`) fail typed; there is no default actor mapping.
+//!   Accepted authoritative `TimedAttack` metadata maps strictly to real
+//!   Classic Fallen1 `A1`/`A2` only after exact profile/layout/rate/event
+//!   validation, using the absolute accepted `frame` verbatim (never a clip
+//!   clock/timer). The motion sidecar remains bounded idle `NU` and can never
+//!   request or override an attack; any other timed/known state, missing or
+//!   mismatched resource metadata fails typed and never falls back to `NU`.
+//!   Unknown actor appearances (for example `zombie1`) fail typed; there is no
+//!   default actor mapping.
 //! * Semantic numeric appearance IDs are not hardcoded here. The host/app
 //!   supplies a [`ClassicLiveSceneProfile`] mapping its own hero and `fallen1`
 //!   numeric visual/variant IDs (for example from `d2s-host` exports) to the
@@ -37,12 +41,15 @@
 //! * Accepted typed animation availability remains exactly as received from
 //!   the presentation bridge on the spawned [`ClassicLiveActorInfo`]
 //!   component: the Normal hero stays `Unavailable(HeroAnimationNotModelled)`
-//!   and the `fallen1` actor stays
-//!   `Unavailable(ActorModeDoesNotDistinguishIdleWalkOrStand)`. Clip playback
-//!   never coerces either value to `Known`, and the presentation clock is
-//!   presentation-only `f64` virtual time (`Time<Virtual>`), never wall clock
-//!   or authoritative simulation time. It pauses while the accepted UI screen
-//!   is `Pause` or `LevelUp` without changing any UI revision.
+//!   and the `fallen1` actor is either
+//!   `Unavailable(ActorModeDoesNotDistinguishIdleWalkOrStand)` (bounded `NU`
+//!   clip policy) or exact source-timed `TimedAttack` (absolute accepted
+//!   frame, no clip clock). Clip playback never coerces either value to
+//!   `Known`; the presentation clock is presentation-only `f64` virtual time
+//!   (`Time<Virtual>`) used only by bounded idle/run clips, never wall clock,
+//!   authoritative simulation time or timed-attack frames. It pauses while
+//!   the accepted UI screen is `Pause` or `LevelUp` without changing any UI
+//!   revision.
 //!
 //! # Placement, facing, depth and camera
 //!
@@ -148,6 +155,7 @@ use bevy::camera::ScalingMode;
 use bevy::prelude::*;
 use bevy::time::Virtual;
 
+use d2s_classic_assets::geometry::PixelSize;
 use d2s_classic_assets::path::AssetRelPath;
 use d2s_classic_assets::{ClassicAssetError, TILE_CELL_HEIGHT, TILE_CELL_WIDTH};
 
@@ -162,16 +170,16 @@ use super::prepared::{
 };
 use super::scene::{atlas_layout_from_prepared, image_from_rgba8};
 use super::visual::{
-    ClassicFallen1Mode, ClassicHeroMode, ClassicLiveAnimationMetadata, ClassicLiveClipClock,
-    ClassicLiveProfile, ClassicLiveResolvedFrame, ClassicResolvedSurface, ClassicSceneError,
-    MAX_CACHED_FRAMES, MAX_CACHED_PAGES, PROBE_FLOOR_GRID_RADIUS,
+    ClassicFallen1Mode, ClassicFrameDiagnostics, ClassicHeroMode, ClassicLiveAnimationMetadata,
+    ClassicLiveClipClock, ClassicLiveProfile, ClassicLiveResolvedFrame, ClassicResolvedSurface,
+    ClassicSceneError, MAX_CACHED_FRAMES, MAX_CACHED_PAGES, PROBE_FLOOR_GRID_RADIUS,
 };
 use crate::presentation::bridge::{FrameRejection, PresentationBridge};
 use crate::presentation::plugin::{MAX_FRAMES_PER_UPDATE, PresentationFrameSource};
 use crate::presentation::view::{
     AnimSemanticView, AnimStateView, AnimationUnavailableView, ClientAnimationView, GenerationId,
-    PresentationEntityId, PresentationPayloadView, SessionId, SnapshotId, Tick, UiScreenClass,
-    UnknownUiScreenId,
+    PresentationEntityId, PresentationPayloadView, SessionId, SnapshotId, Tick,
+    TimedAttackModeView, TimedAttackView, UiScreenClass, UnknownUiScreenId,
 };
 
 /// Maximum live actor sprites in the bounded staged fixture (one Sorceress and
@@ -195,6 +203,101 @@ pub const DEFAULT_LIVE_MOTION_QUEUE_CAPACITY: usize = MAX_LIVE_MOTION_QUEUE_CAPA
 pub const CLASSIC_LIVE_FLOOR_RADIUS: i32 = PROBE_FLOOR_GRID_RADIUS;
 /// Number of floor cells in the bounded radius-8 grid (`17 * 17`).
 pub const CLASSIC_LIVE_FLOOR_CELLS: usize = 289;
+/// Real pinned classic Fallen1 `A1` frames per direction (10 at 25 fps with
+/// event frame 7 in the verified source timing). Source-timed attack
+/// presentation rejects any metadata that disagrees with this layout.
+pub const FALLEN1_ATTACK1_FRAMES_PER_DIRECTION: u32 = 10;
+/// Real pinned classic Fallen1 `A1` event frame.
+pub const FALLEN1_ATTACK1_EVENT_FRAME: u32 = 7;
+/// Real pinned classic Fallen1 `A2` frames per direction (15 at 25 fps with
+/// event frame 8 in the verified source timing).
+pub const FALLEN1_ATTACK2_FRAMES_PER_DIRECTION: u32 = 15;
+/// Real pinned classic Fallen1 `A2` event frame.
+pub const FALLEN1_ATTACK2_EVENT_FRAME: u32 = 8;
+
+/// Typed reason a source-timed attack presentation cannot be mapped to the
+/// bounded real classic Fallen1 `A1`/`A2` resource. Every reason is visible
+/// and never falls back to `NU`, a static pose or an invented clip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ClassicTimedAttackError {
+    /// The accepted protocol timed-attack view fails canonical validation
+    /// (non-reduced/zero fps, frame/clock derivation mismatch, event flag
+    /// mismatch, out-of-range frame/event/clock, or clock at/past completion).
+    InvalidCanonicalState,
+    /// The prepared scene has no metadata entry for this attack profile.
+    MissingMetadata,
+    /// The resource metadata itself is invalid or names another profile.
+    InvalidMetadata,
+    /// The resource metadata carries only a display-only float fps and no
+    /// exact rational source provenance.
+    MissingExactFps,
+    /// Resource metadata does not declare the classic 8-direction layout.
+    DirectionsMismatch,
+    /// Resource metadata/declared layout does not match the pinned classic
+    /// Fallen1 `A1`/`A2` frame count.
+    LayoutMismatch,
+    /// Protocol `frames_per_direction` disagrees with the resource layout.
+    FramesPerDirectionMismatch,
+    /// Resource event map or protocol event frame disagrees with the pinned
+    /// classic Fallen1 attack event frame.
+    EventFrameMismatch,
+    /// Exact rational resource fps is not equivalent to the protocol rate by
+    /// cross-multiplication.
+    FpsMismatch,
+    /// Protocol frame index is outside the validated resource frame bounds.
+    FrameOutOfRange,
+    /// Provider returned a frame/direction/profile/animation identity that
+    /// does not match the validated attack request.
+    ResolvedFrameMismatch,
+    /// Resolved classic frame geometry is empty, malformed or not a real
+    /// packed page region with valid frame box/source rect/trim/page bounds.
+    ResolvedGeometryInvalid,
+}
+
+impl std::fmt::Display for ClassicTimedAttackError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidCanonicalState => f.write_str(
+                "accepted timed attack view fails canonical frame/rate/clock validation",
+            ),
+            Self::MissingMetadata => {
+                f.write_str("no precompiled live metadata exists for the attack profile")
+            }
+            Self::InvalidMetadata => f.write_str(
+                "classic attack resource metadata is invalid or names another profile",
+            ),
+            Self::MissingExactFps => f.write_str(
+                "classic attack resource metadata has no exact rational source fps provenance",
+            ),
+            Self::DirectionsMismatch => f.write_str(
+                "classic attack resource directions disagree with the classic Fallen1 8-direction layout",
+            ),
+            Self::LayoutMismatch => f.write_str(
+                "classic attack resource frame layout disagrees with the pinned Fallen1 A1/A2 layout",
+            ),
+            Self::FramesPerDirectionMismatch => f.write_str(
+                "timed attack frames_per_direction disagrees with the validated resource layout",
+            ),
+            Self::EventFrameMismatch => f.write_str(
+                "timed attack event frame disagrees with the validated classic Fallen1 event map",
+            ),
+            Self::FpsMismatch => f.write_str(
+                "exact rational resource fps is not equivalent to the protocol timed attack rate",
+            ),
+            Self::FrameOutOfRange => {
+                f.write_str("timed attack frame index is outside the validated resource bounds")
+            }
+            Self::ResolvedFrameMismatch => f.write_str(
+                "resolved classic attack frame identity disagrees with the validated timed request",
+            ),
+            Self::ResolvedGeometryInvalid => f.write_str(
+                "resolved classic attack frame geometry is empty or invalid for a real packed Fallen1 frame",
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ClassicTimedAttackError {}
 
 /// Closed set of live profiles precompiled by preparation before sealing the
 /// pack: hero `NU`/`RN` and Fallen1 `NU`/`A1`/`A2`.
@@ -255,10 +358,17 @@ pub enum ClassicLiveSceneError {
     DuplicateLiveActor { role: ClassicLiveActorRole },
     /// The bounded fixture has no Sorceress hero actor.
     MissingHeroActor,
-    /// Attacking Fallen1 modes require an exact typed source attack profile
-    /// with accepted FPS; that contract is not available in this bounded
-    /// fixture, so attacks fail typed instead of falling back to `NU`.
+    /// The motion sidecar requested an attacking Fallen1 mode. The bounded
+    /// sidecar policy remains idle `NU`; attacks are selected only by an
+    /// accepted authoritative `TimedAttack` animation state, never by the
+    /// sidecar, symbolically or by inventing a clip.
     UnsupportedFallen1Attack { mode: ClassicFallen1Mode },
+    /// An accepted source-timed `TimedAttack` cannot be mapped to the exact
+    /// bounded real classic Fallen1 `A1`/`A2` resource.
+    TimedAttack {
+        profile: ClassicLiveProfile,
+        reason: ClassicTimedAttackError,
+    },
     /// Accepted typed animation availability does not match the bounded
     /// fixture actor contract (for example a `Known` attack on `fallen1`).
     AnimationAvailability {
@@ -348,8 +458,13 @@ impl std::fmt::Display for ClassicLiveSceneError {
             }
             Self::UnsupportedFallen1Attack { mode } => write!(
                 f,
-                "live Fallen1 mode {} is unsupported without an exact typed source attack profile/FPS",
+                "live Fallen1 motion sidecar mode {} cannot request or override an attack; only accepted authoritative TimedAttack metadata selects real A1/A2 frames",
                 mode.mode_code()
+            ),
+            Self::TimedAttack { profile, reason } => write!(
+                f,
+                "live classic timed attack profile {} is unsupported: {reason}",
+                profile.profile_name()
             ),
             Self::AnimationAvailability { role, got } => write!(
                 f,
@@ -2058,11 +2173,12 @@ fn ensure_live_visual_asset(
 ///   per cycle), so no integer tick duration can be verified against the
 ///   source metadata without rounding, and only the default animation variant
 ///   is evidenced by this bounded fixture.
-/// * Fallen1 is accepted only as
-///   `Unavailable(ActorModeDoesNotDistinguishIdleWalkOrStand)` (source
-///   `MonsterMode::Normal` with the bounded `NU` policy); any known actor
-///   animation is rejected typed (attacks remain unsupported without an exact
-///   source attack profile/FPS).
+/// * Fallen1 is not handled here: `Unavailable` selects the bounded `NU` loop
+///   and validated `TimedAttack` selects real `A1`/`A2` frames directly (see
+///   `collect_desired_actors`). Any other accepted animation is rejected typed.
+/// * Frame protocol v4 `TimedAttack` is explicitly rejected for the hero here
+///   (typed `AnimationAvailability`), never mapped to NU/idle or rendered as an
+///   invented attack.
 fn bounded_fixture_animation_compatible(
     role: ClassicLiveActorRole,
     animation: ClientAnimationView,
@@ -2078,6 +2194,7 @@ fn bounded_fixture_animation_compatible(
                 AnimationUnavailableView::ActorModeDoesNotDistinguishIdleWalkOrStand,
             ) => false,
             ClientAnimationView::Known(state) => hero_known_state_compatible(state, hero_mode),
+            ClientAnimationView::TimedAttack(_) => false,
         },
         ClassicLiveActorRole::Fallen1 => {
             matches!(
@@ -2105,6 +2222,137 @@ fn hero_known_state_compatible(state: AnimStateView, hero_mode: ClassicHeroMode)
         | AnimSemanticView::Spawn
         | AnimSemanticView::Interact => false,
     }
+}
+
+fn validate_timed_attack_view(
+    view: TimedAttackView,
+    profile: ClassicLiveProfile,
+    metadata: &ClassicLiveAnimationMetadata,
+) -> Result<(), ClassicLiveSceneError> {
+    let fail = |reason| ClassicLiveSceneError::TimedAttack { profile, reason };
+    // Reuse the canonical protocol/client validation (reduced non-zero fps,
+    // bounded action clock, exact derived frame/clamp, event flag coherence and
+    // active-before-completion) instead of duplicating or weakening it.
+    if view.to_client_state().is_none() {
+        return Err(fail(ClassicTimedAttackError::InvalidCanonicalState));
+    }
+    metadata
+        .validate()
+        .map_err(|_| fail(ClassicTimedAttackError::InvalidMetadata))?;
+    if metadata.profile != profile {
+        return Err(fail(ClassicTimedAttackError::InvalidMetadata));
+    }
+    let Some(mode) = profile.fallen1_mode() else {
+        return Err(fail(ClassicTimedAttackError::InvalidMetadata));
+    };
+    let (layout_frames, layout_event) = match mode {
+        ClassicFallen1Mode::Attack1 => (
+            FALLEN1_ATTACK1_FRAMES_PER_DIRECTION,
+            FALLEN1_ATTACK1_EVENT_FRAME,
+        ),
+        ClassicFallen1Mode::Attack2 => (
+            FALLEN1_ATTACK2_FRAMES_PER_DIRECTION,
+            FALLEN1_ATTACK2_EVENT_FRAME,
+        ),
+        ClassicFallen1Mode::Nu => {
+            return Err(fail(ClassicTimedAttackError::InvalidMetadata));
+        }
+    };
+    if metadata.directions() != ClassicLiveActorRole::Fallen1.directions() {
+        return Err(fail(ClassicTimedAttackError::DirectionsMismatch));
+    }
+    if metadata.frames_per_direction() != layout_frames {
+        return Err(fail(ClassicTimedAttackError::LayoutMismatch));
+    }
+    if view.frames_per_direction != layout_frames
+        || view.frames_per_direction != metadata.frames_per_direction()
+    {
+        return Err(fail(ClassicTimedAttackError::FramesPerDirectionMismatch));
+    }
+    if metadata.events().len() != 1 || metadata.events().get(&layout_event) != Some(&1) {
+        return Err(fail(ClassicTimedAttackError::EventFrameMismatch));
+    }
+    if view.event_frame != layout_event {
+        return Err(fail(ClassicTimedAttackError::EventFrameMismatch));
+    }
+    let Some(exact) = metadata.exact_frame_rate() else {
+        return Err(fail(ClassicTimedAttackError::MissingExactFps));
+    };
+    let meta_numerator = u32::try_from(exact.numerator())
+        .map_err(|_| fail(ClassicTimedAttackError::InvalidMetadata))?;
+    let meta_denominator = u32::try_from(exact.denominator())
+        .map_err(|_| fail(ClassicTimedAttackError::InvalidMetadata))?;
+    let left = u128::from(meta_numerator)
+        .checked_mul(u128::from(view.fps_denominator))
+        .ok_or_else(|| fail(ClassicTimedAttackError::InvalidMetadata))?;
+    let right = u128::from(view.fps_numerator)
+        .checked_mul(u128::from(meta_denominator))
+        .ok_or_else(|| fail(ClassicTimedAttackError::InvalidMetadata))?;
+    if left != right {
+        return Err(fail(ClassicTimedAttackError::FpsMismatch));
+    }
+    if view.frame >= metadata.frames_per_direction() {
+        return Err(fail(ClassicTimedAttackError::FrameOutOfRange));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_timed_attack_resolved_frame(
+    resolved: &ClassicLiveResolvedFrame,
+    profile: ClassicLiveProfile,
+    direction: u8,
+    order_index: u8,
+    frame: u32,
+    metadata: &ClassicLiveAnimationMetadata,
+) -> Result<(), ClassicLiveSceneError> {
+    let fail = |reason| ClassicLiveSceneError::TimedAttack { profile, reason };
+    if resolved.profile != profile
+        || resolved.key.profile != profile
+        || resolved.key.direction != direction
+        || resolved.key.frame != frame
+        || resolved.direction_order_index != order_index
+    {
+        return Err(fail(ClassicTimedAttackError::ResolvedFrameMismatch));
+    }
+    if resolved.animation != *metadata || resolved.animation.validate().is_err() {
+        return Err(fail(ClassicTimedAttackError::ResolvedFrameMismatch));
+    }
+    if !resolved.fps.is_finite() || resolved.fps <= 0.0 {
+        return Err(fail(ClassicTimedAttackError::ResolvedGeometryInvalid));
+    }
+    if resolved.width == 0
+        || resolved.height == 0
+        || !resolved.center_offset.x.is_finite()
+        || !resolved.center_offset.y.is_finite()
+    {
+        return Err(fail(ClassicTimedAttackError::ResolvedGeometryInvalid));
+    }
+    let ClassicFrameDiagnostics::Packed {
+        source_rect,
+        trim,
+        frame_box,
+        page_size,
+    } = &resolved.diagnostics
+    else {
+        return Err(fail(ClassicTimedAttackError::ResolvedGeometryInvalid));
+    };
+    let page_size = PixelSize::new(page_size.0, page_size.1);
+    if frame_box.validate().is_err()
+        || !source_rect.is_within(page_size)
+        || trim.width == 0
+        || trim.height == 0
+        || !frame_box.contains_trim(*trim)
+    {
+        return Err(fail(ClassicTimedAttackError::ResolvedGeometryInvalid));
+    }
+    let ClassicResolvedSurface::PageRegion { page, source } = &resolved.surface else {
+        return Err(fail(ClassicTimedAttackError::ResolvedGeometryInvalid));
+    };
+    if *source != *source_rect || page.width != page_size.width || page.height != page_size.height {
+        return Err(fail(ClassicTimedAttackError::ResolvedGeometryInvalid));
+    }
+    Ok(())
 }
 
 struct DesiredActor {
@@ -2164,7 +2412,8 @@ fn collect_desired_actors(
             }
         }
         let animation = entity.animation();
-        let live_profile = match role {
+        let mut timed_attack: Option<TimedAttackView> = None;
+        let (live_profile, frame) = match role {
             ClassicLiveActorRole::Hero => {
                 if !bounded_fixture_animation_compatible(
                     role,
@@ -2177,25 +2426,69 @@ fn collect_desired_actors(
                         got: animation,
                     });
                 }
-                ClassicLiveProfile::sorceress_empty(sidecar.hero_mode)
+                let live_profile = ClassicLiveProfile::sorceress_empty(sidecar.hero_mode);
+                let metadata = prepared.animation_metadata(live_profile).ok_or(
+                    ClassicLiveSceneError::MissingAnimationMetadata {
+                        profile: live_profile,
+                    },
+                )?;
+                let sequence = animation.sequence();
+                let clip = state.clips.entry(id).or_default();
+                let frame = clip.update(metadata, sequence, elapsed_seconds)?;
+                (live_profile, frame)
             }
-            ClassicLiveActorRole::Fallen1 => match sidecar.fallen1_mode {
-                ClassicFallen1Mode::Nu => {
-                    if !bounded_fixture_animation_compatible(
-                        role,
-                        animation,
-                        sidecar.hero_mode,
-                        sidecar.fallen1_mode,
-                    ) {
+            ClassicLiveActorRole::Fallen1 => {
+                // The sidecar policy stays bounded idle `NU`: it can never
+                // request/select attack mode or override real TimedAttack data.
+                if sidecar.fallen1_mode != ClassicFallen1Mode::Nu {
+                    return Err(ClassicLiveSceneError::UnsupportedFallen1Attack {
+                        mode: sidecar.fallen1_mode,
+                    });
+                }
+                match animation {
+                    ClientAnimationView::Unavailable(
+                        AnimationUnavailableView::ActorModeDoesNotDistinguishIdleWalkOrStand,
+                    ) => {
+                        let live_profile = ClassicLiveProfile::fallen1(ClassicFallen1Mode::Nu);
+                        let metadata = prepared.animation_metadata(live_profile).ok_or(
+                            ClassicLiveSceneError::MissingAnimationMetadata {
+                                profile: live_profile,
+                            },
+                        )?;
+                        let sequence = animation.sequence();
+                        let clip = state.clips.entry(id).or_default();
+                        let frame = clip.update(metadata, sequence, elapsed_seconds)?;
+                        (live_profile, frame)
+                    }
+                    ClientAnimationView::TimedAttack(view) => {
+                        let mode = match view.mode {
+                            TimedAttackModeView::A1 => ClassicFallen1Mode::Attack1,
+                            TimedAttackModeView::A2 => ClassicFallen1Mode::Attack2,
+                        };
+                        let live_profile = ClassicLiveProfile::fallen1(mode);
+                        let metadata = prepared.animation_metadata(live_profile).ok_or(
+                            ClassicLiveSceneError::TimedAttack {
+                                profile: live_profile,
+                                reason: ClassicTimedAttackError::MissingMetadata,
+                            },
+                        )?;
+                        validate_timed_attack_view(view, live_profile, metadata)?;
+                        // Source-timed attack frames are absolute accepted
+                        // frames; the presentation clip kernel is never
+                        // selected, advanced or reset for them. Drop any
+                        // stale idle playhead so a later idle resumes cleanly.
+                        state.clips.remove(&id);
+                        timed_attack = Some(view);
+                        (live_profile, view.frame)
+                    }
+                    other => {
                         return Err(ClassicLiveSceneError::AnimationAvailability {
                             role,
-                            got: animation,
+                            got: other,
                         });
                     }
-                    ClassicLiveProfile::fallen1(ClassicFallen1Mode::Nu)
                 }
-                mode => return Err(ClassicLiveSceneError::UnsupportedFallen1Attack { mode }),
-            },
+            }
         };
         let metadata = prepared.animation_metadata(live_profile).ok_or(
             ClassicLiveSceneError::MissingAnimationMetadata {
@@ -2217,9 +2510,6 @@ fn collect_desired_actors(
                 }),
             ));
         }
-        let sequence = animation.sequence();
-        let clip = state.clips.entry(id).or_default();
-        let frame = clip.update(metadata, sequence, elapsed_seconds)?;
         let resolved = prepared
             .with_provider(|provider| {
                 provider.resolve_live_frame(live_profile, facing.sprite_direction, frame)
@@ -2241,6 +2531,16 @@ fn collect_desired_actors(
                 got_direction: resolved.key.direction,
                 got_frame: resolved.key.frame,
             });
+        }
+        if let Some(view) = timed_attack {
+            validate_timed_attack_resolved_frame(
+                &resolved,
+                live_profile,
+                facing.sprite_direction,
+                facing.order_index,
+                view.frame,
+                metadata,
+            )?;
         }
         let visual = ensure_live_visual_asset(&resolved, state, assets.images, assets.atlases)?;
         let logical_center = foot.checked_add(resolved.center_offset)?;
@@ -2645,6 +2945,111 @@ mod tests {
         clip.clear();
         assert_eq!(clip.select_count(), 0);
         assert!(clip.clock().is_none());
+    }
+
+    #[test]
+    fn timed_attack_renderer_validation_rejects_noncanonical_and_fps_mismatch() {
+        let profile = ClassicLiveProfile::fallen1(ClassicFallen1Mode::Attack1);
+        let metadata = ClassicLiveAnimationMetadata::new(
+            profile,
+            "fallen1-A1".to_string(),
+            8,
+            10,
+            25.0,
+            d2s_classic_assets::FrameEvents::from([(7, 1)]),
+        )
+        .unwrap()
+        .with_exact_source_fps(d2s_classic_assets::manifest::ExactSourceFps::new(25, 1).unwrap())
+        .unwrap();
+        let valid = TimedAttackView {
+            mode: TimedAttackModeView::A1,
+            fps_numerator: 25,
+            fps_denominator: 1,
+            action_clock_units: 9_000,
+            frame: 7,
+            frames_per_direction: 10,
+            event_frame: 7,
+            event_fired: true,
+        };
+        assert!(validate_timed_attack_view(valid, profile, &metadata).is_ok());
+        for (name, invalid) in [
+            (
+                "non-reduced",
+                TimedAttackView {
+                    fps_numerator: 50,
+                    fps_denominator: 2,
+                    ..valid
+                },
+            ),
+            (
+                "zero fps",
+                TimedAttackView {
+                    fps_numerator: 0,
+                    ..valid
+                },
+            ),
+            (
+                "completion",
+                TimedAttackView {
+                    action_clock_units: 12_000,
+                    frame: 9,
+                    ..valid
+                },
+            ),
+            ("frame mismatch", TimedAttackView { frame: 6, ..valid }),
+            (
+                "event mismatch",
+                TimedAttackView {
+                    event_fired: false,
+                    ..valid
+                },
+            ),
+        ] {
+            assert!(
+                matches!(
+                    validate_timed_attack_view(invalid, profile, &metadata),
+                    Err(ClassicLiveSceneError::TimedAttack {
+                        reason: ClassicTimedAttackError::InvalidCanonicalState,
+                        ..
+                    })
+                ),
+                "{name}"
+            );
+        }
+        let fps_mismatch = ClassicLiveAnimationMetadata::new(
+            profile,
+            "fallen1-A1".to_string(),
+            8,
+            10,
+            30.0,
+            d2s_classic_assets::FrameEvents::from([(7, 1)]),
+        )
+        .unwrap()
+        .with_exact_source_fps(d2s_classic_assets::manifest::ExactSourceFps::new(30, 1).unwrap())
+        .unwrap();
+        assert!(matches!(
+            validate_timed_attack_view(valid, profile, &fps_mismatch),
+            Err(ClassicLiveSceneError::TimedAttack {
+                reason: ClassicTimedAttackError::FpsMismatch,
+                ..
+            })
+        ));
+        let missing_exact = ClassicLiveAnimationMetadata::new(
+            profile,
+            "fallen1-A1".to_string(),
+            8,
+            10,
+            25.0,
+            d2s_classic_assets::FrameEvents::from([(7, 1)]),
+        )
+        .unwrap();
+        assert!(matches!(
+            validate_timed_attack_view(valid, profile, &missing_exact),
+            Err(ClassicLiveSceneError::TimedAttack {
+                reason: ClassicTimedAttackError::MissingExactFps,
+                ..
+            })
+        ));
     }
 
     #[test]

@@ -51,8 +51,15 @@
 //!   preserving variant, sequence, elapsed and optional duration ticks (zero
 //!   duration is rejected explicitly); `ClientAnimation::Unavailable` maps its
 //!   closed reason to the typed [`AnimationUnavailableView`] and is never
-//!   converted into `Idle` or another fallback pose. Optional update facets
-//!   preserve `None` as "unchanged" for both Known and Unavailable.
+//!   converted into `Idle` or another fallback pose; frame protocol v4
+//!   `ClientAnimation::TimedAttack` maps losslessly to
+//!   [`ClientAnimationView::TimedAttack`] with exact A1/A2 mode, reduced fps
+//!   rational, 30,000-units/second source action clock, derived frame, frames
+//!   per direction, event frame and event-fired flag (never rounded into
+//!   `AnimStateView` ticks or coerced to a fallback). This is typed propagation
+//!   of protocol/host presentation availability, not live Classic attack
+//!   rendering acceptance. Optional update facets preserve `None` as
+//!   "unchanged" for Known, Unavailable and TimedAttack.
 //! - UI screens map through one canonical [`UiScreenClass`] table. Every
 //!   present screen (`MainMenu`, `Hud`, `LevelUp`, `Pause`, `Death`) is distinct
 //!   from `None`; HUD values and level-up card offers (including opaque
@@ -86,7 +93,7 @@ use d2s_client_api::{
     HudUi, Position, PresentationEntity, PresentationEntityId as ClientEntityId, PresentationEvent,
     PresentationResumeCheckpoint, PresentationResumeError, PublishedFrame, ResumeBoundary,
     SessionId as ClientSessionId, SnapshotId as ClientSnapshotId, Tick as ClientTick,
-    UI_SCHEMA_VERSION, UiScreen, UiSnapshot, UiTextId,
+    TimedAttackError, TimedAttackMode, UI_SCHEMA_VERSION, UiScreen, UiSnapshot, UiTextId,
 };
 
 use super::plugin::PresentationFrameCursor;
@@ -95,9 +102,9 @@ use super::view::{
     ClientAnimationView, CosmeticEventKind, CosmeticEventPayloadView, CosmeticEventView, DeltaView,
     EntityUpdateView, FacingView, FrameHeaderView, GenerationId, HudUiView, KeyframeView,
     PositionView, PresentationEntityId, PresentationEntityView, PresentationFrameView,
-    PresentationPayloadView, SessionId, SnapshotId, Tick, TickDurationView, UiScreenClass,
-    UiScreenSemanticView, UiSnapshotView, UiTextIdView, UnknownUiScreenId, VerifiedPayloadDigest,
-    VisualIdView,
+    PresentationPayloadView, SessionId, SnapshotId, Tick, TickDurationView, TimedAttackModeView,
+    TimedAttackView, UiScreenClass, UiScreenSemanticView, UiSnapshotView, UiTextIdView,
+    UnknownUiScreenId, VerifiedPayloadDigest, VisualIdView,
 };
 
 /// Maximum number of sealed frame handles accepted by
@@ -167,6 +174,15 @@ pub enum ClientMapError {
         /// Generation of the offending entity.
         generation: u32,
     },
+    /// A source-timed attack state failed exact timing validation.
+    InvalidTimedAttackAnimation {
+        /// Presentation slot of the offending entity.
+        slot: u32,
+        /// Generation of the offending entity.
+        generation: u32,
+        /// Exact protocol validation error.
+        error: TimedAttackError,
+    },
     /// An entity update carried no changed facet.
     EmptyEntityUpdate {
         /// Presentation slot of the offending entity.
@@ -218,6 +234,14 @@ impl fmt::Display for ClientMapError {
             Self::InvalidAnimationDuration { slot, generation } => write!(
                 f,
                 "animation for entity {generation}:{slot} has zero duration ticks"
+            ),
+            Self::InvalidTimedAttackAnimation {
+                slot,
+                generation,
+                error,
+            } => write!(
+                f,
+                "timed attack animation for entity {generation}:{slot} is invalid: {error}"
             ),
             Self::EmptyEntityUpdate { slot, generation } => {
                 write!(
@@ -1023,6 +1047,28 @@ fn map_animation(
         ClientAnimation::Unavailable(reason) => Ok(ClientAnimationView::Unavailable(
             map_animation_unavailable(*reason),
         )),
+        ClientAnimation::TimedAttack(state) => {
+            state
+                .validate()
+                .map_err(|error| ClientMapError::InvalidTimedAttackAnimation {
+                    slot: entity.slot,
+                    generation: entity.generation.get(),
+                    error,
+                })?;
+            Ok(ClientAnimationView::TimedAttack(TimedAttackView {
+                mode: match state.mode {
+                    TimedAttackMode::A1 => TimedAttackModeView::A1,
+                    TimedAttackMode::A2 => TimedAttackModeView::A2,
+                },
+                fps_numerator: state.frame_rate.numerator,
+                fps_denominator: state.frame_rate.denominator,
+                action_clock_units: state.action_clock_units,
+                frame: state.frame,
+                frames_per_direction: state.frames_per_direction,
+                event_frame: state.event_frame,
+                event_fired: state.event_fired,
+            }))
+        }
     }
 }
 
@@ -1231,13 +1277,14 @@ mod tests {
     use bevy::time::TimeUpdateStrategy;
     use d2s_client_api::{
         AnimSemantic, AnimState, AnimationUnavailable, Appearance, CANONICAL_TICK_DURATION,
-        CardOfferUi, ClientAnimation, Delta, EntityUpdate, FRAME_SCHEMA_VERSION, Facing,
-        FixedCoord, FloatingTextId, Frame, FrameBody, FrameHeader, FramePublisher,
-        GenerationId as ClientGenerationId, HudUi, Keyframe, LevelUpUi, Position,
+        CardOfferUi, ClientAnimation, ClientTimedAttackState, Delta, EntityUpdate,
+        FRAME_SCHEMA_VERSION, Facing, FixedCoord, FloatingTextId, Frame, FrameBody, FrameHeader,
+        FramePublisher, GenerationId as ClientGenerationId, HudUi, Keyframe, LevelUpUi, Position,
         PresentationEntity, PresentationEntityId as ClientEntityId, PresentationEvent,
         ProjectedEntity, ProjectionAdapter, ProtocolError, ReadOnlyProjectionView,
         SessionId as ClientSessionId, SnapshotId as ClientSnapshotId, SoundId, Tick as ClientTick,
-        TickDuration as ClientTickDuration, UiScreen, UiSnapshot, UiTextId, VisualId,
+        TickDuration as ClientTickDuration, TimedAttackFrameRate, UiScreen, UiSnapshot, UiTextId,
+        VisualId,
     };
 
     use super::*;
@@ -1481,7 +1528,7 @@ mod tests {
             ),
         );
         assert_eq!(source_frame.header().schema, FRAME_SCHEMA_VERSION);
-        assert_eq!(FRAME_SCHEMA_VERSION, 3);
+        assert_eq!(FRAME_SCHEMA_VERSION, 4);
         assert_eq!(PRESENTATION_VIEW_SCHEMA_VERSION, 1);
 
         let (source, _state) = QueueSource::new(vec![source_frame.clone()]);
@@ -2206,6 +2253,195 @@ mod tests {
             ClientAnimationView::Known(AnimStateView::idle(1))
         );
         assert_eq!(bridge.accepted_frame_count(), 2);
+    }
+
+    #[test]
+    fn timed_attack_animation_maps_exact_and_delta_none_preserves_timed_state() {
+        let generation = ClientGenerationId::new(1);
+        let a1_state = ClientTimedAttackState::new(
+            TimedAttackMode::A1,
+            TimedAttackFrameRate::new(25, 1).unwrap(),
+            10,
+            7,
+            9_000,
+        )
+        .unwrap();
+        let a2_state = ClientTimedAttackState::new(
+            TimedAttackMode::A2,
+            TimedAttackFrameRate::new(25, 1).unwrap(),
+            15,
+            8,
+            10_000,
+        )
+        .unwrap();
+        let next_a2_state = ClientTimedAttackState::new(
+            TimedAttackMode::A2,
+            TimedAttackFrameRate::new(25, 1).unwrap(),
+            15,
+            8,
+            11_000,
+        )
+        .unwrap();
+        let mut timed_a1 = client_entity(0, generation, 0);
+        timed_a1.animation = ClientAnimation::timed_attack(a1_state);
+        let mut timed_a2 = client_entity(1, generation, 65_536);
+        timed_a2.animation = ClientAnimation::timed_attack(a2_state);
+        let source_keyframe = seal_keyframe(
+            61,
+            1,
+            1,
+            0,
+            Keyframe::new(vec![timed_a1, timed_a2], UiSnapshot::new(1, sample_hud(80))),
+        );
+        let mut update_position = EntityUpdate::new(client_id(0, 1));
+        update_position.position = Some(Position::from_raw(65_536, 0));
+        let mut update_timed = EntityUpdate::new(client_id(1, 1));
+        update_timed.animation = Some(ClientAnimation::timed_attack(next_a2_state));
+        let source_delta = seal_delta(
+            61,
+            1,
+            2,
+            1,
+            1,
+            Delta {
+                spawns: Vec::new(),
+                updates: vec![update_position, update_timed],
+                retired: Vec::new(),
+                cosmetic_events: Vec::new(),
+                ui: None,
+            },
+        );
+
+        let a1_view = ClientAnimationView::TimedAttack(TimedAttackView {
+            mode: TimedAttackModeView::A1,
+            fps_numerator: 25,
+            fps_denominator: 1,
+            action_clock_units: 9_000,
+            frame: 7,
+            frames_per_direction: 10,
+            event_frame: 7,
+            event_fired: true,
+        });
+        let a2_view = ClientAnimationView::TimedAttack(TimedAttackView {
+            mode: TimedAttackModeView::A2,
+            fps_numerator: 25,
+            fps_denominator: 1,
+            action_clock_units: 10_000,
+            frame: 8,
+            frames_per_direction: 15,
+            event_frame: 8,
+            event_fired: true,
+        });
+        let next_a2_view = ClientAnimationView::TimedAttack(TimedAttackView {
+            mode: TimedAttackModeView::A2,
+            fps_numerator: 25,
+            fps_denominator: 1,
+            action_clock_units: 11_000,
+            frame: 9,
+            frames_per_direction: 15,
+            event_frame: 8,
+            event_fired: true,
+        });
+        assert_eq!(
+            a1_view.timed_attack_state(),
+            Some(TimedAttackView {
+                mode: TimedAttackModeView::A1,
+                fps_numerator: 25,
+                fps_denominator: 1,
+                action_clock_units: 9_000,
+                frame: 7,
+                frames_per_direction: 10,
+                event_frame: 7,
+                event_fired: true,
+            })
+        );
+        assert!(a1_view.is_valid());
+        assert!(a2_view.is_valid());
+        assert!(next_a2_view.is_valid());
+        assert_eq!(a1_view.sequence(), None);
+        assert_eq!(a1_view.known_state(), None);
+        assert_eq!(a1_view.unavailable_reason(), None);
+
+        let (source, state) = QueueSource::new(vec![source_keyframe]);
+        let mut adapter = ClientFrameAdapter::new(source);
+        let mut bridge = PresentationBridge::new();
+        let keyframe_view = adapter.next_validated_frame().unwrap();
+        let PresentationPayloadView::Keyframe(keyframe) = &keyframe_view.payload else {
+            panic!("expected keyframe payload");
+        };
+        assert_eq!(keyframe.entities[0].animation, a1_view);
+        assert_eq!(keyframe.entities[1].animation, a2_view);
+        assert_eq!(
+            bridge.apply_frame(keyframe_view).unwrap(),
+            FrameOutcome::AppliedKeyframe {
+                lifecycle_reset: true,
+                entity_count: 2,
+            }
+        );
+
+        state.lock().unwrap().frames.push_back(source_delta);
+        let delta_view = adapter.next_validated_frame().expect("timed delta maps");
+        let PresentationPayloadView::Delta(delta) = &delta_view.payload else {
+            panic!("expected delta payload");
+        };
+        // Position-only update leaves `animation: None` so the exact timed
+        // state is preserved; an explicit timed facet is a real typed change.
+        assert_eq!(delta.updates[0].position, Some(PositionView::new(1.0, 0.0)));
+        assert_eq!(delta.updates[0].animation, None);
+        assert_eq!(delta.updates[1].animation, Some(next_a2_view));
+        assert_eq!(
+            bridge.apply_frame(delta_view).unwrap(),
+            FrameOutcome::AppliedDelta {
+                spawned: 0,
+                updated: 2,
+                retired: 0,
+            }
+        );
+        let id0 = PresentationEntityId {
+            slot: 0,
+            generation: GenerationId(1),
+        };
+        let id1 = PresentationEntityId {
+            slot: 1,
+            generation: GenerationId(1),
+        };
+        assert_approx(bridge.entity(id0).unwrap().position().x, 1.0);
+        assert_eq!(bridge.entity(id0).unwrap().animation(), a1_view);
+        assert_eq!(bridge.entity(id1).unwrap().animation(), next_a2_view);
+
+        // Adapter-side conversion still validates canonical timed state
+        // explicitly and returns a typed error rather than a mapped view.
+        let invalid_state = ClientTimedAttackState {
+            frame: 6,
+            ..a1_state
+        };
+        assert_eq!(
+            map_animation(
+                &ClientAnimation::timed_attack(invalid_state),
+                client_id(7, 2),
+            ),
+            Err(ClientMapError::InvalidTimedAttackAnimation {
+                slot: 7,
+                generation: 2,
+                error: TimedAttackError::FrameMismatch {
+                    found: 6,
+                    expected: 7,
+                },
+            })
+        );
+        let mut out_of_range = a1_state;
+        out_of_range.action_clock_units = i64::MAX;
+        assert!(matches!(
+            map_animation(
+                &ClientAnimation::timed_attack(out_of_range),
+                client_id(7, 2),
+            ),
+            Err(ClientMapError::InvalidTimedAttackAnimation {
+                slot: 7,
+                generation: 2,
+                error: TimedAttackError::ActionClockOutOfRange { units: i64::MAX },
+            })
+        ));
     }
 
     fn assert_idempotent_delta_replay(

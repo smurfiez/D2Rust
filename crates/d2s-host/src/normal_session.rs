@@ -45,8 +45,8 @@
 //!    adopted controller already published at the same fresh authority boundary
 //!    (the first sequence may then be greater than 1, and no session,
 //!    generation, slot or authority state is reset). A publication failure (for
-//!    example the exact `UnsupportedActorAttackAnimation` error for a staged
-//!    actor in verified `Attack` mode) is propagated unchanged and is atomic for
+//!    example a genuine typed actor-attack timing incompatibility or invalid
+//!    hero animation facts) is propagated unchanged and is atomic for
 //!    publication only: publisher history, last sealed frame and the session
 //!    cursor are untouched and no stale step is returned, while authoritative
 //!    state remains whatever the earlier stages of that window committed.
@@ -201,11 +201,11 @@ pub enum NormalSessionError {
     ///   these tick-execution errors, and the session neither restores nor
     ///   resets it itself.
     Advance(SimError),
-    /// Paired presentation publication failed atomically (for example the exact
-    /// actor attack animation boundary). Authoritative controller state is
-    /// whatever the earlier stages of this window committed; publisher history,
-    /// the last sealed frame and the session presentation cursor are unchanged,
-    /// and no stale step is returned.
+    /// Paired presentation publication failed atomically (for example a genuine
+    /// typed actor attack timing incompatibility or invalid animation facts).
+    /// Authoritative controller state is whatever the earlier stages of this
+    /// window committed; publisher history, the last sealed frame and the
+    /// session presentation cursor are unchanged, and no stale step is returned.
     Presentation(NormalHostError),
 }
 

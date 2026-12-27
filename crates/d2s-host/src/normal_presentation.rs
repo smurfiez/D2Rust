@@ -55,13 +55,17 @@
 //!   (`scenario`, `staged_fixture`, and `NormalFixtureOpening`), preserving
 //!   `CanonicalFirstHand` versus `PinnedOpeningSkill(_)`; it is absent when no
 //!   bounded staged world is active;
-//! - a Normal staged actor entering verified `Attack` mode has no truthful
-//!   canonical 30 Hz `AnimState` conversion yet, so publication fails with the
-//!   exact existing
-//!   [`NormalProjectionError::UnsupportedActorAttackAnimation`] payload carried
-//!   through `NormalHostError::Projection`; the transaction is atomic, leaving
-//!   the controller save/ledger/RNG/UI, publisher history and last sealed frame
-//!   untouched and never returning a stale frame as the current snapshot;
+//! - a Normal staged actor in verified `Attack` mode is published losslessly as
+//!   frame protocol v4 `ClientAnimation::TimedAttack` metadata (A1/A2, reduced
+//!   25 fps rational, exact source action clock at 30,000 units/second, derived
+//!   frame, frames per direction, event frame and event-fired flag). The paired
+//!   factory carries that exact metadata through keyframes/deltas without
+//!   guessing fps, rounding into fake 30 Hz `duration_ticks`, interpolating,
+//!   resetting on pause or inventing an attack-start serial; genuine source
+//!   incompatibilities remain typed publication errors. This is protocol/host
+//!   presentation availability only, NOT live Classic attack rendering
+//!   acceptance; the bounded Classic live scene still decides its own profile
+//!   compatibility explicitly;
 //! - no opening-card pick is converted into a skill cast, and no wall clock,
 //!   renderer state, Bevy dependency or host tick loop is introduced.
 
@@ -360,14 +364,16 @@ impl NormalController {
 /// step: the sealed `Arc<PublishedFrame>` returned by
 /// `NormalController::publish_frame(&NormalAnimationFacts::new())` plus typed
 /// sidecar facts captured from the same immutable authoritative view before
-/// publication.
+/// publication. Verified `Attack` actors carry exact frame protocol v4
+/// `ClientAnimation::TimedAttack` state (protocol/host availability only, not
+/// live Classic attack rendering acceptance).
 ///
 /// The controller's authoritative state, RNG, save/ledger and UI revision are
 /// never mutated by the factory; only the existing publisher/projection stream
-/// advances through `publish_frame`. Any publication error (for example the
-/// exact typed `UnsupportedActorAttackAnimation` error for a staged actor in
-/// verified `Attack` mode) is propagated unchanged and atomically leaves the
-/// last sealed frame and all controller state intact, because `publish_frame`
+/// advances through `publish_frame`. Any publication error (for example a
+/// genuine typed source attack timing incompatibility or invalid hero
+/// animation facts) is propagated unchanged and atomically leaves the last
+/// sealed frame and all controller state intact, because `publish_frame`
 /// commits only after projection/publication validation succeeds. After that
 /// publication commits, the sealed frame header session/generation/tick and a
 /// fresh [`NormalController::frame_meta`] read are checked against the captured
@@ -414,8 +420,9 @@ pub fn publish_normal_presentation(
 
     // Publication delegates entirely to the existing public Normal controller
     // path with empty animation facts: hero animation stays the authoritative
-    // typed Unavailable(HeroAnimationNotModelled), and unsupported attack
-    // timing fails with its exact typed error before any frame is committed.
+    // typed Unavailable(HeroAnimationNotModelled), while verified Attack actors
+    // carry exact v4 TimedAttack metadata; genuine source incompatibilities fail
+    // with their exact typed error before any frame is committed.
     let frame = controller.publish_frame(&NormalAnimationFacts::new())?;
     let sealed_meta = controller.frame_meta()?;
 

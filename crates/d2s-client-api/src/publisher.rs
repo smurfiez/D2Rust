@@ -253,10 +253,11 @@ fn validate_routine_cadence(tick: Tick, due: Option<Tick>) -> Result<u64, Publis
 ///
 /// The checkpoint is never a mutable game state or controller: it is
 /// presentation data only. Entities carry the typed
-/// [`crate::ClientAnimation`] availability (`Known` or explicit `Unavailable`)
-/// and restore preserves that exact state. A restore refuses inconsistent
-/// checkpoints with a typed [`PublishError::InvalidCheckpoint`] instead of
-/// silently resetting sequence/slots or fabricating animation.
+/// [`crate::ClientAnimation`] availability (`Known`, explicit `Unavailable` or
+/// exact `TimedAttack` metadata) and restore preserves that exact state. A
+/// restore refuses inconsistent checkpoints with a typed
+/// [`PublishError::InvalidCheckpoint`] instead of silently resetting
+/// sequence/slots or fabricating animation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PublisherCheckpoint {
     pub session: SessionId,

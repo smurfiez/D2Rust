@@ -25,6 +25,7 @@ use d2s_bevy::{
     CLASSIC_PROBE_VISUAL_FALLEN1, CLASSIC_PROBE_VISUAL_SORCERESS, ClassicFrameKey,
     ClassicFrameResolver, ClassicVisualProfile, MAX_CACHED_FRAMES, MAX_CACHED_PAGES,
 };
+use d2s_classic_assets::manifest::ExactSourceFps;
 use d2s_classic_assets::{
     AssetRelPath, ClassicAssetError, DirectionLut, FrameBox, FrameEvents, GearBinLimits,
     GearBinSheet, GearClassManifest, GearClassProfile, GearComposeError, GearComposeLimits,
@@ -357,6 +358,7 @@ fn live_clip_clock_is_fractional_bounded_forward_only_and_resets_on_mode_change(
             directions: 16,
             frames_per_direction: 8,
             fps: 12.5,
+            fps_exact: None,
             events: FrameEvents::new(),
         },
         ClassicLiveAnimationMetadata {
@@ -366,6 +368,7 @@ fn live_clip_clock_is_fractional_bounded_forward_only_and_resets_on_mode_change(
             directions: 16,
             frames_per_direction: 8,
             fps: 12.5,
+            fps_exact: None,
             events: FrameEvents::new(),
         },
         ClassicLiveAnimationMetadata {
@@ -375,6 +378,7 @@ fn live_clip_clock_is_fractional_bounded_forward_only_and_resets_on_mode_change(
             directions: 16,
             frames_per_direction: 0,
             fps: 12.5,
+            fps_exact: None,
             events: FrameEvents::new(),
         },
         ClassicLiveAnimationMetadata {
@@ -384,6 +388,7 @@ fn live_clip_clock_is_fractional_bounded_forward_only_and_resets_on_mode_change(
             directions: 16,
             frames_per_direction: 8,
             fps: 0.0,
+            fps_exact: None,
             events: FrameEvents::new(),
         },
         ClassicLiveAnimationMetadata {
@@ -393,6 +398,7 @@ fn live_clip_clock_is_fractional_bounded_forward_only_and_resets_on_mode_change(
             directions: 16,
             frames_per_direction: 8,
             fps: 12.5,
+            fps_exact: None,
             events: BTreeMap::from([(8, 1)]),
         },
         ClassicLiveAnimationMetadata {
@@ -402,6 +408,7 @@ fn live_clip_clock_is_fractional_bounded_forward_only_and_resets_on_mode_change(
             directions: 16,
             frames_per_direction: 8,
             fps: 12.5,
+            fps_exact: None,
             events: BTreeMap::from([(0, 0)]),
         },
     ] {
@@ -587,6 +594,10 @@ fn synthetic_fallen_live_modes_cache_independently_and_never_fallback_to_nu() {
     assert_eq!(a1.animation.animation_key(), "fallen1-A1");
     assert_eq!(a1.animation.fps, 25.0);
     assert_eq!(a1.animation.events(), &FrameEvents::from([(1, 1)]));
+    assert_eq!(
+        a1.animation.exact_frame_rate(),
+        Some(ExactSourceFps::new(25, 1).unwrap())
+    );
     assert_eq!(a1.expected_event(1), Some(1));
     assert_eq!(a1.expected_event(0), None);
     assert_eq!(a1.expected_event(2), None);
@@ -1495,6 +1506,14 @@ fn real_classic_live_poses_opt_in() {
     assert_eq!(fallen_a1.animation.animation_key(), "fallen1-A1");
     assert_eq!(fallen_a1.animation.frames_per_direction(), 10);
     assert_eq!(fallen_a1.fps, 25.0);
+    assert_eq!(
+        fallen_a1.animation.exact_frame_rate(),
+        Some(ExactSourceFps::new(25, 1).unwrap())
+    );
+    assert_eq!(
+        timings.timing("fallen1", "A1").unwrap().fps_exact,
+        ExactSourceFps::new(25, 1).unwrap()
+    );
     assert_eq!(fallen_a1.expected_event(7), Some(1));
     assert_eq!(fallen_a1.expected_event(0), None);
     assert_eq!(
@@ -1537,6 +1556,14 @@ fn real_classic_live_poses_opt_in() {
     assert_eq!(fallen_a2.animation.animation_key(), "fallen1-A2");
     assert_eq!(fallen_a2.animation.frames_per_direction(), 15);
     assert_eq!(fallen_a2.fps, 25.0);
+    assert_eq!(
+        fallen_a2.animation.exact_frame_rate(),
+        Some(ExactSourceFps::new(25, 1).unwrap())
+    );
+    assert_eq!(
+        timings.timing("fallen1", "A2").unwrap().fps_exact,
+        ExactSourceFps::new(25, 1).unwrap()
+    );
     assert_eq!(fallen_a2.expected_event(8), Some(1));
     assert_eq!(fallen_a2.expected_event(7), None);
     assert_eq!(

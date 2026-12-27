@@ -20,6 +20,10 @@ use bevy::image::{ImageSampler, ImageSamplerDescriptor};
 use bevy::prelude::*;
 use bevy::render::render_resource::TextureFormat;
 use bevy::time::TimeUpdateStrategy;
+use d2s_bevy::classic::live_scene::{
+    ClassicTimedAttackError, FALLEN1_ATTACK1_EVENT_FRAME, FALLEN1_ATTACK1_FRAMES_PER_DIRECTION,
+    FALLEN1_ATTACK2_EVENT_FRAME, FALLEN1_ATTACK2_FRAMES_PER_DIRECTION,
+};
 use d2s_bevy::classic::visual::{
     ClassicFallen1Mode, ClassicFrameDiagnostics, ClassicHeroMode, ClassicLiveAnimationMetadata,
     ClassicLiveFrameKey, ClassicLiveProfile, ClassicLiveResolvedFrame, ClassicPageImage,
@@ -29,7 +33,8 @@ use d2s_bevy::presentation::view::{
     AnimSemanticView, AnimStateView, AnimationUnavailableView, AppearanceView, ClientAnimationView,
     DeltaView, EntityUpdateView, FacingView, GenerationId, KeyframeView, PositionView,
     PresentationEntityId, PresentationEntityView, PresentationFrameView, SessionId, SnapshotId,
-    Tick, TickDurationView, UiSnapshotView, VerifiedPayloadDigest,
+    Tick, TickDurationView, TimedAttackModeView, TimedAttackView, UiSnapshotView,
+    VerifiedPayloadDigest,
 };
 use d2s_bevy::{
     CLASSIC_LIVE_FLOOR_CELLS, CLASSIC_LIVE_PREPARED_PROFILES, ClassicDepthKey, ClassicFloorReport,
@@ -47,10 +52,14 @@ use d2s_bevy::{
     prepare_classic_live_scene_from_pack, prepare_classic_probe_scene, sprite_bevy_translation,
     tile_center_logical,
 };
+use d2s_classic_assets::geometry::PixelSize;
+use d2s_classic_assets::manifest::ExactSourceFps;
 use d2s_classic_assets::{
     AssetRelPath, DirectionLut, FrameBox, FrameEvents, GearBounds, LocalClassicPack,
-    TILE_CELL_HEIGHT, TILE_CELL_WIDTH, URect, sha256_bytes, to_hex,
+    PngDecodeLimits, SLICE_MAX_FILE_BYTES, TILE_CELL_HEIGHT, TILE_CELL_WIDTH, TimingsDocument,
+    URect, read_png_dimensions, sha256_bytes, to_hex,
 };
+use d2s_client_api::{ClientTimedAttackState, TimedAttackFrameRate, TimedAttackMode};
 
 const EXPECTED_SORCERESS_SHA: &str =
     "17a71143f5acaefc515a2afc793ce4ec85d6304c5f497ba3222271ded8e5612c";
@@ -152,6 +161,78 @@ fn fallen_entity(
         ),
     )
     .with_facing(facing)
+}
+
+const ATTACK_FPS_NUMERATOR: u32 = 25;
+const ATTACK_FPS_DENOMINATOR: u32 = 1;
+
+fn a1_view(clock: i64) -> TimedAttackView {
+    timed_view(
+        TimedAttackModeView::A1,
+        FALLEN1_ATTACK1_FRAMES_PER_DIRECTION,
+        FALLEN1_ATTACK1_EVENT_FRAME,
+        ATTACK_FPS_NUMERATOR,
+        ATTACK_FPS_DENOMINATOR,
+        clock,
+    )
+}
+
+fn a2_view(clock: i64) -> TimedAttackView {
+    timed_view(
+        TimedAttackModeView::A2,
+        FALLEN1_ATTACK2_FRAMES_PER_DIRECTION,
+        FALLEN1_ATTACK2_EVENT_FRAME,
+        ATTACK_FPS_NUMERATOR,
+        ATTACK_FPS_DENOMINATOR,
+        clock,
+    )
+}
+
+fn timed_view(
+    mode: TimedAttackModeView,
+    frames_per_direction: u32,
+    event_frame: u32,
+    fps_numerator: u32,
+    fps_denominator: u32,
+    clock: i64,
+) -> TimedAttackView {
+    let client_mode = match mode {
+        TimedAttackModeView::A1 => TimedAttackMode::A1,
+        TimedAttackModeView::A2 => TimedAttackMode::A2,
+    };
+    let state = ClientTimedAttackState::new(
+        client_mode,
+        TimedAttackFrameRate::new(fps_numerator, fps_denominator).expect("reduced attack rate"),
+        frames_per_direction,
+        event_frame,
+        clock,
+    )
+    .expect("canonical timed attack state");
+    TimedAttackView {
+        mode,
+        fps_numerator,
+        fps_denominator,
+        action_clock_units: clock,
+        frame: state.frame,
+        frames_per_direction,
+        event_frame,
+        event_fired: state.event_fired,
+    }
+}
+
+fn timed_animation(view: TimedAttackView) -> ClientAnimationView {
+    ClientAnimationView::timed_attack(view)
+}
+
+fn fallen_timed_entity(
+    slot: u32,
+    generation: GenerationId,
+    x: f32,
+    y: f32,
+    facing: FacingView,
+    view: TimedAttackView,
+) -> PresentationEntityView {
+    fallen_entity(slot, generation, x, y, facing, timed_animation(view))
 }
 
 fn keyframe_frame(
@@ -277,20 +358,61 @@ fn live_metadata() -> BTreeMap<ClassicLiveProfile, ClassicLiveAnimationMetadata>
             FrameEvents::from([(8, 1)]),
         ),
     ] {
-        map.insert(
+        let metadata = ClassicLiveAnimationMetadata::new(
             profile,
-            ClassicLiveAnimationMetadata::new(
-                profile,
-                key.to_string(),
-                directions,
-                frames,
-                fps,
-                events,
-            )
-            .expect("stub metadata validates"),
-        );
+            key.to_string(),
+            directions,
+            frames,
+            fps,
+            events,
+        )
+        .expect("stub metadata validates");
+        let metadata = if matches!(profile, ClassicLiveProfile::Fallen1 { .. }) {
+            metadata
+                .with_exact_source_fps(ExactSourceFps::from_f64(fps).expect("exact stub fps"))
+                .expect("stub exact metadata validates")
+        } else {
+            metadata
+        };
+        map.insert(profile, metadata);
     }
     map
+}
+
+fn stub_fallen_frame_geometry(
+    mode: ClassicFallen1Mode,
+    direction: u8,
+    frame: u32,
+) -> (URect, URect, FrameBox) {
+    let direction = u32::from(direction);
+    match mode {
+        ClassicFallen1Mode::Nu => (
+            URect::new(0, 0, 34, 55),
+            URect::new(9, 6, 34, 55),
+            FrameBox::new(54, 62, 27, 57).expect("stub NU frame box"),
+        ),
+        ClassicFallen1Mode::Attack1 => {
+            // Deterministic attack geometry keyed by direction and absolute
+            // frame inside the stub 64x64 page; real source geometry is proven
+            // by the opt-in real asset test.
+            let source = URect::new(direction * 4, frame * 3, 28, 24);
+            let trim = URect::new(direction + 2, frame + 1, 28, 24);
+            (
+                source,
+                trim,
+                FrameBox::new(107, 88, 53, 81).expect("stub A1 frame box"),
+            )
+        }
+        ClassicFallen1Mode::Attack2 => {
+            let source = URect::new(direction * 4, frame * 2, 28, 20);
+            let trim = URect::new(direction + 2, frame + 1, 28, 20);
+            (
+                source,
+                trim,
+                FrameBox::new(106, 72, 54, 66).expect("stub A2 frame box"),
+            )
+        }
+    }
 }
 
 struct StubProvider {
@@ -379,14 +501,12 @@ impl ClassicLiveFrameProvider for StubProvider {
                     "sprites/monsters/fallen1-{}.png",
                     mode.mode_code()
                 ))?;
-                let source = URect::new(0, 0, 34, 55);
-                let trim = URect::new(9, 6, 34, 55);
-                let frame_box = FrameBox::new(54, 62, 27, 57).expect("stub frame box");
+                let (source, trim, frame_box) = stub_fallen_frame_geometry(mode, direction, frame);
                 ClassicLiveResolvedFrame {
                     key,
                     profile,
-                    width: 34,
-                    height: 55,
+                    width: source.width,
+                    height: source.height,
                     center_offset: packed_frame_center(trim, frame_box)?,
                     fps: metadata.fps,
                     direction_order_index: order_index,
@@ -412,6 +532,35 @@ impl ClassicLiveFrameProvider for StubProvider {
         let resolved = Arc::new(resolved);
         self.frames.insert(key, resolved.clone());
         Ok(resolved)
+    }
+}
+
+struct FailingAttackProvider {
+    inner: StubProvider,
+}
+
+impl ClassicLiveFrameProvider for FailingAttackProvider {
+    fn live_animation_metadata(
+        &mut self,
+        profile: ClassicLiveProfile,
+    ) -> Result<ClassicLiveAnimationMetadata, ClassicSceneError> {
+        self.inner.live_animation_metadata(profile)
+    }
+
+    fn resolve_live_frame(
+        &mut self,
+        profile: ClassicLiveProfile,
+        direction: u8,
+        frame: u32,
+    ) -> Result<Arc<ClassicLiveResolvedFrame>, ClassicSceneError> {
+        if profile == ClassicLiveProfile::fallen1(ClassicFallen1Mode::Attack1) {
+            return Err(ClassicSceneError::EmptyFrame {
+                subject: "fallen1 A1".to_string(),
+                direction: u32::from(direction),
+                frame,
+            });
+        }
+        self.inner.resolve_live_frame(profile, direction, frame)
     }
 }
 
@@ -477,10 +626,14 @@ fn synthetic_floor() -> ClassicLiveFloor {
 }
 
 fn synthetic_prepared() -> PreparedClassicLiveScene {
-    let metadata = live_metadata();
+    prepared_from_metadata(live_metadata()).expect("synthetic prepared live scene validates")
+}
+
+fn prepared_from_metadata(
+    metadata: BTreeMap<ClassicLiveProfile, ClassicLiveAnimationMetadata>,
+) -> Result<PreparedClassicLiveScene, ClassicLiveSceneError> {
     let provider = StubProvider::new(metadata.clone());
     PreparedClassicLiveScene::new(Box::new(provider), synthetic_floor(), metadata)
-        .expect("synthetic prepared live scene validates")
 }
 
 struct SharedFrameCursor {
@@ -2759,6 +2912,1287 @@ fn renderer_error_stops_batch_before_later_frames_are_consumed() {
     assert_eq!(h.bridge().accepted_snapshot(), Some(snap4));
 }
 
+#[test]
+fn timed_attack_maps_every_direction_and_mode_to_exact_stub_frames() {
+    let generation = GenerationId(0);
+    let facings = [
+        (0.0, 1.0),
+        (-1.0, 1.0),
+        (1.0, -1.0),
+        (1.0, 1.0),
+        (0.0, -1.0),
+        (-1.0, 0.0),
+        (1.0, 0.0),
+        (-1.0, -1.0),
+    ];
+    for (mode_view, mode, clock, expected_frame) in [
+        (
+            TimedAttackModeView::A1,
+            ClassicFallen1Mode::Attack1,
+            9_000,
+            7u32,
+        ),
+        (
+            TimedAttackModeView::A2,
+            ClassicFallen1Mode::Attack2,
+            10_000,
+            8u32,
+        ),
+    ] {
+        let view = match mode_view {
+            TimedAttackModeView::A1 => a1_view(clock),
+            TimedAttackModeView::A2 => a2_view(clock),
+        };
+        assert_eq!(view.frame, expected_frame);
+        let mut seen_directions = std::collections::BTreeSet::new();
+        for (dx, dy) in facings {
+            let mut h = LiveHarness::stub();
+            let snap = snapshot(1, 0, 1);
+            let facing = classic_facing(8, dx, dy).expect("classic facing");
+            seen_directions.insert(facing.sprite_direction);
+            h.push_pair(
+                keyframe_frame(
+                    snap,
+                    1,
+                    vec![
+                        hero_entity(
+                            1,
+                            generation,
+                            0.0,
+                            0.0,
+                            FacingView::new(0.0, 1.0),
+                            hero_unavailable(),
+                        ),
+                        fallen_timed_entity(
+                            2,
+                            generation,
+                            140.0,
+                            40.0,
+                            FacingView::new(dx as f32, dy as f32),
+                            view,
+                        ),
+                    ],
+                    UiSnapshotView::none(),
+                ),
+                staged_sidecar(snap, ClassicHeroMode::Neutral, ClassicFallen1Mode::Nu),
+            );
+            h.update(ZERO);
+            assert!(
+                h.status().is_active(),
+                "{mode:?} facing ({dx},{dy}) must render: {:?}",
+                h.status().error()
+            );
+            let active = *h.status().active().expect("active");
+            let expected_profile = ClassicLiveProfile::fallen1(mode);
+            assert_eq!(active.actor_count, 2);
+            assert_eq!(active.fallen1_profile, Some(expected_profile));
+            assert_eq!(active.fallen1_direction, Some(facing.sprite_direction));
+            assert_eq!(active.fallen1_frame, Some(expected_frame));
+
+            let actor = h
+                .actor(ClassicLiveActorRole::Fallen1)
+                .expect("fallen actor");
+            assert_eq!(actor.info.profile, expected_profile);
+            assert_eq!(actor.info.animation, timed_animation(view));
+            assert_eq!(
+                actor.info.visual_key,
+                ClassicLiveVisualKey::new(
+                    expected_profile,
+                    facing.sprite_direction,
+                    expected_frame
+                )
+            );
+            assert_eq!(actor.info.direction, facing.sprite_direction);
+            assert_eq!(actor.info.frame, expected_frame);
+            assert_eq!(actor.info.foot_logical, LogicalPoint::new(140.0, 40.0));
+
+            let (source, trim, frame_box) =
+                stub_fallen_frame_geometry(mode, facing.sprite_direction, expected_frame);
+            assert_eq!(actor.info.source_size, [source.width, source.height]);
+            let center = packed_frame_center(trim, frame_box).expect("stub center");
+            assert_eq!(actor.info.center_offset, center);
+            assert_eq!(
+                actor.info.logical_center,
+                LogicalPoint::new(140.0, 40.0).checked_add(center).unwrap()
+            );
+            let expected_translation = sprite_bevy_translation(
+                LogicalPoint::new(140.0, 40.0),
+                center,
+                actor_depth_z(40.0).expect("depth"),
+            )
+            .expect("translation");
+            assert_vec3_approx(actor.transform, expected_translation, 1e-5);
+            let atlas = actor
+                .sprite
+                .texture_atlas
+                .as_ref()
+                .expect("attack uses page atlas");
+            assert_eq!(atlas.index, 0);
+            let (page_size, rects) = h.atlas_info(&atlas.layout).expect("atlas");
+            assert_eq!(page_size, UVec2::new(64, 64));
+            assert_eq!(rects.len(), 1);
+            assert_eq!(rects[0].min, UVec2::new(source.x, source.y));
+            assert_eq!(
+                rects[0].max,
+                UVec2::new(source.x + source.width, source.y + source.height)
+            );
+            assert_eq!(h.actor_snaps().len(), 2);
+        }
+        assert_eq!(
+            seen_directions.into_iter().collect::<Vec<_>>(),
+            vec![0, 1, 2, 3, 4, 5, 6, 7],
+            "all 8 classic directions must be exercised through classic_facing"
+        );
+    }
+}
+
+#[test]
+fn timed_attack_clock_examples_events_completion_and_chilled_steps_are_exact() {
+    let generation = GenerationId(0);
+    let cases = [
+        (TimedAttackModeView::A1, 8_000, 6u32, false),
+        (TimedAttackModeView::A1, 9_000, 7u32, true),
+        (TimedAttackModeView::A1, 11_000, 9, true),
+        (TimedAttackModeView::A1, 11_999, 9, true),
+        // Chilled clock can advance 500 source units per tick.
+        (TimedAttackModeView::A1, 8_500, 7, true),
+        (TimedAttackModeView::A1, 9_500, 7, true),
+        (TimedAttackModeView::A1, 10_500, 8, true),
+        (TimedAttackModeView::A2, 9_000, 7, false),
+        (TimedAttackModeView::A2, 10_000, 8, true),
+        (TimedAttackModeView::A2, 17_000, 14, true),
+        (TimedAttackModeView::A2, 17_999, 14, true),
+        (TimedAttackModeView::A2, 9_500, 7, false),
+        (TimedAttackModeView::A2, 10_500, 8, true),
+    ];
+    for (mode_view, clock, expected_frame, expected_event) in cases {
+        let view = match mode_view {
+            TimedAttackModeView::A1 => a1_view(clock),
+            TimedAttackModeView::A2 => a2_view(clock),
+        };
+        assert_eq!(view.frame, expected_frame, "{mode_view:?} clock {clock}");
+        assert_eq!(
+            view.event_fired, expected_event,
+            "{mode_view:?} clock {clock}"
+        );
+        let mode = match mode_view {
+            TimedAttackModeView::A1 => ClassicFallen1Mode::Attack1,
+            TimedAttackModeView::A2 => ClassicFallen1Mode::Attack2,
+        };
+        let mut h = LiveHarness::stub();
+        let snap = snapshot(1, 0, 1);
+        h.push_pair(
+            keyframe_frame(
+                snap,
+                1,
+                vec![
+                    hero_entity(
+                        1,
+                        generation,
+                        0.0,
+                        0.0,
+                        FacingView::new(0.0, 1.0),
+                        hero_unavailable(),
+                    ),
+                    fallen_timed_entity(
+                        2,
+                        generation,
+                        140.0,
+                        40.0,
+                        FacingView::new(0.0, 1.0),
+                        view,
+                    ),
+                ],
+                UiSnapshotView::none(),
+            ),
+            staged_sidecar(snap, ClassicHeroMode::Neutral, ClassicFallen1Mode::Nu),
+        );
+        h.update(ZERO);
+        assert!(
+            h.status().is_active(),
+            "{mode_view:?} clock {clock}: {:?}",
+            h.status().error()
+        );
+        let active = *h.status().active().unwrap();
+        assert_eq!(
+            active.fallen1_profile,
+            Some(ClassicLiveProfile::fallen1(mode))
+        );
+        assert_eq!(active.fallen1_frame, Some(expected_frame));
+        let actor = h
+            .actor(ClassicLiveActorRole::Fallen1)
+            .expect("fallen actor");
+        assert_eq!(actor.info.animation, timed_animation(view));
+        assert_eq!(actor.info.frame, expected_frame);
+        let (source, _, _) = stub_fallen_frame_geometry(
+            mode,
+            classic_facing(8, 0.0, 1.0).unwrap().sprite_direction,
+            expected_frame,
+        );
+        let atlas = actor.sprite.texture_atlas.as_ref().expect("attack atlas");
+        let (_, rects) = h.atlas_info(&atlas.layout).expect("attack atlas layout");
+        assert_eq!(rects[0].min, UVec2::new(source.x, source.y));
+        assert_eq!(
+            rects[0].max,
+            UVec2::new(source.x + source.width, source.y + source.height)
+        );
+    }
+    assert_eq!(FALLEN1_ATTACK1_FRAMES_PER_DIRECTION, 10);
+    assert_eq!(FALLEN1_ATTACK1_EVENT_FRAME, 7);
+    assert_eq!(FALLEN1_ATTACK2_FRAMES_PER_DIRECTION, 15);
+    assert_eq!(FALLEN1_ATTACK2_EVENT_FRAME, 8);
+
+    // Completion clocks are outside the active authoritative timed-attack
+    // domain for both the canonical constructor and the bridge/renderer.
+    let a1_rate = TimedAttackFrameRate::new(25, 1).unwrap();
+    assert_eq!(
+        ClientTimedAttackState::new(TimedAttackMode::A1, a1_rate, 10, 7, 12_000).unwrap_err(),
+        d2s_client_api::TimedAttackError::ActionClockPastCompletion { units: 12_000 }
+    );
+    assert_eq!(
+        ClientTimedAttackState::new(TimedAttackMode::A2, a1_rate, 15, 8, 18_000).unwrap_err(),
+        d2s_client_api::TimedAttackError::ActionClockPastCompletion { units: 18_000 }
+    );
+
+    // Non-canonical raw timed states (past completion, frame/event mismatch,
+    // non-reduced rate, zero fps) are rejected by the bridge atomically: no
+    // accepted snapshot and no actor sprites.
+    let valid_a1 = a1_view(9_000);
+    let invalid_views = [
+        (
+            "A1 completion",
+            TimedAttackView {
+                action_clock_units: 12_000,
+                frame: 9,
+                event_fired: true,
+                ..valid_a1
+            },
+        ),
+        (
+            "A2 completion",
+            TimedAttackView {
+                mode: TimedAttackModeView::A2,
+                frames_per_direction: 15,
+                event_frame: 8,
+                action_clock_units: 18_000,
+                frame: 14,
+                event_fired: true,
+                ..valid_a1
+            },
+        ),
+        (
+            "frame mismatch",
+            TimedAttackView {
+                frame: 6,
+                ..valid_a1
+            },
+        ),
+        (
+            "event flag mismatch",
+            TimedAttackView {
+                event_fired: false,
+                ..valid_a1
+            },
+        ),
+        (
+            "non-reduced rate",
+            TimedAttackView {
+                fps_numerator: 50,
+                fps_denominator: 2,
+                ..valid_a1
+            },
+        ),
+        (
+            "zero fps numerator",
+            TimedAttackView {
+                fps_numerator: 0,
+                ..valid_a1
+            },
+        ),
+        (
+            "zero fps denominator",
+            TimedAttackView {
+                fps_denominator: 0,
+                ..valid_a1
+            },
+        ),
+        (
+            "frame out of bounds",
+            TimedAttackView {
+                frame: 10,
+                ..valid_a1
+            },
+        ),
+        (
+            "event frame out of bounds",
+            TimedAttackView {
+                event_frame: 10,
+                ..valid_a1
+            },
+        ),
+    ];
+    for (name, invalid) in invalid_views {
+        let mut h = LiveHarness::stub();
+        let snap = snapshot(1, 0, 1);
+        h.push_pair(
+            keyframe_frame(
+                snap,
+                1,
+                vec![
+                    hero_entity(
+                        1,
+                        generation,
+                        0.0,
+                        0.0,
+                        FacingView::new(0.0, 1.0),
+                        hero_unavailable(),
+                    ),
+                    fallen_timed_entity(
+                        2,
+                        generation,
+                        140.0,
+                        40.0,
+                        FacingView::new(0.0, 1.0),
+                        invalid,
+                    ),
+                ],
+                UiSnapshotView::none(),
+            ),
+            staged_sidecar(snap, ClassicHeroMode::Neutral, ClassicFallen1Mode::Nu),
+        );
+        h.update(ZERO);
+        assert!(
+            matches!(
+                h.status().error(),
+                Some(ClassicLiveSceneError::BridgeRejected {
+                    rejection: FrameRejection::InvalidAnimation
+                })
+            ),
+            "{name}: got {:?}",
+            h.status().error()
+        );
+        assert_eq!(h.actor_snaps().len(), 0, "{name}");
+        assert_eq!(h.bridge().accepted_snapshot(), None, "{name}");
+        assert!(h.bridge().needs_keyframe(), "{name}");
+    }
+}
+
+#[test]
+fn timed_attack_holds_across_render_deltas_pause_keyframes_and_retire() {
+    let generation = GenerationId(0);
+    let hero_id = PresentationEntityId {
+        slot: 1,
+        generation,
+    };
+    let fallen_id = PresentationEntityId {
+        slot: 2,
+        generation,
+    };
+    let view_a1 = a1_view(9_000);
+    let view_a1_next = a1_view(10_500);
+    let view_a2 = a2_view(10_000);
+    let mut h = LiveHarness::stub();
+    let snap1 = snapshot(1, 0, 1);
+    h.push_pair(
+        keyframe_frame(
+            snap1,
+            1,
+            vec![
+                hero_entity(
+                    1,
+                    generation,
+                    0.0,
+                    0.0,
+                    FacingView::new(0.0, 1.0),
+                    hero_unavailable(),
+                ),
+                fallen_timed_entity(
+                    2,
+                    generation,
+                    140.0,
+                    40.0,
+                    FacingView::new(0.0, 1.0),
+                    view_a1,
+                ),
+            ],
+            UiSnapshotView::none(),
+        ),
+        staged_sidecar(snap1, ClassicHeroMode::Neutral, ClassicFallen1Mode::Nu),
+    );
+    h.update(ZERO);
+    let active = *h.status().active().expect("active attack");
+    assert_eq!(
+        active.fallen1_profile,
+        Some(ClassicLiveProfile::fallen1(ClassicFallen1Mode::Attack1))
+    );
+    assert_eq!(active.fallen1_frame, Some(7));
+    let source7 = {
+        let actor = h.actor(ClassicLiveActorRole::Fallen1).unwrap();
+        assert_eq!(actor.info.animation, timed_animation(view_a1));
+        let (source, _, _) =
+            stub_fallen_frame_geometry(ClassicFallen1Mode::Attack1, actor.info.direction, 7);
+        source
+    };
+
+    // Arbitrarily different/larger render Time deltas must never advance or
+    // restart the absolute accepted attack frame.
+    for step in [
+        MS_40,
+        MS_500,
+        MS_1000,
+        Duration::from_secs(10),
+        Duration::from_secs(3_600),
+    ] {
+        h.update(step);
+        let active = *h.status().active().expect("active attack");
+        assert_eq!(active.fallen1_frame, Some(7), "step {step:?}");
+        let actor = h.actor(ClassicLiveActorRole::Fallen1).unwrap();
+        assert_eq!(actor.info.frame, 7);
+        assert_eq!(actor.info.animation, timed_animation(view_a1));
+        let atlas = actor.sprite.texture_atlas.as_ref().unwrap();
+        let (_, rects) = h.atlas_info(&atlas.layout).unwrap();
+        assert_eq!(
+            (rects[0].min, rects[0].max),
+            (
+                UVec2::new(source7.x, source7.y),
+                UVec2::new(source7.x + source7.width, source7.y + source7.height)
+            )
+        );
+    }
+
+    // UI pause holds the absolute accepted frame too.
+    let snap2 = snapshot(1, 0, 2);
+    h.push_pair(
+        delta_frame(
+            snap2,
+            snap1,
+            2,
+            DeltaView {
+                ui: Some(UiSnapshotView::screen(1, 4)),
+                ..DeltaView::empty()
+            },
+        ),
+        staged_sidecar(snap2, ClassicHeroMode::Neutral, ClassicFallen1Mode::Nu),
+    );
+    h.update(Duration::from_millis(5000));
+    assert_eq!(h.status().active().unwrap().fallen1_frame, Some(7));
+    h.update(Duration::from_secs(3600));
+    assert_eq!(h.status().active().unwrap().fallen1_frame, Some(7));
+
+    // Changing the authoritative clock/frame moves the attack exactly.
+    let snap3 = snapshot(1, 0, 3);
+    h.push_pair(
+        delta_frame(
+            snap3,
+            snap2,
+            3,
+            DeltaView {
+                updates: vec![
+                    EntityUpdateView::new(fallen_id).with_animation(timed_animation(view_a1_next)),
+                ],
+                ..DeltaView::empty()
+            },
+        ),
+        staged_sidecar(snap3, ClassicHeroMode::Neutral, ClassicFallen1Mode::Nu),
+    );
+    h.update(ZERO);
+    let active = *h.status().active().expect("active attack next frame");
+    assert_eq!(active.fallen1_frame, Some(8));
+    let actor = h.actor(ClassicLiveActorRole::Fallen1).unwrap();
+    assert_eq!(actor.info.animation, timed_animation(view_a1_next));
+    assert_eq!(actor.info.frame, 8);
+    let (source8, _, _) =
+        stub_fallen_frame_geometry(ClassicFallen1Mode::Attack1, actor.info.direction, 8);
+    assert_ne!(source7, source8);
+    let atlas = actor.sprite.texture_atlas.as_ref().unwrap();
+    let (_, rects) = h.atlas_info(&atlas.layout).unwrap();
+    assert_eq!(rects[0].min, UVec2::new(source8.x, source8.y));
+
+    // A fresh keyframe carrying the same absolute source state after an
+    // exponentially delayed render time shows that absolute frame, never 0.
+    let snap4 = snapshot(1, 0, 4);
+    h.push_pair(
+        keyframe_frame(
+            snap4,
+            4,
+            vec![
+                hero_entity(
+                    1,
+                    generation,
+                    0.0,
+                    0.0,
+                    FacingView::new(0.0, 1.0),
+                    hero_unavailable(),
+                ),
+                fallen_timed_entity(
+                    2,
+                    generation,
+                    140.0,
+                    40.0,
+                    FacingView::new(0.0, 1.0),
+                    view_a1_next,
+                ),
+            ],
+            UiSnapshotView::screen(2, 2),
+        ),
+        staged_sidecar(snap4, ClassicHeroMode::Neutral, ClassicFallen1Mode::Nu),
+    );
+    h.update(Duration::from_secs(123_456));
+    assert_eq!(h.status().active().unwrap().fallen1_frame, Some(8));
+    assert_eq!(
+        h.actor(ClassicLiveActorRole::Fallen1)
+            .unwrap()
+            .info
+            .animation,
+        timed_animation(view_a1_next)
+    );
+
+    // Switching authoritative mode A1 -> A2 selects the real A2 profile and
+    // its absolute frame exactly.
+    let snap5 = snapshot(1, 0, 5);
+    h.push_pair(
+        delta_frame(
+            snap5,
+            snap4,
+            5,
+            DeltaView {
+                updates: vec![
+                    EntityUpdateView::new(fallen_id).with_animation(timed_animation(view_a2)),
+                ],
+                ..DeltaView::empty()
+            },
+        ),
+        staged_sidecar(snap5, ClassicHeroMode::Neutral, ClassicFallen1Mode::Nu),
+    );
+    h.update(ZERO);
+    let active = *h.status().active().expect("A2 active");
+    assert_eq!(
+        active.fallen1_profile,
+        Some(ClassicLiveProfile::fallen1(ClassicFallen1Mode::Attack2))
+    );
+    assert_eq!(active.fallen1_frame, Some(8));
+    let actor = h.actor(ClassicLiveActorRole::Fallen1).unwrap();
+    assert_eq!(
+        actor.info.profile,
+        ClassicLiveProfile::fallen1(ClassicFallen1Mode::Attack2)
+    );
+    assert_eq!(actor.info.animation, timed_animation(view_a2));
+
+    // Authoritative life-cycle retirement removes the fallen sprite entirely;
+    // no fake death pose or stale attack frame remains.
+    let snap6 = snapshot(1, 0, 6);
+    h.push_pair(
+        delta_frame(
+            snap6,
+            snap5,
+            6,
+            DeltaView {
+                retired: vec![fallen_id],
+                ..DeltaView::empty()
+            },
+        ),
+        staged_sidecar(snap6, ClassicHeroMode::Neutral, ClassicFallen1Mode::Nu),
+    );
+    h.update(ZERO);
+    let active = *h.status().active().expect("hero-only active");
+    assert_eq!(active.actor_count, 1);
+    assert_eq!(active.fallen1_profile, None);
+    assert_eq!(active.fallen1_direction, None);
+    assert_eq!(active.fallen1_frame, None);
+    let snaps = h.actor_snaps();
+    assert_eq!(snaps.len(), 1);
+    assert_eq!(snaps[0].info.role, ClassicLiveActorRole::Hero);
+    assert_eq!(
+        h.bridge().entity(fallen_id),
+        None,
+        "retired actor is gone from the bridge too"
+    );
+    assert_eq!(
+        h.bridge().entity(hero_id).map(|entity| entity.id()),
+        Some(hero_id)
+    );
+    for (_, floor, actor) in h.all_sprites() {
+        assert!(floor.is_some() || actor.is_some());
+        if let Some(actor) = actor {
+            assert_eq!(actor.role, ClassicLiveActorRole::Hero);
+        }
+    }
+
+    // Fresh keyframe with a new live actor slot carrying real timed attack
+    // resynchronizes cleanly; the retired slot remains tombstoned.
+    let snap7 = snapshot(1, 0, 7);
+    h.push_pair(
+        keyframe_frame(
+            snap7,
+            7,
+            vec![
+                hero_entity(
+                    1,
+                    generation,
+                    0.0,
+                    0.0,
+                    FacingView::new(0.0, 1.0),
+                    hero_unavailable(),
+                ),
+                fallen_timed_entity(
+                    3,
+                    generation,
+                    140.0,
+                    40.0,
+                    FacingView::new(0.0, 1.0),
+                    view_a2,
+                ),
+            ],
+            UiSnapshotView::screen(3, 2),
+        ),
+        staged_sidecar(snap7, ClassicHeroMode::Neutral, ClassicFallen1Mode::Nu),
+    );
+    h.update(ZERO);
+    let active = *h
+        .status()
+        .active()
+        .unwrap_or_else(|| panic!("resynced attack: {:?}", h.status().error()));
+    assert_eq!(active.actor_count, 2);
+    assert_eq!(active.fallen1_frame, Some(8));
+    assert_eq!(h.bridge().entity(fallen_id), None);
+    assert!(
+        h.bridge()
+            .entity(PresentationEntityId {
+                slot: 3,
+                generation
+            })
+            .is_some()
+    );
+}
+
+#[test]
+fn timed_attack_uses_exact_fps_provenance_not_display_f64_or_clip_elapsed() {
+    let generation = GenerationId(0);
+    let mut metadata = live_metadata();
+    // Deliberately perturb only the display-only f64 while keeping the exact
+    // source rational 25/1. Attack frame selection must not use the f64.
+    metadata.insert(
+        ClassicLiveProfile::fallen1(ClassicFallen1Mode::Attack1),
+        ClassicLiveAnimationMetadata::new(
+            ClassicLiveProfile::fallen1(ClassicFallen1Mode::Attack1),
+            "fallen1-A1".to_string(),
+            8,
+            10,
+            24.0,
+            FrameEvents::from([(7, 1)]),
+        )
+        .unwrap()
+        .with_exact_source_fps(ExactSourceFps::new(25, 1).unwrap())
+        .unwrap(),
+    );
+    let view = a1_view(9_000);
+    let mut h = LiveHarness::with_prepared(prepared_from_metadata(metadata).unwrap());
+    let snap = snapshot(1, 0, 1);
+    h.push_pair(
+        keyframe_frame(
+            snap,
+            1,
+            vec![
+                hero_entity(
+                    1,
+                    generation,
+                    0.0,
+                    0.0,
+                    FacingView::new(0.0, 1.0),
+                    hero_unavailable(),
+                ),
+                fallen_timed_entity(2, generation, 140.0, 40.0, FacingView::new(0.0, 1.0), view),
+            ],
+            UiSnapshotView::none(),
+        ),
+        staged_sidecar(snap, ClassicHeroMode::Neutral, ClassicFallen1Mode::Nu),
+    );
+    h.update(ZERO);
+    let active = *h
+        .status()
+        .active()
+        .unwrap_or_else(|| panic!("exact provenance attack: {:?}", h.status().error()));
+    assert_eq!(active.fallen1_frame, Some(7));
+    let actor = h.actor(ClassicLiveActorRole::Fallen1).unwrap();
+    assert_eq!(actor.info.frame, 7);
+    assert_eq!(actor.info.animation, timed_animation(view));
+    // Large render deltas still do not move the absolute attack frame through
+    // the display-only f64 clip clock.
+    h.update(Duration::from_secs(3600));
+    assert_eq!(h.status().active().unwrap().fallen1_frame, Some(7));
+    assert_eq!(
+        h.actor(ClassicLiveActorRole::Fallen1).unwrap().info.frame,
+        7
+    );
+}
+
+fn assert_no_actor_sprites(h: &mut LiveHarness) {
+    assert!(h.status().active().is_none());
+    assert!(h.status().is_error());
+    assert_eq!(h.actor_snaps().len(), 0, "no stale actor sprite remains");
+    assert_eq!(h.floor_sprite_count(), CLASSIC_LIVE_FLOOR_CELLS);
+    for (sprite, floor, actor) in h.all_sprites() {
+        assert_ne!(sprite.image, Handle::<Image>::default());
+        assert_eq!(sprite.color, Color::WHITE);
+        assert!(floor.is_some());
+        assert!(actor.is_none(), "no hidden actor sprite inside error state");
+    }
+}
+
+#[test]
+fn timed_attack_sidecar_override_and_non_timed_states_are_typed_errors() {
+    let generation = GenerationId(0);
+    let view_a1 = a1_view(9_000);
+    let build = |fallen_animation: ClientAnimationView,
+                 sidecar_mode: ClassicFallen1Mode,
+                 zombie: bool|
+     -> LiveHarness {
+        let mut h = LiveHarness::stub();
+        let snap = snapshot(1, 0, 1);
+        let actor = if zombie {
+            PresentationEntityView::new(
+                PresentationEntityId {
+                    slot: 3,
+                    generation,
+                },
+                PositionView::new(30.0, 40.0),
+                fallen_animation,
+                AppearanceView::placeholder_with_variant(
+                    HARNESS_ZOMBIE_VISUAL,
+                    HARNESS_ZOMBIE_VARIANT,
+                    [0.3, 0.3, 0.3],
+                    [16.0, 16.0],
+                ),
+            )
+            .with_facing(FacingView::new(0.0, 1.0))
+        } else {
+            fallen_entity(
+                2,
+                generation,
+                140.0,
+                40.0,
+                FacingView::new(0.0, 1.0),
+                fallen_animation,
+            )
+        };
+        h.push_pair(
+            keyframe_frame(
+                snap,
+                1,
+                vec![
+                    hero_entity(
+                        1,
+                        generation,
+                        0.0,
+                        0.0,
+                        FacingView::new(0.0, 1.0),
+                        hero_unavailable(),
+                    ),
+                    actor,
+                ],
+                UiSnapshotView::none(),
+            ),
+            staged_sidecar(snap, ClassicHeroMode::Neutral, sidecar_mode),
+        );
+        h.update(ZERO);
+        h
+    };
+
+    // The sidecar can never request/select an attack, even when its mode
+    // coincidentally matches the actor's TimedAttack data.
+    for sidecar_mode in [ClassicFallen1Mode::Attack1, ClassicFallen1Mode::Attack2] {
+        for animation in [fallen_unavailable(), timed_animation(view_a1)] {
+            let mut h = build(animation, sidecar_mode, false);
+            assert!(
+                matches!(
+                    h.status().error(),
+                    Some(ClassicLiveSceneError::UnsupportedFallen1Attack { mode })
+                        if *mode == sidecar_mode
+                ),
+                "sidecar {sidecar_mode:?} animation {animation:?}: got {:?}",
+                h.status().error()
+            );
+            assert_no_actor_sprites(&mut h);
+        }
+    }
+
+    // A fresh keyframe with the bounded Nu sidecar and the same authoritative
+    // TimedAttack state recovers and shows the exact absolute frame.
+    let mut h = build(timed_animation(view_a1), ClassicFallen1Mode::Attack1, false);
+    assert!(h.status().is_error());
+    assert_no_actor_sprites(&mut h);
+    let snap2 = snapshot(1, 0, 2);
+    h.push_pair(
+        keyframe_frame(
+            snap2,
+            2,
+            vec![
+                hero_entity(
+                    1,
+                    generation,
+                    0.0,
+                    0.0,
+                    FacingView::new(0.0, 1.0),
+                    hero_unavailable(),
+                ),
+                fallen_timed_entity(
+                    2,
+                    generation,
+                    140.0,
+                    40.0,
+                    FacingView::new(0.0, 1.0),
+                    view_a1,
+                ),
+            ],
+            UiSnapshotView::none(),
+        ),
+        staged_sidecar(snap2, ClassicHeroMode::Neutral, ClassicFallen1Mode::Nu),
+    );
+    h.update(ZERO);
+    let active = *h
+        .status()
+        .active()
+        .unwrap_or_else(|| panic!("recovered attack: {:?}", h.status().error()));
+    assert_eq!(
+        active.fallen1_profile,
+        Some(ClassicLiveProfile::fallen1(ClassicFallen1Mode::Attack1))
+    );
+    assert_eq!(active.fallen1_frame, Some(7));
+
+    // Hero TimedAttack is typed unsupported, never idle or a fake pose.
+    let mut h = LiveHarness::stub();
+    let snap = snapshot(1, 0, 1);
+    h.push_pair(
+        keyframe_frame(
+            snap,
+            1,
+            vec![
+                hero_entity(
+                    1,
+                    generation,
+                    0.0,
+                    0.0,
+                    FacingView::new(0.0, 1.0),
+                    timed_animation(view_a1),
+                ),
+                fallen_entity(
+                    2,
+                    generation,
+                    140.0,
+                    40.0,
+                    FacingView::new(0.0, 1.0),
+                    fallen_unavailable(),
+                ),
+            ],
+            UiSnapshotView::none(),
+        ),
+        staged_sidecar(snap, ClassicHeroMode::Neutral, ClassicFallen1Mode::Nu),
+    );
+    h.update(ZERO);
+    assert!(matches!(
+        h.status().error(),
+        Some(ClassicLiveSceneError::AnimationAvailability {
+            role: ClassicLiveActorRole::Hero,
+            got,
+        }) if *got == timed_animation(view_a1)
+    ));
+    assert_no_actor_sprites(&mut h);
+
+    // Fallen1 known death/cast/attack/hit/etc and the wrong unavailable reason
+    // stay typed errors, never idle.
+    for semantic in [
+        AnimSemanticView::Attack,
+        AnimSemanticView::Cast,
+        AnimSemanticView::Hit,
+        AnimSemanticView::Death,
+        AnimSemanticView::Dead,
+        AnimSemanticView::Spawn,
+        AnimSemanticView::Interact,
+    ] {
+        let animation = known_animation(semantic, 1);
+        let mut h = build(animation, ClassicFallen1Mode::Nu, false);
+        assert!(
+            matches!(
+                h.status().error(),
+                Some(ClassicLiveSceneError::AnimationAvailability {
+                    role: ClassicLiveActorRole::Fallen1,
+                    got,
+                }) if *got == animation
+            ),
+            "semantic {semantic:?}: got {:?}",
+            h.status().error()
+        );
+        assert_no_actor_sprites(&mut h);
+    }
+    for wrong in [
+        hero_unavailable(),
+        ClientAnimationView::Known(known_state(AnimSemanticView::Idle, 1)),
+    ] {
+        let mut h = build(wrong, ClassicFallen1Mode::Nu, false);
+        assert!(
+            matches!(
+                h.status().error(),
+                Some(ClassicLiveSceneError::AnimationAvailability {
+                    role: ClassicLiveActorRole::Fallen1,
+                    ..
+                })
+            ),
+            "wrong fallen animation {wrong:?}: got {:?}",
+            h.status().error()
+        );
+        assert_no_actor_sprites(&mut h);
+    }
+
+    // Unsupported Zombie appearance stays typed even with valid timed metadata.
+    let mut h = build(timed_animation(view_a1), ClassicFallen1Mode::Nu, true);
+    assert!(matches!(
+        h.status().error(),
+        Some(ClassicLiveSceneError::UnsupportedLiveActor { visual, variant })
+            if *visual == HARNESS_ZOMBIE_VISUAL && *variant == HARNESS_ZOMBIE_VARIANT
+    ));
+    assert_no_actor_sprites(&mut h);
+
+    // A Fallen1 sidecar A1/A2 value is not a real source mode; parsing stays
+    // closed (pseudo mode names fail typed).
+    for pseudo in ["DD", "SC", "A3", "a1", "attack"] {
+        assert!(matches!(
+            ClassicFallen1Mode::from_mode_code(pseudo),
+            Err(ClassicSceneError::UnsupportedLivePose { .. })
+        ));
+    }
+}
+
+#[test]
+fn invalid_timed_attack_resource_metadata_fails_typed_without_stale_sprites() {
+    let generation = GenerationId(0);
+    let view_a1 = a1_view(9_000);
+    let view_a2 = a2_view(10_000);
+    let run = |prepared: PreparedClassicLiveScene, view: TimedAttackView| -> LiveHarness {
+        let mut h = LiveHarness::with_prepared(prepared);
+        let snap = snapshot(1, 0, 1);
+        h.push_pair(
+            keyframe_frame(
+                snap,
+                1,
+                vec![
+                    hero_entity(
+                        1,
+                        generation,
+                        0.0,
+                        0.0,
+                        FacingView::new(0.0, 1.0),
+                        hero_unavailable(),
+                    ),
+                    fallen_timed_entity(
+                        2,
+                        generation,
+                        140.0,
+                        40.0,
+                        FacingView::new(0.0, 1.0),
+                        view,
+                    ),
+                ],
+                UiSnapshotView::none(),
+            ),
+            staged_sidecar(snap, ClassicHeroMode::Neutral, ClassicFallen1Mode::Nu),
+        );
+        h.update(ZERO);
+        h
+    };
+    let fallback_a1 =
+        |metadata: &mut BTreeMap<ClassicLiveProfile, ClassicLiveAnimationMetadata>| {
+            metadata.insert(
+                ClassicLiveProfile::fallen1(ClassicFallen1Mode::Attack1),
+                ClassicLiveAnimationMetadata::new(
+                    ClassicLiveProfile::fallen1(ClassicFallen1Mode::Attack1),
+                    "fallen1-A1".to_string(),
+                    8,
+                    10,
+                    25.0,
+                    FrameEvents::from([(7, 1)]),
+                )
+                .unwrap()
+                .with_exact_source_fps(ExactSourceFps::new(25, 1).unwrap())
+                .unwrap(),
+            );
+        };
+
+    // 1) Mismatched exact rational fps (metadata says 30/1, protocol 25/1).
+    let mut metadata = live_metadata();
+    metadata.insert(
+        ClassicLiveProfile::fallen1(ClassicFallen1Mode::Attack1),
+        ClassicLiveAnimationMetadata::new(
+            ClassicLiveProfile::fallen1(ClassicFallen1Mode::Attack1),
+            "fallen1-A1".to_string(),
+            8,
+            10,
+            30.0,
+            FrameEvents::from([(7, 1)]),
+        )
+        .unwrap()
+        .with_exact_source_fps(ExactSourceFps::new(30, 1).unwrap())
+        .unwrap(),
+    );
+    let mut h = run(prepared_from_metadata(metadata).unwrap(), view_a1);
+    assert!(matches!(
+        h.status().error(),
+        Some(ClassicLiveSceneError::TimedAttack {
+            profile,
+            reason: ClassicTimedAttackError::FpsMismatch,
+        }) if *profile == ClassicLiveProfile::fallen1(ClassicFallen1Mode::Attack1)
+    ));
+    assert_no_actor_sprites(&mut h);
+    let accepted_after_error = h.bridge().accepted_snapshot();
+    // A later delta cannot recover; only a fresh valid self-contained keyframe
+    // carrying exact matching A2 source state recovers and renders.
+    let snap2 = snapshot(1, 0, 2);
+    h.push_pair(
+        delta_frame(snap2, snapshot(1, 0, 1), 2, DeltaView::empty()),
+        staged_sidecar(snap2, ClassicHeroMode::Neutral, ClassicFallen1Mode::Nu),
+    );
+    h.update(ZERO);
+    assert!(h.status().is_error());
+    assert_no_actor_sprites(&mut h);
+    assert_eq!(h.bridge().accepted_snapshot(), accepted_after_error);
+    let snap3 = snapshot(1, 0, 3);
+    h.push_pair(
+        keyframe_frame(
+            snap3,
+            3,
+            vec![
+                hero_entity(
+                    1,
+                    generation,
+                    0.0,
+                    0.0,
+                    FacingView::new(0.0, 1.0),
+                    hero_unavailable(),
+                ),
+                fallen_timed_entity(
+                    2,
+                    generation,
+                    140.0,
+                    40.0,
+                    FacingView::new(0.0, 1.0),
+                    view_a2,
+                ),
+            ],
+            UiSnapshotView::none(),
+        ),
+        staged_sidecar(snap3, ClassicHeroMode::Neutral, ClassicFallen1Mode::Nu),
+    );
+    h.update(ZERO);
+    let active = *h
+        .status()
+        .active()
+        .unwrap_or_else(|| panic!("valid A2 recovery: {:?}", h.status().error()));
+    assert_eq!(
+        active.fallen1_profile,
+        Some(ClassicLiveProfile::fallen1(ClassicFallen1Mode::Attack2))
+    );
+    assert_eq!(active.fallen1_frame, Some(8));
+
+    // 2) Resource event map disagrees with the pinned event frame.
+    let mut metadata = live_metadata();
+    metadata.insert(
+        ClassicLiveProfile::fallen1(ClassicFallen1Mode::Attack1),
+        ClassicLiveAnimationMetadata::new(
+            ClassicLiveProfile::fallen1(ClassicFallen1Mode::Attack1),
+            "fallen1-A1".to_string(),
+            8,
+            10,
+            25.0,
+            FrameEvents::from([(8, 1)]),
+        )
+        .unwrap()
+        .with_exact_source_fps(ExactSourceFps::new(25, 1).unwrap())
+        .unwrap(),
+    );
+    let mut h = run(prepared_from_metadata(metadata).unwrap(), view_a1);
+    assert!(matches!(
+        h.status().error(),
+        Some(ClassicLiveSceneError::TimedAttack {
+            reason: ClassicTimedAttackError::EventFrameMismatch,
+            ..
+        })
+    ));
+    assert_no_actor_sprites(&mut h);
+
+    // 3) Resource frame layout disagrees with the pinned A1 10-frame layout.
+    let mut metadata = live_metadata();
+    metadata.insert(
+        ClassicLiveProfile::fallen1(ClassicFallen1Mode::Attack1),
+        ClassicLiveAnimationMetadata::new(
+            ClassicLiveProfile::fallen1(ClassicFallen1Mode::Attack1),
+            "fallen1-A1".to_string(),
+            8,
+            9,
+            25.0,
+            FrameEvents::from([(7, 1)]),
+        )
+        .unwrap()
+        .with_exact_source_fps(ExactSourceFps::new(25, 1).unwrap())
+        .unwrap(),
+    );
+    let mut h = run(prepared_from_metadata(metadata).unwrap(), view_a1);
+    assert!(matches!(
+        h.status().error(),
+        Some(ClassicLiveSceneError::TimedAttack {
+            reason: ClassicTimedAttackError::LayoutMismatch,
+            ..
+        })
+    ));
+    assert_no_actor_sprites(&mut h);
+
+    // 4) Protocol frames_per_direction disagrees with the validated layout.
+    let mismatch_frames = timed_view(TimedAttackModeView::A1, 9, 7, 25, 1, 9_000);
+    assert_eq!(mismatch_frames.frame, 7);
+    let mut h = run(synthetic_prepared(), mismatch_frames);
+    assert!(matches!(
+        h.status().error(),
+        Some(ClassicLiveSceneError::TimedAttack {
+            reason: ClassicTimedAttackError::FramesPerDirectionMismatch,
+            ..
+        })
+    ));
+    assert_no_actor_sprites(&mut h);
+
+    // 5) Protocol event frame disagrees with the validated event map.
+    let mismatch_event = timed_view(TimedAttackModeView::A1, 10, 8, 25, 1, 9_000);
+    assert!(!mismatch_event.event_fired);
+    let mut h = run(synthetic_prepared(), mismatch_event);
+    assert!(matches!(
+        h.status().error(),
+        Some(ClassicLiveSceneError::TimedAttack {
+            reason: ClassicTimedAttackError::EventFrameMismatch,
+            ..
+        })
+    ));
+    assert_no_actor_sprites(&mut h);
+
+    // 6) Display-only f64 provenance without exact rational is rejected.
+    let mut metadata = live_metadata();
+    metadata.insert(
+        ClassicLiveProfile::fallen1(ClassicFallen1Mode::Attack1),
+        ClassicLiveAnimationMetadata::new(
+            ClassicLiveProfile::fallen1(ClassicFallen1Mode::Attack1),
+            "fallen1-A1".to_string(),
+            8,
+            10,
+            25.0,
+            FrameEvents::from([(7, 1)]),
+        )
+        .unwrap(),
+    );
+    let mut h = run(prepared_from_metadata(metadata).unwrap(), view_a1);
+    assert!(matches!(
+        h.status().error(),
+        Some(ClassicLiveSceneError::TimedAttack {
+            reason: ClassicTimedAttackError::MissingExactFps,
+            ..
+        })
+    ));
+    assert_no_actor_sprites(&mut h);
+
+    // 7) Invalid/missing prepared resource metadata fails typed at preparation.
+    let mut metadata = live_metadata();
+    fallback_a1(&mut metadata);
+    let bad_directions = {
+        let mut map = metadata.clone();
+        map.insert(
+            ClassicLiveProfile::fallen1(ClassicFallen1Mode::Attack1),
+            ClassicLiveAnimationMetadata::new(
+                ClassicLiveProfile::fallen1(ClassicFallen1Mode::Attack1),
+                "fallen1-A1".to_string(),
+                7,
+                10,
+                25.0,
+                FrameEvents::from([(7, 1)]),
+            )
+            .unwrap()
+            .with_exact_source_fps(ExactSourceFps::new(25, 1).unwrap())
+            .unwrap(),
+        );
+        map
+    };
+    assert!(matches!(
+        prepared_from_metadata(bad_directions),
+        Err(ClassicLiveSceneError::InvalidPreparedScene { .. })
+    ));
+    let mut missing_a1 = metadata.clone();
+    missing_a1.remove(&ClassicLiveProfile::fallen1(ClassicFallen1Mode::Attack1));
+    assert!(matches!(
+        prepared_from_metadata(missing_a1),
+        Err(ClassicLiveSceneError::MissingAnimationMetadata { profile })
+            if profile == ClassicLiveProfile::fallen1(ClassicFallen1Mode::Attack1)
+    ));
+    // Exact fps components outside bounded u32 protocol components are rejected.
+    assert!(matches!(
+        ClassicLiveAnimationMetadata::new(
+            ClassicLiveProfile::fallen1(ClassicFallen1Mode::Attack1),
+            "fallen1-A1".to_string(),
+            8,
+            10,
+            25.0,
+            FrameEvents::from([(7, 1)]),
+        )
+        .unwrap()
+        .with_exact_source_fps(ExactSourceFps::new(u64::from(u32::MAX) + 1, 1).unwrap()),
+        Err(ClassicSceneError::InvalidLiveAnimation { .. })
+    ));
+
+    // 8) Provider resource failure (explicit empty frame) is a typed scene
+    // error with no stale sprites; a fresh keyframe using valid A2 recovers.
+    let metadata = live_metadata();
+    let provider = FailingAttackProvider {
+        inner: StubProvider::new(metadata.clone()),
+    };
+    let prepared = PreparedClassicLiveScene::new(Box::new(provider), synthetic_floor(), metadata)
+        .expect("fail-provider prepared scene validates");
+    let mut h = run(prepared, view_a1);
+    assert!(matches!(
+        h.status().error(),
+        Some(ClassicLiveSceneError::Provider {
+            profile,
+            source: ClassicSceneError::EmptyFrame { subject, direction, frame },
+        }) if *profile == ClassicLiveProfile::fallen1(ClassicFallen1Mode::Attack1)
+            && subject == "fallen1 A1"
+            && *direction == 4
+            && *frame == 7
+    ));
+    assert_no_actor_sprites(&mut h);
+    let snap2 = snapshot(1, 0, 2);
+    h.push_pair(
+        keyframe_frame(
+            snap2,
+            2,
+            vec![
+                hero_entity(
+                    1,
+                    generation,
+                    0.0,
+                    0.0,
+                    FacingView::new(0.0, 1.0),
+                    hero_unavailable(),
+                ),
+                fallen_timed_entity(
+                    2,
+                    generation,
+                    140.0,
+                    40.0,
+                    FacingView::new(0.0, 1.0),
+                    view_a2,
+                ),
+            ],
+            UiSnapshotView::none(),
+        ),
+        staged_sidecar(snap2, ClassicHeroMode::Neutral, ClassicFallen1Mode::Nu),
+    );
+    h.update(ZERO);
+    assert!(h.status().is_active());
+    assert_eq!(h.status().active().unwrap().fallen1_frame, Some(8));
+}
+
 fn opt_in_paths() -> Option<(PathBuf, PathBuf)> {
     let root = std::env::var("D2S_CLASSIC_ASSETS_ROOT").ok()?;
     let root = PathBuf::from(root);
@@ -3090,5 +4524,442 @@ fn real_classic_live_scene_opt_in() {
     eprintln!(
         "real classic live scene verified: hero 54x72 sha={} floor cells=289 fallen page 610x645 rect=(81,534) 34x55",
         EXPECTED_SORCERESS_SHA
+    );
+}
+
+#[test]
+fn real_classic_live_scene_timed_attack_opt_in() {
+    let Some((root, provenance)) = opt_in_paths() else {
+        eprintln!(
+            "skipped real_classic_live_scene_timed_attack_opt_in: D2S_CLASSIC_ASSETS_ROOT is not set"
+        );
+        return;
+    };
+    let prepared = prepare_classic_live_scene(&root, &provenance)
+        .expect("prepare real bounded live scene from native pack");
+    let pack = LocalClassicPack::open(&root, &provenance).expect("open validated classic pack");
+    let mut native_resolver =
+        ClassicFrameResolver::open(&root, &provenance).expect("open native live resolver");
+    let fallen_path = "sprites/monsters/fallen1.json";
+    let fallen_bytes = pack
+        .read_retained_file(
+            &AssetRelPath::parse(fallen_path).unwrap(),
+            SLICE_MAX_FILE_BYTES,
+        )
+        .expect("read fallen1 manifest");
+    let fallen_value =
+        d2s_classic_assets::terrain::parse_strict_json_bytes(&fallen_bytes, fallen_path)
+            .expect("strict fallen1 manifest");
+    let modes = fallen_value.as_object().expect("fallen1 mode object");
+    let timings = TimingsDocument::from_json_bytes(
+        &pack
+            .read_verified_manifest(
+                &AssetRelPath::parse("timings.json").unwrap(),
+                SLICE_MAX_FILE_BYTES,
+            )
+            .expect("read timings"),
+    )
+    .expect("timings parse");
+
+    struct RawAttackSheet {
+        directions: u32,
+        frames_per_direction: u32,
+        frame_width: u32,
+        frame_height: u32,
+        origin_x: i32,
+        origin_y: i32,
+        pages: Vec<String>,
+        frames: Vec<[u32; 7]>,
+        events: FrameEvents,
+        page_sizes: Vec<PixelSize>,
+    }
+    impl RawAttackSheet {
+        fn row(&self, direction: u8, frame: u32) -> [u32; 7] {
+            let index =
+                usize::from(direction) * self.frames_per_direction as usize + frame as usize;
+            self.frames[index]
+        }
+        fn geometry(&self, direction: u8, frame: u32) -> (URect, URect, FrameBox, u32) {
+            let [page, x, y, width, height, trim_x, trim_y] = self.row(direction, frame);
+            let source = URect::new(x, y, width, height);
+            let trim = URect::new(trim_x, trim_y, width, height);
+            let frame_box = FrameBox::new(
+                self.frame_width,
+                self.frame_height,
+                self.origin_x,
+                self.origin_y,
+            )
+            .expect("raw frame box");
+            assert!(source.is_within(self.page_sizes[page as usize]));
+            assert!(frame_box.contains_trim(trim));
+            (source, trim, frame_box, page)
+        }
+        fn page_path(&self, page: u32) -> &str {
+            &self.pages[page as usize]
+        }
+    }
+
+    let parse_raw_sheet = |mode_code: &str,
+                           expected_frames: u32,
+                           expected_event: u32|
+     -> RawAttackSheet {
+        let sheet = modes
+            .get(mode_code)
+            .unwrap_or_else(|| panic!("missing fallen1 {mode_code}"))
+            .as_object()
+            .expect("mode object");
+        let directions = sheet["directions"].as_u64().expect("directions") as u32;
+        let frames_per_direction = sheet["framesPerDirection"].as_u64().expect("frames") as u32;
+        let frame_width = sheet["frameWidth"].as_u64().expect("frameWidth") as u32;
+        let frame_height = sheet["frameHeight"].as_u64().expect("frameHeight") as u32;
+        let origin_x = sheet["originX"].as_i64().expect("originX") as i32;
+        let origin_y = sheet["originY"].as_i64().expect("originY") as i32;
+        assert_eq!(directions, 8);
+        assert_eq!(frames_per_direction, expected_frames);
+        assert_eq!(sheet["fps"].as_f64(), Some(25.0));
+        let pages: Vec<String> = sheet["pages"]
+            .as_array()
+            .expect("pages")
+            .iter()
+            .map(|value| value.as_str().expect("page path").to_string())
+            .collect();
+        let frames_array = sheet["frames"].as_array().expect("frames");
+        assert_eq!(
+            frames_array.len(),
+            (directions * frames_per_direction * 7) as usize
+        );
+        let frames: Vec<[u32; 7]> = frames_array
+            .as_slice()
+            .as_chunks::<7>()
+            .0
+            .iter()
+            .map(|chunk| {
+                let mut row = [0u32; 7];
+                for (slot, value) in row.iter_mut().zip(chunk) {
+                    *slot = value.as_u64().expect("frame integer") as u32;
+                }
+                row
+            })
+            .collect();
+        let events_obj = sheet["events"].as_object().expect("events");
+        let mut events = FrameEvents::new();
+        for (frame, value) in events_obj {
+            events.insert(
+                frame.parse::<u32>().expect("event frame"),
+                value.as_u64().expect("event value") as u16,
+            );
+        }
+        let page_sizes: Vec<PixelSize> = pages
+            .iter()
+            .map(|path| {
+                let bytes = pack
+                    .read_retained_file(&AssetRelPath::parse(path).unwrap(), SLICE_MAX_FILE_BYTES)
+                    .expect("read retained attack page");
+                read_png_dimensions(&bytes, PngDecodeLimits::default().max_internal_bytes)
+                    .expect("attack page dimensions")
+            })
+            .collect();
+        let timing = timings
+            .timing("fallen1", mode_code)
+            .expect("timing for attack mode");
+        assert_eq!(timing.frames_per_direction, expected_frames);
+        assert_eq!(timing.fps_exact, ExactSourceFps::new(25, 1).unwrap());
+        assert_eq!(timing.fps, 25.0);
+        assert_eq!(timing.events, FrameEvents::from([(expected_event, 1)]));
+        RawAttackSheet {
+            directions,
+            frames_per_direction,
+            frame_width,
+            frame_height,
+            origin_x,
+            origin_y,
+            pages,
+            frames,
+            events,
+            page_sizes,
+        }
+    };
+
+    let raw_a1 = parse_raw_sheet(
+        "A1",
+        FALLEN1_ATTACK1_FRAMES_PER_DIRECTION,
+        FALLEN1_ATTACK1_EVENT_FRAME,
+    );
+    let raw_a2 = parse_raw_sheet(
+        "A2",
+        FALLEN1_ATTACK2_FRAMES_PER_DIRECTION,
+        FALLEN1_ATTACK2_EVENT_FRAME,
+    );
+    assert!(raw_a1.frames_per_direction == 10 && raw_a1.directions == 8);
+    assert!(raw_a2.frames_per_direction == 15 && raw_a2.directions == 8);
+    assert!(raw_a1.events == FrameEvents::from([(7, 1)]));
+    assert!(raw_a2.events == FrameEvents::from([(8, 1)]));
+    assert_eq!((raw_a1.frame_width, raw_a1.frame_height), (107, 88));
+    assert_eq!((raw_a1.origin_x, raw_a1.origin_y), (53, 81));
+    assert_eq!((raw_a2.frame_width, raw_a2.frame_height), (106, 72));
+    assert_eq!((raw_a2.origin_x, raw_a2.origin_y), (54, 66));
+
+    let views = [
+        (ClassicFallen1Mode::Attack1, "A1", &raw_a1, a1_view(9_000)),
+        (ClassicFallen1Mode::Attack2, "A2", &raw_a2, a2_view(10_000)),
+    ];
+    assert_eq!(views[0].3.frame, 7);
+    assert!(views[0].3.event_fired);
+    assert_eq!(views[1].3.frame, 8);
+    assert!(views[1].3.event_fired);
+
+    // Validate every source A1/A2 lookup row, direction and origin geometry
+    // resolves through the sealed prepared provider with no empty fallback.
+    let lut = DirectionLut::from_directions(8).expect("classic 8-direction LUT");
+    for (mode, mode_code, raw, view) in views {
+        let profile = ClassicLiveProfile::fallen1(mode);
+        let metadata = prepared
+            .animation_metadata(profile)
+            .expect("real attack metadata");
+        assert_eq!(metadata.profile, profile);
+        assert_eq!(metadata.animation_key(), format!("fallen1-{mode_code}"));
+        assert_eq!(metadata.mode_code(), mode_code);
+        assert_eq!(metadata.directions(), 8);
+        assert_eq!(metadata.frames_per_direction(), raw.frames_per_direction);
+        assert_eq!(metadata.fps, 25.0);
+        assert_eq!(
+            metadata.exact_frame_rate(),
+            Some(ExactSourceFps::new(25, 1).unwrap())
+        );
+        assert_eq!(metadata.events(), &raw.events);
+        assert_eq!(
+            metadata.expected_event(view.event_frame),
+            Some(1),
+            "real {mode_code} event frame"
+        );
+        for direction in 0u8..8 {
+            assert_eq!(
+                lut.order_index(u32::from(direction)),
+                Some(d2s_classic_assets::INVERSE_LUT8[usize::from(direction)])
+            );
+            for frame in 0..raw.frames_per_direction {
+                let row = raw.row(direction, frame);
+                assert_ne!(
+                    row,
+                    [0, 0, 0, 1, 1, 0, 0],
+                    "real {mode_code} direction {direction} frame {frame} must not be an empty sentinel"
+                );
+                let (source, trim, frame_box, page) = raw.geometry(direction, frame);
+                let page_path = raw.page_path(page);
+                let page_size = raw.page_sizes[page as usize];
+                let resolved = prepared
+                    .resolve_live_frame(profile, direction, frame)
+                    .unwrap_or_else(|error| {
+                        panic!(
+                            "real {mode_code} direction {direction} frame {frame} must resolve: {error}"
+                        )
+                    });
+                assert_eq!(
+                    resolved.key,
+                    ClassicLiveFrameKey::new(profile, direction, frame)
+                );
+                assert_eq!(resolved.profile, profile);
+                assert_eq!(
+                    (resolved.width, resolved.height),
+                    (source.width, source.height)
+                );
+                assert_eq!(
+                    resolved.center_offset,
+                    packed_frame_center(trim, frame_box).expect("raw center")
+                );
+                assert_eq!(
+                    resolved.direction_order_index,
+                    lut.order_index(u32::from(direction)).unwrap()
+                );
+                assert_eq!(resolved.animation, *metadata);
+                assert_eq!(resolved.fps, 25.0);
+                let (page_image, page_source) = resolved
+                    .page_region()
+                    .expect("real attack frame is page region");
+                assert_eq!(page_image.path.as_str(), page_path);
+                assert_eq!(page_source, source);
+                assert_eq!(
+                    (page_image.width, page_image.height),
+                    (page_size.width, page_size.height)
+                );
+                match &resolved.diagnostics {
+                    ClassicFrameDiagnostics::Packed {
+                        source_rect,
+                        trim: got_trim,
+                        frame_box: got_box,
+                        page_size: got_page_size,
+                    } => {
+                        assert_eq!(*source_rect, source);
+                        assert_eq!(*got_trim, trim);
+                        assert_eq!(
+                            (
+                                got_box.width,
+                                got_box.height,
+                                got_box.origin_x,
+                                got_box.origin_y
+                            ),
+                            (
+                                raw.frame_width,
+                                raw.frame_height,
+                                raw.origin_x,
+                                raw.origin_y
+                            )
+                        );
+                        assert_eq!(*got_page_size, (page_size.width, page_size.height));
+                    }
+                    other => panic!("real attack frame must be packed, got {other:?}"),
+                }
+                // Native resolver agrees with the sealed prepared provider.
+                let native = native_resolver
+                    .resolve_live_fallen1_frame(mode, direction, frame)
+                    .expect("native real attack frame");
+                assert_eq!(*resolved, *native);
+            }
+        }
+    }
+
+    // Drive the real headless live scene through every supported direction for
+    // both A1 and A2 and compare rendered sprite geometry/pixels to the raw
+    // manifest and decoded source page.
+    let mut h = LiveHarness::with_prepared(prepared);
+    let generation = GenerationId(0);
+    let fallen_id = PresentationEntityId {
+        slot: 2,
+        generation,
+    };
+    let facings = [
+        (0.0, 1.0),
+        (-1.0, 1.0),
+        (1.0, -1.0),
+        (1.0, 1.0),
+        (0.0, -1.0),
+        (-1.0, 0.0),
+        (1.0, 0.0),
+        (-1.0, -1.0),
+    ];
+    let mut seq = 0u64;
+    for (mode, mode_code, raw, view) in views {
+        for (dx, dy) in facings {
+            seq += 1;
+            let snap = snapshot(1, 0, seq);
+            let facing = FacingView::new(dx as f32, dy as f32);
+            let expected_direction = classic_facing(8, dx, dy).expect("classic facing");
+            let hero = hero_entity(
+                1,
+                generation,
+                0.0,
+                0.0,
+                FacingView::new(0.0, 1.0),
+                hero_unavailable(),
+            );
+            if seq == 1 {
+                h.push_pair(
+                    keyframe_frame(
+                        snap,
+                        1,
+                        vec![
+                            hero,
+                            fallen_timed_entity(2, generation, 140.0, 40.0, facing, view),
+                        ],
+                        UiSnapshotView::none(),
+                    ),
+                    staged_sidecar(snap, ClassicHeroMode::Neutral, ClassicFallen1Mode::Nu),
+                );
+            } else {
+                let base = snapshot(1, 0, seq - 1);
+                h.push_pair(
+                    delta_frame(
+                        snap,
+                        base,
+                        seq as u8,
+                        DeltaView {
+                            updates: vec![
+                                EntityUpdateView::new(fallen_id)
+                                    .with_facing(facing)
+                                    .with_animation(timed_animation(view)),
+                            ],
+                            ..DeltaView::empty()
+                        },
+                    ),
+                    staged_sidecar(snap, ClassicHeroMode::Neutral, ClassicFallen1Mode::Nu),
+                );
+            }
+            h.update(ZERO);
+            assert!(
+                h.status().is_active(),
+                "real {mode_code} facing ({dx},{dy}) must render: {:?}",
+                h.status().error()
+            );
+            let active = *h.status().active().expect("real attack active");
+            assert_eq!(
+                active.fallen1_profile,
+                Some(ClassicLiveProfile::fallen1(mode))
+            );
+            assert_eq!(
+                active.fallen1_direction,
+                Some(expected_direction.sprite_direction)
+            );
+            assert_eq!(active.fallen1_frame, Some(view.frame));
+            let actor = h
+                .actor(ClassicLiveActorRole::Fallen1)
+                .expect("real fallen actor");
+            assert_eq!(actor.info.profile, ClassicLiveProfile::fallen1(mode));
+            assert_eq!(actor.info.animation, timed_animation(view));
+            assert_eq!(actor.info.direction, expected_direction.sprite_direction);
+            assert_eq!(actor.info.frame, view.frame);
+            let (source, trim, frame_box, page) =
+                raw.geometry(expected_direction.sprite_direction, view.frame);
+            let page_size = raw.page_sizes[page as usize];
+            let center = packed_frame_center(trim, frame_box).expect("raw center");
+            assert_eq!(actor.info.source_size, [source.width, source.height]);
+            assert_eq!(actor.info.center_offset, center);
+            let expected_translation = sprite_bevy_translation(
+                LogicalPoint::new(140.0, 40.0),
+                center,
+                actor_depth_z(40.0).expect("depth"),
+            )
+            .expect("translation");
+            assert_vec3_approx(actor.transform, expected_translation, 1e-5);
+            let atlas = actor
+                .sprite
+                .texture_atlas
+                .as_ref()
+                .expect("real attack sprite uses page atlas");
+            assert_eq!(atlas.index, 0);
+            let (got_page_size, rects) = h
+                .atlas_info(&atlas.layout)
+                .expect("real attack atlas layout");
+            assert_eq!(got_page_size, UVec2::new(page_size.width, page_size.height));
+            assert_eq!(rects.len(), 1);
+            assert_eq!(rects[0].min, UVec2::new(source.x, source.y));
+            assert_eq!(
+                rects[0].max,
+                UVec2::new(source.x + source.width, source.y + source.height)
+            );
+            let (img_w, img_h, format, bytes) = h
+                .image_info(&actor.sprite.image)
+                .expect("real attack page image");
+            assert_eq!((img_w, img_h), (page_size.width, page_size.height));
+            assert_eq!(format, TextureFormat::Rgba8UnormSrgb);
+            let native = native_resolver
+                .resolve_live_fallen1_frame(mode, expected_direction.sprite_direction, view.frame)
+                .expect("native attack page");
+            let (native_page, _) = native.page_region().expect("native page region");
+            assert_eq!(
+                bytes.as_slice(),
+                native_page.rgba8.as_slice(),
+                "rendered real page bytes match decoded source for {mode_code} dir {} frame {}",
+                expected_direction.sprite_direction,
+                view.frame
+            );
+            // The sprite is real and not a colored placeholder; the rendered
+            // attack frame is the pinned absolute frame (never 0).
+            assert_ne!(actor.sprite.image, Handle::<Image>::default());
+            assert_eq!(actor.sprite.color, Color::WHITE);
+            assert_ne!(actor.info.frame, 0);
+        }
+    }
+    eprintln!(
+        "real classic live timed attack verified: A1 10f/event7 and A2 15f/event8 at 25/1 fps across all 8 directions and every source row"
     );
 }

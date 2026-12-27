@@ -15,9 +15,10 @@ use d2s_content::{
     REFERENCE_KIT_ID, REFERENCE_KIT_SHA256, REFERENCE_PRODUCT, import_content_text, sha256_hex,
 };
 use d2s_host::{
-    HERO_VARIANT, HERO_VISUAL_ID, NORMAL_SLICE_SCOPE, NormalActorBoundary, NormalAnimationFacts,
-    NormalController, NormalHostError, NormalProjectionError, NormalProjectionView,
-    NormalSaveBundle, frame_meta, hero_appearance as _hero_appearance, inspect_view,
+    HERO_VARIANT, HERO_VISUAL_ID, NORMAL_SLICE_SCOPE, NormalActorAttackBoundary,
+    NormalActorBoundary, NormalAnimationFacts, NormalController, NormalHostError,
+    NormalProjectionError, NormalProjectionView, NormalSaveBundle, frame_meta,
+    hero_appearance as _hero_appearance, inspect_view, normal_actor_appearance,
     opening_skill_description_text_id, opening_skill_title_text_id, opening_skill_visual_id,
 };
 use d2s_sim as sim;
@@ -25,7 +26,7 @@ use d2s_sim::game::{
     GameInit, GameModeKind, NormalFixtureOpening, NormalGameInit, NormalStagedFixture,
     NormalUnsupportedMechanism,
 };
-use d2s_sim::monster::{MonsterId, MonsterKind, MonsterMode};
+use d2s_sim::monster::{AttackMode, MonsterId, MonsterKind, MonsterMode};
 use d2s_sim::movement::HERO_SPEED_PER_TICK_RAW;
 use d2s_sim::normal_world::{
     NormalWorldActorAnimation, NormalWorldAnimationUnavailable, NormalWorldScenarioKind,
@@ -733,7 +734,7 @@ fn unavailable_animation_is_typed_and_publishes_without_fake_idle() {
     // Without caller clip facts the host publishes an honest frame carrying
     // explicit typed `Unavailable` (never fabricated `Idle`) under frame schema
     // v3, without mutating Game state or RNG authority.
-    assert_eq!(api::FRAME_SCHEMA_VERSION, 3);
+    assert_eq!(api::FRAME_SCHEMA_VERSION, 4);
     let frame = host.publish_frame(&empty).unwrap();
     assert!(frame.is_keyframe());
     assert_eq!(
@@ -3316,11 +3317,31 @@ fn staged_normal_world_actor_frames_retract_dead_actor_and_preserve_tombstone() 
     assert_eq!(restored_projection.entities()[0].0, hero_key);
 }
 
-#[test]
-fn staged_normal_world_actor_attack_is_rejected_with_preserved_exact_timing() {
+#[derive(Clone, Debug, PartialEq)]
+struct HostAuthority {
+    save: sim::SaveState<sim::SimSavePayload>,
+    rng: [sim::StreamSnapshot; 3],
+    draws: u64,
+    tick: sim::Tick,
+    ui_revision: u64,
+    pending_commands: usize,
+    next_expected_seq: Option<u32>,
+}
+
+fn host_authority(host: &NormalController) -> HostAuthority {
+    HostAuthority {
+        save: host.export_save().expect("save export"),
+        rng: host.view().rng_snapshots(),
+        draws: host.view().gameplay_draws(),
+        tick: host.view().tick(),
+        ui_revision: host.view().ui_revision().get(),
+        pending_commands: host.view().pending_command_count(),
+        next_expected_seq: host.view().next_expected_seq(),
+    }
+}
+
+fn zombie_attack_host(seed: u32, skill: sim::OpeningSkill) -> NormalController {
     let content = normal_runtime();
-    // Zombie is 100% melee and 25 units away (inside reach 23 + 6), so it enters
-    // verified Attack mode without ever requiring an idle/walk guess.
     let spawns = vec![staged_spawn(
         1,
         MonsterKind::Zombie1,
@@ -3328,13 +3349,112 @@ fn staged_normal_world_actor_attack_is_rejected_with_preserved_exact_timing() {
         25,
         sim::projection::WorldFacing::NORTH,
     )];
-    let mut host = staged_controller(
+    staged_controller(
         content,
-        0x1234_5678,
+        seed,
         0,
-        NormalStagedFixture::pinned_opening(sim::OpeningSkill::FireBolt, spawns),
-    );
+        NormalStagedFixture::pinned_opening(skill, spawns),
+    )
+}
+
+fn expected_timed_attack(
+    host: &NormalController,
+    attack: AttackMode,
+    action_clock_units: i64,
+) -> api::ClientTimedAttackState {
+    let view = host.view();
+    let timing = view
+        .normal_world()
+        .expect("active staged world")
+        .actor(MonsterId::new(1))
+        .expect("authoritative actor")
+        .definition()
+        .attack_timing(attack);
+    let mode = match attack {
+        AttackMode::A1 => api::TimedAttackMode::A1,
+        AttackMode::A2 => api::TimedAttackMode::A2,
+    };
+    let rate = api::TimedAttackFrameRate::new(
+        u32::try_from(timing.fps_numerator()).expect("positive fps numerator"),
+        u32::try_from(timing.fps_denominator()).expect("positive fps denominator"),
+    )
+    .expect("reduced source fps");
+    api::ClientTimedAttackState::new(
+        mode,
+        rate,
+        timing.frames_per_direction(),
+        timing.event_frame(),
+        action_clock_units,
+    )
+    .expect("valid authoritative attack state")
+}
+
+fn find_zombie_attack_seed(expected: AttackMode, skill: sim::OpeningSkill) -> u32 {
+    let seeds = std::iter::once(0x1234_5678u32).chain(0..1024u32);
+    for seed in seeds {
+        let mut host = zombie_attack_host(seed, skill);
+        for _ in 0..60 {
+            let outcome = host.step_tick().expect("tick execution");
+            if matches!(outcome, sim::TickOutcome::NoAdvance(_)) {
+                break;
+            }
+            let fixture = host.view().normal_staged_fixture().expect("active world");
+            let actor = &fixture.world.actors[0];
+            if let NormalWorldActorAnimation::Attack { attack, .. } = actor.animation {
+                if attack == expected {
+                    return seed;
+                }
+                break;
+            }
+            if !host.view().normal_world().unwrap().hero_health().is_alive() {
+                break;
+            }
+        }
+    }
+    panic!("no bounded seed reached {expected:?} Zombie attack");
+}
+
+fn find_chilled_attack_seed() -> u32 {
+    let seeds = std::iter::once(0x1234_5678u32).chain(0..256u32);
+    for seed in seeds {
+        let mut host = zombie_attack_host(seed, sim::OpeningSkill::IceBolt);
+        let mut previous: Option<(AttackMode, i64, bool)> = None;
+        for _ in 0..120 {
+            let outcome = host.step_tick().expect("tick execution");
+            if matches!(outcome, sim::TickOutcome::NoAdvance(_)) {
+                break;
+            }
+            let fixture = host.view().normal_staged_fixture().expect("active world");
+            let actor = fixture.world.actors[0].clone();
+            if let NormalWorldActorAnimation::Attack { attack, .. } = actor.animation {
+                if let Some((prev_attack, prev_clock, prev_chilled)) = previous
+                    && prev_attack == attack
+                    && prev_chilled
+                    && actor.chilled_for_units > 0
+                    && actor.action_clock_units - prev_clock == 500
+                {
+                    return seed;
+                }
+                previous = Some((
+                    attack,
+                    actor.action_clock_units,
+                    actor.chilled_for_units > 0,
+                ));
+            } else {
+                previous = None;
+            }
+            if !host.view().normal_world().unwrap().hero_health().is_alive() {
+                break;
+            }
+        }
+    }
+    panic!("no bounded seed reached a chilled attack with exact 500-unit steps");
+}
+
+#[test]
+fn staged_normal_world_actor_attack_maps_losslessly_to_timed_attack_v4() {
     let empty = NormalAnimationFacts::new();
+    let mut host = zombie_attack_host(0x1234_5678, sim::OpeningSkill::FireBolt);
 
     let mut attacking = None;
     for _ in 0..20 {
@@ -3385,20 +3505,59 @@ fn staged_normal_world_actor_attack_is_rejected_with_preserved_exact_timing() {
         .definition();
     let expected_timing = definition.attack_timing(attack);
     assert_eq!(expected_timing.frames_per_direction(), frames_per_direction);
-
-    let before_save = host.export_save().unwrap();
-    let before_rng = host.view().rng_snapshots();
-    let before_draws = host.view().gameplay_draws();
-    let before_tick = host.view().tick();
-    let before_ui = host.view().ui_revision();
-
-    // The raw model projection still carries the verified Attack semantic.
-    let raw_projection = host
-        .view()
-        .normal_world_actor_projection(MonsterId::new(1))
-        .expect("authoritative actor projection");
+    assert_eq!(expected_timing.fps_numerator(), 25);
+    assert_eq!(expected_timing.fps_denominator(), 1);
+    // The bounded Zombie1 row carries 16 frames per direction at 25 fps with
+    // its verified event at frame 9 for both A1 and A2.
     assert_eq!(
-        raw_projection.animation,
+        (frames_per_direction, expected_timing.event_frame()),
+        (16, 9)
+    );
+    let expected_state = expected_timed_attack(&host, attack, world_actor.action_clock_units);
+    assert_eq!(expected_state.validate(), Ok(()));
+    assert_eq!(expected_state.frame, frame);
+    assert_eq!(expected_state.event_fired, event_fired);
+    assert_eq!(
+        expected_state.frame_rate,
+        api::TimedAttackFrameRate::new(25, 1).unwrap()
+    );
+    assert_eq!(
+        expected_state.mode,
+        match attack {
+            AttackMode::A1 => api::TimedAttackMode::A1,
+            AttackMode::A2 => api::TimedAttackMode::A2,
+        }
+    );
+    assert_eq!(
+        expected_state.action_clock_units,
+        world_actor.action_clock_units
+    );
+    let expected_boundary = NormalActorAttackBoundary {
+        attack,
+        frame,
+        frames_per_direction,
+        event_fired,
+        fps_numerator: expected_timing.fps_numerator(),
+        fps_denominator: expected_timing.fps_denominator(),
+        event_frame: expected_timing.event_frame(),
+        action_clock_units: world_actor.action_clock_units,
+    };
+
+    let before = host_authority(&host);
+    let inspection = host.inspect().expect("inspection maps verified Attack");
+    assert_eq!(host_authority(&host), before);
+    let NormalActorBoundary::StagedFixture(staged) = &inspection.actors else {
+        panic!("staged world must expose the grounded actor boundary");
+    };
+    let actor = &staged.actors[0];
+    assert_eq!(actor.key, key);
+    assert_eq!(
+        actor.animation,
+        api::ClientAnimation::TimedAttack(expected_state)
+    );
+    assert_eq!(actor.attack, Some(expected_boundary));
+    assert_eq!(
+        actor.source_animation,
         NormalWorldActorAnimation::Attack {
             attack,
             frame,
@@ -3407,57 +3566,295 @@ fn staged_normal_world_actor_attack_is_rejected_with_preserved_exact_timing() {
         }
     );
 
-    // Attack is rejected typed with exact preserved source timing; it is never
-    // coerced into ActorModeDoesNotDistinguishIdleWalkOrStand or a fake idle.
-    let error = host.inspect().unwrap_err();
-    let NormalHostError::Projection(NormalProjectionError::UnsupportedActorAttackAnimation {
-        key: error_key,
-        timing,
-    }) = error
-    else {
-        panic!("expected typed UnsupportedActorAttackAnimation, got {error:?}");
-    };
-    assert_eq!(error_key, key);
-    assert_eq!(timing.attack, attack);
-    assert_eq!(timing.frame, frame);
-    assert_eq!(timing.frames_per_direction, frames_per_direction);
-    assert_eq!(timing.event_fired, event_fired);
-    assert_eq!(timing.fps_numerator, expected_timing.fps_numerator());
-    assert_eq!(timing.fps_denominator, expected_timing.fps_denominator());
-    assert_eq!(timing.event_frame, expected_timing.event_frame());
-    assert_eq!(timing.action_clock_units, world_actor.action_clock_units);
-    // The verified 25 fps rows are not canonical 30 Hz integer tick timing.
-    assert_eq!(timing.fps_numerator, 25);
-    assert_eq!(timing.fps_denominator, 1);
-    assert_ne!(
-        timing.fps_numerator,
-        d2s_sim::ids::TICKS_PER_SECOND as i64 * timing.fps_denominator as i64
+    let projection = NormalProjectionView::try_new(host.view(), &empty).unwrap();
+    assert_eq!(host_authority(&host), before);
+    let projected_actor = projection
+        .entities()
+        .iter()
+        .find(|(entity_key, _)| *entity_key == key)
+        .expect("actor entity projected");
+    assert_eq!(
+        projected_actor.1.animation,
+        api::ClientAnimation::TimedAttack(expected_state)
     );
 
-    let expected_projection_error =
-        NormalProjectionError::UnsupportedActorAttackAnimation { key, timing };
+    let frame_out = host.publish_frame(&empty).expect("attack frame publishes");
+    assert_eq!(host_authority(&host), before);
+    assert_eq!(frame_out.header().schema, 4);
+    assert_eq!(frame_out.header().schema, api::FRAME_SCHEMA_VERSION);
     assert_eq!(
-        NormalProjectionView::try_new(host.view(), &empty).unwrap_err(),
-        expected_projection_error
+        api::validate_header_shape(frame_out.header(), frame_out.is_keyframe()),
+        Ok(())
     );
-    let publish_error = host.publish_frame(&empty).unwrap_err();
+    let api::FrameBody::Keyframe(keyframe) = frame_out.body() else {
+        panic!("first publication is a keyframe");
+    };
     assert_eq!(
-        publish_error,
-        NormalHostError::Projection(expected_projection_error)
+        api::validate_keyframe_shape(frame_out.header(), keyframe),
+        Ok(())
     );
-    assert_eq!(host.publisher().history_len(), 0);
-    assert_eq!(host.publisher().next_sequence().unwrap(), 1);
-    assert!(host.latest_frame().is_none());
-    assert_same_save(&host.export_save().unwrap(), &before_save);
-    assert_eq!(host.view().rng_snapshots(), before_rng);
-    assert_eq!(host.view().gameplay_draws(), before_draws);
-    assert_eq!(host.view().tick(), before_tick);
-    assert_eq!(host.view().ui_revision(), before_ui);
-    assert!(host.view().foes().next().is_none());
+    let actor_id = keyframe
+        .entities
+        .iter()
+        .find(|entity| entity.appearance == normal_actor_appearance(MonsterKind::Zombie1).unwrap())
+        .expect("attacking actor entity published")
+        .id;
+    assert_eq!(
+        keyframe
+            .entities
+            .iter()
+            .find(|entity| entity.id == actor_id)
+            .unwrap()
+            .animation,
+        api::ClientAnimation::TimedAttack(expected_state)
+    );
+    let mut cursor = api::FrameCursor::new();
+    cursor.apply(frame_out).unwrap();
+    assert_eq!(
+        cursor.entity(actor_id).unwrap().animation,
+        api::ClientAnimation::TimedAttack(expected_state)
+    );
+
+    let checkpoint = host
+        .export_presentation_checkpoint()
+        .expect("timed attack checkpoint exports");
+    checkpoint.validate().unwrap();
+    let bundle = host
+        .export_save_bundle()
+        .expect("timed attack save bundle exports");
+    bundle.validate().unwrap();
+    assert_same_save(bundle.save(), &before.save);
+    assert_eq!(host_authority(&host), before);
+    let restored = sim::Game::load_normal_staged_save(
+        before.save.clone(),
+        normal_runtime().base_manifest(),
+        normal_runtime().opening_manifest(),
+        normal_runtime().encounter_manifest(),
+    )
+    .expect("authoritative restore at attack frame succeeds");
+    assert_eq!(
+        inspect_view(&restored.view()).unwrap().actors,
+        inspection.actors
+    );
     assert_ne!(
         world_actor.animation,
         NormalWorldActorAnimation::Unavailable {
             reason: NormalWorldAnimationUnavailable::NormalModeDoesNotDistinguishIdleWalkOrStand
         }
     );
+}
+
+#[test]
+fn staged_actor_attack_a1_a2_lifecycle_event_threshold_completion_and_clock() {
+    let empty = NormalAnimationFacts::new();
+    for (mode, expected_frames, expected_event, first_event_clock, completion_ticks) in [
+        (AttackMode::A1, 16, 9, 11_000, 20u64),
+        (AttackMode::A2, 16, 9, 11_000, 20u64),
+    ] {
+        let seed = find_zombie_attack_seed(mode, sim::OpeningSkill::FireBolt);
+        let mut host = zombie_attack_host(seed, sim::OpeningSkill::FireBolt);
+        let mut cursor = api::FrameCursor::new();
+        let mut clocks = Vec::new();
+        let mut saw_event_clock = None;
+        let mut attack_start_tick = None;
+        let mut attack_end_tick = None;
+        let mut previous_clock = None;
+        let mut published = 0u64;
+        for _ in 0..60 {
+            step_stepped(&mut host);
+            let tick = host.view().tick();
+            let fixture = host.view().normal_staged_fixture().expect("active world");
+            let actor = fixture.world.actors[0].clone();
+            let before = host_authority(&host);
+            let inspection = host.inspect().expect("inspection succeeds each tick");
+            assert_eq!(host_authority(&host), before);
+            let NormalActorBoundary::StagedFixture(staged) = &inspection.actors else {
+                panic!("staged boundary");
+            };
+            let boundary_actor = &staged.actors[0];
+            match actor.animation {
+                NormalWorldActorAnimation::Attack {
+                    attack,
+                    frame,
+                    frames_per_direction,
+                    event_fired,
+                } => {
+                    assert_eq!(attack, mode);
+                    assert_eq!(frames_per_direction, expected_frames);
+                    if attack_start_tick.is_none() {
+                        attack_start_tick = Some(tick.get());
+                    }
+                    let expected = expected_timed_attack(&host, attack, actor.action_clock_units);
+                    assert_eq!(expected.frame, frame);
+                    assert_eq!(expected.event_fired, event_fired);
+                    assert_eq!(expected.frames_per_direction, expected_frames);
+                    assert_eq!(expected.event_frame, expected_event);
+                    assert_eq!(
+                        boundary_actor.animation,
+                        api::ClientAnimation::TimedAttack(expected)
+                    );
+                    assert_eq!(
+                        boundary_actor.attack.map(|timing| timing.attack),
+                        Some(mode)
+                    );
+                    if let Some(previous) = previous_clock {
+                        assert_eq!(actor.action_clock_units - previous, 1_000);
+                    }
+                    previous_clock = Some(actor.action_clock_units);
+                    clocks.push(actor.action_clock_units);
+                    if event_fired && saw_event_clock.is_none() {
+                        saw_event_clock = Some(actor.action_clock_units);
+                    }
+                }
+                NormalWorldActorAnimation::Unavailable { reason } => {
+                    assert_eq!(
+                        reason,
+                        NormalWorldAnimationUnavailable::NormalModeDoesNotDistinguishIdleWalkOrStand
+                    );
+                    assert_eq!(
+                        boundary_actor.animation,
+                        api::ClientAnimation::Unavailable(
+                            api::AnimationUnavailable::ActorModeDoesNotDistinguishIdleWalkOrStand
+                        )
+                    );
+                    if attack_start_tick.is_some() {
+                        attack_end_tick = Some(tick.get());
+                        break;
+                    }
+                }
+            }
+            let frame = host
+                .publish_frame(&empty)
+                .expect("attacking and normal actor frames publish");
+            assert_eq!(host_authority(&host), before);
+            assert_eq!(frame.header().schema, api::FRAME_SCHEMA_VERSION);
+            api::validate_header_shape(frame.header(), frame.is_keyframe()).unwrap();
+            match frame.body() {
+                api::FrameBody::Keyframe(keyframe) => {
+                    api::validate_keyframe_shape(frame.header(), keyframe).unwrap();
+                }
+                api::FrameBody::Delta(delta) => {
+                    api::validate_delta_shape(frame.header(), delta).unwrap();
+                }
+            }
+            cursor.apply(frame).unwrap();
+            published += 1;
+        }
+        let start = attack_start_tick.expect("attack observed");
+        let end = attack_end_tick.expect("attack completed into Normal mode");
+        assert_eq!(end - start, completion_ticks);
+        assert_eq!(
+            clocks,
+            (0..completion_ticks as i64)
+                .map(|index| index * 1_000)
+                .collect::<Vec<_>>()
+        );
+        // Last active tick is one tick before completion; event threshold is
+        // reached at the first 1000-unit clock on/after the exact source event
+        // threshold (9 * 30000 / 25 = 10800 units -> first reached at 11000).
+        assert_eq!(
+            clocks.last().copied(),
+            Some((completion_ticks as i64 - 1) * 1_000)
+        );
+        assert_eq!(saw_event_clock, Some(first_event_clock));
+        assert!(published >= completion_ticks);
+        assert!(host.view().normal_world().unwrap().hero_health().is_alive());
+    }
+}
+
+#[test]
+fn chilled_actor_attack_preserves_exact_source_clock_units_and_frames() {
+    let seed = find_chilled_attack_seed();
+    let mut host = zombie_attack_host(seed, sim::OpeningSkill::IceBolt);
+    let empty = NormalAnimationFacts::new();
+    let mut cursor = api::FrameCursor::new();
+    let actor_appearance = normal_actor_appearance(MonsterKind::Zombie1).unwrap();
+    let mut previous: Option<(AttackMode, i64, bool)> = None;
+    let mut saw_chilled_sub_tick_delta = false;
+    let mut saw_non_multiple_clock = false;
+    let mut chilled_attack_states = 0usize;
+    let mut observed = false;
+    for _ in 0..120 {
+        let outcome = host.step_tick().expect("tick execution");
+        if matches!(outcome, sim::TickOutcome::NoAdvance(_)) {
+            break;
+        }
+        let fixture = host.view().normal_staged_fixture().expect("active world");
+        let actor = fixture.world.actors[0].clone();
+        let NormalWorldActorAnimation::Attack {
+            attack,
+            frame,
+            frames_per_direction,
+            event_fired,
+        } = actor.animation
+        else {
+            previous = None;
+            continue;
+        };
+        let before = host_authority(&host);
+        let inspection = host.inspect().expect("chilled attack maps losslessly");
+        assert_eq!(host_authority(&host), before);
+        let NormalActorBoundary::StagedFixture(staged) = &inspection.actors else {
+            panic!("staged boundary");
+        };
+        let expected = expected_timed_attack(&host, attack, actor.action_clock_units);
+        assert_eq!(expected.frame, frame);
+        assert_eq!(expected.event_fired, event_fired);
+        assert_eq!(expected.frames_per_direction, frames_per_direction);
+        assert_eq!(
+            staged.actors[0].animation,
+            api::ClientAnimation::TimedAttack(expected)
+        );
+        if actor.chilled_for_units > 0 {
+            chilled_attack_states += 1;
+            if actor.action_clock_units % 1_000 != 0 {
+                saw_non_multiple_clock = true;
+            }
+        }
+        if let Some((previous_attack, previous_clock, previous_chilled)) = previous
+            && previous_attack == attack
+            && previous_chilled
+            && actor.chilled_for_units > 0
+        {
+            assert_eq!(actor.action_clock_units - previous_clock, 500);
+            saw_chilled_sub_tick_delta = true;
+        }
+        previous = Some((
+            attack,
+            actor.action_clock_units,
+            actor.chilled_for_units > 0,
+        ));
+        let frame_out = host
+            .publish_frame(&empty)
+            .expect("chilled attack publishes");
+        assert_eq!(host_authority(&host), before);
+        match frame_out.body() {
+            api::FrameBody::Keyframe(keyframe) => {
+                api::validate_keyframe_shape(frame_out.header(), keyframe).unwrap();
+            }
+            api::FrameBody::Delta(delta) => {
+                api::validate_delta_shape(frame_out.header(), delta).unwrap();
+            }
+        }
+        cursor.apply(frame_out).unwrap();
+        assert_eq!(
+            cursor
+                .entities()
+                .find(|entity| entity.appearance == actor_appearance)
+                .unwrap()
+                .animation,
+            api::ClientAnimation::TimedAttack(expected)
+        );
+        if saw_chilled_sub_tick_delta && chilled_attack_states >= 4 {
+            observed = true;
+            break;
+        }
+    }
+    assert!(observed, "chilled attack states observed and projected");
+    assert!(chilled_attack_states > 0, "chilled attack observed");
+    assert!(
+        saw_chilled_sub_tick_delta,
+        "chilled source clock advanced by exact 500 units/tick, not a fixed tick duration"
+    );
+    assert!(saw_non_multiple_clock);
 }

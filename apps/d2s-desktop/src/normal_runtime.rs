@@ -1236,8 +1236,12 @@ impl NormalRuntime {
         let hero_mode = hero_mode_for_stage(step.hero_motion().stage());
         let snapshot = Self::base_snapshot_from_step(step);
         let tick = PresentTick(header.tick.0);
-        // Fallen1 uses the bounded Nu policy only after the verified staged
-        // marker above; attacks remain typed unsupported in the renderer.
+        // Fallen1 uses the bounded Nu sidecar policy only after the verified
+        // staged marker above. The sidecar stays bounded idle NU and can never
+        // request or override an attack; accepted authoritative `TimedAttack`
+        // metadata on the frame itself selects exact real Fallen1 A1/A2
+        // frames, while unsupported actor/layout attacks stay typed renderer
+        // errors.
         Ok(ClassicHeroMotion::staged_fixture(
             opening,
             snapshot,

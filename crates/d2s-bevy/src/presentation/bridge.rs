@@ -195,7 +195,8 @@ pub enum FrameRejection {
     InvalidFacing,
     /// Appearance channels or size were invalid.
     InvalidAppearance,
-    /// Animation state was invalid (for example zero duration ticks).
+    /// Animation state was invalid (for example zero duration ticks or an
+    /// inconsistent source-timed attack state).
     InvalidAnimation,
     /// Delta UI revision was not strictly greater than the accepted revision.
     UiRevisionNotIncreasing {
@@ -331,8 +332,9 @@ impl PresentationEntityState {
         self.facing
     }
 
-    /// Latest accepted typed animation availability (`Known` semantic state or
-    /// explicit closed `Unavailable` reason; never an inferred idle fallback).
+    /// Latest accepted typed animation availability (`Known` semantic state,
+    /// explicit closed `Unavailable` reason, or exact protocol v4 source-timed
+    /// `TimedAttack` metadata; never an inferred idle/tick-rounded fallback).
     pub fn animation(&self) -> ClientAnimationView {
         self.animation
     }
@@ -1105,7 +1107,8 @@ fn validate_update_values(update: &EntityUpdateView) -> Result<(), FrameRejectio
 mod tests {
     use super::*;
     use crate::presentation::view::{
-        AnimStateView, AnimationUnavailableView, KeyframeView, SnapshotId,
+        AnimStateView, AnimationUnavailableView, KeyframeView, SnapshotId, TimedAttackModeView,
+        TimedAttackView,
     };
 
     fn snapshot(session: u64, generation: u32, seq: u64) -> SnapshotId {
@@ -2829,5 +2832,271 @@ mod tests {
             VerifiedPayloadDigest::from_client_api_sha256([8; 32])
         );
         assert_eq!(digest(3).as_bytes(), &[3; 32]);
+    }
+    fn a1_timed_view(clock: i64, frame: u32, event_fired: bool) -> TimedAttackView {
+        TimedAttackView {
+            mode: TimedAttackModeView::A1,
+            fps_numerator: 25,
+            fps_denominator: 1,
+            action_clock_units: clock,
+            frame,
+            frames_per_direction: 10,
+            event_frame: 7,
+            event_fired,
+        }
+    }
+
+    fn a2_timed_view(clock: i64, frame: u32, event_fired: bool) -> TimedAttackView {
+        TimedAttackView {
+            mode: TimedAttackModeView::A2,
+            fps_numerator: 25,
+            fps_denominator: 1,
+            action_clock_units: clock,
+            frame,
+            frames_per_direction: 15,
+            event_frame: 8,
+            event_fired,
+        }
+    }
+
+    fn timed_entity(slot: u32, x: f32, view: TimedAttackView) -> PresentationEntityView {
+        let mut entity = entity(slot, 0, x, 0.0);
+        entity.animation = ClientAnimationView::timed_attack(view);
+        entity
+    }
+
+    #[test]
+    fn timed_attack_view_validation_rejects_keyframe_and_delta_atomically() {
+        let a1_mid = a1_timed_view(9_000, 7, true);
+        let a2_mid = a2_timed_view(10_000, 8, true);
+        let next_a1 = a1_timed_view(10_000, 8, true);
+        let invalid_views = [
+            (
+                "frame mismatch before event",
+                a1_timed_view(9_000, 6, false),
+            ),
+            ("frame mismatch after event", a1_timed_view(9_000, 8, true)),
+            ("event flag mismatch", a1_timed_view(9_000, 7, false)),
+            ("clock at completion", a1_timed_view(12_000, 9, true)),
+            ("clock out of domain", a1_timed_view(i64::MAX, 9, true)),
+            ("clock negative", a1_timed_view(-1, 0, false)),
+            (
+                "non-reduced frame rate",
+                TimedAttackView {
+                    fps_numerator: 50,
+                    fps_denominator: 2,
+                    ..a1_mid
+                },
+            ),
+        ];
+
+        // Invalid timed state in a fresh keyframe is rejected before any state
+        // is accepted (no partial entity, UI or accepted snapshot).
+        for (name, invalid) in invalid_views {
+            let mut bridge = PresentationBridge::new();
+            let snap = snapshot(1, 0, 1);
+            let frame = keyframe_frame(
+                snap,
+                1,
+                vec![timed_entity(1, 0.0, invalid)],
+                UiSnapshotView::screen(1, 10),
+            );
+            assert_eq!(
+                bridge.apply_frame(frame),
+                Err(FrameRejection::InvalidAnimation),
+                "keyframe case: {name}"
+            );
+            assert!(bridge.needs_keyframe(), "keyframe case: {name}");
+            assert_eq!(
+                bridge.last_rejection(),
+                Some(&FrameRejection::InvalidAnimation),
+                "keyframe case: {name}"
+            );
+            assert_eq!(bridge.accepted_snapshot(), None);
+            assert_eq!(bridge.entity_count(), 0);
+            assert_eq!(bridge.accepted_frame_count(), 0);
+            assert_eq!(bridge.rejected_frame_count(), 1);
+            assert_eq!(bridge.ui(), &UiSnapshotView::none());
+        }
+
+        // Valid timed keyframes are accepted and preserved exactly; a
+        // position-only delta (`animation: None`) preserves the timed state and
+        // an explicit valid timed update is an ordinary typed change.
+        let mut bridge = PresentationBridge::new();
+        let snap = snapshot(1, 0, 1);
+        let id1 = PresentationEntityId {
+            slot: 1,
+            generation: GenerationId(0),
+        };
+        let id2 = PresentationEntityId {
+            slot: 2,
+            generation: GenerationId(0),
+        };
+        assert_eq!(
+            bridge
+                .apply_frame(keyframe_frame(
+                    snap,
+                    1,
+                    vec![timed_entity(1, 0.0, a1_mid), timed_entity(2, 5.0, a2_mid),],
+                    UiSnapshotView::screen(1, 10),
+                ))
+                .unwrap(),
+            FrameOutcome::AppliedKeyframe {
+                lifecycle_reset: true,
+                entity_count: 2,
+            }
+        );
+        let a1_animation = ClientAnimationView::timed_attack(a1_mid);
+        let a2_animation = ClientAnimationView::timed_attack(a2_mid);
+        assert_eq!(bridge.entity(id1).unwrap().animation(), a1_animation);
+        assert_eq!(bridge.entity(id2).unwrap().animation(), a2_animation);
+
+        let position_only = delta_frame(
+            snapshot(1, 0, 2),
+            snap,
+            2,
+            DeltaView {
+                updates: vec![
+                    EntityUpdateView::new(id1).with_position(PositionView::new(4.0, 0.0)),
+                ],
+                ..DeltaView::empty()
+            },
+        );
+        assert_eq!(
+            bridge.apply_frame(position_only).unwrap(),
+            FrameOutcome::AppliedDelta {
+                spawned: 0,
+                updated: 1,
+                retired: 0,
+            }
+        );
+        assert_eq!(
+            bridge.entity(id1).unwrap().position(),
+            PositionView::new(4.0, 0.0)
+        );
+        assert_eq!(bridge.entity(id1).unwrap().animation(), a1_animation);
+        assert_eq!(bridge.entity(id2).unwrap().animation(), a2_animation);
+
+        let next_animation = ClientAnimationView::timed_attack(next_a1);
+        let timed_update = delta_frame(
+            snapshot(1, 0, 3),
+            snapshot(1, 0, 2),
+            3,
+            DeltaView {
+                updates: vec![EntityUpdateView::new(id1).with_animation(next_animation)],
+                ..DeltaView::empty()
+            },
+        );
+        assert!(bridge.apply_frame(timed_update).is_ok());
+        assert_eq!(bridge.entity(id1).unwrap().animation(), next_animation);
+        assert_eq!(bridge.entity(id2).unwrap().animation(), a2_animation);
+
+        // Invalid timed state in a delta update is rejected atomically: a
+        // valid position and UI facet in the same frame are NOT applied.
+        for (name, invalid) in invalid_views {
+            let mut bridge = PresentationBridge::new();
+            let snap = snapshot(1, 0, 1);
+            let id = PresentationEntityId {
+                slot: 1,
+                generation: GenerationId(0),
+            };
+            bridge
+                .apply_frame(keyframe_frame(
+                    snap,
+                    1,
+                    vec![timed_entity(1, 0.0, a1_mid)],
+                    UiSnapshotView::screen(1, 10),
+                ))
+                .unwrap();
+            let before_entity = bridge.entity(id).unwrap().clone();
+            let before_snapshot = bridge.accepted_snapshot();
+            let before_ui = bridge.ui().clone();
+            let before_count = bridge.accepted_frame_count();
+            let before_epoch = bridge.render_epoch();
+            let bad_delta = delta_frame(
+                snapshot(1, 0, 2),
+                snap,
+                2,
+                DeltaView {
+                    updates: vec![
+                        EntityUpdateView::new(id)
+                            .with_position(PositionView::new(99.0, 99.0))
+                            .with_animation(ClientAnimationView::timed_attack(invalid)),
+                    ],
+                    ui: Some(UiSnapshotView::screen(2, 11)),
+                    ..DeltaView::empty()
+                },
+            );
+            assert_eq!(
+                bridge.apply_frame(bad_delta),
+                Err(FrameRejection::InvalidAnimation),
+                "delta update case: {name}"
+            );
+            assert!(bridge.needs_keyframe(), "delta update case: {name}");
+            assert_eq!(
+                bridge.last_rejection(),
+                Some(&FrameRejection::InvalidAnimation),
+                "delta update case: {name}"
+            );
+            assert_eq!(bridge.accepted_snapshot(), before_snapshot);
+            assert_eq!(bridge.ui(), &before_ui);
+            assert_eq!(bridge.accepted_frame_count(), before_count);
+            assert_eq!(bridge.render_epoch(), before_epoch);
+            assert_eq!(bridge.entity_count(), 1);
+            assert_eq!(bridge.entity(id).unwrap(), &before_entity);
+            assert_eq!(
+                bridge.entity(id).unwrap().animation(),
+                a1_animation,
+                "delta rejection must not partially apply the invalid timed state"
+            );
+
+            // A valid keyframe recovers the latch and preserves its exact timed
+            // state; no fallback pose is invented.
+            let recovery_entity = timed_entity(1, 3.0, a2_mid);
+            let recovery = keyframe_frame(
+                snapshot(1, 0, 2),
+                3,
+                vec![recovery_entity],
+                UiSnapshotView::screen(1, 10),
+            );
+            assert!(bridge.apply_frame(recovery).is_ok());
+            assert!(!bridge.needs_keyframe());
+            assert_eq!(bridge.entity(id).unwrap().animation(), a2_animation);
+        }
+
+        // Invalid timed state in a delta spawn is likewise rejected atomically.
+        let mut bridge = PresentationBridge::new();
+        let snap = snapshot(1, 0, 1);
+        let id = PresentationEntityId {
+            slot: 1,
+            generation: GenerationId(0),
+        };
+        bridge
+            .apply_frame(keyframe_frame(
+                snap,
+                1,
+                vec![timed_entity(1, 0.0, a1_mid)],
+                UiSnapshotView::screen(1, 10),
+            ))
+            .unwrap();
+        let before_snapshot = bridge.accepted_snapshot();
+        let before_entity = bridge.entity(id).unwrap().clone();
+        let bad_spawn = delta_frame(
+            snapshot(1, 0, 2),
+            snap,
+            2,
+            DeltaView {
+                spawns: vec![timed_entity(2, 9.0, a1_timed_view(9_000, 6, false))],
+                ..DeltaView::empty()
+            },
+        );
+        assert_eq!(
+            bridge.apply_frame(bad_spawn),
+            Err(FrameRejection::InvalidAnimation)
+        );
+        assert!(bridge.needs_keyframe());
+        assert_eq!(bridge.accepted_snapshot(), before_snapshot);
+        assert_eq!(bridge.entity_count(), 1);
+        assert_eq!(bridge.entity(id).unwrap(), &before_entity);
     }
 }

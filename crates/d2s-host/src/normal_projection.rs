@@ -11,7 +11,7 @@
 //! grounded projection are rejected typed and never become Normal actors.
 //!
 //! Animation is transported as the typed client [`ClientAnimation`] availability
-//! contract:
+//! contract (frame protocol v4):
 //! - the hero has no authoritative animation timeline and reports
 //!   `ProjectionField::Unavailable(AnimationStateNotModelled)`, mapped honestly to
 //!   `ClientAnimation::Unavailable(AnimationUnavailable::HeroAnimationNotModelled)`;
@@ -21,22 +21,25 @@
 //!   `ClientAnimation::Unavailable(AnimationUnavailable::ActorModeDoesNotDistinguishIdleWalkOrStand)`
 //!   (that reason is only emitted when the authoritative actor mode is really
 //!   `Normal`);
-//! - a Normal-world actor in `Attack` mode carries verified source frame timing
-//!   (A1/A2 frame, frames per direction, event flag) whose verified 25 fps is not
-//!   an integer multiple of the canonical 30 Hz tick. This bounded adapter
-//!   therefore rejects presenting an attacking actor with the typed
-//!   [`NormalProjectionError::UnsupportedActorAttackAnimation`] error instead of
-//!   guessing fps/rounding `elapsed_ticks`/inventing a `duration_ticks`/coercing
-//!   to an idle pose. The exact attack timing (including source fps rational,
-//!   event frame and action clock) is preserved in
-//!   [`NormalActorAttackBoundary`] and carried by the typed error for the next
-//!   richer timing stage.
+//! - a Normal-world actor in `Attack` mode maps losslessly to
+//!   `ClientAnimation::TimedAttack(ClientTimedAttackState)` carrying the exact
+//!   verified source attack mode (A1/A2), reduced non-zero fps rational, exact
+//!   action clock in the explicit 30,000-units/second source domain, derived
+//!   source frame, frames per direction, event frame and event-fired flag. The
+//!   values are read from the authoritative read-only world view and content
+//!   timing at this tick; no fps is guessed, no fractional frame timing is
+//!   rounded into fake 30 Hz `duration_ticks`, no interpolation/wall clock is
+//!   applied and no attack-start serial is invented. Genuine source/timing
+//!   incompatibilities remain typed errors rather than fabricated visuals.
 //!
 //! Caller-supplied legitimate typed semantic clip facts keyed by the exact
 //! authoritative hero [`DomainEntityKey`] become `ClientAnimation::Known(...)`
 //! only after their fields are validated. Actor animation is authoritative-derived
 //! only; caller facts naming a live or dead Normal actor are rejected typed.
-//! Nothing in this module infers animation.
+//! Nothing in this module infers animation. The timed attack metadata is
+//! presentation-only protocol/host availability, not damage logic and NOT live
+//! Classic attack rendering acceptance; renderers still decide their own
+//! profile/frame compatibility explicitly.
 //!
 //! Dead actors remain visible in the authoritative world view (`alive == false`,
 //! zero half health) and are cloned into the actor boundary, but they are not
@@ -51,9 +54,10 @@ use std::fmt;
 
 use d2s_client_api::{
     AnimState, AnimationUnavailable, Appearance, CANONICAL_TICK_DURATION, CardOfferUi,
-    ClientAnimation, Facing, FacingError, FixedCoord, GenerationId, HudUi, LevelUpUi, Position,
-    ProjectedEntity, ReadOnlyProjectionView, SessionId, Tick, TickDuration, UiSchemaError,
-    UiScreen, UiSnapshot, UiTextId, VisualId,
+    ClientAnimation, ClientTimedAttackState, Facing, FacingError, FixedCoord, GenerationId, HudUi,
+    LevelUpUi, Position, ProjectedEntity, ReadOnlyProjectionView, SessionId, Tick, TickDuration,
+    TimedAttackError, TimedAttackFrameRate, TimedAttackMode, UiSchemaError, UiScreen, UiSnapshot,
+    UiTextId, VisualId,
 };
 use d2s_sim::game::{
     GameModeKind, NormalFixtureOpening, NormalProfileIdentity, NormalUnsupportedMechanism,
@@ -183,14 +187,20 @@ pub enum NormalProjectionError {
         key: DomainEntityKey,
         reason: NormalWorldAnimationUnavailable,
     },
-    /// The actor is in verified `Attack` mode. Its source timing (25 fps for the
-    /// current validated rows) does not map to exact integer canonical 30 Hz
-    /// `AnimState` elapsed/duration ticks without rounding, so the adapter
-    /// refuses explicitly instead of guessing fps or inventing elapsed/duration.
-    /// The exact attack timing is preserved here for the next richer stage.
-    UnsupportedActorAttackAnimation {
+    /// The actor's verified source attack timing cannot be represented by the
+    /// strictly validated client timed-attack contract (for example a
+    /// non-positive or non-reduced fps rational, a frame/event mismatch or a
+    /// clock at/past completion). This is a genuine typed incompatibility and
+    /// never falls back to a fabricated pose or guessed timing.
+    InvalidActorAttackAnimation {
         key: DomainEntityKey,
-        timing: NormalActorAttackBoundary,
+        error: TimedAttackError,
+    },
+    /// The verified source attack fps rational does not fit the bounded client
+    /// protocol integer components. A future monster with out-of-range timing
+    /// remains explicitly unrepresentable instead of rounding or truncating.
+    ActorAttackTimingOutOfRange {
+        key: DomainEntityKey,
     },
     /// Caller-supplied semantic clip facts named an existing non-hero Normal
     /// actor. Actor animation is derived only from the authoritative world
@@ -288,17 +298,13 @@ impl fmt::Display for NormalProjectionError {
                 f,
                 "Normal actor {key:?} animation unavailable for unsupported reason {reason:?}"
             ),
-            Self::UnsupportedActorAttackAnimation { key, timing } => write!(
+            Self::InvalidActorAttackAnimation { key, error } => write!(
                 f,
-                "Normal actor {key:?} is in verified Attack mode ({:?} frame {}/{} event_fired={}, source fps {}/{}, event frame {}, action clock {}); exact canonical 30 Hz AnimState conversion is not modelled",
-                timing.attack,
-                timing.frame,
-                timing.frames_per_direction,
-                timing.event_fired,
-                timing.fps_numerator,
-                timing.fps_denominator,
-                timing.event_frame,
-                timing.action_clock_units,
+                "Normal actor {key:?} verified source attack animation is not representable: {error}"
+            ),
+            Self::ActorAttackTimingOutOfRange { key } => write!(
+                f,
+                "Normal actor {key:?} verified source attack timing exceeds the bounded client protocol range"
             ),
             Self::AnimationFactsForActor { key } => write!(
                 f,
@@ -337,8 +343,11 @@ impl std::error::Error for NormalProjectionError {}
 /// the world view's semantic animation result; the fps rational, event frame
 /// and action clock come from the public read-only `MonsterDefinition` timing
 /// and `NormalWorldActorView` at this tick (source time is 30,000 units per
-/// second). This carries the exact facts the client `AnimState` contract cannot
-/// yet express without non-canonical tick rounding.
+/// second). These are the same exact facts carried losslessly by frame protocol
+/// v4 `ClientAnimation::TimedAttack`; this sidecar boundary remains available
+/// for host inspection and is never a rounded `AnimState`. Protocol/host
+/// presentation availability only — not live Classic attack rendering
+/// acceptance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NormalActorAttackBoundary {
     pub attack: AttackMode,
@@ -373,8 +382,8 @@ pub struct NormalActorBoundaryActor {
     pub appearance: Appearance,
     /// Client animation to present for a live actor in this frame:
     /// `Unavailable(ActorModeDoesNotDistinguishIdleWalkOrStand)` for source
-    /// `MonsterMode::Normal`. Attacking actors never reach this boundary value:
-    /// they are rejected typed with `UnsupportedActorAttackAnimation`.
+    /// `MonsterMode::Normal`, or `TimedAttack(ClientTimedAttackState)` with
+    /// exact source-timed metadata for authoritative `MonsterMode::Attack`.
     pub animation: ClientAnimation,
     /// Exact raw authoritative animation semantic cloned from the world view
     /// (preserves `Attack` facts for the next richer timing stage).
@@ -933,8 +942,8 @@ fn convert_actor(
                 _ => return Err(NormalProjectionError::ActorAnimationModeMismatch { key }),
             }
             // Preserve the exact verified source timing (definition fps/event
-            // frame and read-only world action clock) without discarding it and
-            // without rounding it into a fabricated canonical AnimState.
+            // frame and read-only world action clock) and carry it losslessly as
+            // the frame protocol v4 source-timed attack variant.
             let timing = actor_attack_timing(
                 combat_world,
                 key,
@@ -945,7 +954,8 @@ fn convert_actor(
                 *event_fired,
                 world_actor,
             )?;
-            return Err(NormalProjectionError::UnsupportedActorAttackAnimation { key, timing });
+            let timed = map_actor_attack_animation(key, &timing)?;
+            (ClientAnimation::TimedAttack(timed), Some(timing))
         }
     };
     Ok(NormalActorBoundaryActor {
@@ -1018,6 +1028,41 @@ fn actor_attack_timing(
         event_frame: timing.event_frame(),
         action_clock_units: world_actor.action_clock_units,
     })
+}
+
+/// Map exact preserved authoritative attack timing into the strictly validated
+/// client frame protocol v4 timed-attack state. No timing is rounded, clamped
+/// or inferred: genuine incompatibilities are typed errors.
+fn map_actor_attack_animation(
+    key: DomainEntityKey,
+    timing: &NormalActorAttackBoundary,
+) -> Result<ClientTimedAttackState, NormalProjectionError> {
+    let mode = match timing.attack {
+        AttackMode::A1 => TimedAttackMode::A1,
+        AttackMode::A2 => TimedAttackMode::A2,
+    };
+    let numerator = u32::try_from(timing.fps_numerator)
+        .ok()
+        .filter(|value| *value > 0)
+        .ok_or(NormalProjectionError::ActorAttackTimingOutOfRange { key })?;
+    let denominator = u32::try_from(timing.fps_denominator)
+        .ok()
+        .filter(|value| *value > 0)
+        .ok_or(NormalProjectionError::ActorAttackTimingOutOfRange { key })?;
+    let frame_rate = TimedAttackFrameRate::new(numerator, denominator)
+        .map_err(|error| NormalProjectionError::InvalidActorAttackAnimation { key, error })?;
+    let state = ClientTimedAttackState::new(
+        mode,
+        frame_rate,
+        timing.frames_per_direction,
+        timing.event_frame,
+        timing.action_clock_units,
+    )
+    .map_err(|error| NormalProjectionError::InvalidActorAttackAnimation { key, error })?;
+    if state.frame != timing.frame || state.event_fired != timing.event_fired {
+        return Err(NormalProjectionError::ActorViewMismatch { key });
+    }
+    Ok(state)
 }
 
 fn convert_hero(
@@ -1200,6 +1245,74 @@ mod tests {
         assert_eq!(
             require_actor_projection(key, &synthetic_foe).unwrap_err(),
             NormalProjectionError::UnsupportedActorProjection { key }
+        );
+    }
+    #[test]
+    fn attack_mapping_is_exact_and_genuine_incompatibilities_stay_typed() {
+        let key = DomainEntityKey::new(
+            d2s_sim::GenerationId::new(1),
+            DomainEntityId::Foe(FoeId::new(1)),
+        );
+        let valid = NormalActorAttackBoundary {
+            attack: AttackMode::A1,
+            frame: 7,
+            frames_per_direction: 10,
+            event_fired: true,
+            fps_numerator: 25,
+            fps_denominator: 1,
+            event_frame: 7,
+            action_clock_units: 9_000,
+        };
+        let mapped = map_actor_attack_animation(key, &valid).unwrap();
+        assert_eq!(mapped.mode, TimedAttackMode::A1);
+        assert_eq!(mapped.frame, 7);
+        assert!(mapped.event_fired);
+        assert_eq!(mapped.frame_rate, TimedAttackFrameRate::new(25, 1).unwrap());
+        assert_eq!(mapped.action_clock_units, 9_000);
+
+        let mut non_reduced = valid;
+        non_reduced.fps_numerator = 50;
+        non_reduced.fps_denominator = 2;
+        assert_eq!(
+            map_actor_attack_animation(key, &non_reduced),
+            Err(NormalProjectionError::InvalidActorAttackAnimation {
+                key,
+                error: TimedAttackError::NonReducedFrameRate {
+                    numerator: 50,
+                    denominator: 2
+                }
+            })
+        );
+
+        let mut negative_fps = valid;
+        negative_fps.fps_numerator = -25;
+        assert_eq!(
+            map_actor_attack_animation(key, &negative_fps),
+            Err(NormalProjectionError::ActorAttackTimingOutOfRange { key })
+        );
+        let mut wide_denominator = valid;
+        wide_denominator.fps_denominator = u64::from(u32::MAX) + 1;
+        assert_eq!(
+            map_actor_attack_animation(key, &wide_denominator),
+            Err(NormalProjectionError::ActorAttackTimingOutOfRange { key })
+        );
+
+        let mut past_completion = valid;
+        past_completion.action_clock_units = 12_000;
+        past_completion.frame = 9;
+        assert_eq!(
+            map_actor_attack_animation(key, &past_completion),
+            Err(NormalProjectionError::InvalidActorAttackAnimation {
+                key,
+                error: TimedAttackError::ActionClockPastCompletion { units: 12_000 }
+            })
+        );
+
+        let mut view_mismatch = valid;
+        view_mismatch.frame = 6;
+        assert_eq!(
+            map_actor_attack_animation(key, &view_mismatch),
+            Err(NormalProjectionError::ActorViewMismatch { key })
         );
     }
 }

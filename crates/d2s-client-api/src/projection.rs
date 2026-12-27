@@ -14,10 +14,11 @@
 //! "reconcile only" step that could advance the baseline before acceptance.
 //!
 //! Reconciliation forwards each entity's typed [`crate::ClientAnimation`]
-//! availability verbatim (`Known` semantic state or explicit `Unavailable`
-//! reason). It never substitutes an idle default for missing source animation
-//! facts, and Known<->Unavailable transitions are ordinary deterministic state
-//! changes in keyframes/deltas with unchanged slot/generation identity.
+//! availability verbatim (`Known` semantic state, explicit `Unavailable`
+//! reason, or exact source-timed `TimedAttack` metadata). It never substitutes
+//! an idle or tick-rounded default for missing source animation facts, and
+//! typed availability transitions are ordinary deterministic state changes in
+//! keyframes/deltas with unchanged slot/generation identity.
 
 use core::fmt;
 use std::collections::{BTreeMap, BTreeSet};
@@ -36,9 +37,9 @@ use crate::ui::{UI_SCHEMA_VERSION, UiSchemaError, UiSnapshot};
 /// model/simulator view.
 ///
 /// `animation` is the typed [`ClientAnimation`] availability contract: a known
-/// semantic state or an explicit unavailable reason. Reconciliation forwards
-/// it verbatim and never substitutes an idle default for missing source
-/// animation facts.
+/// semantic state, an explicit unavailable reason, or exact source-timed attack
+/// metadata. Reconciliation forwards it verbatim and never substitutes an idle
+/// or tick-rounded default for missing source animation facts.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct ProjectedEntity {
     pub visual: crate::entity::VisualId,

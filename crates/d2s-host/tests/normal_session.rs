@@ -9,11 +9,11 @@
 use d2s_client_api as api;
 use d2s_content::normal_runtime::normal_static_content;
 use d2s_host::{
-    MAX_PENDING_NORMAL_INPUT_EVENTS, NormalActorAttackBoundary, NormalCommandAction,
-    NormalCommandInput, NormalController, NormalHostError, NormalInputError, NormalInputOutcome,
-    NormalInputRejectReason, NormalMoveInput, NormalPresentationStep, NormalProjectionError,
-    NormalSession, NormalSessionAction, NormalSessionActionOutcome, NormalSessionAdvance,
-    NormalSessionError, hero_appearance, normal_actor_appearance, publish_normal_presentation,
+    MAX_PENDING_NORMAL_INPUT_EVENTS, NormalCommandAction, NormalCommandInput, NormalController,
+    NormalHostError, NormalInputError, NormalInputOutcome, NormalInputRejectReason,
+    NormalMoveInput, NormalPresentationStep, NormalSession, NormalSessionAction,
+    NormalSessionActionOutcome, NormalSessionAdvance, NormalSessionError, hero_appearance,
+    normal_actor_appearance, publish_normal_presentation,
 };
 use d2s_sim as sim;
 use d2s_sim::game::{Game, LevelUpOffer, NormalGameInit, NormalStagedFixture, PlayState, SimError};
@@ -1423,7 +1423,7 @@ fn unsupported_non_opening_offer_freezes_typed_without_opening_claim_or_grant() 
 }
 
 // ---------------------------------------------------------------------------
-// 7. Actor attack presentation failure: exact error, atomic, no stale frame.
+// 7. Actor attack presentation publishes exact timed state and recovers.
 // ---------------------------------------------------------------------------
 
 fn attack_session() -> NormalSession {
@@ -1439,47 +1439,8 @@ fn attack_session() -> NormalSession {
     )
 }
 
-fn expected_attack_error(
-    session: &NormalSession,
-) -> (sim::DomainEntityKey, NormalActorAttackBoundary) {
-    let view = session.view();
-    let fixture = view.normal_staged_fixture().expect("active staged world");
-    let actor = fixture.world.actors[0].clone();
-    let NormalWorldActorAnimation::Attack {
-        attack,
-        frame,
-        frames_per_direction,
-        event_fired,
-    } = actor.animation
-    else {
-        panic!(
-            "expected verified Attack animation, got {:?}",
-            actor.animation
-        );
-    };
-    let key = view.monster_key(MonsterId::new(1));
-    let timing = view
-        .normal_world()
-        .expect("active staged world")
-        .actor(MonsterId::new(1))
-        .expect("authoritative actor")
-        .definition()
-        .attack_timing(attack);
-    let boundary = NormalActorAttackBoundary {
-        attack,
-        frame,
-        frames_per_direction,
-        event_fired,
-        fps_numerator: timing.fps_numerator(),
-        fps_denominator: timing.fps_denominator(),
-        event_frame: timing.event_frame(),
-        action_clock_units: actor.action_clock_units,
-    };
-    (key, boundary)
-}
-
 #[test]
-fn actor_attack_presentation_failure_is_exact_atomic_and_never_stale() {
+fn actor_attack_presentation_publishes_exact_timed_state_and_returns_to_unavailable() {
     let mut session = attack_session();
     let mut cursor = api::FrameCursor::new();
 
@@ -1487,98 +1448,121 @@ fn actor_attack_presentation_failure_is_exact_atomic_and_never_stale() {
     let first_step = first.presentation.take().expect("initial publication");
     assert_eq!(first_step.snapshot_seq(), 1);
     apply_step(&mut cursor, &first_step);
-    let mut last_published_seq = 1u64;
-    let mut last_published_tick = 0u64;
+    let mut last_sequence = 1u64;
+    let mut published_steps = 1u64;
 
-    let mut failure: Option<NormalSessionError> = None;
+    let mut timed_steps = 0usize;
+    let mut saw_attack = false;
+    let mut saw_return_to_unavailable = false;
+    let mut timed_mode = None;
     for _ in 0..40 {
-        match session.advance_window(TICK_SECONDS) {
-            Ok(advance) => {
-                if let Some(step) = advance.presentation.as_ref() {
-                    assert_eq!(step.snapshot_seq(), last_published_seq + 1);
-                    last_published_seq = step.snapshot_seq();
-                    last_published_tick = step.tick().get();
-                    apply_step(&mut cursor, step);
-                }
-            }
-            Err(error) => {
-                failure = Some(error);
-                break;
-            }
-        }
-    }
-    let next_expected = last_published_seq + 1;
-    let error = failure.expect("Zombie enters verified Attack mode and publication fails typed");
-    let NormalSessionError::Presentation(NormalHostError::Projection(
-        NormalProjectionError::UnsupportedActorAttackAnimation { key, timing },
-    )) = &error
-    else {
-        panic!("expected exact typed attack animation error, got {error:?}");
-    };
-    let (expected_key, expected_timing) = expected_attack_error(&session);
-    assert_eq!(*key, expected_key);
-    assert_eq!(*timing, expected_timing);
-    assert_eq!(timing.fps_numerator, 25);
-    assert_eq!(timing.fps_denominator, 1);
-    // The authoritative clock did advance to the attacking tick (presentation
-    // failure is non-authoritative and atomic only for publication).
-    let after_error = fingerprint(&session);
-    assert!(after_error.tick.get() > last_published_tick);
-    assert_eq!(
-        cursor.snapshot(),
-        Some(expected_snapshot(&session, last_published_seq))
-    );
+        let advance = session
+            .advance_window(TICK_SECONDS)
+            .expect("verified Attack frames publish without stale/failed steps");
+        let step = advance
+            .presentation
+            .as_ref()
+            .expect("tick change publishes one paired step");
+        assert_eq!(step.snapshot_seq(), last_sequence + 1);
+        assert_eq!(step.tick().get(), session.view().tick().get());
+        last_sequence = step.snapshot_seq();
+        published_steps += 1;
+        apply_step(&mut cursor, step);
 
-    // No stale step is returned with a fresh sequence and the publisher stream
-    // is untouched: retrying at zero elapsed re-runs publication at the same
-    // tick and yields the identical exact error with authority unchanged.
-    let retry_error = session
-        .advance_window(0.0)
-        .expect_err("unchanged attack state fails publication again");
-    assert_eq!(retry_error, error);
-    assert_eq!(fingerprint(&session), after_error);
-    assert_eq!(
-        cursor.snapshot(),
-        Some(expected_snapshot(&session, last_published_seq))
-    );
-
-    // Once the actor leaves Attack mode publication recovers at exactly the
-    // next snapshot sequence; no sequence was consumed by failed attempts and
-    // the cursor still accepts the continuation from its previous snapshot.
-    let mut recovered = None;
-    for _ in 0..80 {
-        match session.advance_window(TICK_SECONDS) {
-            Ok(advance) => {
-                if let Some(step) = advance.presentation.as_ref() {
-                    recovered = Some((step.snapshot_seq(), step.tick().get()));
-                    let receipt = apply_step(&mut cursor, step);
-                    assert!(matches!(
-                        receipt.outcome,
-                        api::ApplyOutcome::DeltaApplied | api::ApplyOutcome::KeyframeApplied
-                    ));
-                    last_published_seq = step.snapshot_seq();
+        let view = session.view();
+        let fixture = view.normal_staged_fixture().expect("active staged world");
+        let actor = fixture.world.actors[0].clone();
+        let actor_appearance = normal_actor_appearance(MonsterKind::Zombie1).unwrap();
+        let cursor_animation = cursor
+            .entities()
+            .find(|entity| entity.appearance == actor_appearance)
+            .expect("cursor holds staged actor")
+            .animation;
+        match actor.animation {
+            NormalWorldActorAnimation::Attack {
+                attack,
+                frame,
+                frames_per_direction,
+                event_fired,
+            } => {
+                saw_attack = true;
+                timed_steps += 1;
+                timed_mode = Some(attack);
+                let timing = view
+                    .normal_world()
+                    .unwrap()
+                    .actor(MonsterId::new(1))
+                    .unwrap()
+                    .definition()
+                    .attack_timing(attack);
+                assert_eq!(timing.fps_numerator(), 25);
+                assert_eq!(timing.fps_denominator(), 1);
+                assert_eq!(timing.frames_per_direction(), frames_per_direction);
+                let expected = api::ClientTimedAttackState::new(
+                    match attack {
+                        sim::monster::AttackMode::A1 => api::TimedAttackMode::A1,
+                        sim::monster::AttackMode::A2 => api::TimedAttackMode::A2,
+                    },
+                    api::TimedAttackFrameRate::new(25, 1).unwrap(),
+                    timing.frames_per_direction(),
+                    timing.event_frame(),
+                    actor.action_clock_units,
+                )
+                .unwrap();
+                assert_eq!(expected.validate(), Ok(()));
+                assert_eq!(expected.frame, frame);
+                assert_eq!(expected.event_fired, event_fired);
+                assert_eq!(
+                    cursor_animation,
+                    api::ClientAnimation::TimedAttack(expected)
+                );
+            }
+            NormalWorldActorAnimation::Unavailable { .. } => {
+                if saw_attack {
+                    saw_return_to_unavailable = true;
+                    assert_eq!(
+                        cursor_animation,
+                        api::ClientAnimation::Unavailable(
+                            api::AnimationUnavailable::ActorModeDoesNotDistinguishIdleWalkOrStand
+                        )
+                    );
                     break;
                 }
-            }
-            Err(error) => {
-                // Still attacking: must always be the exact typed projection error.
-                assert!(matches!(
-                    error,
-                    NormalSessionError::Presentation(NormalHostError::Projection(
-                        NormalProjectionError::UnsupportedActorAttackAnimation { .. }
-                    ))
-                ));
+                assert_actor_unavailable_for_session(&cursor, actor_appearance);
             }
         }
     }
-    let (recovered_seq, recovered_tick) =
-        recovered.expect("attack animation ends and publication recovers");
-    assert_eq!(recovered_seq, next_expected);
-    assert_eq!(recovered_seq, last_published_seq);
-    assert!(recovered_tick > last_published_tick);
+    assert!(saw_attack, "verified Attack mode was published");
+    assert!(
+        timed_steps >= 2,
+        "multiple source-timed attack ticks observed"
+    );
+    assert!(
+        saw_return_to_unavailable,
+        "Attack mode ends back in typed Normal-mode unavailability"
+    );
+    assert!(timed_mode.is_some());
+    assert_eq!(last_sequence, published_steps);
     assert_eq!(
-        cursor.snapshot(),
-        Some(expected_snapshot(&session, last_published_seq))
+        cursor.snapshot().unwrap().seq,
+        session.view().tick().get() + 1,
+        "one contiguous snapshot per authoritative tick, no sequence skipped"
+    );
+}
+
+fn assert_actor_unavailable_for_session(
+    cursor: &api::FrameCursor,
+    actor_appearance: api::Appearance,
+) {
+    assert_eq!(
+        cursor
+            .entities()
+            .find(|entity| entity.appearance == actor_appearance)
+            .expect("cursor holds staged actor")
+            .animation,
+        api::ClientAnimation::Unavailable(
+            api::AnimationUnavailable::ActorModeDoesNotDistinguishIdleWalkOrStand
+        )
     );
 }
 
