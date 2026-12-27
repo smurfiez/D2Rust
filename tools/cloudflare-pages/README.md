@@ -12,9 +12,9 @@ gate for the D2Rust Classic WASM shell:
   to already-open directory file descriptors with `O_NOFOLLOW` on children.
 - `package.json`, `package-lock.json`, `parsers.mjs`,
   `parser-preflight.mjs` — pinned maintained parser dependencies: parse5
-  8.1.1 (HTML5 tokenizer/tree construction), acorn 8.19.2 (ECMAScript parser)
-  and entities 9.0.0 (parse5 dependency), exact versions and integrity hashes
-  in the lockfile. `node_modules/` is ignored by git; provision with
+  8.1.1 (HTML5 tree construction/tokenizer), acorn 8.19.2 (syntax-only ECMAScript
+  parsing for inline page module reference extraction) and entities 9.0.0
+  (parse5 dependency), exact versions and integrity hashes in the lockfile. `node_modules/` is ignored by git; provision with
   `npm --prefix tools/cloudflare-pages ci --ignore-scripts` (no install
   scripts run, no runtime download by this tooling).
 - `publish.mjs` — bundle-atomic publication with rollback: validates the
@@ -24,12 +24,15 @@ gate for the D2Rust Classic WASM shell:
   installs the size report atomically after strict report identity/content
   checks, and restores the previous pages and report on any failure before
   commit.
-- `check-size.mjs` — fail-closed static-file budget and entry-point checker
-  for that directory (Node built-ins plus the Python stdlib dir_fd broker and
-  pinned parse5/acorn parsers), with a bounded AST static-entry policy and real
-  wasm header checks.
+- `check-size.mjs` — fail-closed static-file budget and exact pinned
+  toolchain/output checker for that directory (Node built-ins plus the Python
+  stdlib dir_fd broker and pinned parse5/acorn parsers): tracked bootstrap HTML
+  equality + parse5 structure, fresh pinned `wasm-bindgen 0.2.130` comparison
+  for glue/declarations, and real wasm header/size checks. No JavaScript
+  semantic/dataflow permit-list is used.
 - `check-size.test.mjs`, `build.test.mjs` — `node:test` suites covering the
-  budget gate, entry-reference validation, traversal/root-swap regressions,
+  budget gate, exact pinned-output validation, HTML structural checks,
+  legacy-bypass negative vectors, traversal/root-swap regressions,
   publication/report rollback and negative safety controls.
 
 ## Scope and non-goals
@@ -48,12 +51,16 @@ gate for the D2Rust Classic WASM shell:
   It never copies `.local/imports`, source pack objects, images, audio,
   archives, `.wasm` maps, `web-host/serve.mjs`, `__blocked.html` or any file
   from `artifacts/web/`. It does not download anything.
-- **Not a deployment-readiness claim.** Passing the per-file gate proves the
-  measured uncompressed file inventory is within the enforced limits and that
-  the required static entry points/references are present. It does not prove
-  Cloudflare would accept a deployment, does not test an account, and does not
-  establish that `wasm-opt -Oz` preserves every engine/replay outcome (see
-  below).
+- **Not a deployment-readiness claim.** Passing the gate proves the measured
+  uncompressed file inventory is within the enforced limits, that
+  `index.html` byte-matches the tracked reviewed bootstrap (with HTML5
+  structural checks), that `d2s_web.js` and optional generated declarations
+  byte-match fresh pinned `wasm-bindgen 0.2.130` output from the raw cargo
+  wasm, and that every `.wasm` has a valid WebAssembly header under the cap.
+  It does not independently re-run `wasm-opt`, does not prove Cloudflare would
+  accept a deployment, does not test an account, and does not establish that
+  `wasm-opt -Oz` preserves every engine/replay outcome (see below). It is not
+  a JavaScript security sandbox for arbitrary applications.
 
 ## Pinned toolchain and provisioning
 
@@ -74,7 +81,8 @@ semantics are enabled, and no Rust/Cargo dependency is added.
   fails typed if unavailable.
 - **Pinned maintained parsers (required):** HTML is parsed by
   `parse5@8.1.1` (with `entities@9.0.0`, lockfile integrity hashes) and
-  ECMAScript is parsed by `acorn@8.19.2` (lockfile integrity hashes). The
+  ECMAScript syntax is parsed by `acorn@8.19.2` only to extract static module
+  references from inline page scripts (lockfile integrity hashes). The
   packages are installed under ignored `tools/cloudflare-pages/node_modules`
   with `npm --prefix tools/cloudflare-pages ci --ignore-scripts` (no package
   install hooks run). `parser-preflight.mjs` checks the exact package versions
@@ -329,174 +337,68 @@ node tools/cloudflare-pages/check-size.mjs \
   non-UTF8 names are rendered with `\xNN` escapes and counted in
   `nonUtf8FileNameCount`) and exact bytes where one exists. Filesystem error
   messages are reduced to error codes so absolute host paths are not echoed.
-- **Entry-point content checks (maintained parsers, narrowed pinned-bundle
-  contract):** HTML is parsed by the maintained HTML5 parser `parse5`;
-  executable script elements come from the real parsed tree (comments,
-  attributes, rawtext/RCDATA, template inertness and foreign content are
-  handled by the parser). JavaScript (inline module scripts and generated
-  glue) is parsed by the maintained ECMAScript parser `acorn`; the complete
-  AST including template substitutions and all scopes is walked statically.
-  This is a fail-closed contract for the **pinned generated application bundle
-  shape**, not a general JavaScript interpreter/sandbox; any executable code
-  outside that narrow shape fails:
-  - `index.html`: parse errors fail closed (browser-compatible legacy
-    `--!>` comment close and missing-doctype diagnostics are accepted only
-    where parse5 produces the standard DOM); foreign content (`svg`/`math`) and
-    `<base>` elements are rejected; only executable `<script type="module">`
-    elements are allowed. Any default/classic script, `type=text/javascript`
-    or other non-module type (including NBSP-prefixed type values, ASCII
-    whitespace only trimmed), `nomodule` attribute or unsupported script
-    element fails. External module `src` must be exactly `./d2s_web.js` (and
-    have no inline content); inline modules may only import `./d2s_web.js`
-    statically, side-effect/export-from or via a literal dynamic import, and
-    must be valid ECMAScript module syntax under the pinned acorn parser.
-    Template substitutions are parsed as executable code: `${new URL(...)}`,
-    `${import(...)}`, `${await import(...)}` etc. are validated like any other
-    expression, never ignored as template text. At least one executable module
-    reference to `./d2s_web.js` is required.
-  - `d2s_web.js` (glue): only the pinned static-bundle module shape is
-    accepted (no static/dynamic module import/export-from in glue). Every
-    executable `.wasm` string/static-template must resolve exactly to root
-    `d2s_web_bg.wasm` using one of the documented **local sibling forms**:
-    `"d2s_web_bg.wasm"`, `"./d2s_web_bg.wasm"` or `"/d2s_web_bg.wasm"`.
-    Absolute URL schemes/authorities/network-path forms (including
-    `https://d2s.invalid/d2s_web_bg.wasm` against the synthetic analyzer
-    origin, `//d2s.invalid/...`, external hosts or alternate paths) are
-    rejected rather than resolved against a fake base URL: at the concrete
-    deployed origin an absolute URL would never fetch the published sibling
-    module. Dynamic templates and concatenations that contain or could form
-    wasm fragments (including split fragments such as `"evil.wa" + variable`
-    and `` `evil.wa${"sm"}` ``) are rejected. Every `new URL(...)` call must be
-    exactly `new URL("d2s_web_bg.wasm", import.meta.url)` (or local
-    `./`/root-slash equivalent resolving to the same sibling module);
-    identifiers, concatenations, templates, extra arguments, wrong bases,
-    decoys and additional/conflicting calls fail even alongside a good call.
-    URL identifier uses are limited to that exact call, `typeof`/`instanceof`,
-    and pinned blob URL APIs (`createObjectURL`/`revokeObjectURL`); computed
-    global access such as `globalThis["URL"]` and aliases are rejected. `new`
-    expressions are limited to the pinned constructor allowlist for the glue
-    and inline page script. Dynamic-evaluation/reflection identifiers (`eval`,
-    `Function`, `constructor`, `AsyncFunction`, `GeneratorFunction`, `Proxy`,
-    `require`) are rejected as identifiers and as statically determined member
-    property names: dot `.constructor`, computed literal `["constructor"]`,
-    template-free/concat static property strings and constant-bound static
-    property names (for example `const c = "constructor"; ({})[c]`) fail
-    closed. The pinned generated glue's benign `__proto__: null` object keys
-    and `.prototype` reads are not in the dangerous set and remain accepted.
-    At least one exact executable `new URL(...)` module reference is required.
+- **Pinned exact entry validation (no JavaScript semantic/dataflow permit-list):**
+  The checker does not classify, allow-list or static-analyze arbitrary
+  JavaScript expressions. A static bundle is accepted only when its bootstrap
+  and generated vendor files are exact pinned sources/toolchain outputs:
+  - `index.html`: must byte-match the tracked
+    `apps/d2s-web/web/index.html` exactly (`ERR_HTML_NOT_PINNED_SOURCE`
+    otherwise). It is additionally structurally validated with the maintained
+    HTML5 parser `parse5@8.1.1`: parse errors fail closed (browser-compatible
+    legacy `--!>` comment close and missing-doctype diagnostics accepted only
+    where parse5 produces the standard DOM); foreign content (`svg`/`math`)
+    and `<base>` are rejected; only `<script type="module">` elements are
+    allowed (classic/default scripts, `type=text/javascript`, NBSP-prefixed
+    type values, `nomodule`, duplicate script attributes and import maps fail);
+    external module `src` must be exactly `./d2s_web.js` with no inline
+    content; inline modules are parsed syntax-only with `acorn@8.19.2` to
+    extract static import/export-from/import() references, each of which must
+    be the exact literal `./d2s_web.js` and at least one executable module
+    reference is required. This is an entry-reference/structural check only,
+    not a JavaScript semantic policy. Any changed bootstrap/HTML artifact is
+    rejected for review until the tracked source itself is changed and
+    rebuilt.
+  - `d2s_web.js`, and optional `d2s_web.d.ts` / `d2s_web_bg.wasm.d.ts` when
+    present: must byte-match fresh pinned `wasm-bindgen 0.2.130 --target web
+    --out-name d2s_web` output generated by the checker into a private
+    temporary directory from the raw cargo wasm
+    (`target/wasm32-unknown-unknown/release/d2s_web.wasm` by default; build.sh
+    passes the exact raw build output and pinned CLI explicitly). Mismatch
+    fails `ERR_JS_NOT_PINNED_OUTPUT` / `ERR_TYPES_NOT_PINNED_OUTPUT`. There is
+    deliberately no semantic fallback: aliases, numeric/string provenance,
+    templates, `Reflect`/`Object` wrappers, constructor recovery, scope writes
+    or any other modified JavaScript (syntactically valid or not) fail as
+    non-identical output for explicit review/regeneration with the pinned
+    toolchain. Non-zero exit/missing/mismatched pinned `wasm-bindgen`, raw
+    wasm, or tracked bootstrap fails closed before entry acceptance with typed
+    `ERR_PINNED_TOOLCHAIN` (exit 2). CLI `--raw-wasm`/`--bindgen` (or
+    `D2S_RAW_WASM`/`D2S_BINDGEN`) select explicit provenance inputs; the
+    `wasm-bindgen 0.2.130` version is always verified and there is no
+    path-only or semantic fallback. The previous ad-hoc AST dataflow
+    permit-lists (bindings/aliases/numeric helpers/templates/Reflect/Object
+    rules) are removed rather than extended.
   - `d2s_web_bg.wasm` must be a non-empty regular file whose first 8 bytes are
     the WebAssembly magic and version `00 61 73 6d 01 00 00 00`; every `.wasm`
-    file in the output is checked for the same real header.
-  - Diagnostics carry structural codes and generic messages only: offending
-    specifiers, literals and absolute private paths are never echoed into
-    stdout, stderr or the JSON report (relative filenames and exact byte counts
-    are retained for budget/IO errors).
+    file in the output is checked for the same real header. `build.sh` runs
+    pinned `wasm-opt -Oz` on the staged bindgen wasm and atomically replaces
+    it; the checker verifies header/size/budget but does not independently
+    re-encode the optimized wasm.
+  - Diagnostics carry only structural codes and generic messages: changed
+    HTML/glue contents, specifiers/literals and absolute private paths are not
+    echoed into stdout, stderr or the JSON report (relative filenames and
+    exact byte counts are retained for budget/IO errors).
   - A directory with a required entry's name is rejected as missing.
-- **Bounded AST static-entry policy (narrow pinned bundle, not a general
-  substitution detector):**
-  - Binding analysis is a syntactically bounded abstract interpretation, never
-    execution: possible string values are propagated across declarations and
-    plain assignments (unions over shadowed/redeclared scopes, bounded to 64
-    values per name and 512 fixpoint iterations); names with compound/update/
-    parameter/destructuring writes are treated as unknown. Alias values are a
-    conservative tri-state set (`reflect`, `object`, `global`, `nonReflect`,
-    `unknown`): global-object/`Reflect`/`Object` aliases are tracked with
-    per-scope ordered assignment/declaration events, where unconditional plain
-    assignments overwrite, conditional/loop assignments merge (union),
-    parameters and unknown writes poison, and explicit later clear to an inert
-    object literal (`let R=Reflect; R={a:1}; R.construct(...)`) is provably
-    `nonReflect`. Unrecognized expressions (calls, function returns, non-global
-    member reads such as `o.R`, arbitrary conditionals) are always `unknown`,
-    never safe `nonReflect`; any nested-function write to a non-local binding
-    poisons that name globally as `unknown`. `.construct` property access is
-    accepted only when the receiver set is exactly `nonReflect` (literal
-    primitive, static template string, or inert object/array literal with
-    plain non-computed literal-valued properties and no
-    `__proto__`/`prototype`/`constructor`/`URL` keys). 100-level alias/string
-    chains are bounded and tested without stack overflow. This deliberately
-    over-approximates shadowing/mutation rather than assuming a variable safe.
-  - Computed member access is allowed only for: a statically numeric index
-    (numeric literal, bitwise/arithmetic numeric expression, or a function-
-    scoped identifier proven numeric across all its declarations/writes), a
-    numeric static property string, `delete` of a dynamic key, or the pinned
-    glue's `__wbindgen_enum_*` string-array index. Property/method names alone
-    never imply numeric results: `.length` is numeric only for the exact pinned
-    `passStringToWasm0` `buf` declared by `const buf =
-    cachedTextEncoder.encode(arg)` (with the pinned top-level `new
-    TextEncoder()` setup unshadowed/unreassigned); `.written` only for `ret`
-    declared by the exact pinned `cachedTextEncoder.encodeInto(arg, view)`
-    call; `.indexOf` only for pinned `__wbindgen_enum_*` string arrays or the
-    exact pinned HTML `isMimeLike(parameter)` / `pushUnquotedToken(core)` string
-    shapes; `.search` only for the exact pinned `describeError` `tailRaw`
-    `tail.map(...).join("")` shape. Arbitrary `.length`/`.written`/
-    `.byteLength`/`.indexOf`/`.charCodeAt`/`.codePointAt`/`.search` receivers
-    are non-numeric and fail closed in numeric contexts. Any computed property
-    resolving to a non-numeric static name or an unverifiable dynamic string is
-    rejected; computed access on global-object aliases or `Reflect` is
-    rejected.
-  - `Reflect` use is even narrower than a generic reflection ban: only exact
-    generated forwarding wrappers are allowed (`Reflect.get(arg0,arg1)`,
-    `Reflect.has(arg0,arg1)`, `Reflect.set(arg0,arg1,arg2)` inside the pinned
-    generated handler shape returning the result, with no result invocation,
-    wrapper-name extraction/call, aliases, computed calls, `Reflect.construct`
-    or `Reflect.apply`). The exact allowed wrapper forms are: simple
-    `function __wbg_get/has/set/getOwnPropertyDescriptor(arg0[,arg1[,arg2]]) {
-    return Reflect.*(arg0[,arg1[,arg2]]); }` declarations, and the pinned
-    generated `const import0 = { __wbg_*_<16hex>: function() { return
-    handleError(function(arg0,arg1[,arg2]) { const ret = ...; return ret; },
-    arguments); }, ... }` shape. Generated wrapper names may appear only as
-    those declarations/import-table property keys, never as extracted values
-    or call names. Any other `Reflect.get`/`has`/`set` call, including
-    sequence expressions `(0,"constructor")`, array-bound keys, constant/
-    mutated/object properties, logical expressions, helper functions and
-    assignment aliases (`let R; R=Reflect; R.construct(...)`), fails with a
-    generic typed shape error. `Object.getOwnPropertyDescriptor` is allowed
-    only in the exact generated forwarding wrapper; bare/other descriptor
-    helpers (`getOwnPropertyDescriptor`, `getOwnPropertyNames`,
-    `defineProperty`, etc.) and all non-allowlisted `Object` members fail
-    closed. The `Object` member allowlist is exactly `prototype`, `is`,
-    `getPrototypeOf` and the exact `getOwnPropertyDescriptor` wrapper and only
-    on direct `Object`, never on an alias; `Object` aliases
-    (`const O=Object`) and `globalThis.Object` member access are rejected.
-    Descriptor APIs (`getOwnPropertyDescriptor*`, `getOwnPropertyNames/Symbols`,
-    `defineProperty/Properties`, `__defineGetter__/__defineSetter__`,
-    `__lookupGetter__/__lookupSetter__`) are rejected by property or identifier
-    name regardless of receiver spelling/aliasing/global access unless they are
-    the exact canonical direct `Object.getOwnPropertyDescriptor(arg0,arg1)`
-    wrapper call; destructuring or computed extraction of descriptor names also
-    fails. Arbitrary `.apply` is allowed only in the pinned `handleError`
-    forwarding pattern. `new` expressions remain limited to the pinned
-    constructor allowlist, so dynamic constructor recovery cannot be
-    instantiated.
-  - Dynamic template literals are accepted only when statically folded, when
-    all substitutions are provably numeric, or when the quasi pattern and every
-    substitution expression exactly match one of the pinned generated template
-    shapes in the tracked page/glue (for example HTML `CLASSIC_LABEL`/`detail`/
-    `failurePrefix`/`describeError` pairs and glue `val`/`module.status` member
-    pairs); other dynamic templates are rejected.
-    Non-numeric dynamic string concatenations with unknown parts are accepted
-    only for the bounded static-piece allowlist observed in the pinned
-    generated page/glue (HTML: `["="]`, `["<redacted-path>"]`,
-    `["=","<redacted-path>"]`, `["..."]`, `[" ... "]`; glue: `["["]`,
-    `["[","]"]`, `["Object("]`, `["Object(",")"]`), for provably numeric
-    exact pinned numeric-provenance expressions listed above (encoder helper
-    `.length`/`.written`, pinned enum/HTML string helper shapes), or the exact
-    pinned `redactPathLikeTokens` redaction expression over
-    `quote`/`content`/`redacted`. Empty static-piece sets never act as a
-    fallback: unknown `+` unknown (including helper functions `j(x,y){return
-    x+y}` and mutated `a+=''` variables) fails closed. All literal/split wasm
-    fragments or `URL` static assemblies are rejected. This is an explicit
-    bounded pinned-shape policy, not a general JavaScript substitution
-    detector or sandbox.
-  - 100-level global alias and string constant chains were added to verify
-    bounded behaviour; diagnostic messages remain structural/generic.
 - **No code execution:** the checker never executes, imports or
-  JavaScript-evaluates downloaded/scanned HTML, JS or wasm. It only reads
-  bytes, hashes them and statically parses the entry HTML/JS references
-  described below with the pinned maintained parsers and a bounded AST policy.
+  JavaScript-evaluates scanned HTML/JS/wasm. It reads/hashes bytes through the
+  dir_fd broker, structurally parses HTML with pinned parse5, extracts inline
+  module specifiers syntax-only with pinned acorn, and compares pinned entry
+  files byte-for-byte against fresh pinned toolchain output.
 - **Exit codes:** `0` all checks passed; `1` scan/budget/entry violation
-  (report may still be written with `withinLimit: false`); `2` invalid
-  arguments, missing/unsafe root or invalid/unwritable `--json` destination.
+  (including non-pinned/changed glue, declarations or HTML; report may still
+  be written with `withinLimit: false`); `2` invalid arguments, missing/unsafe
+  root, invalid/unwritable `--json` destination, missing/unsupported platform
+  primitives or unverifiable pinned toolchain/provenance inputs
+  (`ERR_PINNED_TOOLCHAIN`, `ERR_PARSER_DEP`, `ERR_PLATFORM`).
 - **JSON report:** written atomically (`write(2)` to a temp file in the target
   parent + `rename(2)`) and must be outside the scanned root; an existing
   symlink/directory target is rejected. Schema:
@@ -507,7 +409,9 @@ node tools/cloudflare-pages/check-size.mjs \
   `totalBytes`, `largestFile`,
   `files: [{relativePath, bytes, sha256}]` sorted by relative name,
   `entryPoints`, `wasmOptVersion` (optional diagnostic string supplied by the
-  build; no timestamp, no effect on RNG/simulation), `violations`, `warnings`.
+  build; no timestamp, no effect on RNG/simulation), `pinnedToolchain`
+  (fixed provenance policy labels plus the verified `wasm-bindgen 0.2.130`
+  version), `violations`, `warnings`.
   The report contains only relative paths, byte counts, hashes and fixed
   limit/version constants — no absolute workspace paths, hostname, cwd,
   environment values or private pack provenance strings. Human output prints
@@ -630,139 +534,60 @@ node --test tools/cloudflare-pages/check-size.test.mjs \
             tools/cloudflare-pages/build.test.mjs
 ```
 
-The `node:test` suites cover the original 23 tests (17 checker, 6 build
-script) plus all correction/re-review regressions (46 checker, 31 build = 77
-tests in this worktree; optional generated-glue test runs when ignored
-generated output is present).
+The `node:test` suites cover the budget/traversal/publication core plus the
+rewritten exact pinned-toolchain entry validation: **41 checker + 31 build =
+72 tests** in this worktree (`node --test tools/cloudflare-pages/check-size.test.mjs
+tools/cloudflare-pages/build.test.mjs`).
 
-- Checker original controls: valid report exactness and sha256; exact-cap
-  acceptance (headroom 0); cap+1 rejection with typed error/relative name/exact
-  bytes; sparse huge file rejection without reading; symlinked file and
-  directory escapes; symlinked root; missing root/file-as-root/filesystem root;
-  literal `/blockedprivate/` non-creation; missing/empty/malformed required
-  entries; text-renamed `.wasm`; missing JS wasm reference; FIFO non-regular
-  entry; unreadable file; >20,000-file count gate; control-character and
-  non-UTF8 filename records; invalid arguments including `--json` inside the
-  root, missing parent, symlink target and `/blockedprivate/`; lower-only
-  warning threshold; invocation from inside and outside the repository without
-  unintended writes.
-- Checker root/directory/file/traversal regressions (dir_fd pinned): root
-  replaced by symlink or different real directory after `validateRoot`; root
-  swapped before/after root readdir; nested real-directory replacement during
-  root `onAfterReadDirectory` rejected with no outside file scanned; nested
-  directory swap before its own readdir hook; subdirectory replacement;
-  same-size in-place mutation during hashing; **`onAfterFileRead` root symlink
-  and nested-directory replacement (DeepSeek repro) never read or report the
-  outside secret SHA** (detected change discards hash and aborts); **validateRoot
-  detects pathname swap between initial lstat and realpath resolution, and
-  real-directory replacement after realpath (DeepSeek repro)**.
-- Entry-reference regressions: HTML comment/string decoys, **rawtext style and
-  textarea decoys, quoted-attribute decoy, unclosed-comment decoy,
-  `<script/src=...>` slash attribute separator, template-rawtext decoy,
-  iframe decoy (DeepSeek repro) all rejected; rawtext decoys ignored when a
-  real executable import exists; pinned tracked `index.html` positive control**;
-  JS wasm subdirectory, decoy-only, required-plus-decoy, query-string, parent
-  traversal, wrong base, unrelated-string, comment-decoy, **dynamic template
-  alone/with good call, static template substitution, dynamic identifier
-  `new URL(wasmSpecifier, import.meta.url)`, string-concatenation
-  `new URL("sub/decoy." + "wasm", ...)` / suffix / static concat with good
-  call, extra argument, wrong base, concat wasm expression outside URL
-  (DeepSeek/Kimi repros) all rejected**; real generated `d2s_web.js` positive
-  control.
-- Build/publisher original controls: build-script rejection of arguments and
-  symlinked `artifacts`/`artifacts/pages`; missing/empty/mismatched pinned
-  tools failing before compilation; workspace-local precedence with no PATH
-  fallback; fake successful build publishing an allowlisted bundle and
-  deterministic report; leftover unexpected/non-regular/symlink entries not
-  purged; compiler, optimizer, missing-bindgen-output, unexpected-file and
-  over-cap failures leaving prior published output untouched;
-  shell-metacharacter optimizer paths passed as argument arrays; Python
-  dir_fd preflight.
-- Publisher dir_fd/rollback regressions: whole-directory swap replacing stale
-  optional files and cleaning owned backups; report symlink/directory with
-  changed bundle preserving old pages and outside target; missing prior bundle
-  with report symlink; rollback on every injected late failure; late
-  report-target symlink restoring guarded original report; final-gate failure
-  on mutated published bundle rolling back; missing prior bundle to absence;
-  pages-only prior state; symlinked stage refusal; symlink planted at
-  `artifacts/pages` after old pages moved aside unlinked safely and old pages
-  restored with no stranded backup; real directory planted there quarantined
-  and old pages restored; artifacts parent path redirected to an outside
-  symlink before pages swap and before report rename (DeepSeek/Kimi repros)
-  fails with zero writes in the outside tree and rollback under the pinned
-  dir; previous report replaced by a different regular file before report
-  rename rejected and guarded original inode/content restored; **pages moved
-  aside and symlinked to an outside valid different bundle before report
-  rename and real outside bundle replacement both fail/rollback with old
-  publication restored and no success/mismatched report hash (DeepSeek repro)**;
-  **late report symlink after report rename rejected with O_NOFOLLOW fd read
-  (no outside content/hash read) and old report restored**; **old report mode
-  0600 preserved on rollback while new report is mode 0644**.
-
-- Absolute-URL and dangerous-property regressions: synthetic-origin absolute
-  wasm URL (`https://d2s.invalid/d2s_web_bg.wasm`) rejected for glue and
-  inline page script, network-path `//d2s.invalid/...`, world-obvious external
-  host, alternate path with sibling filename, absolute URL alongside a good
-  call; computed `({})["constructor"]["constructor"]` CLI repro, dot
-  `.constructor`, template/concat static property names, constant-bound
-  property names, and `Function`/`constructor` member accesses; local sibling
-  forms bare/`./`/root-slash remain accepted and real pinned HTML/glue pass.
-- Maintained-parser and latest re-review regressions: pinned tracked
-  `index.html` and real generated `d2s_web.js` positive controls; HTML5 `--!>`
-  comment close bad/good cases, raw `</script foo="\"><!--\">` case,
-  default/classic script, `type=text/javascript src=...`, `nomodule`, NBSP
-  type, `<base>`, template `${new URL(...)}` / `${import(...)}` /
-  `${await import(...)}` substitutions, 260-binding import with a later decoy
-  import, inline syntax error, and template-substitution positive control;
-  ECMAScript AST cases for template substitutions, non-literal `new URL`,
-  division/regex context, `globalThis["URL"]` computed alias and direct
-  computed `new`, split `"evil.wa" + variable`, dynamic template
-  `` `evil.wa${"sm"}` ``, syntax error, and glue static import; diagnostics and
-  JSON report redaction of `/Users/...` private paths and offending specifiers;
-  standalone `writeJsonReport` pinned parent replacement; ancestor directory
-  swap during scan; final-root-hook swap; broker FIFO swap nonblocking and
-  malformed JSON protocol typed errors; external staged-bundle path refusal;
-  repository ancestor redirect; and missing/mismatched pinned parser
-  dependency preflight failure.
-
-- DeepSeek finding-3 regressions: two-level/three-level/100-level global
-  aliases with computed identifier/concat/template property keys; possible
-  string sets across declarations and plain assignments (including mutation
-  `let y=".wa"; y="x"`); split wasm string/template/nested-template forms;
-  `Reflect.construct`/`Reflect.apply` recovered-URL and direct-URL calls,
-  aliased/computed Reflect, Reflect.get on a global object, direct
-  Reflect.get/has/set positive control; `const e=({})["eval"]`,
-  `f=({})["Function"]`, `"con"+"structor"`, template constructor, free/aliased
-  constructor property keys; unknown dynamic template/multi-literal concat
-  rejection; all mirrored for inline HTML module scripts; and behavior checks
-  that actual pinned HTML/generated glue remain within the allowlist.
-
-- Fresh tri-state/Object-alias/numeric regressions (glue and inline HTML):
-  unknown function-return/member/conditional construct receivers rejected;
-  nested-function outer mutation and conditional clears poison; explicit inert
-  clears (`R={}`, `R={a:1}`) stay positive; Object alias and
-  `globalThis.Object` descriptors/basics, destructured/computed descriptor
-  extraction, `getOwnPropertyNames/Descriptors`, and bare helpers rejected
-  while the canonical generated wrapper remains positive; arbitrary
-  `.written`/`.length`/`.byteLength`/`.indexOf`/`.charCodeAt`/`.codePointAt`/
-  `.search` string-return objects and fake `passStringToWasm0`/`isMimeLike`
-  lookalikes rejected. Pinned tracked `index.html` and generated glue pass
-  unchanged.
-
-- Fresh Kimi/DeepSeek Reflect/alias regressions: sequence property
-  `Reflect.get(Object,(0,"constructor"))` with post-result invocation, array
-  `keys[0]`, `Reflect.set` string/sequence constructor, 2-level/3-level/100-level
-  global aliases and split strings, assignment aliases (`let R; R=Reflect;
-  R.construct(...)`, `let R={}; R=Reflect; R.construct(...)`), explicit clear
-  positive (`let R=Reflect; R={}; R.construct(...)` accepted), Reflect helper
-  `g(k)`/`k||""`/mutated `k+=""`/object property `o.a`, bare and
-  Object.getOwnPropertyDescriptor/Names recovery via `getPrototypeOf(...)` or
-  `.value`, `Object.getOwnPropertyDescriptor` wrapper positive, wrapper
-  extraction/alias invocation rejection, arrow/call/member/conditional
-  construct receivers, and unknown `+` unknown mutated/helper concatenations;
-  mirrored for inline HTML modules. All actual pinned HTML and generated glue
-  pass unchanged.
-
+- Checker core controls: valid report exactness/sha256; exact-cap acceptance;
+  cap+1 typed rejection with relative name/exact bytes; sparse huge rejection
+  without reading; symlinked file/directory/root escape; missing root/file-as-
+  root/filesystem root/blocked `--blockedprivate` path; missing/empty/malformed
+  entries; real WebAssembly magic on every `.wasm` (text-renamed/wrong version/
+  extra invalid wasm); FIFO rejection; unreadable file; >20,000 file gate;
+  non-UTF8/control filenames; invalid arguments/JSON destinations; advisory
+  warning threshold; invocation from inside/outside repo and outside cwd;
+  root identity swaps at every checkpoint, nested real-directory swaps,
+  post-read swaps, same-size mutation, ancestor swap and final-hook swap;
+  broker FIFO nonblocking/malformed JSON typed errors; standalone
+  `writeJsonReport` parent-pinning; diagnostics/JSON redaction (no private
+  paths/specifiers); unsupported Python dir_fd preflight.
+- Exact pinned-output/HTML tests: pinned tracked `index.html` positive;
+  modified HTML (harmless or structurally invalid) rejected by exact source
+  equality; parse5 structural rules for classic/nomodule/NBSP/base/foreign/
+  import-map/duplicate attrs/wrong or nonliteral imports/no executable import/
+  template/style/textarea/iframe decoys (direct `validateHtmlEntry` unit
+  tests); glue byte-for-byte match against fresh fake-bindgen output, changed
+  glue (one-byte change, appended comment, subdir/decoy URL, Reflect/constructor,
+  dynamic template, transitive global URL, alias assignment, numeric
+  provenance object, unknown function) rejected `ERR_JS_NOT_PINNED_OUTPUT`;
+  tampered `d2s_web.d.ts`/`d2s_web_bg.wasm.d.ts` rejected
+  `ERR_TYPES_NOT_PINNED_OUTPUT`; optional declarations accepted when absent;
+  changing the fake bindgen reference output changes acceptance (proves fresh
+  comparison rather than a hardcoded hash); missing raw wasm, mismatched
+  bindgen version, missing bindgen CLI and bindgen failure fail typed
+  `ERR_PINNED_TOOLCHAIN` with exit 2 and no surfaced host paths; legacy
+  JavaScript bypass vectors (all earlier Kimi/DeepSeek/Kimi-reflect/alias/
+  numeric/template/descriptor/`new URL`/`eval`/`Function` counterexamples) are
+  retained as modified-glue/modified-HTML negative cases rejected by the exact
+  gate; when the real raw cargo wasm, `wasm-bindgen 0.2.130` and
+  `artifacts/pages` exist, the real published bundle passes a fresh pinned
+  bindgen regeneration test.
+- Build/publisher tests: argument/symlink/purge safety; missing/mismatched
+  pinned tools before compiling; successful fake build publishes only the
+  static allowlist and meets the gate; unexpected/non-regular/symlink entries
+  fail without deletion; compiler/optimizer/over-cap failures leave output
+  untouched; metacharacter paths passed as argument arrays; whole-bundle swap
+  and backup cleanup; report symlink/directory/missing-prior-bundle cases;
+  every injected late rollback failure restores old pages + report (including
+  report-only symlink, regular-file hijack, guarded original inode/content,
+  old report mode 0600 preserved); symlink/real-directory leaves planted after
+  backup handled without following/damaging outside targets; artifacts parent
+  and repository ancestor redirects before/after swap/report produce no
+  outside writes and roll back under pinned cwd; pages replaced with outside
+  valid bundles rejected/rolled back; external staged-bundle path refusal;
+  previous-report hijack rejection; missing Python or failed dir_fd preflight;
+  missing/mismatched pinned parser dependency preflight.
 ## Observed evidence (this worktree, local only)
 
 Measured on macOS 26.6.2 arm64 (Darwin), using this worktree at base commit
@@ -855,13 +680,28 @@ Measured on macOS 26.6.2 arm64 (Darwin), using this worktree at base commit
   was re-run against this published directory with the same positive/negative
   results above (CANVAS 1280x577, sprites 291, floor cells 289, typed 404
   without pack mount; session/servers closed).
+- **Exact pinned-output architecture correction run** (`build-exact.log`,
+  ignored): `build.sh` with the pinned toolchain printed cargo raw 52,202,885 /
+  post-bindgen 53,477,650 / optimized 23,610,806 bytes; stage gate and
+  publisher stage/final gates used the fresh pinned `wasm-bindgen 0.2.130`
+  reference from the raw cargo wasm and passed; report `pinnedToolchain`
+  records `wasm-bindgen 0.2.130` + exact-policy labels, `withinLimit: true`,
+  same 5 files/hashes (23,758,024 bytes total), `traversalMode: "dirfd"`,
+  `rootIdentityRevalidated: true`, no absolute paths/private strings, and
+  `artifacts/` contains only `pages/` + the report (no backups/temps). No
+  JavaScript semantic/dataflow permit-list remains in `check-size.mjs`. The
+  local browser smoke was re-run against this exact-output publication
+  (`browser-smoke-exact.log`, ignored): positive `CANVAS` 1280×577,
+  sprites=291, floorCells=289, rendererReady/statusHidden true; negative
+  without pack mount showed the typed 404 failure; isolated session/servers
+  were closed (`0` exit).
 - **Tests/checks run:** `node --test tools/cloudflare-pages/check-size.test.mjs
-  tools/cloudflare-pages/build.test.mjs` — **77/77 pass** in this worktree
-  (46 checker incl. real generated glue, pinned HTML, absolute-URL/constructor,
-  Reflect/alias-assignment, Object-alias descriptor and numeric-provenance
-  regressions and parser/redaction/FIFO/ancestor cases; 31 build/publisher incl.
+  tools/cloudflare-pages/build.test.mjs` — **72/72 pass** in this worktree
+  (41 checker incl. real published-bundle fresh-bindgen positive test when
+  target raw wasm/artifacts exist, exact pinned-output/HTML/legacy-vector
+  negatives, and parser/dirfd/publication controls; 31 build/publisher incl.
   Python/parser preflight, external stage refusal, ancestor redirect and
-  rollback cases); all original 23 tests remain and pass. `node tools/asset-check/check-assets.mjs` — `asset-policy
+  rollback cases). `node tools/asset-check/check-assets.mjs` — `asset-policy
   OK (202 tracked files inspected)` (expected updated count after the new
   package/parser files are tracked in the commit). `cargo fmt --all --
   --check` pass; `git diff --check` pass; `cargo test -p d2s-web --locked

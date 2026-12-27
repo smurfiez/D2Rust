@@ -39,6 +39,7 @@ import {
   CheckError,
   REQUIRED_ENTRIES,
   checkOpenedRoot,
+  resolvePinnedReference,
   safeDisplay,
 } from './check-size.mjs';
 import { DirFdBroker, FsOpError } from './fsdirfd.mjs';
@@ -311,6 +312,16 @@ export function publishBundle(options = {}) {
   } catch {
     throw new CheckError('ERR_PUBLISH_PATH', 'repository root could not be resolved');
   }
+  // Resolve the exact pinned toolchain reference once for both the staged and
+  // final gates (tracked bootstrap HTML + fresh wasm-bindgen 0.2.130 output
+  // from the raw cargo wasm). Failure here aborts before any publication
+  // mutation; no path/host string enters the report.
+  const pinnedRef = resolvePinnedReference({
+    repoRoot: repoReal,
+    rawWasm: options.rawWasm,
+    bindgen: options.bindgen,
+  });
+
   const artifactsPath = join(repoReal, 'artifacts');
   const stageArg = options.stageDir;
   if (typeof stageArg !== 'string' || stageArg.length === 0 || stageArg.includes('\0')) {
@@ -455,6 +466,7 @@ export function publishBundle(options = {}) {
       hooks: {},
       warnBytes: null,
       wasmOptVersion,
+      pinnedRef,
     });
     if (!stageResult.withinLimit) {
       throw reportFromViolations(
@@ -1046,6 +1058,7 @@ export function publishBundle(options = {}) {
         hooks: {},
         warnBytes: null,
         wasmOptVersion,
+        pinnedRef,
       });
       if (!finalResult.withinLimit) {
         throw reportFromViolations(
@@ -1249,15 +1262,40 @@ function printFinalReport(report) {
 
 /** CLI entrypoint. Returns the process exit code. */
 export function main(argv) {
-  if (argv.length !== 2 || argv[0] === '' || argv[0].startsWith('--')) {
+  const positional = [];
+  let rawWasm = null;
+  let bindgen = null;
+  for (let index = 0; index < argv.length; index += 1) {
+    const arg = argv[index];
+    if (arg === '--raw-wasm' || arg === '--bindgen') {
+      const value = argv[index + 1];
+      if (value === undefined || value === '' || value.startsWith('--') || value.includes('\0')) {
+        process.stderr.write(
+          'cloudflare-pages publish: usage: node tools/cloudflare-pages/publish.mjs <absolute-stage-dir> <wasm-opt-version> [--raw-wasm <path>] [--bindgen <path>]\n',
+        );
+        return 2;
+      }
+      index += 1;
+      if (arg === '--raw-wasm') rawWasm = value;
+      else bindgen = value;
+    } else if (arg.startsWith('--')) {
+      process.stderr.write(
+        'cloudflare-pages publish: usage: node tools/cloudflare-pages/publish.mjs <absolute-stage-dir> <wasm-opt-version> [--raw-wasm <path>] [--bindgen <path>]\n',
+      );
+      return 2;
+    } else {
+      positional.push(arg);
+    }
+  }
+  if (positional.length !== 2 || positional[0] === '' || positional[1] === '') {
     process.stderr.write(
-      'cloudflare-pages publish: usage: node tools/cloudflare-pages/publish.mjs <absolute-stage-dir> <wasm-opt-version>\n',
+      'cloudflare-pages publish: usage: node tools/cloudflare-pages/publish.mjs <absolute-stage-dir> <wasm-opt-version> [--raw-wasm <path>] [--bindgen <path>]\n',
     );
     return 2;
   }
-  const [stageDir, wasmOptVersion] = argv;
+  const [stageDir, wasmOptVersion] = positional;
   try {
-    const result = publishBundle({ stageDir, wasmOptVersion });
+    const result = publishBundle({ stageDir, wasmOptVersion, rawWasm, bindgen });
     printFinalReport(result.report);
     for (const warning of result.cleanupWarnings) {
       process.stderr.write(`cloudflare-pages publish: warning: ${warning}\n`);

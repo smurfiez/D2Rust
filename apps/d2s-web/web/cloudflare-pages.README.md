@@ -5,7 +5,11 @@
 (`d2s_web.js`, `d2s_web_bg.wasm`, optional `.d.ts` declarations), optimizes
 `d2s_web_bg.wasm` with the pinned `wasm-opt -Oz` **after** bindgen, copies this
 tracked `index.html`, and publishes only those static files into the ignored
-`artifacts/pages/` directory.
+`artifacts/pages/` directory. The size gate validates `index.html` by exact
+tracked-source equality (plus parse5 HTML structure) and validates
+`d2s_web.js`/`.d.ts` by exact comparison with fresh pinned `wasm-bindgen
+0.2.130` output from the raw cargo wasm; changed/unrecognized glue or HTML is
+rejected for review (no JavaScript semantic permit-list).
 
 `artifacts/pages/` is a static-asset folder only: no Pages Functions, no
 Worker, no server configuration, no account/token, and no D2/D2R media or

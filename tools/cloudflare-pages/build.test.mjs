@@ -167,6 +167,23 @@ function makeFakeRepo(t, prefix) {
     writeFileSync(path, content);
     chmodSync(path, 0o755);
   }
+  // Direct in-process publishBundle() calls resolve the pinned toolchain from
+  // the fake repository's raw cargo wasm plus the same fake bindgen.
+  const rawDir = join(repo, 'target', 'wasm32-unknown-unknown', 'release');
+  mkdirSync(rawDir, { recursive: true });
+  const rawFixture = Buffer.alloc(96);
+  for (let index = 0; index < WASM_MAGIC.length; index += 1) rawFixture[index] = WASM_MAGIC[index];
+  writeFileSync(join(rawDir, 'd2s_web.wasm'), rawFixture);
+  const previousBindgenEnv = process.env.D2S_BINDGEN;
+  const previousRawEnv = process.env.D2S_RAW_WASM;
+  process.env.D2S_BINDGEN = join(fakeBin, 'wasm-bindgen');
+  delete process.env.D2S_RAW_WASM;
+  t.after(() => {
+    if (previousBindgenEnv === undefined) delete process.env.D2S_BINDGEN;
+    else process.env.D2S_BINDGEN = previousBindgenEnv;
+    if (previousRawEnv === undefined) delete process.env.D2S_RAW_WASM;
+    else process.env.D2S_RAW_WASM = previousRawEnv;
+  });
   const elsewhere = join(root, 'elsewhere');
   mkdirSync(elsewhere);
   const env = {
@@ -515,7 +532,7 @@ function makeManualStage(ctx, { size = 32, name = '.pages-stage.manual', html = 
   const wasm = Buffer.alloc(size);
   for (let index = 0; index < WASM_MAGIC.length; index += 1) wasm[index] = WASM_MAGIC[index];
   writeFileSync(join(stage, 'd2s_web_bg.wasm'), wasm);
-  writeFileSync(join(stage, 'd2s_web.d.ts'), '// optional declarative output\n');
+  writeFileSync(join(stage, 'd2s_web.d.ts'), 'export default function init(): Promise<void>;\n');
   writeFileSync(join(stage, 'd2s_web_bg.wasm.d.ts'), 'export {};\n');
   return stage;
 }

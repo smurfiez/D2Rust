@@ -1,7 +1,8 @@
 // Pinned maintained parser dependencies for the Cloudflare Pages static tooling.
 //
 // parse5 (HTML5 tree construction/tokenizer, version 8.1.1) and acorn
-// (ECMAScript parser, version 8.19.2) are installed locally with exact
+// (syntax-only ECMAScript parsing for inline page module reference
+// extraction, version 8.19.2) are installed locally with exact
 // versions and recorded integrity hashes in package-lock.json under
 // `tools/cloudflare-pages/node_modules` (ignored by git). The tooling never
 // executes scanned HTML/JS and never downloads anything at scan time; missing

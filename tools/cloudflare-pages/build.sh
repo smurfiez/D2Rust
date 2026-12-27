@@ -16,8 +16,12 @@
 #      on optimizer success. Cargo raw, post-bindgen and post-optimizer
 #      uncompressed byte counts are printed separately.
 #   5. Copies the tracked `apps/d2s-web/web/index.html` into the fresh staged
-#      bundle and validates the complete staged bundle (allowlist, required
-#      entries, entry references, per-file cap, count gate).
+#      bundle and validates the complete staged bundle: exact tracked-page
+#      structure/bytes, exact fresh pinned wasm-bindgen 0.2.130 output
+#      comparison for d2s_web.js and optional .d.ts files from the raw cargo
+#      wasm, plus allowlist, required entries, per-file cap and count gate.
+#      There is no JavaScript semantic/dataflow permit-list; arbitrary
+#      changed glue/bootstrap is rejected for review by exact comparison.
 #   6. Publishes through `tools/cloudflare-pages/publish.mjs`: Python 3
 #      stdlib `dir_fd=` operations (via fsbroker.py / fsdirfd.mjs, preflighted
 #      early) pin the repository `artifacts` directory by an opened directory
@@ -288,7 +292,10 @@ mv -f -- "$OPT_TMP" "$STAGE_WASM" || die "could not atomically replace staged wa
 printf 'cloudflare-pages build: wasm-opt -Oz: before=%s bytes after=%s bytes delta=%s bytes (before is post-bindgen, not cargo raw)\n' \
   "$WASM_BEFORE_BYTES" "$WASM_AFTER_BYTES" "$((WASM_BEFORE_BYTES - WASM_AFTER_BYTES))"
 
-# 5. Validate the staged output shape and contents before publishing anything.
+# 5. Validate the staged output shape and exact pinned toolchain outputs before
+# publishing anything. The checker compares index.html against the tracked
+# source and d2s_web.js/.d.ts against fresh pinned wasm-bindgen 0.2.130 output
+# generated from the raw cargo wasm; it does not classify JS expressions.
 STAGE_ENTRIES=()
 saved_nullglob="$(shopt -p nullglob || true)"
 saved_dotglob="$(shopt -p dotglob || true)"
@@ -313,8 +320,9 @@ done
 STAGE_FILE_COUNT="${#STAGE_ENTRIES[@]}"
 
 # Stage gate: fail before touching artifacts/pages if the optimized bundle is
-# over budget, malformed or missing a required entry reference.
-CHECK_ARGS=( --root "$STAGE" --wasm-opt-version "$WASM_OPT_VERSION_OUTPUT" )
+# over budget, malformed, or its bootstrap/glue/declarations are not exact
+# pinned source/toolchain output.
+CHECK_ARGS=( --root "$STAGE" --wasm-opt-version "$WASM_OPT_VERSION_OUTPUT" --raw-wasm "$RAW_WASM" --bindgen "$BINDGEN_BIN" )
 if ! "$NODE_BIN" "$CHECKER" "${CHECK_ARGS[@]}" >/dev/null; then
   die "staged static asset bundle failed the per-file budget/entry gate; artifacts/pages was not modified"
 fi
@@ -323,7 +331,7 @@ fi
 # complete staged bundle, swaps the complete directory into artifacts/pages,
 # re-runs the full gate on the published directory, installs the size report
 # atomically, and rolls back pages + report on any failure before commit.
-PUBLISH_ARGS=( "$STAGE" "$WASM_OPT_VERSION_OUTPUT" )
+PUBLISH_ARGS=( "$STAGE" "$WASM_OPT_VERSION_OUTPUT" --raw-wasm "$RAW_WASM" --bindgen "$BINDGEN_BIN" )
 if ! "$NODE_BIN" "$PUBLISHER" "${PUBLISH_ARGS[@]}"; then
   die "publication failed; previous artifacts/pages and size report were preserved (rollback) where possible"
 fi
