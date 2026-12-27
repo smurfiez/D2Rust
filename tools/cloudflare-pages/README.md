@@ -356,20 +356,33 @@ node tools/cloudflare-pages/check-size.mjs \
   - `d2s_web.js` (glue): only the pinned static-bundle module shape is
     accepted (no static/dynamic module import/export-from in glue). Every
     executable `.wasm` string/static-template must resolve exactly to root
-    `d2s_web_bg.wasm`; dynamic templates and concatenations that contain or
-    could form wasm fragments (including split fragments such as `"evil.wa" +
-    variable` and `` `evil.wa${"sm"}` ``) are rejected. Every `new URL(...)`
-    call must be exactly `new URL("d2s_web_bg.wasm", import.meta.url)` (or
-    `./`/root-slash equivalent resolving to the same root module); identifiers,
-    concatenations, templates, extra arguments, wrong bases, decoys and
-    additional/conflicting calls fail even alongside a good call. URL identifier
-    uses are limited to that exact call, `typeof`/`instanceof`, and pinned blob
-    URL APIs (`createObjectURL`/`revokeObjectURL`); computed global access such
-    as `globalThis["URL"]` and aliases are rejected. `new` expressions are
-    limited to the pinned constructor allowlist for the glue and inline page
-    script; dynamic-evaluation/reflection identifiers (`eval`, `Function`,
-    `constructor`, `Proxy`, etc.) are rejected. At least one exact executable
-    `new URL(...)` module reference is required.
+    `d2s_web_bg.wasm` using one of the documented **local sibling forms**:
+    `"d2s_web_bg.wasm"`, `"./d2s_web_bg.wasm"` or `"/d2s_web_bg.wasm"`.
+    Absolute URL schemes/authorities/network-path forms (including
+    `https://d2s.invalid/d2s_web_bg.wasm` against the synthetic analyzer
+    origin, `//d2s.invalid/...`, external hosts or alternate paths) are
+    rejected rather than resolved against a fake base URL: at the concrete
+    deployed origin an absolute URL would never fetch the published sibling
+    module. Dynamic templates and concatenations that contain or could form
+    wasm fragments (including split fragments such as `"evil.wa" + variable`
+    and `` `evil.wa${"sm"}` ``) are rejected. Every `new URL(...)` call must be
+    exactly `new URL("d2s_web_bg.wasm", import.meta.url)` (or local
+    `./`/root-slash equivalent resolving to the same sibling module);
+    identifiers, concatenations, templates, extra arguments, wrong bases,
+    decoys and additional/conflicting calls fail even alongside a good call.
+    URL identifier uses are limited to that exact call, `typeof`/`instanceof`,
+    and pinned blob URL APIs (`createObjectURL`/`revokeObjectURL`); computed
+    global access such as `globalThis["URL"]` and aliases are rejected. `new`
+    expressions are limited to the pinned constructor allowlist for the glue
+    and inline page script. Dynamic-evaluation/reflection identifiers (`eval`,
+    `Function`, `constructor`, `AsyncFunction`, `GeneratorFunction`, `Proxy`,
+    `require`) are rejected as identifiers and as statically determined member
+    property names: dot `.constructor`, computed literal `["constructor"]`,
+    template-free/concat static property strings and constant-bound static
+    property names (for example `const c = "constructor"; ({})[c]`) fail
+    closed. The pinned generated glue's benign `__proto__: null` object keys
+    and `.prototype` reads are not in the dangerous set and remain accepted.
+    At least one exact executable `new URL(...)` module reference is required.
   - `d2s_web_bg.wasm` must be a non-empty regular file whose first 8 bytes are
     the WebAssembly magic and version `00 61 73 6d 01 00 00 00`; every `.wasm`
     file in the output is checked for the same real header.
@@ -519,7 +532,7 @@ node --test tools/cloudflare-pages/check-size.test.mjs \
 ```
 
 The `node:test` suites cover the original 23 tests (17 checker, 6 build
-script) plus all correction/re-review regressions (41 checker, 31 build = 72
+script) plus all correction/re-review regressions (42 checker, 31 build = 73
 tests in this worktree; optional generated-glue test runs when ignored
 generated output is present).
 
@@ -587,6 +600,14 @@ generated output is present).
   (no outside content/hash read) and old report restored**; **old report mode
   0600 preserved on rollback while new report is mode 0644**.
 
+- Absolute-URL and dangerous-property regressions: synthetic-origin absolute
+  wasm URL (`https://d2s.invalid/d2s_web_bg.wasm`) rejected for glue and
+  inline page script, network-path `//d2s.invalid/...`, world-obvious external
+  host, alternate path with sibling filename, absolute URL alongside a good
+  call; computed `({})["constructor"]["constructor"]` CLI repro, dot
+  `.constructor`, template/concat static property names, constant-bound
+  property names, and `Function`/`constructor` member accesses; local sibling
+  forms bare/`./`/root-slash remain accepted and real pinned HTML/glue pass.
 - Maintained-parser and latest re-review regressions: pinned tracked
   `index.html` and real generated `d2s_web.js` positive controls; HTML5 `--!>`
   comment close bad/good cases, raw `</script foo="\"><!--\">` case,
@@ -684,8 +705,8 @@ Measured on macOS 26.6.2 arm64 (Darwin), using this worktree at base commit
     `missing-network.json`. No fake fallback is served.
   - Browser session and both localhost servers were closed/stopped after the
     run; no leftover processes remained.
-- **Post-Kimi/DeepSeek-parser correction real build/publication run**
-  (`build-10.log`, ignored): Python dir_fd preflight `{"ok": true, "python":
+- **Post-absolute-URL/constructor correction real build/publication run**
+  (`build-11.log`, ignored): Python dir_fd preflight `{"ok": true, "python":
   "3.15.3", "platform": "darwin", "dir_fd": true}`; parser preflight
   `{"ok":true,"parse5":"8.1.1","acorn":"8.19.2","entities":"9.0.0"}` printed
   before compile; cargo raw 52,202,885 / post-bindgen 53,477,650 / optimized
@@ -698,11 +719,11 @@ Measured on macOS 26.6.2 arm64 (Darwin), using this worktree at base commit
   results above (CANVAS 1280x577, sprites 291, floor cells 289, typed 404
   without pack mount; session/servers closed).
 - **Tests/checks run:** `node --test tools/cloudflare-pages/check-size.test.mjs
-  tools/cloudflare-pages/build.test.mjs` — **72/72 pass** in this worktree
-  (41 checker incl. real generated glue, pinned HTML, parser/redaction/FIFO/
-  ancestor cases; 31 build/publisher incl. Python/parser preflight, external
-  stage refusal, ancestor redirect and rollback cases); all original 23 tests
-  remain and pass. `node tools/asset-check/check-assets.mjs` — `asset-policy
+  tools/cloudflare-pages/build.test.mjs` — **73/73 pass** in this worktree
+  (42 checker incl. real generated glue, pinned HTML, absolute-URL/constructor
+  regressions and parser/redaction/FIFO/ancestor cases; 31 build/publisher incl.
+  Python/parser preflight, external stage refusal, ancestor redirect and
+  rollback cases); all original 23 tests remain and pass. `node tools/asset-check/check-assets.mjs` — `asset-policy
   OK (202 tracked files inspected)` (expected updated count after the new
   package/parser files are tracked in the commit). `cargo fmt --all --
   --check` pass; `git diff --check` pass; `cargo test -p d2s-web --locked

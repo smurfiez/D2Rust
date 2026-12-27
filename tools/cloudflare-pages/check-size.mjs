@@ -359,7 +359,6 @@ function dedupeViolations(violations) {
 // proof. Diagnostics never echo scanned literals/specifiers, only relative
 // filenames, byte counts and structural codes/messages.
 
-const STATIC_BASE_URL = 'https://d2s.invalid/d2s_web.js';
 const HTML_NAMESPACE = 'http://www.w3.org/1999/xhtml';
 const GLOBAL_OBJECT_NAMES = new Set([
   'globalThis', 'window', 'self', 'global', 'top', 'parent', 'frames',
@@ -389,6 +388,11 @@ function resolveRootAssetSpecifier(specifier) {
   if (typeof specifier !== 'string' || specifier.length === 0 || specifier.length > 512) {
     return null;
   }
+  // Only the documented LOCAL sibling forms are accepted. Absolute URL
+  // schemes/authorities (including the analyzer's synthetic origin), network
+  // path forms and alternate paths cannot fetch the published sibling module
+  // at the concrete deployed origin and must not be resolved against a
+  // synthetic base URL.
   if (
     specifier.includes('\\') ||
     specifier.includes('\0') ||
@@ -398,16 +402,17 @@ function resolveRootAssetSpecifier(specifier) {
   ) {
     return null;
   }
+  if (specifier.includes(':')) return null;
+  if (specifier.startsWith('//')) return null;
   if (specifier.split('/').includes('..')) return null;
-  let url;
-  try {
-    url = new URL(specifier, STATIC_BASE_URL);
-  } catch {
-    return null;
+  if (
+    specifier === REQUIRED_ENTRIES.wasm ||
+    specifier === `./${REQUIRED_ENTRIES.wasm}` ||
+    specifier === `/${REQUIRED_ENTRIES.wasm}`
+  ) {
+    return REQUIRED_ENTRIES.wasm;
   }
-  if (url.origin !== 'https://d2s.invalid' || url.search !== '' || url.hash !== '') return null;
-  if (!url.pathname.startsWith('/') || url.pathname === '/') return null;
-  return url.pathname.slice(1);
+  return null;
 }
 
 function isWasmLikeLiteral(value) {
@@ -518,10 +523,15 @@ function validateModuleAst(moduleAst, mode, outViolations) {
   const add = (code, message) => outViolations.push({ code, message });
 
   const globalAliases = new Set();
+  const staticStringBindings = new Map();
   const acceptedUrlCallees = new Set();
   const state = { entryReferences: 0, validModuleUrls: 0 };
 
-  // Collect simple local aliases of global objects for computed-member checks.
+  // Collect simple local aliases of global objects and statically known string
+  // bindings for computed-member property checks. This is deliberately a
+  // conservative syntactic fold (literals/templates/concats), not an
+  // interpreter: any name bound to a dangerous static property name is treated
+  // as dangerous wherever it is used as a computed property.
   (function collectAliases(node) {
     if (!node || typeof node !== 'object') return;
     if (Array.isArray(node)) {
@@ -530,11 +540,16 @@ function validateModuleAst(moduleAst, mode, outViolations) {
     }
     if (
       node.type === 'VariableDeclarator' &&
-      node.id?.type === 'Identifier' &&
-      node.init?.type === 'Identifier' &&
-      GLOBAL_OBJECT_NAMES.has(node.init.name)
+      node.id?.type === 'Identifier'
     ) {
-      globalAliases.add(node.id.name);
+      if (node.init?.type === 'Identifier' && GLOBAL_OBJECT_NAMES.has(node.init.name)) {
+        globalAliases.add(node.id.name);
+      }
+      const staticValue = astStaticString(node.init);
+      if (staticValue !== null) {
+        if (!staticStringBindings.has(node.id.name)) staticStringBindings.set(node.id.name, new Set());
+        staticStringBindings.get(node.id.name).add(staticValue);
+      }
     }
     for (const key of Object.keys(node)) {
       if (key === 'type' || key === 'start' || key === 'end') continue;
@@ -542,6 +557,20 @@ function validateModuleAst(moduleAst, mode, outViolations) {
       if (value && typeof value === 'object') collectAliases(value);
     }
   })(moduleAst);
+
+  const memberPropertyCouldBeDangerous = (memberNode) => {
+    const propName = memberStaticPropertyName(memberNode);
+    if (propName !== null) return DANGEROUS_IDENTIFIERS.has(propName);
+    if (memberNode.computed) {
+      const property = memberNode.property;
+      if (property?.type === 'Identifier' && staticStringBindings.has(property.name)) {
+        for (const value of staticStringBindings.get(property.name)) {
+          if (DANGEROUS_IDENTIFIERS.has(value)) return true;
+        }
+      }
+    }
+    return false;
+  };
 
   const checkStaticString = (value) => {
     if (typeof value !== 'string') return;
@@ -742,6 +771,12 @@ function validateModuleAst(moduleAst, mode, outViolations) {
       }
       case 'MemberExpression': {
         const propName = memberStaticPropertyName(node);
+        if (memberPropertyCouldBeDangerous(node)) {
+          add(
+            shapeCode,
+            'dynamic-evaluation or reflection-named member property access is not allowed in the pinned static bundle shape',
+          );
+        }
         if (propName === 'URL') {
           add(
             shapeCode,
