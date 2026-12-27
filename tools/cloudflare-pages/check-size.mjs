@@ -367,6 +367,11 @@ const GLOBAL_OBJECT_NAMES = new Set([
 const DANGEROUS_IDENTIFIERS = new Set([
   'eval', 'Function', 'constructor', 'AsyncFunction', 'GeneratorFunction', 'Proxy', 'require',
 ]);
+const DESCRIPTOR_APIS = new Set([
+  'getOwnPropertyDescriptor', 'getOwnPropertyDescriptors', 'getOwnPropertyNames',
+  'getOwnPropertySymbols', 'defineProperty', 'defineProperties', '__defineGetter__',
+  '__defineSetter__', '__lookupGetter__', '__lookupSetter__',
+]);
 const MAX_BINDING_NODES = 500_000;
 const MAX_BINDING_FIXPOINT_ITERATIONS = 512;
 const ALLOWED_URL_PROPERTIES = new Set(['createObjectURL', 'revokeObjectURL']);
@@ -955,14 +960,192 @@ function validateModuleAst(moduleAst, mode, outViolations) {
   aliasScopeParent.set(moduleAst, null);
   recordAliasEvents(moduleAst, moduleAst, 0);
 
-  const ALIAS_BUILTINS = new Map([[ 'Reflect', 'reflect' ]]);
+  const ALIAS_BUILTINS = new Map([
+    ['Reflect', 'reflect'],
+    ['Object', 'object'],
+  ]);
   for (const name of GLOBAL_OBJECT_NAMES) ALIAS_BUILTINS.set(name, 'global');
+
+  // Names written by a nested function and not declared local to that function
+  // are poisoned globally: the function may be invoked and mutate the outer
+  // binding at any point. This is conservative syntactic analysis, never
+  // execution.
+  const nestedMutatedNames = new Set();
+  (function scanNestedNonLocalWrites(root) {
+    const collectPatternIds = (pattern, out) => {
+      if (!pattern || typeof pattern !== 'object') return;
+      switch (pattern.type) {
+        case 'Identifier':
+          out.push(pattern.name);
+          return;
+        case 'ObjectPattern':
+          for (const prop of pattern.properties ?? []) {
+            if (prop.type === 'RestElement') collectPatternIds(prop.argument, out);
+            else collectPatternIds(prop.value, out);
+          }
+          return;
+        case 'ArrayPattern':
+          for (const el of pattern.elements ?? []) collectPatternIds(el, out);
+          return;
+        case 'AssignmentPattern':
+          collectPatternIds(pattern.left, out);
+          return;
+        case 'RestElement':
+          collectPatternIds(pattern.argument, out);
+          return;
+        default:
+          return;
+      }
+    };
+    const functionNodes = [];
+    (function findFunctions(node) {
+      if (!node || typeof node !== 'object') return;
+      if (Array.isArray(node)) {
+        for (const item of node) findFunctions(item);
+        return;
+      }
+      if (typeof node.type !== 'string') return;
+      if (node.type === 'FunctionDeclaration' || node.type === 'FunctionExpression' || node.type === 'ArrowFunctionExpression') {
+        functionNodes.push(node);
+      }
+      for (const key of Object.keys(node)) {
+        if (key === 'type' || key === 'start' || key === 'end') continue;
+        const value = node[key];
+        if (Array.isArray(value)) {
+          for (const item of value) {
+            if (item && typeof item === 'object' && typeof item.type === 'string') findFunctions(item);
+          }
+        } else if (value && typeof value === 'object' && typeof value.type === 'string') {
+          findFunctions(value);
+        }
+      }
+    })(root);
+    const isFn = (n) =>
+      n?.type === 'FunctionDeclaration' ||
+      n?.type === 'FunctionExpression' ||
+      n?.type === 'ArrowFunctionExpression';
+    for (const fn of functionNodes) {
+      const localNames = new Set();
+      for (const param of fn.params ?? []) {
+        const ids = [];
+        collectPatternIds(param, ids);
+        for (const id of ids) localNames.add(id);
+      }
+      (function collectLocals(node, descend) {
+        if (!node || typeof node !== 'object') return;
+        if (Array.isArray(node)) {
+          for (const item of node) collectLocals(item, descend);
+          return;
+        }
+        if (typeof node.type !== 'string') return;
+        if (isFn(node)) {
+          if (node.type === 'FunctionDeclaration' && node.id?.type === 'Identifier') localNames.add(node.id.name);
+          return;
+        }
+        if (node.type === 'ClassDeclaration' && node.id?.type === 'Identifier') {
+          localNames.add(node.id.name);
+        }
+        if (node.type === 'VariableDeclarator') {
+          const ids = [];
+          collectPatternIds(node.id, ids);
+          for (const id of ids) localNames.add(id);
+        }
+        if (node.type === 'CatchClause' && node.param) {
+          const ids = [];
+          collectPatternIds(node.param, ids);
+          for (const id of ids) localNames.add(id);
+        }
+        for (const key of Object.keys(node)) {
+          if (key === 'type' || key === 'start' || key === 'end') continue;
+          const value = node[key];
+          if (Array.isArray(value)) {
+            for (const item of value) {
+              if (item && typeof item === 'object' && typeof item.type === 'string') collectLocals(item, descend);
+            }
+          } else if (value && typeof value === 'object' && typeof value.type === 'string') {
+            collectLocals(value, descend);
+          }
+        }
+      })(fn.body, false);
+      const markWritten = (target) => {
+        const ids = [];
+        collectPatternIds(target, ids);
+        for (const id of ids) {
+          if (!localNames.has(id)) nestedMutatedNames.add(id);
+        }
+      };
+      (function scanWrites(node) {
+        if (!node || typeof node !== 'object') return;
+        if (Array.isArray(node)) {
+          for (const item of node) scanWrites(item);
+          return;
+        }
+        if (typeof node.type !== 'string') return;
+        if (isFn(node)) return;
+        if (node.type === 'AssignmentExpression') markWritten(node.left);
+        if (node.type === 'UpdateExpression') markWritten(node.argument);
+        if (node.type === 'ForInStatement' || node.type === 'ForOfStatement') {
+          if (node.left?.type !== 'VariableDeclaration') markWritten(node.left);
+        }
+        for (const key of Object.keys(node)) {
+          if (key === 'type' || key === 'start' || key === 'end') continue;
+          const value = node[key];
+          if (Array.isArray(value)) {
+            for (const item of value) {
+              if (item && typeof item === 'object' && typeof item.type === 'string') scanWrites(item);
+            }
+          } else if (value && typeof value === 'object' && typeof value.type === 'string') {
+            scanWrites(value);
+          }
+        }
+      })(fn.body);
+    }
+  })(moduleAst);
+
+  const INERT_KEY_DENY = new Set(['__proto__', 'prototype', 'constructor', 'URL']);
+  const isInertObjectLiteral = (node) => {
+    if (node?.type !== 'ObjectExpression') return false;
+    for (const prop of node.properties ?? []) {
+      if (!prop || prop.type !== 'Property') return false;
+      if (prop.kind !== 'init' || prop.method === true || prop.shorthand === true || prop.computed === true) {
+        return false;
+      }
+      let keyName = null;
+      if (prop.key?.type === 'Identifier') keyName = prop.key.name;
+      else if (prop.key?.type === 'Literal' && (typeof prop.key.value === 'string' || typeof prop.key.value === 'number')) {
+        keyName = String(prop.key.value);
+      } else {
+        return false;
+      }
+      if (INERT_KEY_DENY.has(keyName)) return false;
+      if (!isInertAliasValue(prop.value)) return false;
+    }
+    return true;
+  };
+  const isInertAliasValue = (node) => {
+    if (!node || typeof node !== 'object') return false;
+    if (node.type === 'Literal') return true;
+    if (node.type === 'TemplateLiteral') return node.expressions.length === 0;
+    if (node.type === 'UnaryExpression') return true;
+    if (node.type === 'BinaryExpression') return true;
+    if (node.type === 'ArrayExpression') {
+      return (node.elements ?? []).every((el) => el === null || (el.type !== 'SpreadElement' && isInertAliasValue(el)));
+    }
+    if (node.type === 'ObjectExpression') return isInertObjectLiteral(node);
+    return false;
+  };
+  const unionAliasSets = (...sets) => {
+    const out = new Set();
+    for (const set of sets) for (const value of set) out.add(value);
+    return out;
+  };
 
   const resolveAliasSet = (name, atPos, scope, depth) => {
     if (ALIAS_BUILTINS.has(name)) return new Set([ALIAS_BUILTINS.get(name)]);
     if (depth > 256) return new Set(['unknown']);
     const byName = aliasEventsByScope.get(scope);
     const events = byName?.get(name);
+    let resolved = null;
     if (events !== undefined) {
       const ordered = events.filter((event) => event.pos < atPos).sort((a, b) => a.pos - b.pos);
       if (ordered.length > 0) {
@@ -980,14 +1163,21 @@ function validateModuleAst(moduleAst, mode, outViolations) {
             state = new Set([...state, ...valueSet]);
           }
         }
-        return state;
+        resolved = state;
       }
     }
-    const parentScope = aliasScopeParent.get(scope);
-    if (parentScope && parentScope !== scope) {
-      return resolveAliasSet(name, atPos, parentScope, depth + 1);
+    if (resolved === null) {
+      const parentScope = aliasScopeParent.get(scope);
+      if (parentScope && parentScope !== scope) {
+        resolved = resolveAliasSet(name, atPos, parentScope, depth + 1);
+      } else {
+        resolved = new Set(['unknown']);
+      }
     }
-    return new Set(['other']);
+    if (nestedMutatedNames.has(name)) {
+      resolved = new Set([...resolved, 'unknown']);
+    }
+    return resolved;
   };
   const evaluateAliasExpr = (expr, scope, depth) => {
     if (!expr || typeof expr !== 'object') return new Set(['unknown']);
@@ -1004,22 +1194,49 @@ function validateModuleAst(moduleAst, mode, outViolations) {
     if (expr.type === 'ChainExpression') {
       return evaluateAliasExpr(expr.expression, scope, depth + 1);
     }
+    if (expr.type === 'ConditionalExpression') {
+      return unionAliasSets(
+        evaluateAliasExpr(expr.consequent, scope, depth + 1),
+        evaluateAliasExpr(expr.alternate, scope, depth + 1),
+      );
+    }
+    if (expr.type === 'LogicalExpression') {
+      return unionAliasSets(
+        evaluateAliasExpr(expr.left, scope, depth + 1),
+        evaluateAliasExpr(expr.right, scope, depth + 1),
+      );
+    }
     if (expr.type === 'MemberExpression') {
       const prop = memberStaticPropName(expr);
       if (prop === 'Reflect' && isAliasGlobalExpr(expr.object, scope, depth + 1)) {
         return new Set(['reflect']);
+      }
+      if (prop === 'Object' && isAliasGlobalExpr(expr.object, scope, depth + 1)) {
+        return new Set(['object']);
       }
       const globalProps = new Set(GLOBAL_OBJECT_NAMES);
       globalProps.add('globalThis');
       if (prop !== null && globalProps.has(prop) && isAliasGlobalExpr(expr.object, scope, depth + 1)) {
         return new Set(['global']);
       }
-      return new Set(['other']);
+      return new Set(['unknown']);
     }
-    return new Set(['other']);
+    if (expr.type === 'Literal') return new Set(['nonReflect']);
+    if (expr.type === 'TemplateLiteral' && expr.expressions.length === 0) return new Set(['nonReflect']);
+    if (expr.type === 'ObjectExpression') {
+      return new Set([isInertObjectLiteral(expr) ? 'nonReflect' : 'unknown']);
+    }
+    if (expr.type === 'ArrayExpression') {
+      const inert = (expr.elements ?? []).every(
+        (el) => el === null || (el.type !== 'SpreadElement' && isInertAliasValue(el)),
+      );
+      return new Set([inert ? 'nonReflect' : 'unknown']);
+    }
+    return new Set(['unknown']);
   };
   function isAliasGlobalExpr(expr, scope, depth) {
-    return evaluateAliasExpr(expr, scope, depth).has('global');
+    const kinds = evaluateAliasExpr(expr, scope, depth);
+    return kinds.has('global') && !kinds.has('unknown') && !kinds.has('reflect') && !kinds.has('object');
   }
   const currentAliasScope = (ancestors) => {
     for (let index = ancestors.length - 1; index >= 0; index -= 1) {
@@ -1031,34 +1248,390 @@ function validateModuleAst(moduleAst, mode, outViolations) {
     const scope = currentAliasScope(ancestors);
     return resolveAliasSet(identifierNode.name, identifierNode.start, scope, 0);
   };
+  const aliasKindsAtExpr = (expr, ancestors) => {
+    if (!expr) return new Set(['unknown']);
+    const scope = currentAliasScope(ancestors);
+    return evaluateAliasExpr(expr, scope, 0);
+  };
   const isReflectAliasExpr = (expr, ancestors) => {
     if (!expr) return false;
-    if (expr.type === 'Identifier') return aliasKindAtIdentifier(expr, ancestors).has('reflect');
-    if (expr.type === 'MemberExpression') {
-      const scope = currentAliasScope(ancestors);
-      return evaluateAliasExpr(expr, scope, 0).has('reflect');
-    }
-    return false;
+    return aliasKindsAtExpr(expr, ancestors).has('reflect');
   };
   const isGlobalAliasExpr = (expr, ancestors) => {
     if (!expr) return false;
     if (expr.type === 'ThisExpression') return true;
-    if (expr.type === 'Identifier') {
-      return aliasKindAtIdentifier(expr, ancestors).has('global') || GLOBAL_OBJECT_NAMES.has(expr.name);
-    }
-    if (expr.type === 'MemberExpression') {
-      return isGlobalAliasExpr(expr.object, ancestors);
-    }
-    if (expr.type === 'ChainExpression') return isGlobalAliasExpr(expr.expression, ancestors);
-    return false;
+    const kinds = aliasKindsAtExpr(expr, ancestors);
+    return kinds.has('global');
   };
 
-  const isNumericExpr = (node, env) => {
+  // Bounded numeric provenance for the pinned bundle: property/method names
+  // alone never imply numeric results. Only literal/semantic numeric
+  // operations plus the exact pinned string/encoder/enum shapes observed in
+  // the tracked page and generated glue are classified numeric.
+  const functionScopeDeclaratorCache = new WeakMap();
+  const functionScopedDeclarators = (fn) => {
+    if (!fn) return new Map();
+    const cached = functionScopeDeclaratorCache.get(fn);
+    if (cached) return cached;
+    const map = new Map();
+    const stack = [];
+    if (fn.body && typeof fn.body === 'object') stack.push(fn.body);
+    while (stack.length > 0) {
+      const node = stack.pop();
+      if (!node || typeof node !== 'object') continue;
+      if (Array.isArray(node)) {
+        for (const item of node) stack.push(item);
+        continue;
+      }
+      if (typeof node.type !== 'string') continue;
+      if (
+        node !== fn &&
+        (node.type === 'FunctionDeclaration' ||
+          node.type === 'FunctionExpression' ||
+          node.type === 'ArrowFunctionExpression')
+      ) {
+        continue;
+      }
+      if (node.type === 'VariableDeclarator' && node.id?.type === 'Identifier') {
+        if (!map.has(node.id.name)) map.set(node.id.name, []);
+        map.get(node.id.name).push(node.init ?? null);
+      }
+      for (const key of Object.keys(node)) {
+        if (key === 'type' || key === 'start' || key === 'end') continue;
+        const value = node[key];
+        if (Array.isArray(value)) {
+          for (const item of value) {
+            if (item && typeof item === 'object' && typeof item.type === 'string') stack.push(item);
+          }
+        } else if (value && typeof value === 'object' && typeof value.type === 'string') {
+          stack.push(value);
+        }
+      }
+    }
+    functionScopeDeclaratorCache.set(fn, map);
+    return map;
+  };
+  const functionHasNoSimpleWriteTo = (fn, name) => {
+    if (!fn) return false;
+    const stack = [fn.body];
+    while (stack.length > 0) {
+      const node = stack.pop();
+      if (!node || typeof node !== 'object') continue;
+      if (Array.isArray(node)) {
+        for (const item of node) stack.push(item);
+        continue;
+      }
+      if (typeof node.type !== 'string') continue;
+      if (
+        node !== fn &&
+        (node.type === 'FunctionDeclaration' ||
+          node.type === 'FunctionExpression' ||
+          node.type === 'ArrowFunctionExpression')
+      ) {
+        continue;
+      }
+      if (node.type === 'AssignmentExpression' && node.left?.type === 'Identifier' && node.left.name === name) return false;
+      if (node.type === 'UpdateExpression' && node.argument?.type === 'Identifier' && node.argument.name === name) return false;
+      for (const key of Object.keys(node)) {
+        if (key === 'type' || key === 'start' || key === 'end') continue;
+        const value = node[key];
+        if (Array.isArray(value)) {
+          for (const item of value) {
+            if (item && typeof item === 'object' && typeof item.type === 'string') stack.push(item);
+          }
+        } else if (value && typeof value === 'object' && typeof value.type === 'string') {
+          stack.push(value);
+        }
+      }
+    }
+    return true;
+  };
+  const astIsPinnedTextEncoderSetup = (() => {
+    let cached = null;
+    const compute = () => {
+      let encoderDecl = false;
+      const deniedNames = new Set(['TextEncoder', 'cachedTextEncoder']);
+      let shadowOrWrite = false;
+      const stack = [moduleAst];
+      let skipRoot = true;
+      while (stack.length > 0) {
+        const node = stack.pop();
+        if (!node || typeof node !== 'object') continue;
+        if (Array.isArray(node)) {
+          for (const item of node) stack.push(item);
+          continue;
+        }
+        if (typeof node.type !== 'string') continue;
+        if (
+          node !== moduleAst &&
+          (node.type === 'FunctionDeclaration' ||
+            node.type === 'FunctionExpression' ||
+            node.type === 'ArrowFunctionExpression')
+        ) {
+          // Names local to functions do not affect the top-level encoder.
+          continue;
+        }
+        if (node.type === 'VariableDeclarator' && node.id?.type === 'Identifier') {
+          if (node.id.name === 'cachedTextEncoder') {
+            const init = node.init;
+            if (
+              init?.type === 'NewExpression' &&
+              init.callee?.type === 'Identifier' &&
+              init.callee.name === 'TextEncoder' &&
+              (init.arguments?.length ?? 0) === 0
+            ) {
+              encoderDecl = true;
+            } else {
+              shadowOrWrite = true;
+            }
+          } else if (node.id.name === 'TextEncoder') {
+            shadowOrWrite = true;
+          }
+        }
+        if (
+          (node.type === 'FunctionDeclaration' || node.type === 'ClassDeclaration') &&
+          node.id?.type === 'Identifier' &&
+          deniedNames.has(node.id.name)
+        ) {
+          shadowOrWrite = true;
+        }
+        if (node.type === 'AssignmentExpression' && node.left?.type === 'Identifier' && deniedNames.has(node.left.name)) {
+          shadowOrWrite = true;
+        }
+        if (node.type === 'UpdateExpression' && node.argument?.type === 'Identifier' && deniedNames.has(node.argument.name)) {
+          shadowOrWrite = true;
+        }
+        for (const key of Object.keys(node)) {
+          if (key === 'type' || key === 'start' || key === 'end') continue;
+          const value = node[key];
+          if (Array.isArray(value)) {
+            for (const item of value) {
+              if (item && typeof item === 'object' && typeof item.type === 'string') stack.push(item);
+            }
+          } else if (value && typeof value === 'object' && typeof value.type === 'string') {
+            stack.push(value);
+          }
+        }
+      }
+      return encoderDecl && !shadowOrWrite;
+    };
+    return () => {
+      if (cached === null) cached = compute();
+      return cached;
+    };
+  })();
+  const isCachedTextEncoderCall = (expr, method, argNames) => {
+    if (!expr || expr.type !== 'CallExpression') return false;
+    if (expr.arguments?.length !== argNames.length) return false;
+    for (let i = 0; i < argNames.length; i += 1) {
+      if (expr.arguments[i]?.type !== 'Identifier' || expr.arguments[i].name !== argNames[i]) return false;
+    }
+    const callee = expr.callee;
+    if (callee?.type !== 'MemberExpression' || callee.computed) return false;
+    if (callee.object?.type !== 'Identifier' || callee.object.name !== 'cachedTextEncoder') return false;
+    if (callee.property?.type !== 'Identifier' || callee.property.name !== method) return false;
+    return true;
+  };
+  const isPinnedStringLengthProvenance = (memberNode, fn) => {
+    if (!fn || memberNode.computed) return false;
+    const prop = memberNode.property?.type === 'Identifier' ? memberNode.property.name : null;
+    if (prop !== 'length') return false;
+    const recv = memberNode.object;
+    if (recv?.type !== 'Identifier') return false;
+    if (fn.id?.type !== 'Identifier' || fn.id.name !== 'passStringToWasm0') return false;
+    if (!astIsPinnedTextEncoderSetup()) return false;
+    if (recv.name !== 'buf') return false;
+    if (!functionHasNoSimpleWriteTo(fn, 'buf')) return false;
+    const inits = functionScopedDeclarators(fn).get('buf') ?? [];
+    return inits.length === 1 && isCachedTextEncoderCall(inits[0], 'encode', ['arg']);
+  };
+  const isPinnedWrittenProvenance = (memberNode, fn) => {
+    if (!fn || memberNode.computed) return false;
+    const prop = memberNode.property?.type === 'Identifier' ? memberNode.property.name : null;
+    if (prop !== 'written') return false;
+    const recv = memberNode.object;
+    if (recv?.type !== 'Identifier' || recv.name !== 'ret') return false;
+    if (fn.id?.type !== 'Identifier' || fn.id.name !== 'passStringToWasm0') return false;
+    if (!astIsPinnedTextEncoderSetup()) return false;
+    if (!functionHasNoSimpleWriteTo(fn, 'ret')) return false;
+    const inits = functionScopedDeclarators(fn).get('ret') ?? [];
+    return inits.length === 1 && isCachedTextEncoderCall(inits[0], 'encodeInto', ['arg', 'view']);
+  };
+  const pinnedStringCallReceiver = (callNode, fn) => {
+    if (!fn || fn.id?.type !== 'Identifier') return false;
+    const callee = callNode.callee;
+    if (callee?.type !== 'MemberExpression' || callee.computed) return false;
+    const method = callee.property?.type === 'Identifier' ? callee.property.name : null;
+    if (method !== 'indexOf' && method !== 'search') return false;
+    const recv = callee.object;
+    if (recv?.type !== 'Identifier') return false;
+    if (callNode.arguments?.length !== 1) return false;
+    const arg = callNode.arguments[0];
+    if (fn.id.name === 'isMimeLike' && method === 'indexOf' && recv.name === 'parameter') {
+      if (!(arg?.type === 'Literal' && arg.value === '=')) return false;
+      if (!functionHasNoSimpleWriteTo(fn, 'parameter')) return false;
+      const decls = functionScopedDeclarators(fn);
+      const paramInits = decls.get('parameter') ?? [];
+      const paramOk =
+        paramInits.length === 1 &&
+        paramInits[0]?.type === 'CallExpression' &&
+        paramInits[0].callee?.type === 'Identifier' &&
+        paramInits[0].callee.name === 'trimRustWhitespace' &&
+        paramInits[0].arguments?.length === 1 &&
+        paramInits[0].arguments[0]?.type === 'Identifier' &&
+        paramInits[0].arguments[0].name === 'raw';
+      if (!paramOk) return false;
+      const partsInits = decls.get('parts') ?? [];
+      const partsOk =
+        partsInits.length === 1 &&
+        partsInits[0]?.type === 'CallExpression' &&
+        partsInits[0].callee?.type === 'MemberExpression' &&
+        !partsInits[0].callee.computed &&
+        partsInits[0].callee.property?.type === 'Identifier' &&
+        partsInits[0].callee.property.name === 'split' &&
+        partsInits[0].callee.object?.type === 'Identifier' &&
+        partsInits[0].callee.object.name === 'text' &&
+        partsInits[0].arguments?.length === 1 &&
+        partsInits[0].arguments[0]?.type === 'Literal' &&
+        partsInits[0].arguments[0].value === ';';
+      if (!partsOk) return false;
+      if (!(fn.params ?? []).some((p) => p?.type === 'Identifier' && p.name === 'text')) return false;
+      let rawLoop = false;
+      (function findRawLoop(node) {
+        if (!node || typeof node !== 'object' || rawLoop) return;
+        if (Array.isArray(node)) { for (const x of node) findRawLoop(x); return; }
+        if (typeof node.type !== 'string') return;
+        if (node.type === 'ForOfStatement') {
+          const decl = node.left?.type === 'VariableDeclaration' ? node.left.declarations?.[0] : null;
+          const right = node.right;
+          if (
+            decl?.id?.type === 'Identifier' &&
+            decl.id.name === 'raw' &&
+            right?.type === 'CallExpression' &&
+            right.callee?.type === 'MemberExpression' &&
+            !right.callee.computed &&
+            right.callee.property?.type === 'Identifier' &&
+            right.callee.property.name === 'slice' &&
+            right.callee.object?.type === 'Identifier' &&
+            right.callee.object.name === 'parts' &&
+            right.arguments?.length === 1 &&
+            right.arguments[0]?.type === 'Literal' &&
+            right.arguments[0].value === 1
+          ) {
+            rawLoop = true;
+            return;
+          }
+        }
+        for (const key of Object.keys(node)) {
+          if (key === 'type' || key === 'start' || key === 'end') continue;
+          const v = node[key];
+          if (Array.isArray(v)) { for (const item of v) findRawLoop(item); }
+          else if (v && typeof v === 'object' && typeof v.type === 'string') findRawLoop(v);
+        }
+      })(fn.body);
+      return rawLoop;
+    }
+    if (fn.id.name === 'pushUnquotedToken' && method === 'indexOf' && recv.name === 'core') {
+      if (!(arg?.type === 'Literal' && arg.value === '=')) return false;
+      if (!(fn.params ?? []).some((p) => p?.type === 'Identifier' && p.name === 'token')) return false;
+      if (!functionHasNoSimpleWriteTo(fn, 'core')) return false;
+      const decls = functionScopedDeclarators(fn);
+      const coreInits = decls.get('core') ?? [];
+      const coreOk =
+        coreInits.length === 1 &&
+        coreInits[0]?.type === 'CallExpression' &&
+        coreInits[0].callee?.type === 'MemberExpression' &&
+        !coreInits[0].callee.computed &&
+        coreInits[0].callee.property?.type === 'Identifier' &&
+        coreInits[0].callee.property.name === 'slice' &&
+        coreInits[0].callee.object?.type === 'Identifier' &&
+        coreInits[0].callee.object.name === 'token' &&
+        coreInits[0].arguments?.length === 2 &&
+        coreInits[0].arguments[0]?.type === 'Literal' &&
+        coreInits[0].arguments[0].value === 0 &&
+        coreInits[0].arguments[1]?.type === 'Identifier' &&
+        coreInits[0].arguments[1].name === 'trimmed';
+      return coreOk;
+    }
+    if (fn.id.name === 'describeError' && method === 'search' && recv.name === 'tailRaw') {
+      if (!functionHasNoSimpleWriteTo(fn, 'tailRaw')) return false;
+      const decls = functionScopedDeclarators(fn);
+      const tailInits = decls.get('tail') ?? [];
+      const tailOk =
+        tailInits.length === 1 && tailInits[0]?.type === 'ArrayExpression';
+      if (!tailOk) return false;
+      const rawInits = decls.get('tailRaw') ?? [];
+      if (rawInits.length !== 1) return false;
+      const init = rawInits[0];
+      if (
+        init?.type !== 'CallExpression' ||
+        init.arguments?.length !== 1 ||
+        !(init.arguments[0]?.type === 'Literal' && init.arguments[0].value === '') ||
+        init.callee?.type !== 'MemberExpression' ||
+        init.callee.computed ||
+        init.callee.property?.type !== 'Identifier' ||
+        init.callee.property.name !== 'join'
+      ) {
+        return false;
+      }
+      const obj = init.callee.object;
+      return (
+        obj?.type === 'CallExpression' &&
+        obj.callee?.type === 'MemberExpression' &&
+        !obj.callee.computed &&
+        obj.callee.property?.type === 'Identifier' &&
+        obj.callee.property.name === 'map' &&
+        obj.callee.object?.type === 'Identifier' &&
+        obj.callee.object.name === 'tail'
+      );
+    }
+    return false;
+  };
+  const isPinnedEnumArrayName = (name) => {
+    if (typeof name !== 'string' || !name.startsWith('__wbindgen_enum_')) return false;
+    const inits = declarators.get(name) ?? [];
+    if (inits.length !== 1) return false;
+    const init = inits[0];
+    return (
+      init?.type === 'ArrayExpression' &&
+      (init.elements ?? []).length > 0 &&
+      init.elements.every((el) => el && el.type === 'Literal' && typeof el.value === 'string')
+    );
+  };
+  const isPinnedNumericProperty = (memberNode, fn) => {
+    if (memberNode.computed) return false;
+    const prop = memberNode.property?.type === 'Identifier' ? memberNode.property.name : null;
+    if (prop === 'length' || prop === 'written') {
+      return (
+        isPinnedStringLengthProvenance(memberNode, fn) ||
+        isPinnedWrittenProvenance(memberNode, fn)
+      );
+    }
+    return false;
+  };
+  const isPinnedNumericCall = (node, fn) => {
+    if (node.type !== 'CallExpression') return false;
+    const callee = node.callee;
+    if (callee?.type !== 'MemberExpression' || callee.computed) return false;
+    const method = callee.property?.type === 'Identifier' ? callee.property.name : null;
+    if (method === 'indexOf') {
+      if (isGlue && callee.object?.type === 'Identifier' && isPinnedEnumArrayName(callee.object.name)) {
+        return true;
+      }
+      if (pinnedStringCallReceiver(node, fn)) return true;
+      return false;
+    }
+    if (method === 'search') {
+      return pinnedStringCallReceiver(node, fn);
+    }
+    return false;
+  };
+  const isNumericExpr = (node, env, fn = null) => {
     if (!node || typeof node !== 'object') return false;
     if (node.type === 'Literal') return typeof node.value === 'number';
     if (node.type === 'Identifier') return env.has(node.name);
     if (node.type === 'UnaryExpression' && ['+', '-', '~'].includes(node.operator)) {
-      return isNumericExpr(node.argument, env);
+      return isNumericExpr(node.argument, env, fn);
     }
     if (node.type === 'BinaryExpression') {
       if (['>>>', '>>', '<<', '&', '|', '^'].includes(node.operator)) return true;
@@ -1069,31 +1642,18 @@ function validateModuleAst(moduleAst, mode, outViolations) {
         return true;
       }
       if (node.operator === '+') {
-        return isNumericExpr(node.left, env) && isNumericExpr(node.right, env);
+        return isNumericExpr(node.left, env, fn) && isNumericExpr(node.right, env, fn);
       }
       return false;
     }
     if (node.type === 'ConditionalExpression') {
-      return isNumericExpr(node.consequent, env) && isNumericExpr(node.alternate, env);
+      return isNumericExpr(node.consequent, env, fn) && isNumericExpr(node.alternate, env, fn);
     }
-    if (
-      node.type === 'MemberExpression' &&
-      !node.computed &&
-      node.property?.type === 'Identifier' &&
-      ['length', 'written', 'byteLength'].includes(node.property.name)
-    ) {
-      // Pinned generated code reads numeric length/written/byteLength fields
-      // for address/index arithmetic.
-      return true;
+    if (node.type === 'MemberExpression') {
+      return isPinnedNumericProperty(node, fn);
     }
-    if (
-      node.type === 'CallExpression' &&
-      node.callee?.type === 'MemberExpression' &&
-      !node.callee.computed &&
-      node.callee.property?.type === 'Identifier' &&
-      ['indexOf', 'charCodeAt', 'codePointAt', 'search'].includes(node.callee.property.name)
-    ) {
-      return true;
+    if (node.type === 'CallExpression') {
+      return isPinnedNumericCall(node, fn);
     }
     // Parenthesized expressions are transparent in acorn unless preserveParens.
     return false;
@@ -1119,15 +1679,15 @@ function validateModuleAst(moduleAst, mode, outViolations) {
       for (const constraint of constraints) {
         switch (constraint.kind) {
           case 'expr':
-            if (!isNumericExpr(constraint.expr, numericSafeNames)) allNumeric = false;
+            if (!isNumericExpr(constraint.expr, numericSafeNames, null)) allNumeric = false;
             break;
           case 'update':
             break;
           case 'addAssign':
-            if (!isNumericExpr(constraint.expr, numericSafeNames)) allNumeric = false;
+            if (!isNumericExpr(constraint.expr, numericSafeNames, null)) allNumeric = false;
             break;
           case 'numericAssign':
-            if (!isNumericExpr(constraint.expr, numericSafeNames)) allNumeric = false;
+            if (!isNumericExpr(constraint.expr, numericSafeNames, null)) allNumeric = false;
             break;
           default:
             allNumeric = false;
@@ -1256,9 +1816,9 @@ function validateModuleAst(moduleAst, mode, outViolations) {
         let allNumeric = true;
         for (const constraint of localWrites.get(name) ?? []) {
           if (constraint.kind === 'expr') {
-            if (!isNumericExpr(constraint.expr, localNumeric)) allNumeric = false;
+            if (!isNumericExpr(constraint.expr, localNumeric, fnNode)) allNumeric = false;
           } else if (constraint.kind === 'addAssign' || constraint.kind === 'numericAssign') {
-            if (!isNumericExpr(constraint.expr, localNumeric)) allNumeric = false;
+            if (!isNumericExpr(constraint.expr, localNumeric, fnNode)) allNumeric = false;
           } else if (constraint.kind === 'update') {
             // numeric update
           } else {
@@ -1532,6 +2092,86 @@ function validateModuleAst(moduleAst, mode, outViolations) {
       fn.params[1]?.type === 'Identifier' && fn.params[1].name === 'args';
   };
 
+  const isPinnedIdent = (node, name) => node?.type === 'Identifier' && node.name === name;
+  const isPinnedCallOneIdent = (node, fnName, argName) =>
+    node?.type === 'CallExpression' &&
+    node.arguments?.length === 1 &&
+    isPinnedIdent(node.arguments[0], argName) &&
+    node.callee?.type === 'Identifier' &&
+    node.callee.name === fnName;
+  const isPinnedMember = (node, objName, propNames) =>
+    node?.type === 'MemberExpression' &&
+    !node.computed &&
+    isPinnedIdent(node.object, objName) &&
+    node.property?.type === 'Identifier' &&
+    propNames.includes(node.property.name);
+  const pinnedTemplateAllowed = (quasis, expressions, isGlueMode) => {
+    const key = JSON.stringify(quasis);
+    if (isGlueMode) {
+      const e0 = expressions[0];
+      if (key === JSON.stringify(['', '']) && expressions.length === 1 && isPinnedIdent(e0, 'val')) return true;
+      if (
+        key === JSON.stringify(['', ': ', '\n', '']) &&
+        expressions.length === 3 &&
+        isPinnedMember(expressions[0], 'val', ['name']) &&
+        isPinnedMember(expressions[1], 'val', ['message']) &&
+        isPinnedMember(expressions[2], 'val', ['stack'])
+      ) return true;
+      if (key === JSON.stringify(['', 'n']) && expressions.length === 1 && isPinnedIdent(e0, 'val')) return true;
+      if (
+        key === JSON.stringify(['Function(', ')']) &&
+        expressions.length === 1 &&
+        isPinnedMember(e0, 'val', ['name'])
+      ) return true;
+      if (
+        key === JSON.stringify(['Symbol(', ')']) &&
+        expressions.length === 1 &&
+        isPinnedMember(e0, 'val', ['description'])
+      ) return true;
+      if (
+        key === JSON.stringify(['failed to fetch Wasm: ', ' ', " fetching '", "'"]) &&
+        expressions.length === 3 &&
+        isPinnedMember(expressions[0], 'module', ['status']) &&
+        isPinnedMember(expressions[1], 'module', ['statusText']) &&
+        isPinnedMember(expressions[2], 'module', ['url'])
+      ) return true;
+      return false;
+    }
+    const e0 = expressions[0];
+    if (
+      key === JSON.stringify(['', ' failed: ', '']) &&
+      expressions.length === 2 &&
+      isPinnedIdent(e0, 'CLASSIC_LABEL') &&
+      isPinnedIdent(expressions[1], 'detail')
+    ) return true;
+    if (key === JSON.stringify(['', ' failed: ']) && expressions.length === 1 && isPinnedIdent(e0, 'CLASSIC_LABEL')) return true;
+    if (
+      key === JSON.stringify(['', '', '']) &&
+      expressions.length === 2 &&
+      ((isPinnedCallOneIdent(e0, 'failurePrefix', 'activeRoute') && isPinnedIdent(expressions[1], 'detail')) ||
+        (isPinnedCallOneIdent(e0, 'failurePrefix', 'route') &&
+          isPinnedCallOneIdent(expressions[1], 'describeError', 'error')))
+    ) return true;
+    if (
+      key === JSON.stringify(['', ': ', '']) &&
+      expressions.length === 2 &&
+      isPinnedIdent(e0, 'DEMO_LABEL') &&
+      isPinnedIdent(expressions[1], 'detail')
+    ) return true;
+    if (key === JSON.stringify(['', ': ']) && expressions.length === 1 && isPinnedIdent(e0, 'DEMO_LABEL')) return true;
+    if (
+      key === JSON.stringify(['', ': loading Classic pack provenance...']) &&
+      expressions.length === 1 &&
+      isPinnedIdent(e0, 'CLASSIC_LABEL')
+    ) return true;
+    if (
+      key === JSON.stringify(['D2Rust failed to select a page mode: ', '']) &&
+      expressions.length === 1 &&
+      isPinnedCallOneIdent(e0, 'describeError', 'error')
+    ) return true;
+    return false;
+  };
+
   const ancestors = [];
   const visit = (node, parent, key) => {
     if (!node || typeof node !== 'object') return;
@@ -1593,12 +2233,18 @@ function validateModuleAst(moduleAst, mode, outViolations) {
           }
           const allowedShapes = isGlue ? GLUE_DYNAMIC_TEMPLATE_QUASIS : HTML_DYNAMIC_TEMPLATE_QUASIS;
           const numericExpressions = node.expressions.every((expression) =>
-            isNumericExpr(expression, numericEnvForAncestors(ancestors)),
+            isNumericExpr(expression, numericEnvForAncestors(ancestors), nearestFunctionFromAncestors(ancestors).fn),
           );
+          const pinnedTemplate = pinnedTemplateAllowed(quasis, node.expressions, isGlue);
           if (!quasisAllowed(quasis, allowedShapes) && !numericExpressions) {
             add(
               shapeCode,
               'dynamic template literal is not an allowlisted pinned generated format and its parts are not provably numeric',
+            );
+          } else if (!pinnedTemplate && !numericExpressions) {
+            add(
+              shapeCode,
+              'dynamic template literal expressions are not the exact pinned generated expression shapes and are not provably numeric',
             );
           }
         }
@@ -1610,7 +2256,7 @@ function validateModuleAst(moduleAst, mode, outViolations) {
           if (combinedValues !== null) {
             for (const combined of combinedValues) checkStaticString(combined);
           } else {
-            const numericConcat = isNumericExpr(node, numericEnvForAncestors(ancestors));
+            const numericConcat = isNumericExpr(node, numericEnvForAncestors(ancestors), nearestFunctionFromAncestors(ancestors).fn);
             const pieces = [];
             const leafNodes = [];
             let unknownLeaves = 0;
@@ -1759,7 +2405,16 @@ function validateModuleAst(moduleAst, mode, outViolations) {
             'URL-named member access is not allowed in executable code outside the pinned module reference shape',
           );
         }
-        if (node.object?.type === 'Identifier' && node.object.name === 'Object') {
+        const receiverAliasKinds = aliasKindsAtExpr(node.object, ancestors);
+        const isDirectObjectIdentifier =
+          node.object?.type === 'Identifier' && node.object.name === 'Object';
+        if (receiverAliasKinds.has('object') && !isDirectObjectIdentifier) {
+          add(
+            shapeCode,
+            'Object alias/global-object member access is not in the pinned generated shape (use direct Object only)',
+          );
+        }
+        if (isDirectObjectIdentifier) {
           const allowedDescriptorWrapper =
             propName === 'getOwnPropertyDescriptor' &&
             parent?.type === 'CallExpression' &&
@@ -1773,6 +2428,20 @@ function validateModuleAst(moduleAst, mode, outViolations) {
             add(
               shapeCode,
               'Object member API is outside the pinned generated shape allowlist (only prototype, is, getPrototypeOf, and exact getOwnPropertyDescriptor wrapper)',
+            );
+          }
+        }
+        if (propName !== null && DESCRIPTOR_APIS.has(propName)) {
+          const allowedCanonicalDescriptor =
+            propName === 'getOwnPropertyDescriptor' &&
+            isDirectObjectIdentifier &&
+            parent?.type === 'CallExpression' &&
+            key === 'callee' &&
+            exactForwarderCall(parent, ancestors, 'Object', 'getOwnPropertyDescriptor', 2);
+          if (!allowedCanonicalDescriptor) {
+            add(
+              shapeCode,
+              'descriptor/property-definition property access is allowed only in the exact generated getOwnPropertyDescriptor forwarding wrapper',
             );
           }
         }
@@ -1810,18 +2479,13 @@ function validateModuleAst(moduleAst, mode, outViolations) {
         }
         if (propName === 'construct' || propName === 'apply') {
           if (propName === 'construct') {
-            let receiverDefinitelyOther = false;
-            if (node.object?.type === 'Identifier') {
-              const objectKind = aliasKindAtIdentifier(node.object, ancestors);
-              receiverDefinitelyOther =
-                objectKind.size > 0 && [...objectKind].every((kind) => kind === 'other');
-            } else if (node.object?.type === 'ObjectExpression' || node.object?.type === 'ArrayExpression') {
-              receiverDefinitelyOther = true;
-            }
-            if (!receiverDefinitelyOther) {
+            const receiverKinds = aliasKindsAtExpr(node.object, ancestors);
+            const receiverDefinitelyNonReflect =
+              receiverKinds.size > 0 && [...receiverKinds].every((kind) => kind === 'nonReflect');
+            if (!receiverDefinitelyNonReflect) {
               add(
                 shapeCode,
-                'construct property access is rejected unless the receiver is a statically known non-Reflect object',
+                'construct property access is rejected unless the receiver is a provably non-Reflect literal/inert object (unknown aliases fail closed)',
               );
             }
           }
@@ -1865,7 +2529,7 @@ function validateModuleAst(moduleAst, mode, outViolations) {
                 'computed member property resolves to a non-numeric property name outside the pinned static bundle shape',
               );
             }
-          } else if (isNumericExpr(node.property, numericEnvForAncestors(ancestors))) {
+          } else if (isNumericExpr(node.property, numericEnvForAncestors(ancestors), nearestFunctionFromAncestors(ancestors).fn)) {
             computedAllowed = true;
           } else if (deleteContext) {
             computedAllowed = true;
@@ -1965,6 +2629,19 @@ function validateModuleAst(moduleAst, mode, outViolations) {
         break;
       }
       case 'Identifier': {
+        if (DESCRIPTOR_APIS.has(node.name)) {
+          const asMemberProperty =
+            parent?.type === 'MemberExpression' &&
+            !parent.computed &&
+            key === 'property' &&
+            parent.property === node;
+          if (!asMemberProperty) {
+            add(
+              shapeCode,
+              'descriptor/property-definition identifier is allowed only as a validated member property in the canonical wrapper',
+            );
+          }
+        }
         if (isGeneratedForwarderName(node.name)) {
           const grandParent = ancestors.length >= 2 ? ancestors[ancestors.length - 2] : null;
           const parentPropertyKey =
