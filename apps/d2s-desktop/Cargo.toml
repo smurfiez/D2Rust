@@ -11,6 +11,29 @@ workspace = true
 
 # Gate 1 native app entrypoint. The shared `d2s-bevy` crate owns the restricted
 # Bevy feature selection, the re-exported `App`/`AppExit` entrypoint types,
-# window configuration and scene composition.
+# window configuration and static probe scene composition. The direct Bevy
+# dependency below mirrors the exact same restricted feature set for the
+# bounded native Normal prototype's keyboard/time/window systems; it never
+# enables default features, UI, audio, 3d or multi-threading.
 [dependencies]
+bevy = { version = "=0.20.1", default-features = false, features = [
+    "2d_bevy_render",
+    "default_app",
+    "bevy_winit",
+    "mouse",
+    "keyboard",
+] }
 d2s-bevy = { path = "../../crates/d2s-bevy" }
+d2s-client-api = { path = "../../crates/d2s-client-api" }
+d2s-content = { path = "../../crates/d2s-content" }
+d2s-host = { path = "../../crates/d2s-host" }
+d2s-sim = { path = "../../crates/d2s-sim" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+bevy = { version = "=0.20.1", default-features = false, features = ["x11", "wayland"] }
+
+# Test-only in-memory prepared Classic live scene fixtures (same public
+# construction helpers as the existing d2s-bevy live-scene tests). No media
+# bytes or real pack data are compiled into tests.
+[dev-dependencies]
+d2s-classic-assets = { path = "../../crates/d2s-classic-assets" }

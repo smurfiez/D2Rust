@@ -1,0 +1,288 @@
+//! Native Bevy app assembly for the bounded staged Classic Normal prototype.
+//!
+//! Exactly one `ClassicLiveScenePlugin` owns the camera/floor/sprite scene and
+//! the single bounded drain of `PresentationFrameSource` + shared motion
+//! sidecars. The static `ClassicPresentationPlugin` / colored-square fallback
+//! and the static probe `ClassicScenePlugin` are never composed here. The app
+//! does not add a `FixedUpdate` simulation loop; each `Update` supplies the
+//! actual `Time<Virtual>` frame seconds to `NormalSession::advance_window`
+//! through [`NormalRuntime::advance_frame`]. Input edges are processed in a
+//! system ordered before the advance, and window title/console diagnostics are
+//! refreshed after the live scene syncs its accepted snapshot.
+
+use std::path::Path;
+use std::time::Duration;
+
+use bevy::input::ButtonInput;
+use bevy::input::keyboard::KeyCode;
+use bevy::prelude::*;
+use bevy::time::{TimeUpdateStrategy, Virtual};
+use bevy::window::{PrimaryWindow, WindowResolution};
+
+use d2s_bevy::{
+    ClassicLiveScenePlugin, ClassicLiveSceneProfile, ClassicLiveSceneSystems,
+    PreparedClassicLiveScene, prepare_classic_live_scene,
+};
+
+use crate::normal_runtime::{
+    NormalRuntime, NormalStartupError, PROTOTYPE_WINDOW_TITLE, PrototypeKey,
+    prototype_scene_profile,
+};
+
+/// Validated startup products produced before any Bevy app/window exists.
+pub struct PreparedNormalStartup {
+    pub runtime: NormalRuntime,
+    pub prepared: PreparedClassicLiveScene,
+}
+
+/// Validate verified Normal content/session and the real Classic pack/provenance
+/// synchronously. No window or Bevy app is constructed here; every failure is a
+/// typed error returned before startup.
+pub fn prepare_normal_startup(
+    pack_root: &Path,
+    provenance: &Path,
+    seed: u32,
+) -> Result<PreparedNormalStartup, NormalStartupError> {
+    let runtime = NormalRuntime::new(seed).map_err(NormalStartupError::Normal)?;
+    let prepared = prepare_classic_live_scene(pack_root, provenance)
+        .map_err(NormalStartupError::ClassicLive)?;
+    Ok(PreparedNormalStartup { runtime, prepared })
+}
+
+/// Named ordered system sets for the app-side Normal pipeline.
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NormalRuntimeSystems {
+    /// Keyboard edge/focus input and Escape lifecycle transitions.
+    Input,
+    /// One `NormalSession::advance_window` call per app `Update`.
+    Advance,
+    /// Window title/console diagnostics from accepted UI + live status.
+    Ui,
+}
+
+/// Shared native window configuration reusing the engine shell's primary
+/// window helper with the honest prototype title.
+fn normal_window_plugin() -> WindowPlugin {
+    let mut plugin = d2s_bevy::window_plugin();
+    if let Some(window) = plugin.primary_window.as_mut() {
+        window.title = PROTOTYPE_WINDOW_TITLE.to_owned();
+        window.resolution = WindowResolution::new(800, 600).with_scale_factor_override(1.0);
+    }
+    plugin
+}
+
+/// Register the app's ordered Normal systems around the already-added
+/// `ClassicLiveScenePlugin` systems.
+fn add_normal_runtime_systems(app: &mut App) {
+    app.configure_sets(
+        Update,
+        NormalRuntimeSystems::Input
+            .before(NormalRuntimeSystems::Advance)
+            .before(ClassicLiveSceneSystems::ApplyFrames),
+    );
+    app.configure_sets(
+        Update,
+        NormalRuntimeSystems::Advance.before(ClassicLiveSceneSystems::ApplyFrames),
+    );
+    app.configure_sets(
+        Update,
+        NormalRuntimeSystems::Ui.after(ClassicLiveSceneSystems::SyncRenderState),
+    );
+    app.add_systems(
+        Update,
+        normal_input_system.in_set(NormalRuntimeSystems::Input),
+    );
+    app.add_systems(
+        Update,
+        normal_advance_system.in_set(NormalRuntimeSystems::Advance),
+    );
+    app.add_systems(Update, normal_ui_system.in_set(NormalRuntimeSystems::Ui));
+}
+
+/// Build the actual native windowed bounded Normal prototype app.
+///
+/// All validation (pack/provenance, Normal content, session, staged fixture,
+/// queues) has already completed before this function is called. The app uses
+/// the restricted Bevy feature set from `d2s-bevy`, the real
+/// `ClassicLiveScenePlugin` live scene, and one frame consumer.
+pub fn build_normal_runtime_app(
+    runtime: NormalRuntime,
+    prepared: PreparedClassicLiveScene,
+) -> Result<App, NormalStartupError> {
+    build_normal_app_with_plugins(runtime, prepared, prototype_scene_profile(), false)
+}
+
+/// Build a headless app using the same runtime systems and the real
+/// `ClassicLiveScenePlugin` over an in-memory/test prepared live scene. Used by
+/// deterministic tests; production startup uses
+/// [`build_normal_runtime_app`].
+#[cfg(test)]
+pub fn build_normal_headless_app(
+    runtime: NormalRuntime,
+    prepared: PreparedClassicLiveScene,
+) -> Result<App, NormalStartupError> {
+    build_normal_app_with_plugins(runtime, prepared, prototype_scene_profile(), true)
+}
+
+fn build_normal_app_with_plugins(
+    mut runtime: NormalRuntime,
+    prepared: PreparedClassicLiveScene,
+    profile: ClassicLiveSceneProfile,
+    headless: bool,
+) -> Result<App, NormalStartupError> {
+    let plugin =
+        ClassicLiveScenePlugin::new(prepared, profile).map_err(NormalStartupError::ClassicLive)?;
+    let frame_source = runtime
+        .take_presentation_frame_source()
+        .map_err(NormalStartupError::Normal)?;
+    let motion_source = runtime.motion_source();
+    let mut app = App::new();
+    if headless {
+        app.add_plugins(MinimalPlugins);
+        app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::ZERO));
+    } else {
+        app.add_plugins(
+            DefaultPlugins
+                .set(normal_window_plugin())
+                .set(d2s_bevy::render_plugin()),
+        );
+    }
+    app.add_plugins(plugin);
+    app.insert_resource(frame_source);
+    app.insert_resource(motion_source);
+    app.insert_resource(runtime);
+    add_normal_runtime_systems(&mut app);
+    Ok(app)
+}
+
+fn normal_advance_system(
+    mut runtime: ResMut<NormalRuntime>,
+    live: Res<d2s_bevy::ClassicLiveRuntimeStatus>,
+    time: Res<Time<Virtual>>,
+) {
+    // Frame seconds come from ordinary native virtual time; the authoritative
+    // 30 Hz accumulator inside `NormalSession::advance_window` owns clamping,
+    // tick planning, non-playing carry reset and catch-up interruption.
+    let _ = runtime.advance_frame(time.delta_secs_f64(), &live);
+}
+
+fn normal_input_system(
+    mut runtime: ResMut<NormalRuntime>,
+    keys: Option<Res<ButtonInput<KeyCode>>>,
+    windows: Query<&Window, With<PrimaryWindow>>,
+) {
+    if let Some(window) = windows.iter().next() {
+        runtime.observe_focus(window.focused);
+    }
+    let Some(keys) = keys else {
+        return;
+    };
+    // Fixed order makes same-frame edges deterministic. Direction edges are
+    // processed first, then opening-card picks, then Escape so a same-frame
+    // pick/transition is admitted before the transition flush.
+    const INPUT_KEYS: [(KeyCode, PrototypeKey); 12] = [
+        (KeyCode::KeyW, PrototypeKey::W),
+        (KeyCode::KeyA, PrototypeKey::A),
+        (KeyCode::KeyS, PrototypeKey::S),
+        (KeyCode::KeyD, PrototypeKey::D),
+        (KeyCode::ArrowUp, PrototypeKey::ArrowUp),
+        (KeyCode::ArrowDown, PrototypeKey::ArrowDown),
+        (KeyCode::ArrowLeft, PrototypeKey::ArrowLeft),
+        (KeyCode::ArrowRight, PrototypeKey::ArrowRight),
+        (KeyCode::Digit1, PrototypeKey::Digit1),
+        (KeyCode::Digit2, PrototypeKey::Digit2),
+        (KeyCode::Digit3, PrototypeKey::Digit3),
+        (KeyCode::Escape, PrototypeKey::Escape),
+    ];
+    for (code, key) in INPUT_KEYS {
+        if keys.just_pressed(code) {
+            let _ = runtime.handle_key_event(key, true);
+        }
+        if keys.just_released(code) {
+            let _ = runtime.handle_key_event(key, false);
+        }
+    }
+}
+
+fn normal_ui_system(
+    mut runtime: ResMut<NormalRuntime>,
+    live: Res<d2s_bevy::ClassicLiveRuntimeStatus>,
+    mut windows: Query<&mut Window, With<PrimaryWindow>>,
+) {
+    let model = runtime.ui_model(&live);
+    if let Some(mut window) = windows.iter_mut().next() {
+        if window.title != model.title {
+            window.title = model.title.clone();
+        }
+        if model.console_changed {
+            println!("[d2s-normal] {}", model.console_line);
+        }
+    }
+}
+
+/// Sanitize a visible pre-startup error: redact the supplied pack/provenance
+/// path strings (and their canonical forms when resolvable), replace long hex
+/// digest runs, strip control characters and bound the length. The typed error
+/// code/message remains visible before any window opens.
+pub fn sanitize_startup_error(message: &str, redacted_paths: &[&Path]) -> String {
+    let mut replacements: Vec<String> = Vec::new();
+    for path in redacted_paths {
+        let raw = path.to_string_lossy().into_owned();
+        if raw != "/" && raw != "." && raw.len() >= 2 {
+            replacements.push(raw);
+        }
+        if let Ok(canonical) = std::fs::canonicalize(path) {
+            let canonical = canonical.to_string_lossy().into_owned();
+            if canonical != "/" && canonical != "." && canonical.len() >= 2 {
+                replacements.push(canonical);
+            }
+        }
+    }
+    replacements.sort_by_key(|item| std::cmp::Reverse(item.len()));
+    replacements.dedup();
+    let mut redacted = message.to_owned();
+    for needle in &replacements {
+        redacted = redacted.replace(needle, "<redacted-path>");
+    }
+    let mut out = String::with_capacity(redacted.len().min(640));
+    let chars: Vec<char> = redacted.chars().collect();
+    let mut index = 0usize;
+    while index < chars.len() {
+        let ch = chars[index];
+        if ch == '\n' || ch == '\r' || ch == '\t' || ch.is_control() {
+            out.push(' ');
+            index += 1;
+            continue;
+        }
+        // Redact long hex digest runs (for example provenance content hashes).
+        let mut run = 0usize;
+        while index + run < chars.len() && chars[index + run].is_ascii_hexdigit() {
+            run += 1;
+        }
+        if run >= 32 {
+            out.push_str("<redacted-digest>");
+            index += run;
+            continue;
+        }
+        out.push(ch);
+        index += 1;
+        if out.chars().count() >= 700 {
+            out.push_str("...<truncated>");
+            break;
+        }
+    }
+    out
+}
+
+/// Format one pre-startup failure for stderr with path/digest redaction.
+pub fn startup_error_text(
+    error: &NormalStartupError,
+    pack_root: &Path,
+    provenance: &Path,
+) -> String {
+    let raw = format!("normal runtime startup failed [{}]: {error}", error.code());
+    sanitize_startup_error(&raw, &[pack_root, provenance])
+}
+
+#[cfg(test)]
+mod tests;

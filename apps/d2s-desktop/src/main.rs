@@ -2,16 +2,32 @@
 //! optional bounded Classic visual probe entrypoint.
 //!
 //! With no arguments this binary runs the shared Gate 1 demonstration app
-//! ([`d2s_bevy::build_app`]) unchanged. With explicit Classic flags it loads a
-//! bounded Classic scene synchronously from a host-selected snapshot root and
-//! provenance file, surfaces typed load failures before the interactive scene
-//! starts, and runs the real Classic sprite/terrain presentation probe:
+//! ([`d2s_bevy::build_app`]) unchanged. With explicit Classic probe flags it
+//! loads a bounded static Classic scene synchronously from a host-selected
+//! snapshot root and provenance file, surfaces typed load failures before the
+//! interactive scene starts, and runs the real Classic sprite/terrain
+//! presentation probe:
 //!
 //! ```text
 //! d2s-desktop \
 //!   --classic-pack-root <classic-snapshot-root> \
 //!   --classic-provenance <provenance.json> \
 //!   [--classic-capture <ignored-artifact.png>]
+//! ```
+//!
+//! With the explicit `--classic-normal` opt-in the binary instead runs the
+//! **bounded staged Normal prototype**: a real native Bevy app over the
+//! verified Normal Sorceress content with one explicit canonical-first-hand
+//! staged Fallen fixture, real Classic live-scene sprites/floor, keyboard
+//! movement, actual opening-card selection and explicit pause/resume. It is not
+//! full Act I or a complete classic HUD, and `--classic-capture` is rejected
+//! for this runtime (capture remains static-probe-only):
+//!
+//! ```text
+//! d2s-desktop \
+//!   --classic-pack-root <classic-snapshot-root> \
+//!   --classic-provenance <provenance.json> \
+//!   --classic-normal [--classic-seed <decimal-u32>]
 //! ```
 //!
 //! No home directory is compiled in; no runtime file is written under the
@@ -22,6 +38,9 @@
 //! components or symlinks, and is written through a guarded same-directory
 //! temp file with atomic rename. No capture config means no artifact writes.
 
+mod normal_app;
+mod normal_runtime;
+
 use std::ffi::OsString;
 use std::path::PathBuf;
 
@@ -30,7 +49,7 @@ use d2s_bevy::{
     prepare_classic_probe_scene,
 };
 
-const USAGE: &str = "usage: d2s-desktop [--classic-pack-root <snapshot-root> --classic-provenance <provenance.json> [--classic-capture <artifact.png>]]";
+const USAGE: &str = "usage: d2s-desktop [--classic-pack-root <snapshot-root> --classic-provenance <provenance.json> [--classic-capture <artifact.png>]] | d2s-desktop --classic-pack-root <snapshot-root> --classic-provenance <provenance.json> --classic-normal [--classic-seed <u32>]";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Cli {
@@ -40,6 +59,11 @@ enum Cli {
         pack_root: PathBuf,
         provenance: PathBuf,
         capture: Option<PathBuf>,
+    },
+    ClassicNormal {
+        pack_root: PathBuf,
+        provenance: PathBuf,
+        seed: u32,
     },
 }
 
@@ -51,6 +75,8 @@ fn parse_cli(args: impl IntoIterator<Item = OsString>) -> Result<Cli, String> {
     let mut pack_root: Option<PathBuf> = None;
     let mut provenance: Option<PathBuf> = None;
     let mut capture: Option<PathBuf> = None;
+    let mut classic_normal = false;
+    let mut seed: Option<u32> = None;
     while let Some(arg) = args.next() {
         let flag_text = arg.to_string_lossy().into_owned();
         match flag_text.as_str() {
@@ -79,6 +105,33 @@ fn parse_cli(args: impl IntoIterator<Item = OsString>) -> Result<Cli, String> {
                     return Err("--classic-capture was supplied more than once".to_string());
                 }
             }
+            "--classic-normal" => {
+                if classic_normal {
+                    return Err("--classic-normal was supplied more than once".to_string());
+                }
+                classic_normal = true;
+            }
+            "--classic-seed" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| "--classic-seed requires a decimal u32 argument".to_string())?;
+                if seed.is_some() {
+                    return Err("--classic-seed was supplied more than once".to_string());
+                }
+                let text = value.into_string().map_err(|_| {
+                    "--classic-seed must be a decimal u32 value without sign or whitespace"
+                        .to_string()
+                })?;
+                if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+                    return Err(format!(
+                        "invalid --classic-seed {text:?}: expected a decimal u32 value"
+                    ));
+                }
+                let parsed = text.parse::<u32>().map_err(|_| {
+                    format!("invalid --classic-seed {text:?}: value is outside u32 range")
+                })?;
+                seed = Some(parsed);
+            }
             other => return Err(format!("unknown argument {other:?}")),
         }
     }
@@ -88,6 +141,22 @@ fn parse_cli(args: impl IntoIterator<Item = OsString>) -> Result<Cli, String> {
     let Some(provenance) = provenance else {
         return Err("--classic-provenance is required with --classic-pack-root".to_string());
     };
+    if classic_normal {
+        if capture.is_some() {
+            return Err(
+                "--classic-capture is only supported for the static Classic probe and cannot be used with --classic-normal"
+                    .to_string(),
+            );
+        }
+        return Ok(Cli::ClassicNormal {
+            pack_root,
+            provenance,
+            seed: seed.unwrap_or(normal_runtime::DEFAULT_PROTOTYPE_SEED),
+        });
+    }
+    if seed.is_some() {
+        return Err("--classic-seed requires --classic-normal".to_string());
+    }
     Ok(Cli::Classic {
         pack_root,
         provenance,
@@ -160,6 +229,37 @@ fn run_classic(pack_root: PathBuf, provenance: PathBuf, capture: Option<PathBuf>
     run_classic_in_workspace(pack_root, provenance, capture, None)
 }
 
+/// Bounded native Classic Normal prototype entrypoint. Every validation
+/// (pack/provenance, verified Normal content, canonical first-hand staged
+/// fixture, queues) happens before the Bevy app/window is built. Startup
+/// errors are printed visibly with pack/provenance paths redacted.
+fn run_normal_in_workspace(pack_root: PathBuf, provenance: PathBuf, seed: u32) -> AppExit {
+    let prepared = match normal_app::prepare_normal_startup(&pack_root, &provenance, seed) {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            eprintln!(
+                "{}",
+                normal_app::startup_error_text(&error, &pack_root, &provenance)
+            );
+            return AppExit::error();
+        }
+    };
+    match normal_app::build_normal_runtime_app(prepared.runtime, prepared.prepared) {
+        Ok(mut app) => app.run(),
+        Err(error) => {
+            eprintln!(
+                "{}",
+                normal_app::startup_error_text(&error, &pack_root, &provenance)
+            );
+            AppExit::error()
+        }
+    }
+}
+
+fn run_normal(pack_root: PathBuf, provenance: PathBuf, seed: u32) -> AppExit {
+    run_normal_in_workspace(pack_root, provenance, seed)
+}
+
 /// Native entrypoint. No arguments run the shared Gate 1 demonstration app
 /// with Bevy's default window-close exit handling; classic flags run the
 /// bounded Classic visual probe.
@@ -175,6 +275,11 @@ fn main() -> AppExit {
             provenance,
             capture,
         }) => run_classic(pack_root, provenance, capture),
+        Ok(Cli::ClassicNormal {
+            pack_root,
+            provenance,
+            seed,
+        }) => run_normal(pack_root, provenance, seed),
         Err(error) => {
             eprintln!("{error}");
             eprintln!("{USAGE}");
@@ -254,6 +359,179 @@ mod tests {
         );
         assert!(parse_cli(os_args(&["--classic-pack-root"])).is_err());
         assert!(parse_cli(os_args(&["--unknown"])).is_err());
+    }
+
+    #[test]
+    fn classic_normal_flag_is_explicit_and_seed_is_strictly_decimal() {
+        assert_eq!(
+            parse_cli(os_args(&[
+                "--classic-pack-root",
+                "snapshot",
+                "--classic-provenance",
+                "provenance.json",
+                "--classic-normal"
+            ]))
+            .unwrap(),
+            Cli::ClassicNormal {
+                pack_root: PathBuf::from("snapshot"),
+                provenance: PathBuf::from("provenance.json"),
+                seed: normal_runtime::DEFAULT_PROTOTYPE_SEED,
+            }
+        );
+        assert_eq!(normal_runtime::DEFAULT_PROTOTYPE_SEED, 0x00D2_0001);
+        assert_eq!(
+            parse_cli(os_args(&[
+                "--classic-pack-root",
+                "snapshot",
+                "--classic-provenance",
+                "provenance.json",
+                "--classic-normal",
+                "--classic-seed",
+                "305419896"
+            ]))
+            .unwrap(),
+            Cli::ClassicNormal {
+                pack_root: PathBuf::from("snapshot"),
+                provenance: PathBuf::from("provenance.json"),
+                seed: 305_419_896,
+            }
+        );
+        // Existing static probe parse remains exactly unchanged.
+        assert_eq!(
+            parse_cli(os_args(&[
+                "--classic-pack-root",
+                "snapshot",
+                "--classic-provenance",
+                "provenance.json"
+            ]))
+            .unwrap(),
+            Cli::Classic {
+                pack_root: PathBuf::from("snapshot"),
+                provenance: PathBuf::from("provenance.json"),
+                capture: None,
+            }
+        );
+        // Explicit conflicts and invalid seeds fail before any app/window.
+        for args in [
+            vec!["--classic-normal"],
+            vec!["--classic-pack-root", "snapshot", "--classic-normal"],
+            vec![
+                "--classic-provenance",
+                "provenance.json",
+                "--classic-normal",
+            ],
+            vec![
+                "--classic-pack-root",
+                "snapshot",
+                "--classic-provenance",
+                "provenance.json",
+                "--classic-normal",
+                "--classic-capture",
+                ".local/artifacts/probe.png",
+            ],
+            vec![
+                "--classic-pack-root",
+                "snapshot",
+                "--classic-provenance",
+                "provenance.json",
+                "--classic-seed",
+                "7",
+            ],
+            vec![
+                "--classic-pack-root",
+                "snapshot",
+                "--classic-provenance",
+                "provenance.json",
+                "--classic-normal",
+                "--classic-seed",
+                "-1",
+            ],
+            vec![
+                "--classic-pack-root",
+                "snapshot",
+                "--classic-provenance",
+                "provenance.json",
+                "--classic-normal",
+                "--classic-seed",
+                "+1",
+            ],
+            vec![
+                "--classic-pack-root",
+                "snapshot",
+                "--classic-provenance",
+                "provenance.json",
+                "--classic-normal",
+                "--classic-seed",
+                " 1",
+            ],
+            vec![
+                "--classic-pack-root",
+                "snapshot",
+                "--classic-provenance",
+                "provenance.json",
+                "--classic-normal",
+                "--classic-seed",
+                "abc",
+            ],
+            vec![
+                "--classic-pack-root",
+                "snapshot",
+                "--classic-provenance",
+                "provenance.json",
+                "--classic-normal",
+                "--classic-seed",
+                "4294967296",
+            ],
+            vec![
+                "--classic-pack-root",
+                "snapshot",
+                "--classic-provenance",
+                "provenance.json",
+                "--classic-normal",
+                "--classic-seed",
+                "1",
+                "--classic-seed",
+                "2",
+            ],
+            vec![
+                "--classic-pack-root",
+                "snapshot",
+                "--classic-provenance",
+                "provenance.json",
+                "--classic-normal",
+                "--classic-normal",
+            ],
+            vec![
+                "--classic-pack-root",
+                "snapshot",
+                "--classic-provenance",
+                "provenance.json",
+                "--classic-normal",
+                "--classic-seed",
+            ],
+        ] {
+            assert!(
+                parse_cli(os_args(&args)).is_err(),
+                "expected rejection for {args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cli_normal_rejects_missing_assets_before_app_or_window() {
+        let ws = CliWorkspace::new("run-normal-reject");
+        let exit = run_normal_in_workspace(
+            ws.pack.clone(),
+            ws.base.join("missing-provenance.json"),
+            normal_runtime::DEFAULT_PROTOTYPE_SEED,
+        );
+        assert!(exit.is_error());
+        assert_eq!(
+            std::fs::read_dir(&ws.pack).unwrap().count(),
+            0,
+            "failed startup never writes into the pack directory"
+        );
+        assert!(!ws.workspace.join(".local/artifacts").exists());
     }
 
     struct CliWorkspace {
