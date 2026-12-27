@@ -31,9 +31,14 @@ use std::fmt;
 
 use d2s_model::geometry::{UnitVector, WorldPoint};
 use d2s_model::{GenerationId, MAX_SAFE_INTEGER, NumericError, SupportedAct, SupportedClass, Tick};
+use serde::Serialize;
 
 use crate::game::{ActionState, LevelUpOffer, NormalModeState, PlayState};
 use crate::ids::FoeId;
+use crate::monster::{MonsterId, MonsterKind, MonsterMode};
+use crate::normal_world::{
+    NormalCombatWorld, NormalWorldActorAnimation, NormalWorldScenarioKind, NormalWorldView,
+};
 use crate::opening::{Card, OpeningSkill};
 use crate::synthetic::Health;
 
@@ -138,6 +143,9 @@ pub enum ProjectionUnavailable {
     GoldNotModelled,
     /// Kill counting is not modelled in this prototype.
     KillsNotModelled,
+    /// The bounded verified experience curve stops after level 2's 9-XP threshold; the
+    /// subsequent `xpForLevel(3)` formula is outside the accepted exact slice.
+    ExperienceSubsequentCurveNotEvidenced,
 }
 
 impl fmt::Display for ProjectionUnavailable {
@@ -157,6 +165,9 @@ impl fmt::Display for ProjectionUnavailable {
             }
             Self::GoldNotModelled => f.write_str("gold is not modelled"),
             Self::KillsNotModelled => f.write_str("kill count is not modelled"),
+            Self::ExperienceSubsequentCurveNotEvidenced => {
+                f.write_str("experience threshold past the bounded level-2 curve is not evidenced")
+            }
         }
     }
 }
@@ -256,7 +267,41 @@ pub struct HeroProjectionInput {
     pub animation: ProjectionField<AnimationProjection>,
 }
 
+/// Read-only projection of one authoritative Normal staging-fixture actor.
+///
+/// Reuses the bounded world's semantic animation result (`Attack` with its verified timing
+/// frame or typed `Unavailable` in plain `Normal` mode, where source does not distinguish
+/// idle/chase/stand). There is no invented clip, cardinal direction or frame.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NormalWorldActorProjection {
+    pub key: DomainEntityKey,
+    pub id: MonsterId,
+    pub kind: MonsterKind,
+    pub position: WorldPoint,
+    pub facing: UnitVector,
+    pub health_half: u32,
+    pub max_health_half: u32,
+    pub mode: MonsterMode,
+    pub animation: NormalWorldActorAnimation,
+}
+
+/// Read-only staged-fixture marker plus the bounded world's read-only view.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct NormalStagedFixtureProjection {
+    pub scenario: NormalWorldScenarioKind,
+    pub staged_fixture: bool,
+    pub opening: crate::game::NormalFixtureOpening,
+    pub world: NormalWorldView,
+}
+
 /// Read-only foe projection input.
+///
+/// For the synthetic prototype, `health`/`distance`/`target_eligible` are the legacy synthetic
+/// fields and positions/facings are typed unavailable. For Normal staged-fixture actors derived
+/// from the authoritative world, `normal_world_actor` is the typed authoritative projection
+/// (exact half health, kind, position, facing and semantic animation from the world view); the
+/// legacy `health`, `distance` and `target_eligible` fields are not authority and `distance` is
+/// kept at 0 with eligibility false so no synthetic rule is implied.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FoeProjectionInput {
     pub key: DomainEntityKey,
@@ -270,6 +315,34 @@ pub struct FoeProjectionInput {
     pub facing: ProjectionField<WorldFacing>,
     /// Always explicitly unavailable until authoritative animation/frame semantics exist.
     pub animation: ProjectionField<AnimationProjection>,
+    /// Authoritative Normal staged-fixture actor projection when this foe input represents a
+    /// bounded Normal world actor; `None` for the synthetic prototype.
+    pub normal_world_actor: Option<NormalWorldActorProjection>,
+}
+
+/// Source `lifeShown(life, maxLife)` presentation pair in whole life points.
+///
+/// Pinned `/src/game/life.ts:117..124`: `max = floor(maxLife)` and
+/// `now = min(max, max(0, ceil(life)))`. For the bounded half-point authority this is
+/// `max = max_half / 2` and `now = min(max, ceil(current_half / 2))`, so a living 0.5 half
+/// point reads `1` and never `0`. This is presentation only; authority stays in `HealthHalf`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+pub struct NormalLifeShown {
+    pub current: u32,
+    pub max: u32,
+}
+
+/// Exact integer `lifeShown` conversion from half-point authority to displayed whole life.
+#[allow(clippy::manual_div_ceil)] // const fn: `u64::div_ceil` is not const-stable on this toolchain
+pub const fn normal_life_shown(current_half: u32, max_half: u32) -> NormalLifeShown {
+    let max = max_half / 2;
+    let rounded_up = (current_half as u64 + 1) / 2;
+    let current = if rounded_up > max as u64 {
+        max
+    } else {
+        rounded_up as u32
+    };
+    NormalLifeShown { current, max }
 }
 
 /// One entity's projection input.
@@ -397,6 +470,7 @@ impl UiProjectionInput {
                 synthetic_xp,
                 pending_level_ups,
                 None,
+                None,
             ),
         }
         // `synthetic_xp` and `pending_level_ups` are intentionally not used by the HUD
@@ -406,9 +480,10 @@ impl UiProjectionInput {
     }
 
     /// Build from authoritative controller state including the optional Normal-mode
-    /// substate. Normal HUD fields (35/35 mana, level 1, 0 XP, 0 gold, 0 kills) are
-    /// available only when a validated Normal substate is supplied; synthetic games
-    /// keep the existing typed-unavailable fields unchanged.
+    /// substate and optional active bounded combat world. Normal HUD fields are available only
+    /// when a validated Normal substate is supplied; synthetic games keep the existing
+    /// typed-unavailable fields unchanged. When an active world is present the HUD life/level/
+    /// XP/XP-to-next derive from that world's authoritative half health and `ExperienceProgress`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_parts_with_normal(
         revision: UiRevision,
@@ -419,6 +494,7 @@ impl UiProjectionInput {
         synthetic_xp: u32,
         pending_level_ups: u32,
         normal: Option<&NormalModeState>,
+        normal_world: Option<&NormalCombatWorld>,
     ) -> Self {
         Self {
             revision,
@@ -430,6 +506,7 @@ impl UiProjectionInput {
                 synthetic_xp,
                 pending_level_ups,
                 normal,
+                normal_world,
             ),
         }
     }
@@ -441,6 +518,7 @@ impl UiProjectionInput {
 /// and bumps its UI revision exactly when the screen content changes. Client-api adapters map
 /// the returned screen to a versioned `UiSnapshot`; two different `UiProjectionScreen` values
 /// always map to different client-api screens, and equal screens map to equal client-api screens.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn project_ui_screen(
     tick: Tick,
     state: &PlayState,
@@ -449,11 +527,17 @@ pub(crate) fn project_ui_screen(
     synthetic_xp: u32,
     _pending_level_ups: u32,
     normal: Option<&NormalModeState>,
+    normal_world: Option<&NormalCombatWorld>,
 ) -> UiProjectionScreen {
     match state {
-        PlayState::Playing => {
-            UiProjectionScreen::Hud(hud_input(tick, hero, rules, synthetic_xp, normal))
-        }
+        PlayState::Playing => UiProjectionScreen::Hud(hud_input(
+            tick,
+            hero,
+            rules,
+            synthetic_xp,
+            normal,
+            normal_world,
+        )),
         PlayState::Paused => UiProjectionScreen::Pause,
         PlayState::LevelUp(level) => UiProjectionScreen::LevelUp(LevelUpProjectionInput {
             offer: level.offer,
@@ -480,30 +564,69 @@ fn hud_input(
     _rules: &crate::synthetic::SyntheticRules,
     _synthetic_xp: u32,
     normal: Option<&NormalModeState>,
+    normal_world: Option<&NormalCombatWorld>,
 ) -> HudProjectionInput {
-    let (mana, max_mana, level, experience, experience_to_next, gold, kills) = match normal {
-        Some(normal) => (
-            ProjectionField::Available(normal.mana_current),
-            ProjectionField::Available(normal.mana_max),
-            ProjectionField::Available(normal.level),
-            ProjectionField::Available(u64::from(hero.xp)),
-            ProjectionField::Available(NORMAL_LEVEL_1_XP_TO_NEXT),
-            ProjectionField::Available(normal.run_gold),
-            ProjectionField::Available(normal.kills),
-        ),
-        None => (
-            ProjectionField::Unavailable(ProjectionUnavailable::ManaRelationNotEvidenced),
-            ProjectionField::Unavailable(ProjectionUnavailable::ManaRelationNotEvidenced),
-            ProjectionField::Unavailable(ProjectionUnavailable::LevelNotModelled),
-            ProjectionField::Unavailable(ProjectionUnavailable::ExperienceRuleNotEvidenced),
-            ProjectionField::Unavailable(ProjectionUnavailable::ExperienceRuleNotEvidenced),
-            ProjectionField::Unavailable(ProjectionUnavailable::GoldNotModelled),
-            ProjectionField::Unavailable(ProjectionUnavailable::KillsNotModelled),
-        ),
-    };
+    let (life, max_life, mana, max_mana, level, experience, experience_to_next, gold, kills) =
+        match (normal, normal_world) {
+            (Some(normal), Some(world)) => {
+                let shown =
+                    normal_life_shown(world.hero_health().current(), world.hero_health().max());
+                let experience_to_next = match world.level() {
+                    1 => ProjectionField::Available(NORMAL_LEVEL_1_XP_TO_NEXT),
+                    2 => ProjectionField::Available(crate::pickups::XP_FOR_LEVEL_2),
+                    _ => ProjectionField::Unavailable(
+                        ProjectionUnavailable::ExperienceSubsequentCurveNotEvidenced,
+                    ),
+                };
+                (
+                    shown.current,
+                    shown.max,
+                    ProjectionField::Available(normal.mana_current),
+                    ProjectionField::Available(normal.mana_max),
+                    ProjectionField::Available(world.level()),
+                    ProjectionField::Available(world.xp_into_level()),
+                    experience_to_next,
+                    ProjectionField::Available(normal.run_gold),
+                    ProjectionField::Available(normal.kills),
+                )
+            }
+            (Some(normal), None) => (
+                hero.health.current(),
+                hero.health.max(),
+                ProjectionField::Available(normal.mana_current),
+                ProjectionField::Available(normal.mana_max),
+                ProjectionField::Available(normal.level),
+                ProjectionField::Available(u64::from(hero.xp)),
+                ProjectionField::Available(NORMAL_LEVEL_1_XP_TO_NEXT),
+                ProjectionField::Available(normal.run_gold),
+                ProjectionField::Available(normal.kills),
+            ),
+            (None, None) => (
+                hero.health.current(),
+                hero.health.max(),
+                ProjectionField::Unavailable(ProjectionUnavailable::ManaRelationNotEvidenced),
+                ProjectionField::Unavailable(ProjectionUnavailable::ManaRelationNotEvidenced),
+                ProjectionField::Unavailable(ProjectionUnavailable::LevelNotModelled),
+                ProjectionField::Unavailable(ProjectionUnavailable::ExperienceRuleNotEvidenced),
+                ProjectionField::Unavailable(ProjectionUnavailable::ExperienceRuleNotEvidenced),
+                ProjectionField::Unavailable(ProjectionUnavailable::GoldNotModelled),
+                ProjectionField::Unavailable(ProjectionUnavailable::KillsNotModelled),
+            ),
+            (None, Some(_)) => (
+                hero.health.current(),
+                hero.health.max(),
+                ProjectionField::Unavailable(ProjectionUnavailable::ManaRelationNotEvidenced),
+                ProjectionField::Unavailable(ProjectionUnavailable::ManaRelationNotEvidenced),
+                ProjectionField::Unavailable(ProjectionUnavailable::LevelNotModelled),
+                ProjectionField::Unavailable(ProjectionUnavailable::ExperienceRuleNotEvidenced),
+                ProjectionField::Unavailable(ProjectionUnavailable::ExperienceRuleNotEvidenced),
+                ProjectionField::Unavailable(ProjectionUnavailable::GoldNotModelled),
+                ProjectionField::Unavailable(ProjectionUnavailable::KillsNotModelled),
+            ),
+        };
     HudProjectionInput {
-        life: hero.health.current(),
-        max_life: hero.health.max(),
+        life,
+        max_life,
         mana,
         max_mana,
         level,

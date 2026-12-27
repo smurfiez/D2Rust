@@ -37,6 +37,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 
+use d2s_content::encounter::EncounterSliceManifest;
 use d2s_content::{CONTENT_SCHEMA, ContentError, ContentManifest};
 use d2s_model::geometry::WorldPoint;
 use d2s_model::{
@@ -56,18 +57,25 @@ use crate::ids::{
     CommandId, FoeId, INITIAL_GENERATION, PickupId, RunSeed, SessionId, TICK_DURATION,
     TIME_UNITS_PER_TICK, Tick, TickDuration, TimerId, tick_checked_add,
 };
+use crate::monster::{HealthHalf, MonsterId};
 use crate::movement::{
     HeroMovement, MotionEligibility, MoveIntent, MovementError, MovementModifier,
     base_step_with_modifiers, check_supported_modifiers,
 };
+use crate::normal_world::{
+    NormalCombatWorld, NormalWorldError, NormalWorldStepOutcome, NormalWorldView,
+    OpeningSkillSelection, StagedSpawnRequest,
+};
 use crate::opening::{Card, OpeningSkill, roll_opening_cards};
 use crate::projection::{
     DomainEntityId, DomainEntityKey, EntityProjectionInput, FoeProjectionInput,
-    HeroProjectionInput, ProjectionField, ProjectionUnavailable, UiProjectionInput,
-    UiProjectionScreen, UiRevision, project_ui_screen,
+    HeroProjectionInput, NormalLifeShown, NormalStagedFixtureProjection,
+    NormalWorldActorProjection, ProjectionField, ProjectionUnavailable, UiProjectionInput,
+    UiProjectionScreen, UiRevision, normal_life_shown, project_ui_screen,
 };
 use crate::rng::{RngError, RngStreams, StreamSnapshot};
 use crate::save::ContentIdentity;
+use crate::skill_casts::{SkillCastState, SkillKind};
 use crate::synthetic::{
     FoeState, GameTimer, Health, PickupEffect, ScenarioError, SyntheticPickup, SyntheticRules,
     SyntheticScenario,
@@ -254,6 +262,14 @@ pub enum SimEvent {
         currency_spent: u32,
         cooldown_after_units: i64,
     },
+    /// Complete ephemeral outcome of the one authoritative bounded Normal world step run after
+    /// hero movement in this tick. Carries the tick label and raw world identities/events so a
+    /// host can inspect actor hits, casts, projectile events, pickups and half health without
+    /// re-applying any of them.
+    NormalWorldStep {
+        tick: Tick,
+        outcome: Box<NormalWorldStepOutcome>,
+    },
 }
 
 /// Controller construction input. `scenario` is explicitly synthetic Gate 1 encounter content.
@@ -286,6 +302,9 @@ impl GameInit {
 /// Schema version of the serialized normal-mode controller substate.
 pub const NORMAL_MODE_SCHEMA_VERSION: u32 = 1;
 
+/// Schema version of the explicit embedded Normal world save payload.
+pub const NORMAL_WORLD_SAVE_SCHEMA_VERSION: u32 = 2;
+
 /// Construction input for the bounded Normal-mode controller slice.
 ///
 /// Deliberately separate from [`GameInit`]: normal mode has no synthetic
@@ -315,6 +334,117 @@ impl NormalGameInit {
             seed: RunSeed::new(seed),
         }
     }
+}
+
+/// Explicit opening plan of a bounded Normal staged combat fixture.
+///
+/// There is no implicit opening card. `CanonicalFirstHand` preserves the fresh-run first-card
+/// semantics (the world starts with no known skill; the canonical three-card hand is rolled on
+/// tick 1 with three gameplay draws and the player picks one through the typed modal command).
+/// `PinnedOpeningSkill` is an explicit fixture-only shortcut that declares one chosen opening
+/// skill before gameplay; it marks itself as pinned, offers no first hand and consumes no
+/// opening draw (documented staged-fixture deviation, never silently Fire Bolt).
+///
+/// This marker is non-authoritative fixture metadata: the world snapshot's skill mask,
+/// cooldowns, actors, half health and progress remain authoritative. Save validation checks
+/// every source-observable constraint for each mode and the loader preserves the stored marker
+/// verbatim; it never coercively converts one mode into the other or replays an opening draw.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum NormalFixtureOpening {
+    CanonicalFirstHand,
+    PinnedOpeningSkill(OpeningSkill),
+}
+
+impl NormalFixtureOpening {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::CanonicalFirstHand => "canonical_first_hand",
+            Self::PinnedOpeningSkill(_) => "pinned_opening_skill",
+        }
+    }
+
+    pub const fn pinned_skill(self) -> Option<OpeningSkill> {
+        match self {
+            Self::CanonicalFirstHand => None,
+            Self::PinnedOpeningSkill(skill) => Some(skill),
+        }
+    }
+}
+
+/// Explicit input for the bounded Normal staged-fixture constructor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NormalStagedFixture {
+    pub opening: NormalFixtureOpening,
+    pub spawns: Vec<StagedSpawnRequest>,
+}
+
+impl NormalStagedFixture {
+    /// Fresh opening hand is rolled on tick 1 with the staged spawns; no skill is known before
+    /// the typed between-tick pick.
+    pub fn canonical_first_hand(spawns: Vec<StagedSpawnRequest>) -> Self {
+        Self {
+            opening: NormalFixtureOpening::CanonicalFirstHand,
+            spawns,
+        }
+    }
+
+    /// Explicitly pinned opening skill for deterministic staged fixtures (recorded in the
+    /// fixture marker; never an implicit default).
+    pub fn pinned_opening(skill: OpeningSkill, spawns: Vec<StagedSpawnRequest>) -> Self {
+        Self {
+            opening: NormalFixtureOpening::PinnedOpeningSkill(skill),
+            spawns,
+        }
+    }
+}
+
+/// Verified manifests retained by an active Normal world controller for its one-time opening
+/// selection transition; never serialized (load receives manifests from the host).
+#[derive(Clone, Debug)]
+pub(crate) struct NormalGameContent {
+    pub(crate) base: ContentManifest,
+    pub(crate) opening: ContentManifest,
+    pub(crate) encounter: EncounterSliceManifest,
+}
+
+/// Source `lifeShown` presentation in the legacy synthetic [`Health`] fields.
+pub(crate) fn normal_health_shown_from_half(half: HealthHalf) -> Result<Health, &'static str> {
+    let shown: NormalLifeShown = normal_life_shown(half.current(), half.max());
+    if shown.max == 0 {
+        return Err("normal shown maximum life must be positive");
+    }
+    let mut health =
+        Health::full(shown.max).map_err(|_| "normal shown maximum life must be positive")?;
+    health.apply_damage(shown.max.saturating_sub(shown.current));
+    Ok(health)
+}
+
+/// Derive the legacy Normal action mirror from the authoritative world skill state. The world
+/// remains the single cooldown/known-mask authority; this is a validated projection mirror.
+pub(crate) fn normal_action_from_skills(
+    skills: &SkillCastState,
+) -> Result<Option<ActionState>, &'static str> {
+    let mut selected = None;
+    for kind in SkillKind::ALL {
+        if skills.is_known(kind) {
+            if selected.is_some() {
+                return Err("normal world has more than one known opening skill");
+            }
+            selected = Some(kind);
+        }
+    }
+    let Some(kind) = selected else {
+        return Ok(None);
+    };
+    let skill = match kind {
+        SkillKind::FireBolt => OpeningSkill::FireBolt,
+        SkillKind::ChargedBolt => OpeningSkill::ChargedBolt,
+        SkillKind::IceBolt => OpeningSkill::IceBolt,
+    };
+    let cooldown = Cooldown::from_remaining_units(skills.cooldown(kind).remaining_units())
+        .map_err(|_| "normal world cooldown is outside the bounded cooldown range")?;
+    Ok(Some(ActionState { skill, cooldown }))
 }
 
 /// Coarse controller mode for honest inspection (never inferred from saved fields).
@@ -353,6 +483,16 @@ pub enum NormalUnsupportedMechanism {
     FullUpgrades,
     /// Semantic animation clip/frame selection (projection stays typed unavailable).
     AnimationProfile,
+    /// Roster rows beyond the bounded Fallen1/Zombie1 staged actors, champions and elites.
+    OtherRosterChampionsAndElites,
+    /// Props, scenery, walls, chests and shrines.
+    PropsSceneryAndChests,
+    /// Hostile monster projectiles.
+    HostileProjectiles,
+    /// Hero movement-speed/status modifiers.
+    MovementSpeedModifiers,
+    /// Non-opening actions and menus.
+    OtherActions,
 }
 
 impl NormalUnsupportedMechanism {
@@ -366,6 +506,19 @@ impl NormalUnsupportedMechanism {
         Self::AnimationProfile,
     ];
 
+    /// Remaining unsupported mechanisms when the bounded staged combat world is active.
+    pub const WORLD_ACTIVE: [Self; 9] = [
+        Self::SpawnDirector,
+        Self::OtherRosterChampionsAndElites,
+        Self::PropsSceneryAndChests,
+        Self::Drops,
+        Self::HostileProjectiles,
+        Self::FullUpgrades,
+        Self::MovementSpeedModifiers,
+        Self::AnimationProfile,
+        Self::OtherActions,
+    ];
+
     pub const fn name(self) -> &'static str {
         match self {
             Self::ActorUpdate => "actor_update",
@@ -375,6 +528,11 @@ impl NormalUnsupportedMechanism {
             Self::Drops => "drops",
             Self::FullUpgrades => "full_upgrades",
             Self::AnimationProfile => "animation_profile",
+            Self::OtherRosterChampionsAndElites => "other_roster_champions_and_elites",
+            Self::PropsSceneryAndChests => "props_scenery_and_chests",
+            Self::HostileProjectiles => "hostile_projectiles",
+            Self::MovementSpeedModifiers => "movement_speed_modifiers",
+            Self::OtherActions => "other_actions",
         }
     }
 }
@@ -531,7 +689,16 @@ impl NormalModeState {
         }
     }
 
-    /// Validate the bounded Normal slice invariants.
+    /// Validate the bounded Normal-mode structural invariants shared by the
+    /// movement-only slice and an embedded combat world: schema, canonical profile, full
+    /// 35/35 mana (ordinary casts spend 0), zero run gold (no verified gold source) and a
+    /// valid hero movement state.
+    ///
+    /// Progress fields (`level`, `kills`) are structural here because an active bounded world
+    /// derives them from its authoritative experience/actor state (level 1..=3, dead-actor
+    /// count). The legacy movement-only reachability constraints (level exactly 1 and zero
+    /// kills) are enforced by the save loader for world-less payloads, never by fabricating a
+    /// world level of 1 when the embedded world progressed.
     pub fn validate(&self) -> Result<(), &'static str> {
         if self.schema_version != NORMAL_MODE_SCHEMA_VERSION {
             return Err("unsupported normal mode schema version");
@@ -546,14 +713,11 @@ impl NormalModeState {
         if self.mana_current != self.mana_max {
             return Err("normal slice keeps full mana (no ordinary cast spend)");
         }
-        if self.level != 1 {
-            return Err("normal saved level must be 1 for this slice");
-        }
         if self.run_gold != 0 {
             return Err("normal saved run gold must be 0 for this slice");
         }
-        if self.kills != 0 {
-            return Err("normal saved kill count must be 0 for this slice");
+        if self.level == 0 {
+            return Err("normal saved level must be positive");
         }
         self.movement
             .validate()
@@ -584,6 +748,9 @@ pub enum GameInitError {
     Timer(TimerError),
     /// Initial RNG stream construction failed a checked draw boundary (typed, never panics).
     Rng(RngError),
+    /// Bounded Normal combat world construction failed (content binding, actor id/geometry,
+    /// profile mismatch or unsupported staged request).
+    NormalWorld(NormalWorldError),
 }
 
 impl From<ScenarioError> for GameInitError {
@@ -604,6 +771,12 @@ impl From<RngError> for GameInitError {
     }
 }
 
+impl From<NormalWorldError> for GameInitError {
+    fn from(value: NormalWorldError) -> GameInitError {
+        GameInitError::NormalWorld(value)
+    }
+}
+
 impl fmt::Display for GameInitError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -615,6 +788,7 @@ impl fmt::Display for GameInitError {
             ),
             GameInitError::Timer(err) => write!(f, "invalid initial timer schedule: {err}"),
             GameInitError::Rng(err) => write!(f, "invalid initial RNG streams: {err}"),
+            GameInitError::NormalWorld(err) => write!(f, "invalid Normal staged world: {err}"),
         }
     }
 }
@@ -643,6 +817,8 @@ pub enum SimError {
     },
     /// Typed hero movement failure (modifier guard, bounds, geometry or eligibility).
     Movement(MovementError),
+    /// Bounded Normal combat world failure (transaction already rolled back).
+    NormalWorld(NormalWorldError),
 }
 
 impl From<NumericError> for SimError {
@@ -681,6 +857,12 @@ impl From<MovementError> for SimError {
     }
 }
 
+impl From<NormalWorldError> for SimError {
+    fn from(value: NormalWorldError) -> SimError {
+        SimError::NormalWorld(value)
+    }
+}
+
 impl fmt::Display for SimError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -699,6 +881,7 @@ impl fmt::Display for SimError {
                 write!(f, "cannot {action} from state {from}")
             }
             SimError::Movement(err) => write!(f, "hero movement error: {err}"),
+            SimError::NormalWorld(err) => write!(f, "Normal world error: {err}"),
         }
     }
 }
@@ -755,10 +938,110 @@ impl GameView<'_> {
 
     /// Typed Normal-slice mechanisms that are intentionally not implemented yet.
     /// Empty for the synthetic prototype (which has its own explicitly synthetic rules).
+    /// Movement-only Normal keeps the original list; an active bounded staged world reports the
+    /// remaining world mechanisms (actor/combat/projectile phases are provided by that world).
     pub fn unsupported_normal_mechanisms(&self) -> &'static [NormalUnsupportedMechanism] {
-        match self.game.mode {
-            GameMode::Normal(_) => &NormalUnsupportedMechanism::ALL,
-            GameMode::Synthetic => &[],
+        match (&self.game.mode, &self.game.normal_world) {
+            (GameMode::Normal(_), Some(_)) => &NormalUnsupportedMechanism::WORLD_ACTIVE,
+            (GameMode::Normal(_), None) => &NormalUnsupportedMechanism::ALL,
+            (GameMode::Synthetic, _) => &[],
+        }
+    }
+
+    /// Remaining bounded-world unsupported mechanisms (the world module's typed list), or empty
+    /// when no Normal combat world is active.
+    pub fn normal_world_unsupported(
+        &self,
+    ) -> &'static [crate::normal_world::NormalWorldUnsupported] {
+        match &self.game.normal_world {
+            Some(_) => NormalCombatWorld::unsupported_mechanisms(),
+            None => &[],
+        }
+    }
+
+    /// Read-only access to the active bounded Normal combat world, if any. Exposes immutable
+    /// getters/snapshots only; presentation never receives mutable world access.
+    pub fn normal_world(&self) -> Option<&NormalCombatWorld> {
+        self.game.normal_world.as_ref()
+    }
+
+    /// Read-only deterministic world view (actors/positions/facings/semantic animation, live
+    /// projectiles, gems, skill cooldowns, half health and XP progress), if active.
+    pub fn normal_world_view(&self) -> Option<NormalWorldView> {
+        self.game.normal_world.as_ref().map(|world| world.view())
+    }
+
+    /// Explicit staged-fixture marker plus the bounded world view and opening plan.
+    pub fn normal_staged_fixture(&self) -> Option<NormalStagedFixtureProjection> {
+        let world = self.game.normal_world.as_ref()?;
+        let opening = self.game.normal_fixture?;
+        Some(NormalStagedFixtureProjection {
+            scenario: world.scenario(),
+            staged_fixture: world.is_staged_fixture(),
+            opening,
+            world: world.view(),
+        })
+    }
+
+    /// Explicit fixture opening marker for an active world.
+    pub fn normal_fixture_opening(&self) -> Option<NormalFixtureOpening> {
+        self.game.normal_fixture
+    }
+
+    /// Map a bounded world [`MonsterId`] to its generation-scoped domain entity key using the
+    /// verified same-namespace `FoeId` mapping (no generated/random identity, no synthetic foe
+    /// state injected into the map).
+    pub fn monster_key(&self, id: MonsterId) -> DomainEntityKey {
+        self.foe_key(FoeId::new(id.get()))
+    }
+
+    /// Read-only projection for one authoritative Normal staged-fixture actor (or `None`).
+    pub fn normal_world_actor_projection(
+        &self,
+        id: MonsterId,
+    ) -> Option<NormalWorldActorProjection> {
+        let world = self.game.normal_world.as_ref()?;
+        let view = world.view();
+        let actor = view.actors.into_iter().find(|actor| actor.id == id)?;
+        Some(NormalWorldActorProjection {
+            key: self.monster_key(actor.id),
+            id: actor.id,
+            kind: actor.kind,
+            position: actor.position,
+            facing: actor.facing,
+            health_half: actor.health_half,
+            max_health_half: actor.max_health_half,
+            mode: actor.mode,
+            animation: actor.animation,
+        })
+    }
+
+    /// Visit authoritative Normal staged-fixture actor projections in ascending raw `MonsterId`
+    /// order (world actor order). Empty when no world is active.
+    pub fn visit_normal_world_actor_projections(
+        &self,
+        visit: &mut dyn FnMut(DomainEntityKey, NormalWorldActorProjection),
+    ) {
+        let Some(world) = self.game.normal_world.as_ref() else {
+            return;
+        };
+        let view = world.view();
+        for actor in view.actors {
+            let key = self.monster_key(actor.id);
+            visit(
+                key,
+                NormalWorldActorProjection {
+                    key,
+                    id: actor.id,
+                    kind: actor.kind,
+                    position: actor.position,
+                    facing: actor.facing,
+                    health_half: actor.health_half,
+                    max_health_half: actor.max_health_half,
+                    mode: actor.mode,
+                    animation: actor.animation,
+                },
+            );
         }
     }
 
@@ -902,17 +1185,36 @@ impl GameView<'_> {
                 ProjectionField::Unavailable(ProjectionUnavailable::FacingNotModelled),
             ),
         };
+        let world = self.game.normal_world.as_ref();
+        let health = match world {
+            Some(world) => {
+                normal_health_shown_from_half(world.hero_health()).unwrap_or(self.game.hero.health)
+            }
+            None => self.game.hero.health,
+        };
+        let (synthetic_xp, pending_level_ups, action) = match world {
+            Some(world) => (
+                u32::try_from(world.total_xp()).unwrap_or(u32::MAX),
+                world.pending_level_ups(),
+                normal_action_from_skills(world.skills()).ok().flatten(),
+            ),
+            None => (
+                self.game.hero.xp,
+                self.game.hero.pending_level_ups,
+                self.game.hero.action.clone(),
+            ),
+        };
         HeroProjectionInput {
             key: self.hero_key(),
             class: d2s_model::SupportedClass::Sorceress,
             act: d2s_model::SupportedAct::ActI,
             content_verified: self.game.content.is_verified(),
-            health: self.game.hero.health,
+            health,
             attributes: self.game.hero.attributes,
             cast_currency: self.game.hero.currency,
-            synthetic_xp: self.game.hero.xp,
-            pending_level_ups: self.game.hero.pending_level_ups,
-            action: self.game.hero.action.clone(),
+            synthetic_xp,
+            pending_level_ups,
+            action,
             position,
             facing,
             animation: ProjectionField::Unavailable(
@@ -941,6 +1243,31 @@ impl GameView<'_> {
             animation: ProjectionField::Unavailable(
                 ProjectionUnavailable::AnimationStateNotModelled,
             ),
+            normal_world_actor: None,
+        }
+    }
+
+    fn normal_world_actor_foe_projection(
+        &self,
+        actor: NormalWorldActorProjection,
+    ) -> FoeProjectionInput {
+        let shown = normal_life_shown(actor.health_half, actor.max_health_half);
+        let shown_max = shown.max.max(1);
+        let mut health = Health::full(shown_max)
+            .unwrap_or_else(|_| Health::full(1).expect("one is a positive health maximum"));
+        health.apply_damage(shown_max.saturating_sub(shown.current));
+        FoeProjectionInput {
+            key: actor.key,
+            id: FoeId::new(actor.id.get()),
+            health,
+            distance: 0,
+            target_eligible: false,
+            position: ProjectionField::Available(actor.position),
+            facing: ProjectionField::Available(actor.facing),
+            animation: ProjectionField::Unavailable(
+                ProjectionUnavailable::AnimationStateNotModelled,
+            ),
+            normal_world_actor: Some(actor),
         }
     }
 
@@ -958,6 +1285,10 @@ impl GameView<'_> {
             let projection = self.foe_projection(foe);
             visit(projection.key, EntityProjectionInput::Foe(projection));
         }
+        self.visit_normal_world_actor_projections(&mut |_key, actor| {
+            let projection = self.normal_world_actor_foe_projection(actor);
+            visit(projection.key, EntityProjectionInput::Foe(projection));
+        });
     }
 
     /// Ready UI projection input for the client-api adapter: typed UI revision plus the
@@ -977,6 +1308,7 @@ impl GameView<'_> {
             self.game.hero.xp,
             self.game.hero.pending_level_ups,
             normal,
+            self.game.normal_world.as_ref(),
         )
     }
 }
@@ -1010,6 +1342,14 @@ pub struct Game {
     pub(crate) presentation_slots: PresentationSlotAllocator,
     pub(crate) content: ContentIdentity,
     pub(crate) mode: GameMode,
+    /// Active bounded Normal combat world (staged fixture). `None` for synthetic and for the
+    /// legacy movement-only Normal controller; never populated in synthetic mode.
+    pub(crate) normal_world: Option<NormalCombatWorld>,
+    /// Verified manifests retained while a Normal world is active for the one-time opening
+    /// selection transition. Never serialized; host manifolds are passed on load.
+    pub(crate) normal_content: Option<NormalGameContent>,
+    /// Explicit fixture opening marker while a Normal world is active.
+    pub(crate) normal_fixture: Option<NormalFixtureOpening>,
 }
 
 impl Game {
@@ -1112,6 +1452,102 @@ impl Game {
             presentation_slots: PresentationSlotAllocator::new(init.generation),
             content,
             mode: GameMode::Normal(normal),
+            normal_world: None,
+            normal_content: None,
+            normal_fixture: None,
+        })
+    }
+
+    /// Construct the verified bounded Normal controller with an explicitly staged combat
+    /// fixture (Fallen1/Zombie1 spawns at caller positions/facings and an explicit opening plan).
+    ///
+    /// This is the ground-up playable-controller binding: hero movement executes first each
+    /// tick, then the bounded [`NormalCombatWorld`] runs its ordered actor/skill/projectile/
+    /// pickup phases at the post-movement hero position using the controller's single owned
+    /// [`RngStreams`] (no parallel RNG owner). World half health and `ExperienceProgress` are
+    /// authoritative; the legacy `HeroState` fields are validated presentation mirrors.
+    ///
+    /// `encounter_manifest` must be the verified Normal opening encounter slice; mixed or
+    /// foreign base/opening/encounter content is rejected typed by the world constructor.
+    ///
+    /// Opening plans are explicit ([`NormalFixtureOpening`]); there is no implicit card. A
+    /// canonical first hand still rolls the three-card opening on tick 1 with three gameplay
+    /// draws and requires the typed between-tick pick; a pinned skill is marked as such and
+    /// documents its staged-fixture shortcut (no first-hand offer/draw).
+    pub fn new_normal_staged(
+        init: NormalGameInit,
+        base_manifest: &ContentManifest,
+        opening_manifest: &ContentManifest,
+        encounter_manifest: &EncounterSliceManifest,
+        fixture: NormalStagedFixture,
+    ) -> Result<Game, GameInitError> {
+        let profile = NormalProfileIdentity::from_content(base_manifest, opening_manifest)
+            .map_err(GameInitError::Content)?;
+        let selection = match fixture.opening {
+            NormalFixtureOpening::CanonicalFirstHand => OpeningSkillSelection::Empty,
+            NormalFixtureOpening::PinnedOpeningSkill(skill) => {
+                OpeningSkillSelection::Opening(skill)
+            }
+        };
+        let world = NormalCombatWorld::new(
+            &profile,
+            base_manifest,
+            opening_manifest,
+            encounter_manifest,
+            selection,
+            &fixture.spawns,
+        )?;
+        let normal = NormalModeState::initial(profile.clone());
+        let hero_health = normal_health_shown_from_half(world.hero_health()).map_err(|detail| {
+            GameInitError::NormalWorld(NormalWorldError::InvalidSnapshot {
+                detail: detail.to_owned(),
+            })
+        })?;
+        let action = normal_action_from_skills(world.skills()).map_err(|detail| {
+            GameInitError::NormalWorld(NormalWorldError::InvalidSnapshot {
+                detail: detail.to_owned(),
+            })
+        })?;
+        let opening_pick_pending =
+            matches!(fixture.opening, NormalFixtureOpening::CanonicalFirstHand);
+        let rng = RngStreams::new(init.seed.get()).map_err(GameInitError::Rng)?;
+        let content = ContentIdentity::verified(
+            profile.base_content_version.clone(),
+            profile.attributes,
+            profile.max_life,
+        );
+        Ok(Game {
+            session_id: init.session,
+            generation_id: init.generation,
+            tick: Tick::INITIAL,
+            state: PlayState::Playing,
+            rules: SyntheticRules::default(),
+            hero: HeroState {
+                health: hero_health,
+                attributes: Some(profile.attributes),
+                currency: 0,
+                xp: 0,
+                pending_level_ups: 0,
+                action,
+            },
+            foes: BTreeMap::new(),
+            pickups: BTreeMap::new(),
+            timers: TimerQueue::new(),
+            rng,
+            ui_revision: UiRevision::INITIAL,
+            opening_pick_pending,
+            commands: VecDeque::new(),
+            ledger: CommandLedger::new(init.session),
+            presentation_slots: PresentationSlotAllocator::new(init.generation),
+            content,
+            mode: GameMode::Normal(normal),
+            normal_world: Some(world),
+            normal_content: Some(NormalGameContent {
+                base: base_manifest.clone(),
+                opening: opening_manifest.clone(),
+                encounter: encounter_manifest.clone(),
+            }),
+            normal_fixture: Some(fixture.opening),
         })
     }
 
@@ -1174,6 +1610,9 @@ impl Game {
             presentation_slots: PresentationSlotAllocator::new(init.generation),
             content,
             mode: GameMode::Synthetic,
+            normal_world: None,
+            normal_content: None,
+            normal_fixture: None,
         })
     }
 
@@ -1209,7 +1648,83 @@ impl Game {
             self.hero.xp,
             self.hero.pending_level_ups,
             normal,
+            self.normal_world.as_ref(),
         )
+    }
+
+    /// Actual living status for authority decisions: active bounded world half health when a
+    /// Normal world is embedded, legacy synthetic/whole `Health` otherwise. Never an integer
+    /// flooring of world half health.
+    fn normal_hero_alive(&self) -> bool {
+        match &self.normal_world {
+            // Exact world-owned half-point authority: strictly positive current half health
+            // (0.5 life = 1 half is alive; zero is dead). Never the floored legacy mirror.
+            Some(world) => world.hero_health().current() > 0,
+            None => self.hero.health.is_alive(),
+        }
+    }
+
+    /// Whether an embedded bounded Normal world's authoritative hero is dead (`current == 0`).
+    /// `false` for synthetic and legacy movement-only controllers.
+    fn normal_world_dead(&self) -> bool {
+        self.normal_world
+            .as_ref()
+            .is_some_and(|world| world.hero_health().current() == 0)
+    }
+
+    /// Re-derive the legacy Normal/hero presentation mirrors from the single authoritative world
+    /// (half health, experience, selected action/cooldown, level and dead-actor kill count).
+    /// No RNG or world state is mutated here.
+    fn sync_normal_from_world(&mut self) -> Result<(), SimError> {
+        let Some(world) = self.normal_world.as_ref() else {
+            return Ok(());
+        };
+        let health = normal_health_shown_from_half(world.hero_health()).map_err(|detail| {
+            SimError::NormalWorld(NormalWorldError::InvalidSnapshot {
+                detail: detail.to_owned(),
+            })
+        })?;
+        let level = world.level();
+        let kills = u32::try_from(
+            world
+                .actors()
+                .iter()
+                .filter(|actor| !actor.health().is_alive())
+                .count(),
+        )
+        .map_err(|_| {
+            SimError::NormalWorld(NormalWorldError::InvalidSnapshot {
+                detail: "normal kill count overflowed u32".to_owned(),
+            })
+        })?;
+        let total_xp = u32::try_from(world.total_xp()).map_err(|_| {
+            SimError::NormalWorld(NormalWorldError::InvalidSnapshot {
+                detail: "normal bounded total XP overflowed u32".to_owned(),
+            })
+        })?;
+        let pending = world.pending_level_ups();
+        let action = normal_action_from_skills(world.skills()).map_err(|detail| {
+            SimError::NormalWorld(NormalWorldError::InvalidSnapshot {
+                detail: detail.to_owned(),
+            })
+        })?;
+        let attributes = match &self.mode {
+            GameMode::Normal(normal) => Some(normal.profile.attributes),
+            GameMode::Synthetic => unreachable!("normal world requires normal mode"),
+        };
+        self.hero.health = health;
+        self.hero.attributes = attributes;
+        self.hero.currency = 0;
+        self.hero.xp = total_xp;
+        self.hero.pending_level_ups = pending;
+        self.hero.action = action;
+        if let GameMode::Normal(normal) = &mut self.mode {
+            normal.level = level;
+            normal.kills = kills;
+            normal.run_gold = 0;
+            normal.mana_current = normal.mana_max;
+        }
+        Ok(())
     }
 
     /// Bump exactly once if the projected UI screen content changed from `before`.
@@ -1323,6 +1838,16 @@ impl Game {
             }
             match env.payload() {
                 ClientCommand::PickCard { index } => {
+                    // A dead authoritative world hero can never re-enter the reward flow: no
+                    // opening pick may be admitted (or revived into a chosen skill), even if a
+                    // stale/forged modal state were present. Checked against the real world
+                    // half health, not the presentation mirror alone.
+                    if self.normal_world_dead() {
+                        return check(CommandRejectKind::StateInconsistent {
+                            command: command_name(env.payload()),
+                            state: "dead",
+                        });
+                    }
                     let cards = match &self.state {
                         PlayState::LevelUp(level)
                             if level.offer == LevelUpOffer::OpeningFirstPick =>
@@ -1372,7 +1897,7 @@ impl Game {
                             state: self.state.name(),
                         });
                     }
-                    if !self.hero.health.is_alive() {
+                    if !self.normal_hero_alive() {
                         return check(CommandRejectKind::StateInconsistent {
                             command,
                             state: "dead",
@@ -1433,6 +1958,14 @@ impl Game {
                     (PlayState::LevelUp(level), ClientCommand::PickCard { index })
                         if level.offer == LevelUpOffer::OpeningFirstPick =>
                     {
+                        // Re-check the real world health at execution time too: an admitted
+                        // pick command must not apply/revive if the authoritative world hero
+                        // is dead (atomic rollback preserves queue, RNG and state).
+                        if self.normal_world_dead() {
+                            return Err(SimError::CommandExecution {
+                                reason: "cannot apply an opening card pick for a dead normal hero",
+                            });
+                        }
                         let idx = usize::from(*index);
                         let Some(card) = level.cards.get(idx).copied() else {
                             return Err(SimError::CommandExecution {
@@ -1482,11 +2015,62 @@ impl Game {
                 reason: "chosen action already set by an earlier pick",
             });
         }
-        // applyChoice for a new skill: level 1, cooldown 0. No time/RNG advances in this modal step.
-        self.hero.action = Some(ActionState {
-            skill: card.skill,
-            cooldown: Cooldown::ZERO,
-        });
+        if self.normal_world_dead() {
+            // Never construct a chosen skill / revive a dead world hero through selection.
+            return Err(SimError::CommandExecution {
+                reason: "opening card pick cannot revive a dead normal hero",
+            });
+        }
+        if self.normal_world.is_some() {
+            // One-time typed opening transition: the fixture started with the explicit Empty
+            // world while the canonical first hand was pending. Replace only the complete
+            // snapshot's skill selection with the canonical chosen opening skill (one known
+            // mask, zero cooldown) and rebuild through the manifest-bound restore, which
+            // revalidates all actors/clocks/health/XP/gems/projectiles and selected-skill rules.
+            // No RNG draw, position/stat reset, respawn or re-roll happens here.
+            let world = self
+                .normal_world
+                .as_ref()
+                .expect("checked normal world presence");
+            let skills = world.skills();
+            let any_known = SkillKind::ALL.iter().any(|kind| skills.is_known(*kind));
+            let any_nonzero_cooldown = SkillKind::ALL
+                .iter()
+                .any(|kind| skills.cooldown(*kind).remaining_units() != 0);
+            let any_chilled = world
+                .actors()
+                .iter()
+                .any(|actor| actor.chilled_for_units() != 0);
+            let projectiles_empty = world.projectiles().projectiles().is_empty();
+            if any_known || any_nonzero_cooldown || any_chilled || !projectiles_empty {
+                return Err(SimError::CommandExecution {
+                    reason: "opening selection transition requires an unselected world with no projectiles or chill",
+                });
+            }
+            let Some(content) = self.normal_content.as_ref() else {
+                return Err(SimError::CommandExecution {
+                    reason: "normal world verified manifests are unavailable for the opening transition",
+                });
+            };
+            let mut snapshot = world.snapshot();
+            snapshot.skills = OpeningSkillSelection::Opening(card.skill).initial_skill_state();
+            let restored = NormalCombatWorld::restore(
+                snapshot,
+                &content.base,
+                &content.opening,
+                &content.encounter,
+            )
+            .map_err(SimError::NormalWorld)?;
+            self.normal_world = Some(restored);
+            self.sync_normal_from_world()?;
+        } else {
+            // Legacy movement-only Normal (and synthetic never reaches this opening pick in
+            // Normal branch): applyChoice for a new skill level 1, cooldown 0, no RNG advance.
+            self.hero.action = Some(ActionState {
+                skill: card.skill,
+                cooldown: Cooldown::ZERO,
+            });
+        }
         self.state = PlayState::Playing;
         events.push(SimEvent::CardPicked { card, index });
         Ok(())
@@ -1501,6 +2085,14 @@ impl Game {
         if !matches!(self.state, PlayState::Playing) {
             return Err(SimError::InvalidStateTransition {
                 from: self.state.name(),
+                action: "pause",
+            });
+        }
+        if self.normal_world_dead() {
+            // A stopped dead Normal world cannot enter Paused: its only reachable restored
+            // state is Playing (frozen, no advance); no death-panel state is invented.
+            return Err(SimError::InvalidStateTransition {
+                from: "dead",
                 action: "pause",
             });
         }
@@ -1604,7 +2196,7 @@ impl Game {
     fn advances_ticks(&self) -> bool {
         match self.state {
             PlayState::Playing => match &self.mode {
-                GameMode::Normal(_) => self.hero.health.is_alive(),
+                GameMode::Normal(_) => self.normal_hero_alive(),
                 GameMode::Synthetic => true,
             },
             PlayState::Paused | PlayState::LevelUp(_) => false,
@@ -1675,9 +2267,39 @@ impl Game {
                 GameMode::Normal(normal) => normal.movement = step.state,
                 GameMode::Synthetic => unreachable!("normal branch requires normal mode"),
             }
-            // Offer phase: opening first-pick hand at end of tick 1 (one gameplay RNG
-            // draw per tree, 3 total), or explicit unsupported later level-up.
-            self.offer_phase(next_tick, &mut events)?;
+            // Post-movement combat world (bounded staged fixture) using the controller's same
+            // owned RngStreams: world phase order = actors, skills, projectiles, pickups/XP.
+            // After the world step the legacy Normal/hero mirrors are re-derived from the
+            // single authoritative world state before any controller lifecycle decision.
+            if let Some(mut world) = self.normal_world.take() {
+                let hero_position = match &self.mode {
+                    GameMode::Normal(normal) => normal.movement.position(),
+                    GameMode::Synthetic => unreachable!("normal branch requires normal mode"),
+                };
+                let outcome = match world.step(next_tick, hero_position, &mut self.rng) {
+                    Ok(outcome) => outcome,
+                    Err(error) => {
+                        self.normal_world = Some(world);
+                        return Err(SimError::NormalWorld(error));
+                    }
+                };
+                self.normal_world = Some(world);
+                self.sync_normal_from_world()?;
+                let blocked = outcome.blocked.is_some();
+                events.push(SimEvent::NormalWorldStep {
+                    tick: next_tick,
+                    outcome: Box::new(outcome),
+                });
+                // Source lifecycle (Game.ts update): a living hero after the world's full
+                // ordered tick opens the pending level-up offer; a dead hero does not offer.
+                // The opening first-pick hand still follows its canonical tick-1 rule.
+                if !blocked && self.normal_hero_alive() {
+                    self.offer_phase(next_tick, &mut events)?;
+                }
+            } else {
+                // Legacy movement-only Normal: no world is embedded; opening/later offer only.
+                self.offer_phase(next_tick, &mut events)?;
+            }
         } else {
             // Commands targeting the next tick would be applied immediately before the step.
             // The only prototype payload is a modal card pick, which must have been resolved
@@ -1722,7 +2344,7 @@ impl Game {
     }
 
     fn motion_eligibility(&self) -> MotionEligibility {
-        if !self.hero.health.is_alive() {
+        if !self.normal_hero_alive() {
             return MotionEligibility::Dead;
         }
         match self.state {
@@ -1882,6 +2504,12 @@ impl Game {
     }
 
     fn offer_phase(&mut self, now_tick: Tick, events: &mut Vec<SimEvent>) -> Result<(), SimError> {
+        // Defensive invariant: a dead authoritative world hero is offered no modal at all
+        // (neither the opening first hand nor an unsupported non-opening offer), even if a
+        // caller reached this phase with a dead world state.
+        if self.normal_world_dead() {
+            return Ok(());
+        }
         if self.opening_pick_pending {
             self.opening_pick_pending = false;
             let cards = roll_opening_cards(self.rng.gameplay_mut())?;
@@ -1891,6 +2519,32 @@ impl Game {
                 offer: LevelUpOffer::OpeningFirstPick,
                 cards: cards.to_vec(),
             });
+            return Ok(());
+        }
+        if let Some(world) = self.normal_world.as_ref() {
+            // Bounded Normal world active: real pending level-ups come from the world's
+            // ExperienceProgress. Non-opening card rolls are outside this module: enter the
+            // explicit typed unsupported offer without consuming or mutating the world's
+            // pending count or raw progress (never fabricate cards or auto-pick). There is no
+            // public consume/acknowledge helper: the run stays explicitly frozen at this
+            // unsupported offer until full card-offer mechanics exist, so no path can consume
+            // an unsupported reward and resume.
+            if world.pending_level_ups() > 0 {
+                let has_offer = matches!(
+                    &self.state,
+                    PlayState::LevelUp(level)
+                        if level.offer == LevelUpOffer::UnsupportedNonOpeningLevelUp
+                );
+                if !has_offer {
+                    self.state =
+                        PlayState::LevelUp(LevelUpState::unsupported_non_opening(now_tick));
+                    events.push(SimEvent::OfferOpened {
+                        offer_tick: now_tick,
+                        offer: LevelUpOffer::UnsupportedNonOpeningLevelUp,
+                        cards: Vec::new(),
+                    });
+                }
+            }
             return Ok(());
         }
         if self.hero.pending_level_ups > 0 {

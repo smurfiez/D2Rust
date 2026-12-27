@@ -36,6 +36,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+use d2s_content::encounter::EncounterSliceManifest;
 use d2s_content::{ContentError, ContentManifest};
 use d2s_model::{
     CommandEnvelope, CommandLedger, CommandLedgerSnapshotError, CommandSequenceError,
@@ -49,13 +50,20 @@ use crate::command::ClientCommand;
 use crate::content::{HeroAttributes, VerifiedContent};
 use crate::cooldown::Cooldown;
 use crate::game::{
-    ActionState, Game, GameMode, HeroState, LevelUpOffer, NormalModeState, NormalProfileIdentity,
-    PlayState, movement_intent_from_command,
+    ActionState, Game, GameMode, HeroState, LevelUpOffer, NORMAL_MODE_SCHEMA_VERSION,
+    NORMAL_WORLD_SAVE_SCHEMA_VERSION, NormalFixtureOpening, NormalGameContent, NormalModeState,
+    NormalProfileIdentity, PlayState, movement_intent_from_command, normal_action_from_skills,
 };
 use crate::movement::HeroMovement;
+use crate::normal_world::{
+    NormalCombatWorld, NormalWorldError, NormalWorldSnapshot, OpeningSkillSelection,
+    skill_kind_for_opening,
+};
 use crate::opening::{SORCERESS_OPENING_HAND, SORCERESS_TREE_COUNT, is_sorceress_opening_skill};
 use crate::projection::UiRevision;
+use crate::projection::normal_life_shown;
 use crate::rng::{RngError, RngStreams};
+use crate::skill_casts::SkillKind;
 use crate::synthetic::{FoeState, GameTimer, ScenarioError, SyntheticPickup, SyntheticRules};
 use crate::timers::TimerQueue;
 
@@ -151,6 +159,58 @@ pub struct SimSavePayload {
     /// status/modifiers never as fields.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub normal: Option<NormalModeState>,
+    /// Explicit embedded bounded Normal combat world (v2). Absent for synthetic saves and
+    /// legacy movement-only Normal saves so their wire bytes stay identical; present for a
+    /// controller with an active [`NormalCombatWorld`]. The snapshot carries the world's
+    /// authoritative actors, projectiles, gems, half health, skill state and experience;
+    /// controller RNG remains owned once by this payload's `rng`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normal_world: Option<NormalWorldSave>,
+    /// Explicit outer Normal controller payload kind. Emitted (`staged_combat`) for EVERY save
+    /// with an active embedded world — including tick 0 and the pending first-hand tick — and
+    /// omitted (`None`) for synthetic and genuine legacy movement-only Normal saves so their
+    /// wire bytes stay identical. Load validation requires an exact active-world ↔ tag match:
+    /// a tag without a world and a world without the tag are both rejected typed, so stripping
+    /// `normal_world` alone (or the tag alone, or a forged/unknown tag) cannot silently
+    /// downgrade a combat save to the legacy movement-only controller. This is a structural
+    /// coherence check between two payload fields, not authentication: removing BOTH the tag
+    /// and the world leaves a tick-0/tick-1 saved payload shape that is intentionally
+    /// indistinguishable from a genuine legacy movement-only save and is loaded as such.
+    /// No new authentication hash exists, so such complete-field stripping is a documented
+    /// migration/forensic limit rather than a detected tamper.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normal_payload_kind: Option<NormalPayloadKind>,
+}
+
+/// Typed Normal controller payload discriminant (outer controller kind proof, separate from
+/// the embedded world's own `schema_version`). Only `StagedCombat` exists today; the enum is
+/// versioned by name so future payload kinds are explicit and auditable.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum NormalPayloadKind {
+    /// Controller owns a bounded staged-fixture Normal combat world (`normal_world` must be
+    /// present with schema version 2 and the verified manifest bindings).
+    StagedCombat,
+}
+
+/// Explicit versioned embedded Normal world payload (`schema_version = 2`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NormalWorldSave {
+    pub schema_version: u32,
+    /// Fixture opening plan metadata recorded by the staged constructor. This is
+    /// **non-authoritative fixture provenance**, not simulation authority and not a tamper-proof
+    /// credential: the world snapshot's skill mask, cooldowns, actors, half health, gems and
+    /// progress remain authoritative. Load validation enforces every source-observable
+    /// constraint (tick-0 pristine state, tick-1 empty-selection world before/at the opening
+    /// hand, canonical three-draw floor, pinned single-skill match, no pending offer for a
+    /// pinned fixture) and the loader preserves this marker verbatim without coercing one mode
+    /// into another. Once the run has progressed past the opening pick, canonical-first-hand
+    /// and pinned-opening states with the same single known skill are observationally
+    /// indistinguishable, so a metadata relabel between those two modes cannot be inferred
+    /// from authoritative state; it never converts simulation state or re-runs an opening draw.
+    pub opening: NormalFixtureOpening,
+    pub world: NormalWorldSnapshot,
 }
 
 /// Typed save/load errors; version/identity mismatches and unsupported resume fail explicitly.
@@ -190,6 +250,15 @@ pub enum SaveError {
     InvalidPayload {
         reason: &'static str,
     },
+    /// Embedded bounded Normal world save/restore failure (schema, manifest binding, content
+    /// hash/profile mismatch or unreachable world state).
+    NormalWorld(NormalWorldError),
+}
+
+impl From<NormalWorldError> for SaveError {
+    fn from(value: NormalWorldError) -> Self {
+        Self::NormalWorld(value)
+    }
 }
 
 impl From<ScenarioError> for SaveError {
@@ -294,6 +363,7 @@ impl fmt::Display for SaveError {
             SaveError::InvalidScenario(err) => write!(f, "invalid saved scenario: {err}"),
             SaveError::Rng(err) => write!(f, "invalid saved RNG streams: {err}"),
             SaveError::InvalidPayload { reason } => write!(f, "invalid saved payload: {reason}"),
+            SaveError::NormalWorld(err) => write!(f, "normal world save error: {err}"),
         }
     }
 }
@@ -449,7 +519,11 @@ fn validate_saved_state_shape(payload: &SimSavePayload, save_tick: Tick) -> Resu
             .map_err(|reason| SaveError::InvalidPayload { reason })?;
     }
 
-    if payload.rng != expected_rng_for_tick(payload.rng.run_seed(), save_tick)? {
+    // Legacy synthetic and movement-only Normal saves keep the original exact-three-draw
+    // lifecycle check (there is no embedded world to justify any other draw).
+    if payload.normal_world.is_none()
+        && payload.rng != expected_rng_for_tick(payload.rng.run_seed(), save_tick)?
+    {
         return Err(SaveError::InvalidPayload {
             reason: "saved RNG state does not match opening lifecycle draws",
         });
@@ -457,6 +531,11 @@ fn validate_saved_state_shape(payload: &SimSavePayload, save_tick: Tick) -> Resu
 
     if let Some(normal) = &payload.normal {
         return validate_saved_normal_state_shape(payload, normal, save_tick);
+    }
+    if payload.normal_world.is_some() {
+        return Err(SaveError::InvalidPayload {
+            reason: "normal world payload requires a normal save payload",
+        });
     }
 
     if payload.rules.is_none() {
@@ -573,14 +652,37 @@ fn validate_saved_state_shape(payload: &SimSavePayload, save_tick: Tick) -> Resu
 
 /// Strict Normal-slice save shape validation. Rejects mixed synthetic payload
 /// fields, invalid normal movement/profile data and unreachable normal states.
+///
+/// Two explicit schemas share the `normal` payload:
+/// - legacy movement-only (`normal_world` absent, schema v1): the original constraints are
+///   preserved verbatim so old saves load unchanged;
+/// - embedded bounded world (`normal_world` present, [`NORMAL_WORLD_SAVE_SCHEMA_VERSION`]):
+///   mirrors must derive from the world snapshot, level/kills/XP/pending/cooldown no longer
+///   carry movement-only constants, and the RNG stream coherence/hand counter is checked
+///   instead of the old exact-three-draw formula.
 fn validate_saved_normal_state_shape(
     payload: &SimSavePayload,
     normal: &NormalModeState,
     save_tick: Tick,
 ) -> Result<(), SaveError> {
+    if let Some(world_save) = &payload.normal_world {
+        return validate_saved_normal_world_shape(payload, normal, world_save, save_tick);
+    }
     normal
         .validate()
         .map_err(|reason| SaveError::InvalidPayload { reason })?;
+    // Legacy movement-only reachability constraints (split out of NormalModeState::validate so
+    // an embedded progressing world is not forced back to the movement-only constants).
+    if normal.level != 1 {
+        return Err(SaveError::InvalidPayload {
+            reason: "normal saved level must be 1 for this slice",
+        });
+    }
+    if normal.kills != 0 {
+        return Err(SaveError::InvalidPayload {
+            reason: "normal saved kill count must be 0 for this slice",
+        });
+    }
     if payload.rules.is_some() {
         return Err(SaveError::InvalidPayload {
             reason: "normal save must not carry synthetic rules",
@@ -687,6 +789,439 @@ fn validate_saved_normal_state_shape(
                 return Err(SaveError::InvalidPayload {
                     reason: "opening level-up cards must be the canonical ordered Sorceress hand",
                 });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validate bounded Normal RNG coherence for the embedded world save.
+///
+/// The bounded world only consumes the `gameplay` stream (monster/skill/projectile rules);
+/// `item_id` never draws and `shattered_light` keeps its constructor one-draw source. The
+/// serialized state must equal `seed + draws * 0x6d2b79f5` with no `act_began` history, because
+/// no bounded module calls `act_began`. This rejects a tampered/aliased RNG state that would
+/// otherwise resume with a duplicated or missing stream position.
+fn validate_normal_world_rng(
+    rng: &RngStreams,
+    tick: Tick,
+    opening: NormalFixtureOpening,
+) -> Result<(), SaveError> {
+    const MULBERRY_STEP: u32 = 0x6d2b_79f5;
+    let snapshots = rng.snapshots();
+    for snapshot in &snapshots {
+        let expected_state = snapshot
+            .seed
+            .wrapping_add((snapshot.draws as u32).wrapping_mul(MULBERRY_STEP));
+        if snapshot.state != expected_state {
+            return Err(SaveError::InvalidPayload {
+                reason: "normal world saved RNG state does not match its draw count",
+            });
+        }
+    }
+    for stream in [rng.gameplay(), rng.item_ids(), rng.shattered_light()] {
+        if !stream.act_begins().is_empty() {
+            return Err(SaveError::InvalidPayload {
+                reason: "normal world saved RNG has unreachable act-begin history",
+            });
+        }
+    }
+    let gameplay = &snapshots[0];
+    let item_ids = &snapshots[1];
+    let shattered = &snapshots[2];
+    if item_ids.draws != 0 {
+        return Err(SaveError::InvalidPayload {
+            reason: "normal world saved item-id RNG must not have drawn",
+        });
+    }
+    if shattered.draws != 1 {
+        return Err(SaveError::InvalidPayload {
+            reason: "normal world saved Shattered Light source draw count must be 1",
+        });
+    }
+    if tick == Tick::INITIAL {
+        if gameplay.draws != 0 {
+            return Err(SaveError::InvalidPayload {
+                reason: "normal world tick zero saved gameplay RNG must have zero draws",
+            });
+        }
+    } else if opening == NormalFixtureOpening::CanonicalFirstHand && gameplay.draws < 3 {
+        return Err(SaveError::InvalidPayload {
+            reason: "normal world after tick zero requires the three opening-hand gameplay draws",
+        });
+    }
+    Ok(())
+}
+
+/// Source-derived tick-1 empty-selection world state: the canonical first-hand fixture starts
+/// with `OpeningSkillSelection::Empty`, so tick 1's ordered world step cannot cast, create a
+/// projectile, spawn a gem, award XP or kill any actor. After that step only the typed opening
+/// pick/offer controller state changes. Any other tick-1 embed is unreachable for this fixture.
+fn canonical_first_tick_world_is_empty_selection(world: &NormalWorldSnapshot) -> bool {
+    world.hero_health.current() > 0
+        && world.hero_health.current() == world.hero_health.max()
+        && world.projectiles.projectiles().is_empty()
+        && world.gems.gem_count() == 0
+        && world.experience == crate::pickups::ExperienceProgress::new()
+        && world.actors.iter().all(|actor| actor.health().is_alive())
+        && SkillKind::ALL
+            .iter()
+            .all(|kind| world.skills.cooldown(*kind).remaining_units() == 0)
+}
+
+/// Strict validation of an embedded bounded Normal world save (schema v2): snapshot structure,
+/// profile identity, every legacy/presentation mirror derived from the world, opening marker
+/// and state reachability, tick-zero pristine state and RNG coherence.
+fn validate_saved_normal_world_shape(
+    payload: &SimSavePayload,
+    normal: &NormalModeState,
+    world_save: &NormalWorldSave,
+    save_tick: Tick,
+) -> Result<(), SaveError> {
+    if world_save.schema_version != NORMAL_WORLD_SAVE_SCHEMA_VERSION {
+        return Err(SaveError::InvalidPayload {
+            reason: "unsupported embedded normal world save schema version",
+        });
+    }
+    if normal.schema_version != NORMAL_MODE_SCHEMA_VERSION {
+        return Err(SaveError::InvalidPayload {
+            reason: "unsupported normal mode schema version",
+        });
+    }
+    if payload.rules.is_some() {
+        return Err(SaveError::InvalidPayload {
+            reason: "normal save must not carry synthetic rules",
+        });
+    }
+    if !payload.foes.is_empty() {
+        return Err(SaveError::InvalidPayload {
+            reason: "normal save must not carry synthetic foes",
+        });
+    }
+    if !payload.pickups.is_empty() {
+        return Err(SaveError::InvalidPayload {
+            reason: "normal save must not carry synthetic pickups",
+        });
+    }
+    if payload.timers != TimerQueue::new() {
+        return Err(SaveError::InvalidPayload {
+            reason: "normal save must not carry synthetic timers",
+        });
+    }
+    normal
+        .profile
+        .validate_canonical()
+        .map_err(|reason| SaveError::InvalidPayload { reason })?;
+    if normal.mana_max != normal.profile.max_mana {
+        return Err(SaveError::InvalidPayload {
+            reason: "normal saved mana maximum does not match profile",
+        });
+    }
+    if normal.mana_current != normal.mana_max {
+        return Err(SaveError::InvalidPayload {
+            reason: "normal slice keeps full mana (no ordinary cast spend)",
+        });
+    }
+    if normal.run_gold != 0 {
+        return Err(SaveError::InvalidPayload {
+            reason: "normal world saved run gold must be 0 (no verified gold source)",
+        });
+    }
+    normal
+        .movement
+        .validate()
+        .map_err(|_| SaveError::InvalidPayload {
+            reason: "normal saved hero movement state is invalid",
+        })?;
+    if save_tick == Tick::INITIAL && normal.movement != HeroMovement::INITIAL {
+        return Err(SaveError::InvalidPayload {
+            reason: "normal tick zero movement must be the fresh INITIAL pose, east facing and idle stage",
+        });
+    }
+    let hero = &payload.hero;
+    if hero.attributes != Some(normal.profile.attributes) {
+        return Err(SaveError::InvalidPayload {
+            reason: "normal saved hero attributes do not match profile",
+        });
+    }
+    if hero.currency != 0 {
+        return Err(SaveError::InvalidPayload {
+            reason: "normal saved hero synthetic cast currency must be 0",
+        });
+    }
+
+    let world = &world_save.world;
+    world.validate_structure()?;
+    if world.profile != normal.profile {
+        return Err(SaveError::InvalidPayload {
+            reason: "saved normal world profile does not match verified content",
+        });
+    }
+    let shown = normal_life_shown(world.hero_health.current(), world.hero_health.max());
+    if hero.health.current() != shown.current || hero.health.max() != shown.max {
+        return Err(SaveError::InvalidPayload {
+            reason: "normal saved hero life projection does not match embedded world half health",
+        });
+    }
+    let total_xp =
+        u32::try_from(world.experience.total_xp()).map_err(|_| SaveError::InvalidPayload {
+            reason: "normal world XP projection exceeds u32",
+        })?;
+    if hero.xp != total_xp {
+        return Err(SaveError::InvalidPayload {
+            reason: "normal saved hero XP projection does not match embedded world progress",
+        });
+    }
+    if hero.pending_level_ups != world.experience.pending_level_ups() {
+        return Err(SaveError::InvalidPayload {
+            reason: "normal saved hero pending level-ups do not match embedded world progress",
+        });
+    }
+    if normal.level != world.experience.level() {
+        return Err(SaveError::InvalidPayload {
+            reason: "normal saved level does not match embedded world progress",
+        });
+    }
+    let dead_actors = world
+        .actors
+        .iter()
+        .filter(|actor| !actor.health().is_alive())
+        .count();
+    let dead_actors = u32::try_from(dead_actors).map_err(|_| SaveError::InvalidPayload {
+        reason: "normal world kill projection exceeds u32",
+    })?;
+    if normal.kills != dead_actors {
+        return Err(SaveError::InvalidPayload {
+            reason: "normal saved kill count does not match embedded world actors",
+        });
+    }
+    let derived_action =
+        normal_action_from_skills(&world.skills).map_err(|reason| SaveError::InvalidPayload {
+            reason: match reason {
+                "normal world has more than one known opening skill" => {
+                    "normal saved hero action has more than one known opening skill"
+                }
+                _ => "normal saved embedded world skill selection is invalid",
+            },
+        })?;
+    if hero.action != derived_action {
+        return Err(SaveError::InvalidPayload {
+            reason: "normal saved hero action does not match embedded world skill state",
+        });
+    }
+    let known_count = SkillKind::ALL
+        .iter()
+        .filter(|kind| world.skills.is_known(**kind))
+        .count();
+
+    if save_tick == Tick::INITIAL {
+        if world.hero_health.current() != world.hero_health.max() {
+            return Err(SaveError::InvalidPayload {
+                reason: "normal world tick zero must start at full hero half health",
+            });
+        }
+        if !world.projectiles.projectiles().is_empty() || world.gems.gem_count() != 0 {
+            return Err(SaveError::InvalidPayload {
+                reason: "normal world tick zero must not contain projectiles or gems",
+            });
+        }
+        if world.experience != crate::pickups::ExperienceProgress::new() {
+            return Err(SaveError::InvalidPayload {
+                reason: "normal world tick zero must start at fresh experience progress",
+            });
+        }
+        for kind in SkillKind::ALL {
+            if world.skills.cooldown(kind).remaining_units() != 0 {
+                return Err(SaveError::InvalidPayload {
+                    reason: "normal world tick zero must start with zero cooldowns",
+                });
+            }
+        }
+        for actor in &world.actors {
+            if actor.cooldown_units() != 0
+                || actor.action_clock_units() != 0
+                || actor.chilled_for_units() != 0
+                || !actor.mode().is_normal()
+                || actor.health().current() != actor.health().max()
+            {
+                return Err(SaveError::InvalidPayload {
+                    reason: "normal world tick zero actors must be at fresh spawn state",
+                });
+            }
+        }
+    }
+
+    validate_normal_world_rng(&payload.rng, save_tick, world_save.opening)?;
+
+    // Authoritative dead-world lifecycle: the real world half health is the authority (mirror
+    // agreement was already checked above). A dead hero is offered no modal of any kind
+    // (opening first hand or unsupported non-opening offer, even with empty cards) and the
+    // dead stopped world is only reachable as `Playing` (no pause/resume death panel).
+    if world.hero_health.current() == 0 {
+        match &payload.state {
+            PlayState::Playing => {}
+            PlayState::Paused => {
+                return Err(SaveError::InvalidPayload {
+                    reason: "dead normal world cannot be paused (only frozen Playing is reachable)",
+                });
+            }
+            PlayState::LevelUp(_) => {
+                return Err(SaveError::InvalidPayload {
+                    reason: "dead normal world cannot hold a level-up offer",
+                });
+            }
+        }
+    }
+
+    match (world_save.opening, payload.opening_pick_pending) {
+        (NormalFixtureOpening::CanonicalFirstHand, true) => {
+            // Only tick 0 before the first offer is reachable with the opening pick still
+            // pending. (The canonical tick-1 world step runs with no known skill, so no
+            // monster event frame can complete a hit or kill; a dead tick-one hero with a
+            // pending hand is not a reachable source state.)
+            if save_tick != Tick::INITIAL {
+                return Err(SaveError::InvalidPayload {
+                    reason: "opening pick pending after tick zero",
+                });
+            }
+            if !matches!(payload.state, PlayState::Playing | PlayState::Paused) {
+                return Err(SaveError::InvalidPayload {
+                    reason: "tick zero must be pre-offer playing or paused",
+                });
+            }
+            if known_count != 0 || hero.action.is_some() {
+                return Err(SaveError::InvalidPayload {
+                    reason: "tick zero must not have a chosen action",
+                });
+            }
+        }
+        (NormalFixtureOpening::CanonicalFirstHand, false) => {
+            if save_tick == Tick::INITIAL {
+                return Err(SaveError::InvalidPayload {
+                    reason: "tick zero must have opening pick pending",
+                });
+            }
+            match &payload.state {
+                PlayState::Playing | PlayState::Paused => {
+                    if known_count != 1 {
+                        return Err(SaveError::InvalidPayload {
+                            reason: "playing or paused after opening requires one chosen opening skill",
+                        });
+                    }
+                    if save_tick == Tick::FIRST {
+                        // The pick happened between ticks: tick 1's world step ran with the
+                        // explicit Empty selection, then only the typed selection transition
+                        // replaced the skill state (zero cooldown, no projectile/gem/XP/kill).
+                        if !canonical_first_tick_world_is_empty_selection(world) {
+                            return Err(SaveError::InvalidPayload {
+                                reason: "canonical first-hand tick one save must preserve the unstepped empty-selection world state",
+                            });
+                        }
+                    }
+                }
+                PlayState::LevelUp(level) if level.offer == LevelUpOffer::OpeningFirstPick => {
+                    if world.hero_health.current() == 0 {
+                        return Err(SaveError::InvalidPayload {
+                            reason: "dead normal world cannot hold a level-up offer",
+                        });
+                    }
+                    if save_tick != Tick::FIRST || level.offer_tick != Tick::FIRST {
+                        return Err(SaveError::InvalidPayload {
+                            reason: "opening first-pick offer is only reachable at tick 1",
+                        });
+                    }
+                    if known_count != 0 || hero.action.is_some() {
+                        return Err(SaveError::InvalidPayload {
+                            reason: "opening level-up has a chosen action already set",
+                        });
+                    }
+                    if level.cards != SORCERESS_OPENING_HAND {
+                        return Err(SaveError::InvalidPayload {
+                            reason: "opening level-up cards must be the canonical ordered Sorceress hand",
+                        });
+                    }
+                    if !canonical_first_tick_world_is_empty_selection(world) {
+                        return Err(SaveError::InvalidPayload {
+                            reason: "opening first-pick offer must preserve the unstepped empty-selection world state",
+                        });
+                    }
+                }
+                PlayState::LevelUp(level) => {
+                    if save_tick == Tick::INITIAL || level.offer_tick != save_tick {
+                        return Err(SaveError::InvalidPayload {
+                            reason: "non-opening level-up offer tick must match saved tick after tick zero",
+                        });
+                    }
+                    if !level.cards.is_empty() {
+                        return Err(SaveError::InvalidPayload {
+                            reason: "unsupported non-opening level-up must have an empty hand",
+                        });
+                    }
+                    if world.experience.pending_level_ups() == 0 {
+                        return Err(SaveError::InvalidPayload {
+                            reason: "non-opening level-up requires pending world level-ups",
+                        });
+                    }
+                    if known_count != 1 {
+                        return Err(SaveError::InvalidPayload {
+                            reason: "non-opening level-up requires the selected opening skill",
+                        });
+                    }
+                }
+            }
+        }
+        (NormalFixtureOpening::PinnedOpeningSkill(skill), true) => {
+            let _ = skill;
+            return Err(SaveError::InvalidPayload {
+                reason: "pinned opening fixture cannot have an opening pick pending",
+            });
+        }
+        (NormalFixtureOpening::PinnedOpeningSkill(skill), false) => {
+            let expected = skill_kind_for_opening(skill);
+            let selected = OpeningSkillSelection::Opening(skill).initial_skill_state();
+            for kind in SkillKind::ALL {
+                if world.skills.is_known(kind) != (kind == expected)
+                    || world.skills.is_known(kind) != selected.is_known(kind)
+                {
+                    return Err(SaveError::InvalidPayload {
+                        reason: "pinned opening skill does not match embedded world selection",
+                    });
+                }
+            }
+            if save_tick == Tick::FIRST && world.skills.cooldown(expected).remaining_units() == 0 {
+                // At tick 1 the pinned skill was known for the whole ordered world step, so
+                // its skill phase ran: the cooldown either decremented below zero on a miss or
+                // reset to verified recharge minus at most one tick of carry on a cast. Zero
+                // is not reachable for any verified opening recharge, so a canonical tick-1
+                // post-pick snapshot cannot be relabelled as a pinned fixture at the same tick.
+                return Err(SaveError::InvalidPayload {
+                    reason: "pinned opening tick one must reflect the selected skill world step (nonzero cooldown)",
+                });
+            }
+            match &payload.state {
+                PlayState::Playing | PlayState::Paused => {}
+                PlayState::LevelUp(level) if level.offer == LevelUpOffer::OpeningFirstPick => {
+                    return Err(SaveError::InvalidPayload {
+                        reason: "pinned opening fixture cannot offer the opening first pick",
+                    });
+                }
+                PlayState::LevelUp(level) => {
+                    if level.offer_tick != save_tick {
+                        return Err(SaveError::InvalidPayload {
+                            reason: "non-opening level-up offer tick must match saved tick",
+                        });
+                    }
+                    if !level.cards.is_empty() {
+                        return Err(SaveError::InvalidPayload {
+                            reason: "unsupported non-opening level-up must have an empty hand",
+                        });
+                    }
+                    if world.experience.pending_level_ups() == 0 {
+                        return Err(SaveError::InvalidPayload {
+                            reason: "non-opening level-up requires pending world level-ups",
+                        });
+                    }
+                }
             }
         }
     }
@@ -841,6 +1376,28 @@ fn validate_payload_for_save(
         (None, _) => {}
     }
 
+    // Explicit outer controller-kind coherence: an embedded bounded world requires the staged
+    // combat discriminant, and the discriminant requires the embedded world. A save with only
+    // the world stripped, only the kind removed/forged/null, or a kind without a world is
+    // rejected typed (never a movement-only downgrade or synthetic default). This is not an
+    // authentication hash: stripping BOTH the tag and the world at tick 0/1 produces a payload
+    // byte-shape identical to a genuine legacy movement-only save, which intentionally loads
+    // as legacy movement-only; that limit is documented rather than claimed as detection.
+    match (&payload.normal_world, payload.normal_payload_kind) {
+        (Some(_), Some(NormalPayloadKind::StagedCombat)) => {}
+        (Some(_), None) => {
+            return Err(SaveError::InvalidPayload {
+                reason: "embedded normal world payload requires explicit normal_payload_kind staged_combat",
+            });
+        }
+        (None, Some(NormalPayloadKind::StagedCombat)) => {
+            return Err(SaveError::InvalidPayload {
+                reason: "normal_payload_kind staged_combat requires an embedded normal world payload",
+            });
+        }
+        (None, None) => {}
+    }
+
     payload.rng.validate_saved()?;
     validate_saved_state_shape(payload, tick)?;
 
@@ -902,7 +1459,7 @@ fn validate_payload_for_save(
                     reason: "saved hero attributes do not match verified content",
                 });
             }
-            if payload.hero.health.max() != profile.max_life {
+            if payload.normal_world.is_none() && payload.hero.health.max() != profile.max_life {
                 return Err(SaveError::InvalidPayload {
                     reason: "saved hero maximum life does not match verified content",
                 });
@@ -1082,10 +1639,13 @@ fn restore_game(
         presentation_slots,
         content,
         mode: GameMode::Synthetic,
+        normal_world: None,
+        normal_content: None,
+        normal_fixture: None,
     })
 }
 
-/// Restore a validated Normal-slice save with its verified profile identity.
+/// Restore a validated legacy movement-only Normal save with its verified profile identity.
 fn restore_normal_game(
     header: SaveStateHeader,
     payload: SimSavePayload,
@@ -1105,6 +1665,11 @@ fn restore_normal_game(
             reason: "normal save loader requires a normal save payload",
         });
     };
+    if payload.normal_world.is_some() {
+        return Err(SaveError::InvalidPayload {
+            reason: "normal world save requires load_normal_staged_save with the verified encounter manifest",
+        });
+    }
     let content = ContentIdentity::verified(
         expected.base_content_version.clone(),
         expected.attributes,
@@ -1133,6 +1698,80 @@ fn restore_normal_game(
         presentation_slots,
         content,
         mode: GameMode::Normal(normal),
+        normal_world: None,
+        normal_content: None,
+        normal_fixture: None,
+    })
+}
+
+/// Restore a Normal save carrying an embedded bounded combat world, rebuilding through the
+/// manifest-bound `NormalCombatWorld::restore` with host-supplied verified manifests.
+fn restore_normal_world_game(
+    header: SaveStateHeader,
+    mut payload: SimSavePayload,
+    expected: &NormalProfileIdentity,
+    game_content: NormalGameContent,
+) -> Result<Game, SaveError> {
+    let session = header.session();
+    let generation = header.generation();
+    let tick = header.tick();
+    let ui_revision = UiRevision::new(header.ui_revision())?;
+    let presentation_slots: PresentationSlotAllocator = header.presentation_slots().clone();
+    let ledger: CommandLedger = header.command_ledger().clone();
+    let pending: Vec<CommandEnvelope> = header.pending_commands().to_vec();
+    validate_payload_for_save(&header, &payload, SaveContentCheck::Normal(expected))?;
+
+    let Some(normal) = payload.normal.take() else {
+        return Err(SaveError::InvalidPayload {
+            reason: "normal save loader requires a normal save payload",
+        });
+    };
+    let Some(world_save) = payload.normal_world.take() else {
+        return Err(SaveError::InvalidPayload {
+            reason: "normal world loader requires an embedded normal world payload",
+        });
+    };
+    let NormalWorldSave {
+        schema_version: _,
+        opening,
+        world: world_snapshot,
+    } = world_save;
+    let world = NormalCombatWorld::restore(
+        world_snapshot,
+        &game_content.base,
+        &game_content.opening,
+        &game_content.encounter,
+    )?;
+    let content = ContentIdentity::verified(
+        expected.base_content_version.clone(),
+        expected.attributes,
+        expected.max_life,
+    );
+    let mut commands = std::collections::VecDeque::new();
+    for env in pending {
+        commands.push_back(env);
+    }
+    Ok(Game {
+        session_id: session,
+        generation_id: generation,
+        tick,
+        state: payload.state,
+        rules: SyntheticRules::default(),
+        hero: payload.hero,
+        foes: BTreeMap::new(),
+        pickups: BTreeMap::new(),
+        timers: payload.timers,
+        rng: payload.rng,
+        ui_revision,
+        opening_pick_pending: payload.opening_pick_pending,
+        commands,
+        ledger,
+        presentation_slots,
+        content,
+        mode: GameMode::Normal(normal),
+        normal_world: Some(world),
+        normal_content: Some(game_content),
+        normal_fixture: Some(opening),
     })
 }
 
@@ -1157,18 +1796,55 @@ impl Game {
                 rng: self.rng.clone(),
                 opening_pick_pending: self.opening_pick_pending,
                 normal: None,
+                normal_world: None,
+                normal_payload_kind: None,
             },
-            GameMode::Normal(normal) => SimSavePayload {
-                state: self.state.clone(),
-                rules: None,
-                hero: self.hero.clone(),
-                foes: Vec::new(),
-                pickups: Vec::new(),
-                timers: self.timers.clone(),
-                rng: self.rng.clone(),
-                opening_pick_pending: self.opening_pick_pending,
-                normal: Some(normal.clone()),
-            },
+            GameMode::Normal(normal) => {
+                let normal_world = match (&self.normal_world, self.normal_fixture) {
+                    (Some(world), Some(opening)) => {
+                        let Some(content) = self.normal_content.as_ref() else {
+                            return Err(SaveError::InvalidPayload {
+                                reason: "normal world export requires retained verified manifests",
+                            });
+                        };
+                        let snapshot = world.snapshot();
+                        // Prove the loader's manifest-bound restore accepts this exact snapshot
+                        // before exporting it (no unreachable world bytes leave the controller).
+                        NormalCombatWorld::restore(
+                            snapshot.clone(),
+                            &content.base,
+                            &content.opening,
+                            &content.encounter,
+                        )?;
+                        Some(NormalWorldSave {
+                            schema_version: NORMAL_WORLD_SAVE_SCHEMA_VERSION,
+                            opening,
+                            world: snapshot,
+                        })
+                    }
+                    (None, None) => None,
+                    _ => {
+                        return Err(SaveError::InvalidPayload {
+                            reason: "normal world fixture marker and embedded world disagree",
+                        });
+                    }
+                };
+                SimSavePayload {
+                    state: self.state.clone(),
+                    rules: None,
+                    hero: self.hero.clone(),
+                    foes: Vec::new(),
+                    pickups: Vec::new(),
+                    timers: self.timers.clone(),
+                    rng: self.rng.clone(),
+                    opening_pick_pending: self.opening_pick_pending,
+                    normal: Some(normal.clone()),
+                    normal_payload_kind: normal_world
+                        .as_ref()
+                        .map(|_| NormalPayloadKind::StagedCombat),
+                    normal_world,
+                }
+            }
         };
         // Never return a save state that the load path would reject: validate the complete
         // payload/header contract (state shape, RNG, safe bounded cooldown/rules, timer counters
@@ -1202,6 +1878,11 @@ impl Game {
                 reason: "normal save cannot load on the synthetic path",
             });
         }
+        if payload.normal_world.is_some() || payload.normal_payload_kind.is_some() {
+            return Err(SaveError::InvalidPayload {
+                reason: "normal world save cannot load on the synthetic path",
+            });
+        }
         check_schema_and_resume(&header)?;
         let expected =
             ContentVersion::new(SYNTHETIC_CONTENT_VERSION).expect("synthetic token non-empty");
@@ -1229,6 +1910,11 @@ impl Game {
         if payload.normal.is_some() {
             return Err(SaveError::InvalidPayload {
                 reason: "normal save requires load_normal_save with normal manifests",
+            });
+        }
+        if payload.normal_world.is_some() || payload.normal_payload_kind.is_some() {
+            return Err(SaveError::InvalidPayload {
+                reason: "normal world save requires load_normal_staged_save with normal manifests",
             });
         }
         check_schema_and_resume(&header)?;
@@ -1260,7 +1946,81 @@ impl Game {
                 reason: "normal save loader requires a normal save payload",
             });
         }
+        if payload.normal_world.is_some() || payload.normal_payload_kind.is_some() {
+            return Err(SaveError::InvalidPayload {
+                reason: "normal world save requires load_normal_staged_save with the verified encounter manifest",
+            });
+        }
         restore_normal_game(header, payload, &profile)
+    }
+
+    /// Load a Normal-mode save with the third verified encounter manifest.
+    ///
+    /// Migration policy:
+    /// - a save with `normal_world` and `normal_payload_kind` both absent (genuine legacy
+    ///   movement-only v1) resumes as the unchanged movement-only controller with no embedded
+    ///   world (never silently upgraded to combat);
+    /// - a save with `normal_world` present AND `normal_payload_kind = staged_combat` (explicit
+    ///   schema v2) rebuilds the bounded world through manifest-bound `NormalCombatWorld::restore`,
+    ///   preserving actors, half health, cooldowns, projectiles, gems, XP, timers and the single
+    ///   owned RNG streams.
+    ///
+    /// A staged-combat save whose `normal_world` was stripped (tag `staged_combat` without a
+    /// world), a world lacking the tag, a `null` tag with a world, an unknown tag or an unknown
+    /// `normal_payload_kind` field are all rejected typed. There is deliberately no migration
+    /// from a world-less payload into a combat world and no single-field downgrade from a
+    /// combat payload into the legacy movement-only controller.
+    ///
+    /// Limits of this marker (honest scope): `normal_payload_kind` is a structural coherence
+    /// tag, not a cryptographic authentication of the payload. If an untrusted caller strips
+    /// BOTH `normal_payload_kind` and `normal_world` from a tick-0/tick-1 save whose remaining
+    /// state is shape-identical to a genuine legacy movement-only save, those bytes are
+    /// intentionally accepted as legacy movement-only (there is no hash to tell them apart).
+    /// Post-progress combat payloads stripped of both fields still fail legacy reachability
+    /// validation; no run is silently upgraded into combat from a world-less payload.
+    ///
+    /// Foreign base/opening/encounter profiles, unknown schema fields, multi-skill masks and
+    /// stale/mismatched counts are rejected typed with no partial game constructed.
+    pub fn load_normal_staged_save(
+        save: SaveState<SimSavePayload>,
+        base_manifest: &ContentManifest,
+        opening_manifest: &ContentManifest,
+        encounter_manifest: &EncounterSliceManifest,
+    ) -> Result<Game, SaveError> {
+        let profile = NormalProfileIdentity::from_content(base_manifest, opening_manifest)
+            .map_err(SaveError::Content)?;
+        let (header, payload) = save.into_parts();
+        check_schema_and_resume(&header)?;
+        if payload.normal.is_none() {
+            return Err(SaveError::InvalidPayload {
+                reason: "normal save loader requires a normal save payload",
+            });
+        }
+        if payload.normal_world.is_none() {
+            if payload.normal_payload_kind.is_some() {
+                return Err(SaveError::InvalidPayload {
+                    reason: "normal_payload_kind staged_combat requires an embedded normal world payload",
+                });
+            }
+            // Genuine legacy v1 movement-only save (no kind, no world): explicit policy keeps
+            // it the unchanged movement-only controller.
+            return restore_normal_game(header, payload, &profile);
+        }
+        if payload.normal_payload_kind != Some(NormalPayloadKind::StagedCombat) {
+            return Err(SaveError::InvalidPayload {
+                reason: "embedded normal world payload requires explicit normal_payload_kind staged_combat",
+            });
+        }
+        restore_normal_world_game(
+            header,
+            payload,
+            &profile,
+            NormalGameContent {
+                base: base_manifest.clone(),
+                opening: opening_manifest.clone(),
+                encounter: encounter_manifest.clone(),
+            },
+        )
     }
 }
 
@@ -1433,6 +2193,8 @@ mod tests {
             rng: game.rng.clone(),
             opening_pick_pending: game.opening_pick_pending,
             normal,
+            normal_world: None,
+            normal_payload_kind: None,
         };
         mutate(&mut payload);
         let identity = SaveIdentity::new(
@@ -4368,6 +5130,9 @@ mod tests {
                 profile.max_life,
             ),
             mode: GameMode::Normal(normal),
+            normal_world: None,
+            normal_content: None,
+            normal_fixture: None,
         }
     }
 
