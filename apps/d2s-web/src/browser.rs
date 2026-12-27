@@ -62,6 +62,16 @@ thread_local! {
     static CONTEXT_LOST: RefCell<bool> = const { RefCell::new(false) };
 }
 
+/// Set the outward-facing label used for host failure status lines.
+pub(crate) fn set_active_route_label(label: &'static str) {
+    ACTIVE_ROUTE_LABEL.with(|slot| *slot.borrow_mut() = label);
+}
+
+/// Whether this page's WebGL context was lost (sticky for the page lifetime).
+pub(crate) fn context_lost() -> bool {
+    CONTEXT_LOST.with(|flag| *flag.borrow())
+}
+
 /// Installs the panic bridge: a bounded, redacted visible failure in
 /// `#shell-status`, rejection of the pending readiness signal and one bounded
 /// sanitized console diagnostic (never the raw panic text or a full stack).
@@ -73,7 +83,7 @@ pub fn start() {
     install_panic_bridge();
 }
 
-fn report_host_panic(raw: &str) {
+pub(crate) fn report_host_panic(raw: &str) {
     let safe = browser_diagnostic_with_limit(raw, MAX_HOST_FAILURE_CHARS);
     report_host_failure(&safe);
 }
@@ -85,7 +95,7 @@ fn report_host_panic(raw: &str) {
 /// `run()` keeps the bounded visible failure channel active. The console
 /// receives only the same bounded, path/digest-redacted diagnostic — never
 /// the raw panic payload or JavaScript stack.
-fn install_panic_bridge() {
+pub(crate) fn install_panic_bridge() {
     std::panic::set_hook(Box::new(|info| {
         let raw = info.to_string();
         let safe = browser_diagnostic_with_limit(&raw, MAX_HOST_FAILURE_CHARS);
@@ -273,7 +283,7 @@ async fn start_validated_scene(
 }
 
 /// Install the host readiness hooks/plugin on the app before it runs.
-fn install_host_readiness(
+pub(crate) fn install_host_readiness(
     app: &mut d2s_bevy::App,
     require_classic_scene: bool,
 ) -> Result<(), ClassicBootstrapError> {
@@ -291,7 +301,7 @@ fn install_host_readiness(
 /// Probe that the target canvas can create a WebGL2 context before starting
 /// the wasm Bevy app, so a blocked/disabled graphics stack fails visibly with a
 /// typed error instead of a wgpu surface panic or a black canvas.
-fn preflight_webgl2() -> Result<(), ClassicBootstrapError> {
+pub(crate) fn preflight_webgl2() -> Result<(), ClassicBootstrapError> {
     let window = browser_window()?;
     let document = window
         .document()
@@ -324,7 +334,7 @@ fn preflight_webgl2() -> Result<(), ClassicBootstrapError> {
 
 /// Register a promise resolved by the app's readiness system or rejected by
 /// the panic hook / readiness timeout.
-fn register_host_signal() -> Promise {
+pub(crate) fn register_host_signal() -> Promise {
     HOST_FAILURE_LATCH.with(|latch| *latch.borrow_mut() = None);
     Promise::new(&mut |resolve: Function, reject: Function| {
         HOST_SIGNAL.with(|cell| {
@@ -340,11 +350,11 @@ fn register_host_signal() -> Promise {
 /// The host failure reported since the readiness signal was registered, if
 /// any. A failure that races the readiness resolution still prevents the
 /// continuation from publishing ready state or hiding the status.
-fn host_failure_latched() -> Option<String> {
+pub(crate) fn host_failure_latched() -> Option<String> {
     HOST_FAILURE_LATCH.with(|latch| latch.borrow().clone())
 }
 
-fn signal_host_ready() {
+pub(crate) fn signal_host_ready() {
     HOST_SIGNAL.with(|cell| {
         let mut slot = cell.borrow_mut();
         if let Some(signal) = slot.as_mut()
@@ -363,7 +373,7 @@ fn signal_host_ready() {
 /// settled, so post-ready panics, AppExit errors, renderer loss and WebGL
 /// context loss can never leave stale success attributes or a silent black
 /// canvas.
-fn report_host_failure(raw: &str) {
+pub(crate) fn report_host_failure(raw: &str) {
     let detail = browser_diagnostic_with_limit(raw, MAX_HOST_FAILURE_CHARS);
     HOST_FAILURE_LATCH.with(|latch| {
         if latch.borrow().is_none() {
@@ -389,7 +399,7 @@ fn report_host_failure(raw: &str) {
 
 /// Remove every readiness/prepared/started diagnostic attribute from the
 /// canvas so a failed or lost renderer never claims a ready presentation.
-fn clear_scene_attributes() {
+pub(crate) fn clear_scene_attributes() {
     const ATTRIBUTES: &[&str] = &[
         "data-classic-prepared",
         "data-classic-visual-map-version",
@@ -411,6 +421,9 @@ fn clear_scene_attributes() {
     for name in ATTRIBUTES {
         let _ = canvas.remove_attribute(name);
     }
+    for name in crate::protocol::NORMAL_DATASET_ATTRIBUTES {
+        let _ = canvas.remove_attribute(name);
+    }
 }
 
 /// Attach WebGL context lifecycle listeners to the real `#bevy` canvas.
@@ -421,7 +434,7 @@ fn clear_scene_attributes() {
 /// stale ready state can survive a black canvas. `webglcontextrestored`
 /// surfaces an explicit state and never silently revives stale readiness; an
 /// explicit page reload rebuilds the renderer and Classic scene from scratch.
-fn install_context_listeners() -> Result<(), ClassicBootstrapError> {
+pub(crate) fn install_context_listeners() -> Result<(), ClassicBootstrapError> {
     // Listeners are process-global per canvas for this single-route page;
     // re-installing would drop the retained closures while leaving the old JS
     // callbacks attached.
@@ -450,8 +463,13 @@ fn install_context_listeners() -> Result<(), ClassicBootstrapError> {
         // remains explicitly not-ready until the page is rebuilt.
         event.prevent_default();
         CONTEXT_LOST.with(|flag| *flag.borrow_mut() = true);
-        let _ = lost_canvas.set_attribute("data-classic-context-lost", "true");
         report_host_failure("WebGL context lost; the Classic renderer is unavailable");
+        let _ = lost_canvas.set_attribute("data-classic-context-lost", "true");
+        let is_normal_route =
+            ACTIVE_ROUTE_LABEL.with(|label| *label.borrow()) == crate::NORMAL_STATUS_LABEL;
+        if is_normal_route {
+            let _ = lost_canvas.set_attribute("data-normal-context-lost", "true");
+        }
     });
     let restored_canvas = canvas;
     let restored_listener = Closure::<dyn FnMut(Event)>::new(move |_event: Event| {
@@ -460,6 +478,7 @@ fn install_context_listeners() -> Result<(), ClassicBootstrapError> {
             return;
         }
         let _ = restored_canvas.remove_attribute("data-classic-context-lost");
+        let _ = restored_canvas.remove_attribute("data-normal-context-lost");
         clear_scene_attributes();
         let detail =
             "WebGL context was restored after loss; reload the page to rebuild the presentation";
@@ -502,7 +521,10 @@ fn notify_js_failure(detail: &str) {
     }
 }
 
-async fn await_host_ready(promise: Promise, limit_ms: u32) -> Result<(), ClassicBootstrapError> {
+pub(crate) async fn await_host_ready(
+    promise: Promise,
+    limit_ms: u32,
+) -> Result<(), ClassicBootstrapError> {
     // Bounded failure timeout: if neither a readiness signal nor a panic
     // arrives, fail visibly instead of leaving the page waiting forever.
     schedule_host_timeout(limit_ms);
@@ -565,13 +587,13 @@ fn browser_window() -> Result<web_sys::Window, ClassicBootstrapError> {
     })
 }
 
-fn document_element(id: &str) -> Option<web_sys::Element> {
+pub(crate) fn document_element(id: &str) -> Option<web_sys::Element> {
     let window = web_sys::window()?;
     let document = window.document()?;
     document.get_element_by_id(id)
 }
 
-fn set_status(text: &str) {
+pub(crate) fn set_status(text: &str) {
     let Some(element) = document_element(STATUS_ELEMENT_ID) else {
         return;
     };
@@ -581,7 +603,7 @@ fn set_status(text: &str) {
     element.set_text_content(Some(text));
 }
 
-fn hide_status() -> Result<(), ClassicBootstrapError> {
+pub(crate) fn hide_status() -> Result<(), ClassicBootstrapError> {
     let Some(element) = document_element(STATUS_ELEMENT_ID) else {
         return Err(ClassicBootstrapError::BrowserEnvironment {
             reason: "status element #shell-status is missing",
@@ -596,7 +618,7 @@ fn hide_status() -> Result<(), ClassicBootstrapError> {
     Ok(())
 }
 
-fn set_canvas_attribute(name: &str, value: &str) -> Result<(), ClassicBootstrapError> {
+pub(crate) fn set_canvas_attribute(name: &str, value: &str) -> Result<(), ClassicBootstrapError> {
     let Some(canvas) = document_element(CANVAS_ELEMENT_ID) else {
         return Err(ClassicBootstrapError::BrowserEnvironment {
             reason: "canvas element #bevy is missing",
@@ -640,7 +662,7 @@ fn write_scene_attributes(
     Ok(())
 }
 
-fn now_ms() -> f64 {
+pub(crate) fn now_ms() -> f64 {
     web_sys::window()
         .and_then(|window| window.performance())
         .map(|performance| performance.now())
@@ -653,7 +675,7 @@ fn now_ms() -> f64 {
 /// typed error. Content-Length is checked before allocating any payload
 /// buffer; when the header is absent the streamed chunks are budget-checked in
 /// `u64` arithmetic before each chunk is cloned into Rust memory.
-async fn fetch_bounded(
+pub(crate) async fn fetch_bounded(
     url_path: &str,
     expected_mime: ExpectedMime,
     max_bytes: u64,

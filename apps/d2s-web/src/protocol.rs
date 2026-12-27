@@ -1029,13 +1029,59 @@ pub(crate) fn checked_chunk_total(current: u64, chunk_len: u64, max_bytes: u64) 
     (total <= max_bytes).then_some(total)
 }
 
+/// DOM element id of the validated Normal HUD text node.
+#[allow(dead_code)]
+pub(crate) const NORMAL_HUD_ELEMENT_ID: &str = "normal-hud";
+
+/// Every `data-normal-*` canvas diagnostic attribute written by the Normal
+/// browser runtime. Faults, context loss and panics clear this exact set so a
+/// failed/lost renderer can never keep stale readiness metadata.
+#[allow(dead_code)]
+pub(crate) const NORMAL_DATASET_ATTRIBUTES: &[&str] = &[
+    "data-normal-ready",
+    "data-normal-screen",
+    "data-normal-tick",
+    "data-normal-ui-revision",
+    "data-normal-snapshot-seq",
+    "data-normal-session",
+    "data-normal-context-lost",
+    "data-normal-started",
+    "data-normal-pack-files",
+    "data-normal-pack-bytes",
+    "data-normal-provenance-bytes",
+];
+
+/// Matching HTML `dataset` camelCase keys cleared by the page failure bridge.
+#[allow(dead_code)]
+pub(crate) const NORMAL_DATASET_KEYS: &[&str] = &[
+    "normalReady",
+    "normalScreen",
+    "normalTick",
+    "normalUiRevision",
+    "normalSnapshotSeq",
+    "normalSession",
+    "normalContextLost",
+    "normalStarted",
+    "normalPackFiles",
+    "normalPackBytes",
+    "normalProvenanceBytes",
+];
+
 /// Public bootstrap contract constants checked by native tests and the HTML
 /// bootstrap. They are document constants, not hidden transport budgets;
 /// staged file budgets always come from the live plan.
 #[allow(dead_code)]
-pub(crate) const fn _protocol_references() -> (&'static str, &'static str, &'static str, u32, u32) {
+pub(crate) const fn _protocol_references() -> (
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    u32,
+    u32,
+) {
     (
         CLASSIC_STATUS_LABEL,
+        crate::NORMAL_STATUS_LABEL,
         PACK_PROVENANCE_URL_PATH,
         PACK_URL_PREFIX,
         REQUEST_TIMEOUT_MS,
