@@ -67,12 +67,22 @@
 //!   acceptance; the bounded Classic live scene still decides its own profile
 //!   compatibility explicitly;
 //! - no opening-card pick is converted into a skill cast, and no wall clock,
-//!   renderer state, Bevy dependency or host tick loop is introduced.
+//!   renderer state, Bevy dependency or host tick loop is introduced;
+//! - [`publish_normal_presentation_with_combat_status`] (or the equivalent
+//!   controller method) optionally pairs the same immutable presentation step
+//!   and sidecar facts with the validated read-only [`NormalCombatStatus`]
+//!   captured from the *same* immutable `GameView` borrow before publication.
+//!   It requires an active bounded Normal combat world and fails typed before
+//!   publication otherwise (`NormalStatusError::NoActiveBoundedWorld` for the
+//!   movement-only slice), never defaulting status facts; the legacy factory
+//!   above remains legal for its existing no-active-bounded-world baseline and
+//!   both factories publish the same sealed frame bytes for the same state.
 
+use std::fmt;
 use std::sync::Arc;
 
 use d2s_client_api::{FrameBody, GenerationId, PublishedFrame, SessionId, SnapshotId, Tick};
-use d2s_sim::game::{GameModeKind, LevelUpOffer, NormalFixtureOpening};
+use d2s_sim::game::{GameModeKind, GameView, LevelUpOffer, NormalFixtureOpening};
 use d2s_sim::movement::MotionStage;
 use d2s_sim::normal_world::NormalWorldScenarioKind;
 use d2s_sim::opening::OpeningSkill;
@@ -82,6 +92,7 @@ use crate::host::{NormalController, NormalHostError};
 use crate::normal_projection::{
     NormalAnimationFacts, NormalProjectionError, frame_meta as capture_frame_meta,
 };
+use crate::normal_status::{NormalCombatStatus, NormalStatusError};
 
 /// Read-only hero motion fact captured from the same authoritative view as the
 /// paired sealed frame. `stage` is copied verbatim from
@@ -360,6 +371,182 @@ impl NormalController {
     }
 }
 
+impl NormalController {
+    /// Bounded Normal presentation companion factory method. Equivalent to
+    /// [`publish_normal_presentation_with_combat_status`]; see that function
+    /// and the module docs for the same-view status capture, typed status
+    /// failure before publication and existing publication-error semantics.
+    pub fn publish_presentation_step_with_combat_status(
+        &mut self,
+    ) -> Result<NormalCombatPresentationStep, NormalCombatPresentationError> {
+        publish_normal_presentation_with_combat_status(self)
+    }
+}
+
+/// Typed failure of the bounded Normal presentation + combat-status companion
+/// factory.
+///
+/// The two variants keep the failure source explicit:
+/// - [`Self::Host`] is an existing Normal host presentation failure (wrong
+///   mode, projection/publication error or defensive metadata mismatch);
+/// - [`Self::Status`] is the validated bounded combat-status failure (for
+///   example [`NormalStatusError::NoActiveBoundedWorld`] for the movement-only
+///   Normal slice), reported before any frame is published. A status failure
+///   is never replaced with default zero/full-mana/learned-skill facts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NormalCombatPresentationError {
+    Host(NormalHostError),
+    Status(NormalStatusError),
+}
+
+impl fmt::Display for NormalCombatPresentationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Host(error) => write!(f, "bounded Normal presentation host failed: {error}"),
+            Self::Status(error) => write!(
+                f,
+                "bounded Normal presentation combat status failed: {error}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for NormalCombatPresentationError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Host(error) => Some(error),
+            Self::Status(error) => Some(error),
+        }
+    }
+}
+
+impl From<NormalHostError> for NormalCombatPresentationError {
+    fn from(error: NormalHostError) -> Self {
+        Self::Host(error)
+    }
+}
+
+impl From<NormalStatusError> for NormalCombatPresentationError {
+    fn from(error: NormalStatusError) -> Self {
+        Self::Status(error)
+    }
+}
+
+/// Immutable paired bounded Normal presentation companion: one sealed
+/// [`NormalPresentationStep`] plus the validated [`NormalCombatStatus`]
+/// captured from the *same* immutable authoritative `GameView` in one factory
+/// call before publication.
+///
+/// All fields are private and the type has no public constructor: the only way
+/// to obtain one is [`publish_normal_presentation_with_combat_status`] (or the
+/// equivalent controller method). The status therefore cannot be paired with a
+/// different snapshot/tick or forged separately; consumers read the frame,
+/// sidecar facts and status only through the read-only getters or
+/// [`Self::into_parts`].
+#[derive(Clone, Debug)]
+pub struct NormalCombatPresentationStep {
+    presentation: NormalPresentationStep,
+    status: NormalCombatStatus,
+}
+
+impl NormalCombatPresentationStep {
+    /// The immutable sealed frame paired with this step's status.
+    pub fn frame(&self) -> &Arc<PublishedFrame> {
+        self.presentation.frame()
+    }
+
+    /// The underlying paired presentation step captured from the same
+    /// authoritative view.
+    pub fn presentation(&self) -> &NormalPresentationStep {
+        &self.presentation
+    }
+
+    /// The validated bounded combat status captured from the same immutable
+    /// authoritative view as the sealed frame.
+    pub const fn status(&self) -> &NormalCombatStatus {
+        &self.status
+    }
+
+    /// Consume the companion and return its two immutable read-only parts: the
+    /// paired presentation step and its same-view combat status.
+    pub fn into_parts(self) -> (NormalPresentationStep, NormalCombatStatus) {
+        (self.presentation, self.status)
+    }
+
+    /// Consume the companion and return its paired presentation step.
+    pub fn into_presentation(self) -> NormalPresentationStep {
+        self.presentation
+    }
+
+    /// Consume the companion and return its immutable sealed frame.
+    pub fn into_frame(self) -> Arc<PublishedFrame> {
+        self.presentation.into_frame()
+    }
+
+    /// Exact paired session identity (equals the sealed frame header snapshot
+    /// session).
+    pub const fn session(&self) -> SessionId {
+        self.presentation.session()
+    }
+
+    /// Exact paired generation identity (equals the sealed frame header
+    /// snapshot generation).
+    pub const fn generation(&self) -> GenerationId {
+        self.presentation.generation()
+    }
+
+    /// Exact paired snapshot sequence (strictly positive; equals the sealed
+    /// frame header snapshot sequence).
+    pub const fn snapshot_seq(&self) -> u64 {
+        self.presentation.snapshot_seq()
+    }
+
+    /// Exact paired snapshot identity.
+    pub const fn snapshot(&self) -> SnapshotId {
+        self.presentation.snapshot()
+    }
+
+    /// Exact paired authoritative tick (equals the sealed frame header tick).
+    pub const fn tick(&self) -> Tick {
+        self.presentation.tick()
+    }
+
+    /// Captured authoritative hero motion stage facts.
+    pub const fn hero_motion(&self) -> NormalHeroMotionFacts {
+        self.presentation.hero_motion()
+    }
+
+    /// The actual bounded staged-fixture marker, or `None` when no staged
+    /// Normal world is active.
+    pub const fn fixture(&self) -> Option<NormalStagedFixtureFacts> {
+        self.presentation.fixture()
+    }
+
+    /// The explicit closed opening-offer state paired with this frame.
+    pub const fn opening_offer(&self) -> &NormalOpeningOfferFacts {
+        self.presentation.opening_offer()
+    }
+
+    /// The actual displayed `OpeningFirstPick` cards, or `None` when no
+    /// supported opening offer is displayed.
+    pub fn opening_choices(&self) -> Option<&NormalOpeningChoiceFacts> {
+        self.presentation.opening_choices()
+    }
+
+    /// Validate that this companion's sealed frame, sidecar identity and
+    /// snapshot/tick identity match an expected snapshot/tick, exactly as
+    /// [`NormalPresentationStep::validate_expected_identity`]. The paired
+    /// status was captured from that same view.
+    pub fn validate_expected_identity(
+        &self,
+        expected_snapshot: SnapshotId,
+        expected_tick: Tick,
+    ) -> Result<(), NormalHostError> {
+        self.presentation
+            .validate_expected_identity(expected_snapshot, expected_tick)
+    }
+}
+
 /// Publish the current authoritative Normal view as one paired presentation
 /// step: the sealed `Arc<PublishedFrame>` returned by
 /// `NormalController::publish_frame(&NormalAnimationFacts::new())` plus typed
@@ -391,33 +578,92 @@ pub fn publish_normal_presentation(
     // call below cannot observe a split view.
     let captured = {
         let view = controller.view();
-        if view.mode() != GameModeKind::Normal || !view.is_normal() {
-            return Err(NormalHostError::WrongMode { found: view.mode() });
-        }
-        let meta = capture_frame_meta(&view).map_err(map_frame_meta_error)?;
-        let normal = view.normal().ok_or(NormalHostError::Projection(
-            NormalProjectionError::MissingNormalState,
-        ))?;
-        let hero_motion = NormalHeroMotionFacts::from_stage(normal.movement.stage());
-        let fixture = view.normal_staged_fixture().map(|projection| {
-            NormalStagedFixtureFacts::new(
-                projection.scenario,
-                projection.staged_fixture,
-                projection.opening,
-            )
-        });
-        let ui_projection = view.ui_projection();
-        let ui_revision = ui_projection.revision.get();
-        let opening_offer = opening_offer_from_screen(&ui_projection.screen)?;
-        CapturedFacts {
-            meta,
-            ui_revision,
-            hero_motion,
-            fixture,
-            opening_offer,
-        }
+        capture_presentation_facts(&view)?
     };
+    publish_captured_presentation(controller, captured)
+}
 
+/// Bounded Normal presentation companion factory: returns one immutable
+/// [`NormalCombatPresentationStep`] pairing the exact sealed frame and sidecar
+/// facts of [`publish_normal_presentation`] with the validated
+/// [`NormalCombatStatus`] captured from the *same* immutable authoritative
+/// `GameView` borrow before publication.
+///
+/// Scope and failure contract:
+/// - requires an active bounded Normal combat world; the movement-only Normal
+///   slice (and any other view for which the existing validated
+///   [`NormalCombatStatus::from_view`] fails) is rejected typed with
+///   [`NormalCombatPresentationError::Status`] **before** any publication
+///   call. No frame is emitted, the last published frame and controller
+///   publication history/state are unchanged, and status is never defaulted or
+///   discarded;
+/// - existing presentation failures (wrong mode, projection/publication errors,
+///   defensive post-publish metadata mismatches) are surfaced unchanged as
+///   [`NormalCombatPresentationError::Host`]; the legacy factory's behavior,
+///   including its legal movement-only/`NoActiveBoundedWorld` acceptance, is
+///   unchanged;
+/// - publication commits through the existing `publish_frame` path exactly as
+///   the legacy factory does; the defensive post-publish metadata checks do
+///   not claim to roll back an already-published frame on mismatch. Status is
+///   validated before publication so a status failure cannot emit a frame;
+/// - no authority, clock, RNG, input, UI revision, save bytes or frame
+///   schema/payload rules change: reading status and the companion facts is
+///   strictly read-only and the published frame is identical to the legacy
+///   factory's frame from the same authoritative state.
+pub fn publish_normal_presentation_with_combat_status(
+    controller: &mut NormalController,
+) -> Result<NormalCombatPresentationStep, NormalCombatPresentationError> {
+    // Capture both the existing presentation facts and the validated bounded
+    // combat status from the exact same immutable authoritative borrow, before
+    // any publication call can change presentation history.
+    let (captured, status) = {
+        let view = controller.view();
+        let captured =
+            capture_presentation_facts(&view).map_err(NormalCombatPresentationError::Host)?;
+        let status =
+            NormalCombatStatus::from_view(&view).map_err(NormalCombatPresentationError::Status)?;
+        (captured, status)
+    };
+    let presentation = publish_captured_presentation(controller, captured)
+        .map_err(NormalCombatPresentationError::Host)?;
+    Ok(NormalCombatPresentationStep {
+        presentation,
+        status,
+    })
+}
+
+fn capture_presentation_facts(view: &GameView<'_>) -> Result<CapturedFacts, NormalHostError> {
+    if view.mode() != GameModeKind::Normal || !view.is_normal() {
+        return Err(NormalHostError::WrongMode { found: view.mode() });
+    }
+    let meta = capture_frame_meta(view).map_err(map_frame_meta_error)?;
+    let normal = view.normal().ok_or(NormalHostError::Projection(
+        NormalProjectionError::MissingNormalState,
+    ))?;
+    let hero_motion = NormalHeroMotionFacts::from_stage(normal.movement.stage());
+    let fixture = view.normal_staged_fixture().map(|projection| {
+        NormalStagedFixtureFacts::new(
+            projection.scenario,
+            projection.staged_fixture,
+            projection.opening,
+        )
+    });
+    let ui_projection = view.ui_projection();
+    let ui_revision = ui_projection.revision.get();
+    let opening_offer = opening_offer_from_screen(&ui_projection.screen)?;
+    Ok(CapturedFacts {
+        meta,
+        ui_revision,
+        hero_motion,
+        fixture,
+        opening_offer,
+    })
+}
+
+fn publish_captured_presentation(
+    controller: &mut NormalController,
+    captured: CapturedFacts,
+) -> Result<NormalPresentationStep, NormalHostError> {
     // Publication delegates entirely to the existing public Normal controller
     // path with empty animation facts: hero animation stays the authoritative
     // typed Unavailable(HeroAnimationNotModelled), while verified Attack actors

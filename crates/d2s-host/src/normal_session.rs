@@ -80,15 +80,30 @@
 //! controller at the state its earlier stages reached, touches only publication
 //! state atomically and retries on a later window.
 //!
+//! Optional bounded combat-status presentation is an explicit opt-in
+//! ([`NormalSession::enable_bounded_combat_status_presentation`] or
+//! [`NormalSession::advance_window_bounded`]). The default session path,
+//! outcome type, timing, input/cohort/clock behavior and legacy no-active-world
+//! acceptance above are unchanged when the opt-in is absent. When opted in,
+//! each actually published frame is produced through
+//! [`publish_normal_presentation_with_combat_status`] so the same immutable
+//! authoritative view supplies the sealed frame and the validated bounded
+//! status; quiet windows publish nothing and return no new status, and
+//! unavailable bounded status fails typed (`NormalSessionError::BoundedPresentation`)
+//! before any window stage or authority mutation.
+//!
 //! Ownership and input policy:
 //! - All new state in [`NormalSession`] is presentation bookkeeping (the last
-//!   published tick and UI revision plus the first-publication marker). No
-//!   authoritative mirror, no unbounded history and no retained frame buffers
-//!   live in the session; each returned [`NormalPresentationStep`] is moved to
-//!   the caller for its own bounded `FrameCursor` accept flow. The existing
-//!   host recovery hint (`keyframe_requested` / `presentation_epoch`) belongs
-//!   to the adopted `NormalController`; adoption sets it once so the first
-//!   publication is guaranteed to be a complete keyframe.
+//!   published tick and UI revision plus the first-publication marker, the
+//!   explicit bounded-status opt-in flag and, only for opted-in sessions, a
+//!   clone of the latest validated companion holding the last sealed frame for
+//!   [`NormalSession::latest_combat_presentation`]). No authoritative mirror,
+//!   no unbounded history and no retained frame history live in the session;
+//!   each returned step is moved to the caller for its own bounded
+//!   `FrameCursor` accept flow. The existing host recovery hint
+//!   (`keyframe_requested` / `presentation_epoch`) belongs to the adopted
+//!   `NormalController`; adoption sets it once so the first publication is
+//!   guaranteed to be a complete keyframe.
 //! - Inputs are logical and explicit: a caller enqueues an already-built
 //!   [`NormalCommandInput`] (movement/opening-card choice with the UI revision
 //!   captured at the actual UI event, not a wall-clock stamp), or applies a
@@ -129,8 +144,12 @@ use crate::normal_input::{
     NormalCommandInput, NormalHostTransition, NormalInputError, NormalInputOutcome,
     NormalLiveInputReceiver,
 };
-use crate::normal_presentation::{NormalPresentationStep, publish_normal_presentation};
+use crate::normal_presentation::{
+    NormalCombatPresentationError, NormalCombatPresentationStep, NormalPresentationStep,
+    publish_normal_presentation, publish_normal_presentation_with_combat_status,
+};
 use crate::normal_projection::NormalFrameMeta;
+use crate::normal_status::{NormalStatusError, normal_combat_status};
 
 /// One ordered application-level Normal session action.
 ///
@@ -207,6 +226,14 @@ pub enum NormalSessionError {
     /// window committed; publisher history, the last sealed frame and the
     /// session presentation cursor are unchanged, and no stale step is returned.
     Presentation(NormalHostError),
+    /// Opted-in bounded combat-status presentation failed. The exact
+    /// [`NormalCombatPresentationError`] is preserved distinctly: a bounded
+    /// status failure (for example
+    /// [`NormalStatusError::NoActiveBoundedWorld`]) is never flattened into a
+    /// host error or replaced with default facts, and an existing host
+    /// publication error stays wrapped in its original form inside
+    /// [`NormalCombatPresentationError::Host`].
+    BoundedPresentation(NormalCombatPresentationError),
 }
 
 impl fmt::Display for NormalSessionError {
@@ -218,6 +245,9 @@ impl fmt::Display for NormalSessionError {
             }
             Self::Advance(error) => write!(f, "normal session host frame failed: {error}"),
             Self::Presentation(error) => write!(f, "normal session presentation failed: {error}"),
+            Self::BoundedPresentation(error) => {
+                write!(f, "normal session bounded presentation failed: {error}")
+            }
         }
     }
 }
@@ -228,6 +258,7 @@ impl std::error::Error for NormalSessionError {
             Self::Input(error) => Some(error),
             Self::BetweenTick(error) | Self::Advance(error) => Some(error),
             Self::Presentation(error) => Some(error),
+            Self::BoundedPresentation(error) => Some(error),
         }
     }
 }
@@ -241,6 +272,12 @@ impl From<NormalInputError> for NormalSessionError {
 impl From<NormalHostError> for NormalSessionError {
     fn from(error: NormalHostError) -> Self {
         Self::Presentation(error)
+    }
+}
+
+impl From<NormalCombatPresentationError> for NormalSessionError {
+    fn from(error: NormalCombatPresentationError) -> Self {
+        Self::BoundedPresentation(error)
     }
 }
 
@@ -263,6 +300,73 @@ pub struct NormalSessionAdvance {
     /// revision and keyframe hint were unchanged since the last publication.
     /// Ownership is moved to the caller for its own `FrameCursor` accept flow.
     pub presentation: Option<NormalPresentationStep>,
+}
+
+/// Validated outcome of one opted-in bounded-status Normal session window.
+///
+/// All fields are private and only the session can construct one: the sealed
+/// frame, window stage outcomes and optional same-view
+/// [`NormalCombatPresentationStep`] come from one coherent
+/// [`NormalSession::advance_window_bounded`] call. `combat_presentation` is
+/// `Some` exactly when this window actually published a new paired frame, and
+/// `None` when the unchanged tick/UI revision and keyframe hint required no
+/// publication (no frame is manufactured merely to expose status). Consumers
+/// read the fields through read-only getters; they cannot assemble a mismatched
+/// status/step pair or write a forged status into this outcome.
+#[derive(Debug)]
+pub struct NormalSessionCombatAdvance {
+    input: NormalInputOutcome,
+    between_tick: Option<BetweenTickOutcome>,
+    frame: HostFrameOutcome,
+    combat_presentation: Option<NormalCombatPresentationStep>,
+}
+
+impl NormalSessionCombatAdvance {
+    /// Canonical input admission outcome for this window.
+    pub fn input(&self) -> &NormalInputOutcome {
+        &self.input
+    }
+
+    /// Between-tick opening-card resolution outcome, when one occurred.
+    pub fn between_tick(&self) -> Option<&BetweenTickOutcome> {
+        self.between_tick.as_ref()
+    }
+
+    /// Canonical host-frame advance outcome for this window.
+    pub fn frame(&self) -> &HostFrameOutcome {
+        &self.frame
+    }
+
+    /// The paired sealed presentation frame produced by this window, if any.
+    pub fn presentation(&self) -> Option<&NormalPresentationStep> {
+        self.combat_presentation
+            .as_ref()
+            .map(NormalCombatPresentationStep::presentation)
+    }
+
+    /// The validated bounded presentation companion captured from the exact
+    /// same immutable authoritative view as this window's published sealed
+    /// frame, or `None` when this window published no new frame.
+    pub fn combat_presentation(&self) -> Option<&NormalCombatPresentationStep> {
+        self.combat_presentation.as_ref()
+    }
+
+    /// Consume the outcome into its component read-only values in chain order.
+    pub fn into_parts(
+        self,
+    ) -> (
+        NormalInputOutcome,
+        Option<BetweenTickOutcome>,
+        HostFrameOutcome,
+        Option<NormalCombatPresentationStep>,
+    ) {
+        (
+            self.input,
+            self.between_tick,
+            self.frame,
+            self.combat_presentation,
+        )
+    }
 }
 
 /// Minimal presentation-only change cursor: the authoritative tick and UI
@@ -294,6 +398,8 @@ pub struct NormalSession {
     input: NormalLiveInputReceiver,
     clock: HostFrameAccumulator,
     last_published: Option<PublishedCursor>,
+    bounded_combat_status: bool,
+    latest_combat_presentation: Option<NormalCombatPresentationStep>,
 }
 
 impl NormalSession {
@@ -346,6 +452,8 @@ impl NormalSession {
             input: NormalLiveInputReceiver::new(),
             clock: HostFrameAccumulator::new(),
             last_published: None,
+            bounded_combat_status: false,
+            latest_combat_presentation: None,
         })
     }
 
@@ -502,6 +610,41 @@ impl NormalSession {
         self.controller.presentation_epoch()
     }
 
+    /// Explicitly opt this session into bounded combat-status presentation.
+    ///
+    /// The current authoritative read-only view is validated with
+    /// [`normal_combat_status`] first. Only when bounded status is actually
+    /// available does the session enable the opt-in flag; a status failure
+    /// (for example [`NormalStatusError::NoActiveBoundedWorld`] for the
+    /// movement-only Normal slice) is returned typed while leaving the opt-in
+    /// state, controller, clock, input queue, ledger, RNG and publication
+    /// history unchanged. No frame is published by this call and no
+    /// default/zero/full-mana/known-skill status is invented.
+    ///
+    /// Once enabled, [`Self::advance_window`] publishes through the validated
+    /// bounded companion and stores the latest companion for
+    /// [`Self::latest_combat_presentation`], and
+    /// [`Self::advance_window_bounded`] additionally returns the companion for
+    /// the exact window that published it.
+    pub fn enable_bounded_combat_status_presentation(&mut self) -> Result<(), NormalStatusError> {
+        normal_combat_status(&self.controller.view())?;
+        self.bounded_combat_status = true;
+        Ok(())
+    }
+
+    /// Whether this session was explicitly opted into bounded combat-status
+    /// presentation. Default is `false`.
+    pub fn bounded_combat_status_presentation_enabled(&self) -> bool {
+        self.bounded_combat_status
+    }
+
+    /// Immutable companion captured from the exact same authoritative view as
+    /// the last sealed frame published by this opted-in session, or `None`
+    /// before any opted-in publication or for default legacy sessions.
+    pub fn latest_combat_presentation(&self) -> Option<&NormalCombatPresentationStep> {
+        self.latest_combat_presentation.as_ref()
+    }
+
     /// Drive one coherent application window in the fixed chain order:
     /// input admission -> between-tick opening pick resolution -> canonical
     /// host-frame advance -> paired publication when needed.
@@ -531,6 +674,94 @@ impl NormalSession {
         &mut self,
         frame_seconds: f64,
     ) -> Result<NormalSessionAdvance, NormalSessionError> {
+        if self.bounded_combat_status {
+            // An opted-in session validates bounded status before any stage so
+            // an unavailable status never mutates authority or publication
+            // history. When available, the returned status is still captured
+            // only by the bounded factory at actual publication.
+            self.validate_opted_in_status()?;
+        }
+        let (input, between_tick, frame) = self.run_window_stages(frame_seconds)?;
+        let presentation = if self.bounded_combat_status {
+            self.publish_bounded_if_needed()?
+                .map(NormalCombatPresentationStep::into_presentation)
+        } else {
+            self.publish_if_needed()?
+        };
+        Ok(NormalSessionAdvance {
+            input,
+            between_tick,
+            frame,
+            presentation,
+        })
+    }
+
+    /// Opt-in bounded-status window producer: identical stage chain, timing,
+    /// input admission, between-tick resolution, canonical clock, publication
+    /// trigger and authority behavior as [`Self::advance_window`], but every
+    /// actually published frame is paired with the validated
+    /// [`NormalCombatPresentationStep`] captured from the same immutable
+    /// authoritative view before publication via
+    /// [`publish_normal_presentation_with_combat_status`].
+    ///
+    /// Bounded status availability is validated read-only before any window stage
+    /// runs. If that pre-validation fails, the typed `BoundedPresentation` error
+    /// preserves the opt-in state, controller, clock, input queue, ledger, RNG and
+    /// last published companion, and no frame is emitted. Otherwise, earlier input
+    /// and tick stages may commit before a bounded publication failure. Such a
+    /// failure returns the exact typed error without emitting the failed frame,
+    /// but does not roll back those earlier stages or an already-published frame;
+    /// the presentation cursor and last accepted companion remain unchanged.
+    /// Defensive post-publish checks likewise do not undo a committed frame.
+    /// Calling this method on a bounded Normal world marks the session opted in on
+    /// successful pre-validation; a movement-only session remains default/legacy
+    /// and fails typed with [`NormalStatusError::NoActiveBoundedWorld`].
+    ///
+    /// A window that changes nothing (same tick/UI revision and no requested
+    /// keyframe) returns `combat_presentation() == None` and publishes no frame
+    /// merely to expose status.
+    pub fn advance_window_bounded(
+        &mut self,
+        frame_seconds: f64,
+    ) -> Result<NormalSessionCombatAdvance, NormalSessionError> {
+        // Validate bounded status availability before any stage/authority
+        // mutation. The returned status is never taken from this pre-check;
+        // it comes from the bounded companion at actual publication.
+        normal_combat_status(&self.controller.view()).map_err(|error| {
+            NormalSessionError::BoundedPresentation(NormalCombatPresentationError::Status(error))
+        })?;
+        self.bounded_combat_status = true;
+        let (input, between_tick, frame) = self.run_window_stages(frame_seconds)?;
+        let combat_presentation = self.publish_bounded_if_needed()?;
+        Ok(NormalSessionCombatAdvance {
+            input,
+            between_tick,
+            frame,
+            combat_presentation,
+        })
+    }
+
+    fn validate_opted_in_status(&self) -> Result<(), NormalSessionError> {
+        normal_combat_status(&self.controller.view())
+            .map(|_| ())
+            .map_err(|error| {
+                NormalSessionError::BoundedPresentation(NormalCombatPresentationError::Status(
+                    error,
+                ))
+            })
+    }
+
+    fn run_window_stages(
+        &mut self,
+        frame_seconds: f64,
+    ) -> Result<
+        (
+            NormalInputOutcome,
+            Option<BetweenTickOutcome>,
+            HostFrameOutcome,
+        ),
+        NormalSessionError,
+    > {
         // 1. All-or-nothing canonical admission of the complete pending cohort.
         let input = self.input.commit(&mut self.controller)?;
         // 2. Resolve an admitted opening-card pick between ticks only when the
@@ -542,15 +773,7 @@ impl NormalSession {
             .controller
             .advance_host_frame(&mut self.clock, frame_seconds)
             .map_err(NormalSessionError::Advance)?;
-        // 4. Publish at most one paired sealed step when the presentation
-        //    change cursor (or explicit keyframe hint) requires it.
-        let presentation = self.publish_if_needed()?;
-        Ok(NormalSessionAdvance {
-            input,
-            between_tick,
-            frame,
-            presentation,
-        })
+        Ok((input, between_tick, frame))
     }
 
     fn resolve_between_tick_commands(
@@ -577,6 +800,37 @@ impl NormalSession {
             .apply_between_tick_commands()
             .map(Some)
             .map_err(NormalSessionError::BetweenTick)
+    }
+
+    fn publish_bounded_if_needed(
+        &mut self,
+    ) -> Result<Option<NormalCombatPresentationStep>, NormalSessionError> {
+        let (tick, ui_revision) = {
+            let view = self.controller.view();
+            (view.tick(), view.ui_revision())
+        };
+        let changed = self
+            .last_published
+            .is_none_or(|last| last.tick != tick || last.ui_revision != ui_revision);
+        if !changed && !self.controller.keyframe_requested() {
+            return Ok(None);
+        }
+        let companion = publish_normal_presentation_with_combat_status(&mut self.controller)
+            .map_err(NormalSessionError::BoundedPresentation)?;
+        // The bounded factory validated the paired step and status against the
+        // same authoritative view and did not mutate authority; advance the
+        // presentation cursor only after successful publication so failures
+        // retry the changed state.
+        let (published_tick, published_ui_revision) = {
+            let view = self.controller.view();
+            (view.tick(), view.ui_revision())
+        };
+        self.last_published = Some(PublishedCursor {
+            tick: published_tick,
+            ui_revision: published_ui_revision,
+        });
+        self.latest_combat_presentation = Some(companion.clone());
+        Ok(Some(companion))
     }
 
     fn publish_if_needed(&mut self) -> Result<Option<NormalPresentationStep>, NormalHostError> {

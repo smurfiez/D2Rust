@@ -125,8 +125,10 @@ pub use crate::normal_input::{
     pause_host_controller, resume_host_controller,
 };
 pub use crate::normal_presentation::{
-    NormalHeroMotionFacts, NormalOpeningChoice, NormalOpeningChoiceFacts, NormalOpeningOfferFacts,
-    NormalPresentationStep, NormalStagedFixtureFacts, publish_normal_presentation,
+    NormalCombatPresentationError, NormalCombatPresentationStep, NormalHeroMotionFacts,
+    NormalOpeningChoice, NormalOpeningChoiceFacts, NormalOpeningOfferFacts, NormalPresentationStep,
+    NormalStagedFixtureFacts, publish_normal_presentation,
+    publish_normal_presentation_with_combat_status,
 };
 pub use crate::normal_projection::{
     FALLEN1_ACTOR_VISUAL_ID, HERO_VARIANT, HERO_VISUAL_ID, NORMAL_ACTOR_VARIANT,
@@ -140,7 +142,7 @@ pub use crate::normal_projection::{
 
 pub use crate::normal_session::{
     NormalSession, NormalSessionAction, NormalSessionActionOutcome, NormalSessionAdvance,
-    NormalSessionError,
+    NormalSessionCombatAdvance, NormalSessionError,
 };
 pub use crate::normal_status::{
     NORMAL_MANA_GLOBE_INFO_LABEL, NORMAL_STATUS_TIME_UNITS_PER_SECOND, NormalCombatStatus,

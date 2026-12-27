@@ -45,6 +45,7 @@
 //! a colored rectangle.
 
 pub mod capture;
+pub mod hud;
 pub mod live_scene;
 pub mod missiles;
 pub mod placement;
