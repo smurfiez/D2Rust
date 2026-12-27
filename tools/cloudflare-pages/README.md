@@ -6,15 +6,20 @@ gate for the D2Rust Classic WASM shell:
 - `build.sh` — builds `d2s-web` for `wasm32-unknown-unknown`, runs pinned
   `wasm-bindgen`, runs pinned `wasm-opt -Oz` **after** bindgen, and publishes a
   separate, fixed static directory at `artifacts/pages/` (ignored by git).
+- `fsbroker.py` / `fsdirfd.mjs` — dependency-free Python 3 stdlib `dir_fd=`
+  broker (preflighted; no path-based fallback) and its synchronous Node
+  client. All traversal, reads, hashes and publication mutations are relative
+  to already-open directory file descriptors with `O_NOFOLLOW` on children.
 - `publish.mjs` — bundle-atomic publication with rollback: validates the
-  complete staged bundle, swaps the complete directory into `artifacts/pages`,
-  re-runs the full gate on the published directory, installs the size report
-  atomically, and restores the previous pages and report on any failure before
+  complete staged bundle through a pinned fold handle, swaps the complete
+  directory into `artifacts/pages` relative to the pinned artifacts
+  descriptor, re-runs the full gate on the published directory handle,
+  installs the size report atomically after strict report identity/content
+  checks, and restores the previous pages and report on any failure before
   commit.
 - `check-size.mjs` — fail-closed static-file budget and entry-point checker
-  for that directory (Node built-ins only, no dependencies), with
-  identity-revalidated / descriptor-relative traversal and bounded executable
-  import/wasm-reference extraction.
+  for that directory (Node built-ins plus the Python stdlib dir_fd broker), with
+  bounded executable HTML/JS tokenizers and real wasm header checks.
 - `check-size.test.mjs`, `build.test.mjs` — `node:test` suites covering the
   budget gate, entry-reference validation, traversal/root-swap regressions,
   publication/report rollback and negative safety controls.
@@ -56,7 +61,26 @@ semantics are enabled, and no Rust/Cargo dependency is added.
   `wasm-opt` 0.133.0 and report exactly
   `wasm-opt version 133 (version_133)`.
 - **Node:** only built-in modules are used; Node is already required by the
-  repository.
+  repository. The synchronous pipe client uses Node's child pipe descriptors
+  (validated on Node v26.15.1) and fails typed if unavailable.
+- **Python 3 (required):** tools/cloudflare-pages/fsbroker.py uses only the
+  Python 3 standard library and requires POSIX `dir_fd=` primitives:
+  `os.open(..., dir_fd=, O_DIRECTORY|O_NOFOLLOW)` / `os.rename(src_dir_fd=,
+  dst_dir_fd=)`, `os.stat(..., dir_fd=, follow_symlinks=False)`,
+  `os.listdir(fd)`, `os.unlink(..., dir_fd=)`, `os.link(..., src_dir_fd=,
+  dst_dir_fd=, follow_symlinks=False)`, `os.rmdir(..., dir_fd=)` and
+  directory `os.fsync(fd)`. An explicit preflight
+  (`python3 tools/cloudflare-pages/fsbroker.py --preflight`, also run by
+  `build.sh` before compiling and by the Node client) verifies these
+  primitives in an owned temp directory and reports Python/platform/version.
+  Missing Python or unsupported platforms (for example Windows) fail with a
+  typed `ERR_PLATFORM` error; **there is no fallback to path-based traversal**.
+  Set `D2S_PYTHON` to choose an explicit interpreter (default `python3`).
+  Validated here on macOS 26.6.2 arm64 with Python 3.15.3; the Linux `/proc`
+  vs `/dev` descriptor question does not arise because Python's kernel
+  `dir_fd=` syscalls are used directly, but Linux execution is **not yet
+  claimed** (probe/preflight is intended to run there; Linux should be
+  exercised in CI before claiming platform acceptance).
 
 Provision the pinned optimizer into the ignored, workspace-local tool folder
 (no global install, no user-wide configuration):
@@ -111,88 +135,114 @@ arrays (no `eval`, no string-split command construction). It performs:
    files from `{index.html, d2s_web.js, d2s_web_bg.wasm, d2s_web.d.ts,
    d2s_web_bg.wasm.d.ts}` with the three core files non-empty (staging
    directory mode set to 0755). `check-size.mjs` runs on the stage before
-   anything is published; `publish.mjs` validates the complete staged bundle
+   anything is published; `publish.mjs` opens the staged directory relative to
+   the pinned artifacts descriptor and validates the complete staged bundle
    again before publication.
-8. **Bundle-atomic publish with rollback (`publish.mjs`):** the complete
-   previous `artifacts/pages` directory (if any) is renamed to an owned backup
-   `.pages-prev.<pid>-<rand>`, then the complete staged directory is renamed
-   into `artifacts/pages` (same `artifacts/` filesystem). There is no per-file
-   publication into `artifacts/pages` and no `rm -rf` of `artifacts/`,
-   `artifacts/pages/` or any arbitrary directory. An unexpected leftover in
-   `artifacts/pages/` (for example a stale file, symlink or non-regular entry)
-   makes the build fail and asks for manual removal; the build never purges
-   it.
+8. **dir_fd-pinned bundle-atomic publish (`publish.mjs`):** the repository
+   `artifacts` directory is opened once with `O_DIRECTORY|O_NOFOLLOW` through
+   the Python broker; its initial lstat, realpath and opened-fd identities must
+   match. All later operations are relative to that pinned descriptor (no
+   path-based renames or writes): the previous `artifacts/pages` directory (if
+   any) is renamed to an owned `.pages-prev.*` backup relative to the pinned
+   parent, the complete staged directory is renamed into `artifacts/pages`,
+   and the original `<repo>/artifacts` pathname identity is revalidated after
+   hooks and before/after critical mutations. No per-file publication into
+   `artifacts/pages` occurs and no `rm -rf` of `artifacts/`, `artifacts/pages/`
+   or any arbitrary directory is performed. Unexpected leftovers in
+   `artifacts/pages/` (stale file, symlink, non-regular entry) fail the build
+   before publication and are not purged.
 9. **Final gate and diagnostic report:** the full checker re-runs on the
-   published `artifacts/pages/` directory. Only after that gate passes is the
-   report JSON written to an owned temp file in `artifacts/` and atomically
-   renamed to `artifacts/cloudflare-pages-size-report.json` (outside the
-   scanned root, ignored, never committed). The previous report (if any) is
-   moved to an owned backup before the rename and restored on failure. Any
-   error before commit (stage/final gate failure, report destination
-   symlink/directory/race rejection, report write/rename/verification
-   failure, or injected late failure) rolls back both `artifacts/pages` and
-   the report to the previous complete state (or to previous absence on a
-   first build). After commit, owned old-page/report backups are removed with
-   guarded, allowlist-only deletion.
+   pinned published directory handle (the same directory inode installed by
+   the rename) while parent and `artifacts/pages` pathname identities are
+   checked at every checkpoint, binding the final report hashes to the actual
+   installed directory. Only after that gate passes is the report JSON written
+   to an owned temp file via `O_EXCL|O_NOFOLLOW` relative to the pinned
+   descriptor, fsynced, and atomically renamed to
+   `artifacts/cloudflare-pages-size-report.json`. The previous report inode,
+   content hash and mode are captured and guarded by an owned hard link before
+   hooks; strict expected-identity/content checks reject a replaced report
+   (symlink, directory, different regular file or missing file). Any error
+   before commit rolls back both `artifacts/pages` and the report to the
+   previous complete state (or previous absence on a first build). After
+   commit, owned old-page/report backups/guards are removed with guarded
+   allowlist-only deletion relative to pinned descriptors.
 
 ### Publication and rollback semantics
 
-- The prior published directory and report are never modified before the
-  staged bundle is fully validated and the report destination is checked.
-- **Pinned working directory:** after validating the repository
-  `artifacts/` directory (real directory, not a symlink, expected dev:ino
-  identity, canonical path inside the repository), `publish.mjs` calls
-  `process.chdir(artifactsReal)`. On POSIX this pins the process cwd to the
-  opened artifacts directory inode; every subsequent mutation uses relative
-  names (`pages`, the stage name, report/backup/temp names), so a later rename
-  of `<repo>/artifacts` followed by an outside symlink cannot redirect those
-  relative operations to the outside tree. The original cwd is restored in a
-  `finally` block. Because this is synchronous CLI/test tooling, publication
-  assumes no other async code in the same process relies on cwd concurrently.
-- **Parent identity revalidation:** the original `<repo>/artifacts` pathname
-  identity is revalidated before publication and after every hook/checkpoint
-  before the next mutation. A redirect/rename/symlink replacement of
-  `artifacts/` fails with `ERR_PUBLISH_PATH` before any mutation through the
-  redirected path.
-- **Leaf replacement at artifacts/pages:** after the previous pages directory
-  is moved to an owned `.pages-prev.*` backup, any entry appearing at
-  `artifacts/pages` before the new bundle rename fails
-  `ERR_PUBLISH_TARGET`. Rollback handles the planted leaf without following
-  it: a symlink leaf is unlinked (removing only the link, never its target),
+- **Pinned parent descriptor (no path-based mutations):** the artifacts
+  directory is opened once with `O_DIRECTORY|O_NOFOLLOW`; every mutation
+  (`rename`, `unlink`, `link`, `rmdir`, temp write, report install) is a
+  `dir_fd=` operation relative to that open descriptor or a pinned child
+  directory handle (`publish.mjs` never calls Node path-based write/rename/
+  unlink APIs). `os.rename`/`os.unlink`/`os.link`/`os.stat` with `dir_fd=`
+  never follow a symlink at the final component; symlinks are unlinked/removed
+  as links, never followed to their targets.
+- **Parent redirect detection:** the original `<repo>/artifacts` pathname
+  identity is revalidated after every hook and before/after critical mutations.
+  A hook/writer that renames `artifacts` aside and plants an outside symlink
+  (or different real directory) fails `ERR_PUBLISH_PATH`; because all
+  mutations use the pinned fd, **no outside write/temp/backup/report occurs**,
+  and rollback operates under the pinned original directory. In the
+  deterministic tests the original artifacts directory (now at the hook's
+  moved path) retains its prior pages/report/stage state.
+- **Stage validation before any publication change:** the staged directory is
+  opened relative to the pinned parent with expected identity, validated to
+  contain only allowlisted regular files (three required entries present),
+  and scanned through its pinned handle before existing pages/report are
+  touched.
+- **Previous pages/report capture and guard:** existing pages must be a real
+  directory with allowlisted regular files; existing report must be a regular
+  file (not symlink/directory) whose identity, SHA-256 and mode are read
+  through an `O_NOFOLLOW` fd open. An owned hard-link guard
+  (`.pages-report-guard.*`) is created inside the pinned artifacts directory
+  before hooks, preserving the original report inode/content even if a hook
+  unlinks/replaces the report pathname. Failure to create/verify the guard
+  fails publication before mutation.
+- **Leaf replacement at artifacts/pages:** if a hook plants anything at
+  `artifacts/pages` after the previous pages directory is moved aside and
+  before the new bundle rename, the occupied check fails
+  `ERR_PUBLISH_TARGET`. Rollback clears the leaf safely relative to the pinned
+  parent: a symlink leaf is unlinked (only the link; outside target untouched);
   other unexpected files/directories are renamed to an owned
-  `.pages-quarantine.*` entry inside the pinned artifacts directory for
-  inspection, and the verified previous pages directory is restored from its
-  backup (no stranded backup, no outside target deletion).
-- **Report identity and hijack handling:** the previous report inode/content
-  is guarded by an owned hard link (`.pages-report-guard.*`) created before
-  hooks run (failure to create it fails publication before any mutation). The
-  report destination is revalidated before installation strictly against the
-  recorded previous dev:ino and SHA-256 (or absence when there was no prior
-  report). A hook/concurrent replacement of the report with a symlink,
-  directory, different regular file or deleted file is rejected with
-  `ERR_JSON_PATH` / `ERR_PUBLISH_REPORT`, and rollback restores the guarded
-  original report inode/content at the report path (quarantining an unrelated
-  replaced regular file/symlink leaf safely without following it), alongside
-  restoring the previous pages bundle. After installing the new report, its
-  identity and SHA-256 are verified again after the final hook.
-- **Whole-bundle swap and rollback:** the new complete directory is renamed
-  into `artifacts/pages` (no per-file publication into it), the full
-  fail-closed checker re-runs on the published relative root, and only then is
-  the report temp file renamed into place. Any error before commit (stage/final
-  gate failure, report destination failure, injected late failure, hook
-  exception) removes our installed report by identity, restores the previous
-  report from backup/guard, moves the failed new bundle back to its stage path
-  (or an owned rollback directory), and restores the previous pages backup to
-  `artifacts/pages`; on a first build the failed publication returns to prior
-  absence. After commit, owned guard/backup entries are removed with guarded,
-  allowlist-only deletion.
-- **Crash/rename window and quarantine:** there is a brief window between the
-  old-pages rename and the new-pages rename where `artifacts/pages` does not
-  exist. A hard kill/power loss in that window can leave owned
-  `.pages-stage.*`/`.pages-prev.*`/`.pages-report*` entries (never mixed file
-  contents); recovery is manual/rerun, not journaled. Recovery from an
-  adversarial real-directory leaf leaves its `.pages-quarantine.*` directory
-  for inspection rather than deleting unknown content.
+  `.pages-quarantine.*` entry for inspection rather than deleted; the verified
+  previous pages backup is then renamed back to `artifacts/pages` (never left
+  stranded). On a first build the failed publication returns to prior absence.
+- **Report identity/hijack and late verification:** before backing up/installing
+  the report, and again before accepting the result, the report pathname is
+  checked strictly against the recorded previous dev:ino and SHA-256 (or
+  absence when there was no previous report). A hook replacement with a
+  symlink, directory, different regular file, or removed file fails
+  `ERR_JSON_PATH`/`ERR_PUBLISH_REPORT` without following the symlink or reading
+  a replacement's content; rollback restores the guarded original report
+  inode/content/mode at the report pathname (quarantining an unrelated
+  hijack leaf safely). After installation, the new report is verified by
+  opening it with `O_NOFOLLOW` relative to the pinned parent, checking its
+  exact identity, SHA-256 and expected mode 0644; a late symlink swap after
+  installation is rejected without reading the outside target and the guarded
+  previous report is restored. `write`, `fsync`, and `close` failures on the
+  success path propagate (a failure becomes a rollback); directory `fsync` is
+  called after pages swap and report install and its failure propagates.
+- **Final gate binding:** the final checker scans the pinned installed pages
+  directory handle; the report hash list therefore matches the actual
+  installed directory inode. Before report installation and after the final
+  hook, the `artifacts/pages` pathname identity is verified against that
+  installed inode. If a hook moves pages aside and replaces it with an outside
+  symlink or different valid bundle, publication fails `ERR_PUBLISH_TARGET`
+  before report installation and rolls back to the previous pages/report; it
+  never returns success with mismatched report hashes.
+- **Rollback boundary/crash window:** rollback restores the previous complete
+  pages directory and previous report inode/content/mode (or prior absence).
+  There is a short crash window between the old-pages rename and the new-pages
+  rename where `artifacts/pages` does not exist; a hard kill/power loss can
+  leave owned `.pages-stage.*`/`.pages-prev.*`/`.pages-report*` entries (never
+  mixed file contents) for manual recovery/rerun; this is not a sync-free
+  journaled transaction across process crashes. If a hook moves the installed
+  new pages directory entirely aside to an unknown pathname before failing,
+  rollback restores the previous publication and clears the leaf at
+  `artifacts/pages`; the hook-moved new directory itself is not tracked by
+  name and is left where the hook placed it (deterministic tests assert this).
+  A real-directory hijack leaf is quarantined under `.pages-quarantine.*`
+  rather than deleted.
 
 ### Validation integration point (parent-owned)
 
@@ -234,53 +284,65 @@ node tools/cloudflare-pages/check-size.mjs \
 - **Complete inventory, no ignore list:** every regular file under `--root`
   is recursively counted, including unknown extensions, nested files and
   declarative `.d.ts` output. Nothing in the intended output is skipped.
-- **Fail-closed filesystem handling:** `--root` must exist, be a real
-  directory (not a symlink) and not be a filesystem root; its device:inode
-  identity is recorded by `validateRoot`. `checkStaticDirectory` revalidates
-  that identity before scanning, opens the root with
-  `O_RDONLY|O_DIRECTORY|O_NOFOLLOW`, compares the opened descriptor identity
-  with the recorded identity, and revalidates the original root pathname
-  identity again after scanning. A root renamed/replaced by a symlink or a
-  different real directory between validation and scanning, or during
-  scanning, fails with `ERR_ROOT_CHANGED` and never reports outside files as
-  within the limit. Entries are read with `readdir(..., withFileTypes: true,
-  encoding: "buffer")` and `lstat`. Symbolic links (file or directory,
-  including escapes outside the root) are rejected, never followed.
-  Non-regular entries (FIFO, socket, device), unreadable directories/files,
-  entries whose name contains a path separator or NUL, directory cycles and
-  nesting deeper than 64 levels are rejected. Files are opened with
-  `O_NOFOLLOW`, the opened descriptor identity is compared with the directory
-  entry identity, and the descriptor's identity/size/mtimeNs/ctimeNs is
-  checked again after hashing; an observed change fails with
-  `ERR_FILE_CHANGED` and discards the hash. Oversized files are rejected from
-  `fstat` alone and never read (safe for sparse files). Any failure exits
-  non-zero with a typed error code, the relative filename (JSON-quoted/escaped
-  for human output; raw-byte non-UTF8 names are rendered with `\xNN` escapes
-  and counted in `nonUtf8FileNameCount`) and exact bytes where one exists.
-  Filesystem error messages are reduced to error codes so absolute host paths
-  are not echoed.
-- **Entry-point content checks (not just names or substrings):**
-  - `index.html` must be a non-empty regular file at the root. A bounded
-    tokenizer validates executable script elements only: HTML comments are
-    removed; every `<script>` must have an allowed executable JS/module type
-    and no `src` (or exactly `./d2s_web.js`); inline scripts are tokenized
-    (comments/strings/template literals/regex literals distinguished) and all
-    module specifiers (static import, side-effect import, export-from,
-    dynamic literal import) must be exactly `./d2s_web.js`. A
-    `./d2s_web.js` occurrence only in an HTML/JS comment or unrelated string
-    is not an executable import and fails; non-literal dynamic imports are
-    rejected as unverifiable; at least one executable entry reference is
-    required.
-  - `d2s_web.js` must be a non-empty regular file at the root. The same
-    bounded tokenizer collects executable string/template literals containing
-    `.wasm` (comments and regex literals are ignored). Every such literal must
-    be a plain relative/root specifier resolving to exactly root
-    `d2s_web_bg.wasm`; subdirectories (`sub/d2s_web_bg.wasm`), decoys
-    (`decoy_bg.wasm`), conflicting multiple references, `..`, query/hash,
-    percent-encoding, backslashes and foreign origins are rejected. At least
-    one executable `new URL("d2s_web_bg.wasm", import.meta.url)` (or
-    `./`/root-slash equivalent resolving to the same root path) is required;
-    a string mention alone or a decoy module does not satisfy it.
+- **Fail-closed filesystem handling (dir_fd pinned):** `--root` must exist,
+  be a real directory (not a symlink) and not be a filesystem root. Root
+  validation compares the identity of the initial `lstat`, the `realpath`
+  `lstat` and the `O_DIRECTORY|O_NOFOLLOW`-opened descriptor; any difference
+  throws `ERR_ROOT_CHANGED` (a pathname swap between initial lstat and
+  realpath is rejected rather than trusting the resolved pathname). The
+  Python broker then opens the root again with `O_DIRECTORY|O_NOFOLLOW`,
+  compares its dev:ino with the validated identity, and performs all
+  traversal relative to that pinned descriptor. The original root pathname
+  identity is revalidated at checkpoints and after scanning; a persistent root
+  replacement fails `ERR_ROOT_CHANGED` and outside content is never read.
+  Entries are read with `os.listdir(fd)` and `lstat` relative to the directory
+  fd. Symbolic links (file or directory, including escapes outside the root)
+  are rejected, never followed. Non-regular entries (FIFO, socket, device),
+  unreadable directories/files, entries whose name contains a path separator
+  or NUL, directory cycles and nesting deeper than 64 levels are rejected.
+  Files are opened `O_RDONLY|O_NOFOLLOW` relative to the pinned directory fd,
+  compared against the early snapshot identity/metadata before reading,
+  re-fstat'ed after hashing, and re-`stat`ed relative to the parent fd after
+  reading; an observed change fails `ERR_FILE_CHANGED`/`ERR_ENTRY_CHANGED` and
+  discards the hash. Oversized files are rejected from the stat metadata
+  before opening/reading. Any failure exits non-zero with a typed error code,
+  the relative filename (JSON-quoted/escaped for human output; raw-byte
+  non-UTF8 names are rendered with `\xNN` escapes and counted in
+  `nonUtf8FileNameCount`) and exact bytes where one exists. Filesystem error
+  messages are reduced to error codes so absolute host paths are not echoed.
+- **Entry-point content checks (exact executable references, bounded
+  tokenizers):**
+  - `index.html` is validated by a bounded HTML tokenizer, not substring
+    matching: HTML comments (including unclosed comments to EOF), doctypes,
+    quoted/unquoted attributes with `/` as an attribute separator, rawtext/
+    RCDATA elements (`script`, `style`, `textarea`, `title`, `xmp`, `iframe`,
+    `noembed`, `noframes`, `noscript`, `plaintext`) and inert `<template>`
+    content are handled. `<script>` substrings inside style/textarea raw
+    text, attribute values, comments, templates, iframes or unclosed comments
+    are not executable and do not count. Foreign content (`svg`/`math`) is
+    rejected unsupported. Every executable script element must have `src`
+    exactly `./d2s_web.js` or no `src` with an allowed JavaScript/module type
+    whose tokenized inline module specifiers (static/side-effect/export-from/
+    literal dynamic import) are all exactly `./d2s_web.js`; duplicate script
+    attributes, unsupported types, non-literal dynamic imports and unclosed
+    script elements are rejected; at least one executable entry reference is
+    required. A script with `/src` syntax is recognized as `src` and rejected
+    if not the exact glue path.
+  - `d2s_web.js` is validated by the bounded JS tokenizer: comments, strings,
+    static/dynamic template literals, regex literals and punctuation are
+    distinguished (no interpreter/eval). Every executable string or
+    static-template literal containing `.wasm` must be a plain relative/root
+    specifier resolving to exactly root `d2s_web_bg.wasm`; dynamic templates
+    containing `.wasm` and dynamic/static concatenation chains that yield or
+    could yield `.wasm` are rejected or resolved exactly (subdir/decoy/query/
+    parent-traversal/foreign references fail). Every `new URL(...)` call must
+    be exactly `new URL("d2s_web_bg.wasm", import.meta.url)` (or `./`/root
+    equivalent resolving to the same root module); non-literal/identifier
+    arguments, string concatenations, dynamic templates, wrong bases, extra
+    arguments, wrong modules and additional/conflicting calls are rejected
+    even when a good static call also exists. At least one exact executable
+    `new URL(...)` reference is required; URL identifier use outside the exact
+    call, `typeof`/`instanceof` checks and allowed blob URL APIs is rejected.
   - `d2s_web_bg.wasm` must be a non-empty regular file whose first 8 bytes are
     the WebAssembly magic and version `00 61 73 6d 01 00 00 00`. Every
     `.wasm` file in the output (including any additional static wasm module)
@@ -288,7 +350,7 @@ node tools/cloudflare-pages/check-size.mjs \
     fails.
   - A directory with a required entry's name is rejected as missing.
   - This is a bounded static structure audit for the pinned static entry
-    shape, not a general HTML/JavaScript parser or interpreter.
+    shape, not a general HTML5/JavaScript parser or interpreter.
 - **No code execution:** the checker never executes, imports or
   JavaScript-evaluates downloaded/scanned HTML, JS or wasm. It only reads
   bytes, hashes them and statically tokenizes the entry HTML/JS references
@@ -301,8 +363,7 @@ node tools/cloudflare-pages/check-size.mjs \
   symlink/directory target is rejected. Schema:
   `schema`, `limitBytes`, `maxFileCount`, `budgetBasis: "uncompressed_file_bytes"`,
   `withinLimit` (true only when every check actually passed and the root
-  identity was revalidated at the end), `traversalMode`
-  (`"descriptor-relative"` or `"revalidated-path"`),
+  identity was revalidated at the end), `traversalMode` (`"dirfd"`),
   `rootIdentityRevalidated`, `fileCount`, `nonUtf8FileNameCount`,
   `totalBytes`, `largestFile`,
   `files: [{relativePath, bytes, sha256}]` sorted by relative name,
@@ -315,63 +376,61 @@ node tools/cloudflare-pages/check-size.mjs \
 
 ## Concurrency, traversal and operator-supported contract
 
-**Operator-supported contract:** one build/publisher writer at a time for
-`<repo>/artifacts` and its children, with no concurrent external mutation of
-that write tree during a scan or publication. The deterministic hook
-regressions simulate hostile replacements at named checkpoints (root, nested
-real directory, leaf symlink/directory, parent path redirect, report hijack)
-and require rejection or guarded rollback. This tool is not a filesystem
-snapshot, lock manager or multi-writer race-proof guarantee.
+**Operator-supported contract:** a single build/publisher writer for
+`<repo>/artifacts` at a time, with no concurrent external mutation of the
+validated write tree during a scan/publication. The deterministic hook
+regressions simulate persistent pathname replacements at named checkpoints
+(root, nested real directory, file read hooks, leaf symlink/directory, parent
+path redirect, report hijack at before/after report rename) and require
+rejection or guarded rollback. Pathname mutations performed by this tool go
+through pinned `dir_fd=` handles, so a swapped pathname (even a transient
+one inserted between two syscalls) cannot redirect **our** reads, hashes,
+writes, renames, links or unlinks to an outside tree.
 
-- **Descriptor-relative traversal where available:** after opening the root
-  descriptor, the checker probes `/proc/self/fd/<fd>` (Linux) then
-  `/dev/fd/<fd>` by comparing the probe path's stat identity with the opened
-  fd and listing it with `readdir`. If the probe succeeds, directory listings,
-  child `lstat`, directory opens and file opens are performed through the
-  descriptor path with `O_NOFOLLOW` on the final component; child directories
-  are opened with `O_DIRECTORY|O_NOFOLLOW` relative to the parent descriptor
-  and identity-checked with `fstat` against the early snapshot. The Linux
-  `/proc/self/fd` branch is probe-gated but was **not executed on Linux** in
-  this work; it is not claimed as Linux-tested.
-- **Explicit macOS fallback:** on this macOS/Darwin host Node rejects
-  `/proc/self/fd/<fd>` and `/dev/fd/<fd>` subpath directory operations and
-  `chdir` to `/dev/fd/<fd>` (`ENOTDIR`/`ENOENT` observed), so the probe
-  explicitly selects `traversalMode: "revalidated-path"` (recorded in the
-  report). The publisher likewise cannot use Node descriptor-relative rename/
-  link APIs here and uses the kernel-pinned cwd plus parent/leaf identity
-  revalidation described above.
-- **Early child-identity snapshots (fallback and descriptor modes):** after
-  each `readdir`, before the `onAfterReadDirectory` hook runs, the walker
-  `lstat`s every child and records its identity (dev:ino) and type. That early
-  snapshot is the only expected identity used for descent/opening; after the
-  hook the live entry is revalidated against the snapshot. A hook that swaps
-  `pages/sub` with an outside real directory after root `readdir` (or swaps
-  the root itself before/after `readdir`) is rejected with `ERR_DIR_CHANGED`/
-  `ERR_ROOT_CHANGED` and the outside directory is never scanned. Directories
-  are also identity-revalidated before `onBeforeReadDirectory`, after the
-  hook and again before `readdir` and after entry processing; the root path
-  identity is revalidated after the whole scan.
-- **Files:** every file is opened `O_NOFOLLOW`, its descriptor identity must
-  match the early directory-entry snapshot, and the descriptor's
-  dev:ino/size/mtimeNs/ctimeNs is checked again after hashing; an observed
-  change fails `ERR_FILE_CHANGED` and discards the hash. A same-size in-place
-  mutation during hashing is rejected by the post-read fstat check.
-- **Remaining residual limits (not claimed race-proof):** without a filesystem
-  snapshot or lock, and on macOS where Node exposes no fd-relative path
-  operations, a hostile concurrent same-user writer that mutates the tree
-  entirely between two adjacent syscalls (for example a transient
-  swap-and-restore after the last revalidation but before the following
-  `readdir`/open, or rewriting a file while restoring all observable fstat
-  metadata between the two fstat checkpoints) is outside the single-writer
-  contract and not detectable by portable Node APIs. Persistent replacements
-  at any tested checkpoint are detected. The Linux descriptor-relative branch
-  narrows the directory-window risk when the runtime probe supports it.
-  Publication assumes no concurrent process inserting leaves into
-  `artifacts/`, `pages`, stage/backup or report paths between a pinned-cwd
-  check and the following relative rename; a symlink leaf planted at
-  `pages`/report is never followed and is cleared/restored as described above.
-  Report installation uses an owned hard link guard; a filesystem without
-  hard-link support fails publication before mutation.
+- **Descriptor-pinned traversal:** `check-size.mjs`/`publish.mjs` use
+  `fsbroker.py` (Python 3 stdlib) over `dir_fd=` syscalls. The root is opened
+  with `O_RDONLY|O_DIRECTORY|O_NOFOLLOW`; the identity of the initial lstat,
+  resolved realpath lstat and opened fd fstat are all compared. Every directory
+  entry is `lstat`ed relative to its parent fd (`os.stat(..., dir_fd=,
+  follow_symlinks=False)`); child directories are opened with
+  `O_DIRECTORY|O_NOFOLLOW` relative to the parent fd and checked against the
+  early snapshot identity. Every file is opened with `O_RDONLY|O_NOFOLLOW`
+  relative to its directory fd and checked against the early snapshot
+  dev:ino/size/mtimeNs/ctimeNs before reading, re-fstat'ed after hashing, and
+  re-`stat`ed relative to the parent fd after reading (a pathname swap after
+  open discards the hash with `ERR_ENTRY_CHANGED` rather than returning a
+  hash for a replaced entry).
+- **Early child snapshots before hooks:** after each `readdir(fd)` and before
+  the `onAfterReadDirectory` hook, every child's identity/type/metadata is
+  recorded relative to the pinned directory fd. That snapshot is the only
+  expected identity for live checks, child opens and file reads; a hook that
+  swaps a root or nested directory with an outside real directory is rejected
+  (`ERR_ROOT_CHANGED`/`ERR_DIR_CHANGED`) without reading outside content. A
+  file hook that swaps a file/symlink/root/nested directory before/after read
+  is caught before reading or discards the hash and aborts scanning, so no
+  outside secret SHA is read or reported.
+- **No outside reads on root-file replacement:** because file opens are
+  relative to the pinned parent fd with snapshot identity comparison, a
+  replaced root or nested path cannot make the checker open or hash an outside
+  file. Violating/aborted scans never include an outside file hash; detected
+  file-path replacement discards the hash.
+- **Remaining residual limits (not claimed race-proof):** the tool does not
+  take a filesystem snapshot or lock. A hostile concurrent same-user writer
+  that modifies the *content* of an already-opened original file in place can
+  race the read; the broker compares pre-open, post-read fstat identity/size/
+  mtime/ctime and read byte count and rejects observed changes, but a writer
+  able to restore all observable metadata between those checkpoints (or write
+  through an already-open descriptor with unobservable metadata on some
+  filesystems) is not detectable by portable stdlib APIs. Similarly, a
+  concurrent writer that mutates original directory entries while a readdir/
+  hash pass is in progress is outside the single-writer contract; all opens are
+  pinned and pathname swaps fail closed at checkpoints, but a scan is not an
+  atomic snapshot of concurrently edited content. Directory/file rename
+  semantics across process crash are not journaled (owned backup/stage
+  entries may remain for manual recovery, never mixed contents). Linux
+  execution of the Python `dir_fd=` path is not yet tested on a Linux runner;
+  macOS with Python 3.15.3 is the validated host. Unsupported platforms fail
+  the preflight with `ERR_PLATFORM` and never fall back to path traversal.
 
 ## Platform limits and deployment caveats
 
@@ -412,8 +471,8 @@ node --test tools/cloudflare-pages/check-size.test.mjs \
 ```
 
 The `node:test` suites cover the original 23 tests (17 checker, 6 build
-script) plus all correction and re-review regressions (28 checker, 22 build =
-50 tests in this worktree; optional generated-glue test runs when ignored
+script) plus all correction/re-review regressions (34 checker, 28 build = 62
+tests in this worktree; optional generated-glue test runs when ignored
 generated output is present).
 
 - Checker original controls: valid report exactness and sha256; exact-cap
@@ -427,20 +486,29 @@ generated output is present).
   root, missing parent, symlink target and `/blockedprivate/`; lower-only
   warning threshold; invocation from inside and outside the repository without
   unintended writes.
-- Checker root/directory/traversal regressions: root replaced by a symlink or
-  different real directory after `validateRoot`; root swapped to symlink or
-  real directory before/after root `readdir`; **nested real-directory
-  replacement during root `onAfterReadDirectory` (Kimi repro) rejected with no
-  outside file scanned**; nested directory swap before its own readdir hook;
-  subdirectory symlink replacement; same-size in-place mutation during hashing.
-- Entry-reference regressions: HTML comment-only/string-only decoys vs actual
-  executable import; pinned tracked `index.html` positive control; JS wasm
-  subdirectory, decoy-only, required-plus-decoy, query-string, parent
-  traversal, wrong base, unrelated-string and comment-decoy cases; **dynamic
-  template `new URL(\`d2s_web_bg.wasm${suffix}\`, import.meta.url)` both alone
-  and alongside a good static call rejected as unverifiable**, dynamic
-  template prefix/suffix and non-literal URL argument; real generated
-  `d2s_web.js` positive control.
+- Checker root/directory/file/traversal regressions (dir_fd pinned): root
+  replaced by symlink or different real directory after `validateRoot`; root
+  swapped before/after root readdir; nested real-directory replacement during
+  root `onAfterReadDirectory` rejected with no outside file scanned; nested
+  directory swap before its own readdir hook; subdirectory replacement;
+  same-size in-place mutation during hashing; **`onAfterFileRead` root symlink
+  and nested-directory replacement (DeepSeek repro) never read or report the
+  outside secret SHA** (detected change discards hash and aborts); **validateRoot
+  detects pathname swap between initial lstat and realpath resolution, and
+  real-directory replacement after realpath (DeepSeek repro)**.
+- Entry-reference regressions: HTML comment/string decoys, **rawtext style and
+  textarea decoys, quoted-attribute decoy, unclosed-comment decoy,
+  `<script/src=...>` slash attribute separator, template-rawtext decoy,
+  iframe decoy (DeepSeek repro) all rejected; rawtext decoys ignored when a
+  real executable import exists; pinned tracked `index.html` positive control**;
+  JS wasm subdirectory, decoy-only, required-plus-decoy, query-string, parent
+  traversal, wrong base, unrelated-string, comment-decoy, **dynamic template
+  alone/with good call, static template substitution, dynamic identifier
+  `new URL(wasmSpecifier, import.meta.url)`, string-concatenation
+  `new URL("sub/decoy." + "wasm", ...)` / suffix / static concat with good
+  call, extra argument, wrong base, concat wasm expression outside URL
+  (DeepSeek/Kimi repros) all rejected**; real generated `d2s_web.js` positive
+  control.
 - Build/publisher original controls: build-script rejection of arguments and
   symlinked `artifacts`/`artifacts/pages`; missing/empty/mismatched pinned
   tools failing before compilation; workspace-local precedence with no PATH
@@ -448,24 +516,28 @@ generated output is present).
   deterministic report; leftover unexpected/non-regular/symlink entries not
   purged; compiler, optimizer, missing-bindgen-output, unexpected-file and
   over-cap failures leaving prior published output untouched;
-  shell-metacharacter optimizer paths passed as argument arrays.
-- Publisher re-review regressions: whole-directory swap replacing stale
+  shell-metacharacter optimizer paths passed as argument arrays; Python
+  dir_fd preflight.
+- Publisher dir_fd/rollback regressions: whole-directory swap replacing stale
   optional files and cleaning owned backups; report symlink/directory with
   changed bundle preserving old pages and outside target; missing prior bundle
   with report symlink; rollback on every injected late failure; late
   report-target symlink restoring guarded original report; final-gate failure
   on mutated published bundle rolling back; missing prior bundle to absence;
-  pages-only prior state; symlinked stage refusal; **symlink planted at
-  `artifacts/pages` after old pages moved aside is unlinked safely and old
-  pages restored with no stranded backup (Kimi repro)**; real directory
-  planted there is quarantined and old pages restored; **artifacts parent path
-  redirected to an outside symlink before pages swap fails with zero writes
-  in the outside tree and prior publication intact (Kimi repro)**; **previous
-  report replaced by a different regular file before report rename is
-  rejected and the guarded original inode/content restored**; missing prior
-  bundle with symlink planted at `artifacts/pages` returns to prior absence;
-  parent redirect after pages swap rolls back under the pinned cwd with no
-  outside writes.
+  pages-only prior state; symlinked stage refusal; symlink planted at
+  `artifacts/pages` after old pages moved aside unlinked safely and old pages
+  restored with no stranded backup; real directory planted there quarantined
+  and old pages restored; artifacts parent path redirected to an outside
+  symlink before pages swap and before report rename (DeepSeek/Kimi repros)
+  fails with zero writes in the outside tree and rollback under the pinned
+  dir; previous report replaced by a different regular file before report
+  rename rejected and guarded original inode/content restored; **pages moved
+  aside and symlinked to an outside valid different bundle before report
+  rename and real outside bundle replacement both fail/rollback with old
+  publication restored and no success/mismatched report hash (DeepSeek repro)**;
+  **late report symlink after report rename rejected with O_NOFOLLOW fd read
+  (no outside content/hash read) and old report restored**; **old report mode
+  0600 preserved on rollback while new report is mode 0644**.
 
 ## Observed evidence (this worktree, local only)
 
@@ -473,6 +545,9 @@ Measured on macOS 26.6.2 arm64 (Darwin), using this worktree at base commit
 `f39afd1` with no Rust source, Cargo manifest, profile or lockfile changes:
 
 - **Tools:** cargo 1.99.1 (`5f94df478 2026-08-27`), Node v26.15.1,
+  Python 3.15.3 (stdlib dir_fd preflight OK on darwin: `os.open`/`os.stat`/
+  `os.listdir(fd)`/`os.rename(src_dir_fd, dst_dir_fd)`/`os.unlink`/`os.link`/
+  `os.rmdir`/directory `os.fsync`),
   wasm-bindgen `wasm-bindgen 0.2.130`, wasm-opt
   `wasm-opt version 133 (version_133)` (binaryen version 133, cargo crate
   `wasm-opt` 0.133.0; the parent-provisioned
@@ -506,8 +581,8 @@ Measured on macOS 26.6.2 arm64 (Darwin), using this worktree at base commit
   ignored) was checked to contain no absolute workspace paths, hostname,
   environment values or pack provenance strings; it holds relative names,
   bytes, SHA-256, fixed limit/version constants, `traversalMode` and
-  `rootIdentityRevalidated` only (in this run:
-  `traversalMode: "revalidated-path"`, `rootIdentityRevalidated: true`). `__blocked.html`,
+  `rootIdentityRevalidated` only (in this run: `traversalMode: "dirfd"`,
+  `rootIdentityRevalidated: true`). `__blocked.html`,
   `.local/imports` media, packs, server files and archives are not present in
   `artifacts/pages/`.
 - **Repeat build (measured, same host and pinned toolchain):** a second
@@ -543,26 +618,32 @@ Measured on macOS 26.6.2 arm64 (Darwin), using this worktree at base commit
     `missing-network.json`. No fake fallback is served.
   - Browser session and both localhost servers were closed/stopped after the
     run; no leftover processes remained.
-- **Post-re-review real build/publication run** (`build-6.log`, ignored):
-  cargo raw 52,202,885 / post-bindgen 53,477,650 / optimized 23,610,806;
-  publisher printed `final gate passed` with the same 5 files and hashes,
-  `traversalMode: "revalidated-path"`, `rootIdentityRevalidated: true`,
+- **Post-DeepSeek-correction real build/publication run** (`build-9.log`,
+  ignored): Python dir_fd preflight `{"ok": true, "python": "3.15.3",
+  "platform": "darwin", "dir_fd": true}` printed before compile; cargo raw
+  52,202,885 / post-bindgen 53,477,650 / optimized 23,610,806; publisher
+  printed `final gate passed` with the same 5 files and hashes,
+  `traversalMode: "dirfd"`, `rootIdentityRevalidated: true`,
   `withinLimit: true`; `artifacts/pages` mode 0755; artifacts contained only
   `pages/` and the report file (no `.pages-prev.*`, `.pages-stage.*`,
-  `.pages-report*` or `.pages-quarantine.*` leftovers). Browser smoke was
-  re-run against this final published directory with the same positive/negative
-  results above.
+  `.pages-report*`, `.pages-quarantine.*` or guard leftovers). Browser smoke
+  was re-run against this final published directory with the same
+  positive/negative results above (CANVAS 1280x577, sprites 291, floor cells
+  289, typed 404 without pack mount; session/servers closed).
 - **Tests/checks run:** `node --test tools/cloudflare-pages/check-size.test.mjs
-  tools/cloudflare-pages/build.test.mjs` — **50/50 pass** in this worktree
-  (28 checker incl. real generated glue, 22 build/publisher); all original 23
-  tests remain and pass. `node tools/asset-check/check-assets.mjs` —
-  `asset-policy OK (196 tracked files inspected)`. `cargo fmt --all -- --check`
-  pass; `git diff --check` pass; `cargo test -p d2s-web --locked --offline` —
-  9 tests passed, 0 failed (doc-tests: 0); `Cargo.lock` unchanged. Real-repo
-  negative controls: `D2S_WASM_OPT=/definitely/not/a/wasm-opt` exits 1 before
-  compile and leaves `artifacts/pages` unchanged; passing any argument exits
-  2. Re-review hostile swap/hijack regressions are exercised against isolated
-  temporary fake repositories so the real published artifacts are not mutated.
+  tools/cloudflare-pages/build.test.mjs` — **62/62 pass** in this worktree
+  (34 checker incl. real generated glue and platform-preflight failure, 28
+  build/publisher incl. platform-preflight failure); all original 23 tests
+  remain and pass. `node tools/asset-check/check-assets.mjs` — `asset-policy
+  OK (196 tracked files inspected)` (expected updated count after new
+  fsbroker.py/fsdirfd.mjs are tracked in the commit). `cargo fmt --all --
+  --check` pass; `git diff --check` pass; `cargo test -p d2s-web --locked
+  --offline` — 9 tests passed, 0 failed (doc-tests: 0); `Cargo.lock`
+  unchanged. Real-repo negative controls: `D2S_WASM_OPT=/definitely/not/a/wasm-opt`
+  exits 1 before compile and leaves `artifacts/pages` unchanged; passing any
+  argument exits 2. Re-review hostile swap/hijack regressions are exercised
+  against isolated temporary fake repositories so the real published artifacts
+  are not mutated.
 
 This evidence covers the bounded Gate 1 Classic presentation smoke on a local
 localhost host only. It is **not** a Cloudflare deployment, account test, full

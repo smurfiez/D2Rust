@@ -2,63 +2,52 @@
 // Bundle-atomic publication with rollback for the Cloudflare Pages static
 // build produced by `tools/cloudflare-pages/build.sh`.
 //
-// The build script compiles and stages a complete bundle under
-// `artifacts/.pages-stage.*`; this module validates the complete staged bundle,
-// pins the process working directory to the opened artifacts directory (kernel
-// cwd inode, so later parent-path swaps cannot redirect relative operations),
-// publishes the staged bundle by directory rename (keeping the previous
-// `artifacts/pages` as an owned backup until commit), re-runs the full
-// fail-closed checker on the published directory, and only then atomically
-// installs the diagnostic size report. Any error before commit rolls back both
-// `artifacts/pages` and the report to the previous complete state (or previous
-// absence on a first build). Rollback handles hostile leaf replacement
-// (symlinks or other files/directories inserted at `artifacts/pages` or the
-// report path) without following symlink targets and without deleting outside
-// targets.
+// All filesystem operations use `tools/cloudflare-pages/fsbroker.py` through
+// `fsdirfd.mjs`: the repository `artifacts` directory is opened once with
+// O_DIRECTORY|O_NOFOLLOW and its dev:ino identity checked against the initial
+// lstat/realpath; every later stat/list/open/write/rename/link/unlink/rmdir is
+// relative to that pinned directory file descriptor (`dir_fd=`). A pathname
+// redirect or symlink replacement of `<repo>/artifacts` or its children can
+// therefore never redirect a mutation to an unrelated tree. The original
+// artifacts pathname identity is additionally revalidated after each hook and
+// before/after critical mutations so a persistent redirect fails before
+// publication (and rolls back under the pinned directory).
+//
+// The staged bundle is validated completely before publication, its complete
+// directory is renamed into `artifacts/pages` (previous pages kept as an owned
+// backup), the full checker re-runs on the pinned published directory handle,
+// and only then is the size report installed atomically. Any failure before
+// commit restores previous pages and report inode/content (or prior absence on
+// a first build); report/directory leaf replacements are cleared safely
+// without following symlink targets or deleting unrelated content. The
+// previous report is guarded by an owned hard link created before hooks, and
+// strict expected dev:ino/SHA-256 checks reject a replaced report file.
 //
 // There is no deployment, account, token, Cloudflare configuration, network
-// access or media handling here. Only owned backup/temp/guard paths inside the
-// pinned artifacts directory are removed, and only under guarded allowlists.
-//
-// Node on macOS does not support descriptor-relative /dev/fd subpath or
-// /proc/self/fd operations, so path operations under the pinned cwd are
-// identity-revalidated at every hook/rename checkpoint and the cwd pin makes
-// the actual mutations relative to the opened directory inode. Linux
-// descriptor-relative traversal is implemented/probe-gated in check-size.mjs
-// and not exercised on the macOS host. See README concurrency notes.
+// access or media handling here. Unsupported platforms/languages fail with a
+// typed ERR_PLATFORM error from the broker preflight; there is no fallback to
+// path-based traversal.
 //
 // Usage: node tools/cloudflare-pages/publish.mjs <absolute-stage-dir> <wasm-opt-version>
 
 import { createHash, randomBytes } from 'node:crypto';
-import {
-  closeSync,
-  fsyncSync,
-  linkSync,
-  lstatSync,
-  openSync,
-  readFileSync,
-  readdirSync,
-  realpathSync,
-  renameSync,
-  rmdirSync,
-  unlinkSync,
-  writeFileSync,
-} from 'node:fs';
+import { realpathSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import {
   CheckError,
   REQUIRED_ENTRIES,
-  checkStaticDirectory,
+  checkOpenedRoot,
   safeDisplay,
-  validateRelativeRoot,
 } from './check-size.mjs';
+import { DirFdBroker, FsOpError } from './fsdirfd.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 /** Repository root derived from this module's location. */
 export const DEFAULT_REPO_ROOT = resolve(HERE, '..', '..');
 const REPORT_BASENAME = 'cloudflare-pages-size-report.json';
+const PAGES_NAME = 'pages';
 const ALLOWED_PAGE_FILES = new Set([
   REQUIRED_ENTRIES.html,
   REQUIRED_ENTRIES.js,
@@ -68,31 +57,41 @@ const ALLOWED_PAGE_FILES = new Set([
 ]);
 const REQUIRED_PAGE_FILES = [REQUIRED_ENTRIES.html, REQUIRED_ENTRIES.js, REQUIRED_ENTRIES.wasm];
 const VERSION_PATTERN = /^[A-Za-z0-9 .()_+:-]{1,96}$/;
+const REPORT_READ_MAX_BYTES = 4 * 1024 * 1024;
 
 function fsCode(error) {
-  return error && typeof error === 'object' && typeof error.code === 'string'
-    ? error.code
-    : 'IO error';
+  return error && typeof error.code === 'string' ? error.code : 'IO error';
 }
 
-function lstatOrNull(path, options = undefined) {
-  try {
-    return lstatSync(path, options);
-  } catch (error) {
-    if (error && typeof error === 'object' && error.code === 'ENOENT') return null;
-    throw error;
+function sha256Buffer(buf) {
+  return createHash('sha256').update(buf).digest('hex');
+}
+
+function identityParts(identity) {
+  const text = String(identity);
+  const colon = text.indexOf(':');
+  if (colon <= 0) return null;
+  return { dev: text.slice(0, colon), ino: text.slice(colon + 1) };
+}
+
+function expectedStatFromIdentity(identity) {
+  const parts = identityParts(identity);
+  if (parts === null) throw new CheckError('ERR_PUBLISH_PATH', 'invalid recorded directory/file identity');
+  return parts;
+}
+
+function expectedFromStat(stat) {
+  if (!stat || stat.dev === undefined || stat.ino === undefined) {
+    throw new CheckError('ERR_PUBLISH_PATH', 'missing expected entry identity');
   }
+  return { dev: stat.dev, ino: stat.ino };
 }
 
-function identityOf(info) {
-  return `${info.dev}:${info.ino}`;
+function bufferName(text) {
+  return Buffer.from(text, 'utf8');
 }
 
-function sha256Text(text) {
-  return createHash('sha256').update(text).digest('hex');
-}
-
-function safeText(nameBuf) {
+function safeNameFromBuffer(nameBuf) {
   try {
     return nameBuf.toString('utf8');
   } catch {
@@ -100,65 +99,58 @@ function safeText(nameBuf) {
   }
 }
 
-/** Allocates an unused sibling entry name relative to the pinned cwd. */
-function uniqueSibling(prefix, suffix = '') {
+function uniqueNameAt(broker, parentHandle, prefix, suffix = '') {
   for (let attempt = 0; attempt < 64; attempt += 1) {
     const name = `${prefix}${process.pid}-${randomBytes(8).toString('hex')}${suffix}`;
-    if (lstatOrNull(name) === null) return name;
+    const nameBuf = bufferName(name);
+    let stat;
+    try {
+      stat = broker.statAt(parentHandle, nameBuf);
+    } catch {
+      stat = { type: 'error' };
+    }
+    if (stat.type === 'missing') return { name, nameBuf };
   }
-  throw new CheckError('ERR_PUBLISH_PATH', `could not allocate a unique ${prefix} path in artifacts`);
+  throw new CheckError('ERR_PUBLISH_PATH', `could not allocate a unique ${prefix} entry inside pinned artifacts`);
+}
+
+function statOrThrow(broker, handle, nameBuf, label) {
+  try {
+    return broker.statAt(handle, nameBuf);
+  } catch (error) {
+    throw new CheckError('ERR_PUBLISH_PATH', `${label} could not be inspected (${fsCode(error)})`);
+  }
 }
 
 /**
- * Validates a flat static bundle directory relative to the pinned cwd.
- * Entries must be allowlisted regular non-empty-able files at the top level,
- * the three required entry files must be present, and no symlinks are allowed.
- * Returns the directory lstat identity info.
+ * Validates a flat static bundle directory already opened as `handle`:
+ * entries must be regular files (no symlinks/directories) from the allowlist,
+ * including the three required entry files. Never removes anything.
  */
-function assertFlatBundleDirectory(relPath, expectedIdentity, label) {
-  let info;
-  try {
-    info = lstatSync(relPath, { bigint: true });
-  } catch {
-    throw new CheckError('ERR_PUBLISH_PATH', `${label} does not exist or cannot be inspected`);
-  }
-  if (info.isSymbolicLink() || !info.isDirectory()) {
-    throw new CheckError('ERR_PUBLISH_PATH', `${label} must be a real directory, not a symlink or file`);
-  }
-  if (expectedIdentity !== null && identityOf(info) !== expectedIdentity) {
-    throw new CheckError('ERR_PUBLISH_PATH', `${label} identity changed during publication`);
-  }
+function assertFlatBundleDirHandle(broker, handle, expectedIdentity, label) {
   let entries;
   try {
-    entries = readdirSync(relPath, { withFileTypes: true, encoding: 'buffer' });
-  } catch {
-    throw new CheckError('ERR_PUBLISH_PATH', `${label} could not be read`);
+    entries = broker.snapshotDir(handle);
+  } catch (error) {
+    throw new CheckError('ERR_PUBLISH_PATH', `${label} could not be read (${fsCode(error)})`);
   }
   const seen = new Set();
-  for (const dirent of entries) {
-    const name = dirent.name;
-    if (!Buffer.isBuffer(name)) {
-      throw new CheckError('ERR_PUBLISH_PATH', `${label} returned a non-binary entry name`);
-    }
-    const text = safeText(name);
+  for (const entry of entries) {
+    const nameBuf = entry.nameBuf;
+    const text = safeNameFromBuffer(nameBuf);
     if (text === null || !ALLOWED_PAGE_FILES.has(text)) {
       throw new CheckError(
         'ERR_PUBLISH_PATH',
-        `${label} contains an unexpected entry ${safeDisplay(name.toString('latin1'))}; refusing to replace or remove it (remove it manually)`,
+        `${label} contains an unexpected entry ${safeDisplay(text ?? nameBuf.toString('latin1'))}; refusing to replace or remove it (remove it manually)`,
       );
     }
-    // Use the binary name to avoid UTF-8 re-encoding mismatches for odd names.
-    const entryBuf = Buffer.concat([
-      Buffer.from(`${relPath}/`, 'utf8'),
-      name,
-    ]);
-    let entryInfo;
-    try {
-      entryInfo = lstatSync(entryBuf, { bigint: true });
-    } catch {
-      throw new CheckError('ERR_PUBLISH_PATH', `${label} entry ${safeDisplay(text)} could not be inspected`);
+    if (entry.type === 'symlink') {
+      throw new CheckError(
+        'ERR_PUBLISH_PATH',
+        `${label} entry ${safeDisplay(text)} must be a regular file (no symlinks or directories)`,
+      );
     }
-    if (entryInfo.isSymbolicLink() || !entryInfo.isFile()) {
+    if (entry.type !== 'file') {
       throw new CheckError(
         'ERR_PUBLISH_PATH',
         `${label} entry ${safeDisplay(text)} must be a regular file (no symlinks or directories)`,
@@ -171,169 +163,103 @@ function assertFlatBundleDirectory(relPath, expectedIdentity, label) {
       throw new CheckError('ERR_PUBLISH_PATH', `${label} is missing required static file ${required}`);
     }
   }
-  return info;
+  if (expectedIdentity !== undefined && expectedIdentity !== null) {
+    void expectedIdentity;
+  }
+  return entries;
 }
 
 /**
- * Validates the diagnostic report destination relative to the pinned cwd.
- * mode "any": existing entry must be a regular non-symlink file; returns its
- * lstat (or null when absent). mode "expected": the entry must match the
- * expected previous identity exactly (absent when null, same regular file
- * inode when non-null); any other entry (symlink, directory, replaced regular
- * file) is rejected without moving or deleting it.
+ * Clears an untrusted leaf at `nameBuf` relative to pinned `parentHandle`
+ * without following symlink targets: symlinks are unlinked (link only);
+ * any other entry (regular file/dir/other) is renamed to an owned
+ * `.pages-quarantine.*` entry inside the pinned directory for inspection.
+ * Returns the quarantine name (or null when there was nothing/unlinked).
  */
-function assertReportTarget(relReport, mode, expectedIdentity, expectedSha = null) {
+function clearOrQuarantineLeaf(broker, parentHandle, nameBuf, rollbackErrors = null) {
   let existing;
   try {
-    existing = lstatOrNull(relReport, { bigint: true });
+    existing = broker.statAt(parentHandle, nameBuf);
   } catch (error) {
-    throw new CheckError('ERR_JSON_PATH', `size report target could not be inspected (${fsCode(error)})`);
-  }
-  if (mode === 'any') {
-    if (existing === null) return null;
-    if (existing.isSymbolicLink() || !existing.isFile()) {
-      throw new CheckError('ERR_JSON_PATH', 'size report target must not be a symlink or non-regular entry');
-    }
-    return existing;
-  }
-  if (expectedIdentity === null) {
-    if (existing !== null) {
-      throw new CheckError(
-        'ERR_JSON_PATH',
-        'size report target appeared before installation (previous state had no report); refusing to overwrite it',
-      );
-    }
+    if (rollbackErrors) rollbackErrors.push(`unexpected entry could not be inspected (${fsCode(error)})`);
     return null;
   }
-  if (existing === null) {
-    throw new CheckError(
-      'ERR_JSON_PATH',
-      'previous size report disappeared during publication; refusing to replace it silently',
-    );
-  }
-  if (existing.isSymbolicLink() || !existing.isFile()) {
-    throw new CheckError('ERR_JSON_PATH', 'size report target must not be a symlink or non-regular entry');
-  }
-  if (identityOf(existing) !== expectedIdentity) {
-    throw new CheckError(
-      'ERR_JSON_PATH',
-      'size report target identity changed during publication; previous report is preserved and the replacement was not accepted',
-    );
-  }
-  if (expectedSha !== null) {
-    let hash;
+  if (existing.type === 'missing') return null;
+  if (existing.type === 'symlink') {
     try {
-      hash = sha256Text(readFileSync(relReport, 'latin1'));
-    } catch {
-      throw new CheckError('ERR_JSON_PATH', 'size report target could not be re-read for identity verification');
-    }
-    if (hash !== expectedSha) {
-      throw new CheckError('ERR_JSON_PATH', 'size report target content changed during publication');
-    }
-  }
-  return existing;
-}
-
-/**
- * Safely removes an untrusted leaf entry (never follows symlink targets).
- * Symlinks are unlinked (removing only the link itself). Other unexpected
- * entries are renamed to an owned `.pages-quarantine.*` path inside the pinned
- * artifacts directory for inspection rather than deleted.
- */
-function clearOrQuarantineLeaf(relPath, rollbackErrors = null) {
-  let existing;
-  try {
-    existing = lstatOrNull(relPath, { bigint: true });
-  } catch (error) {
-    if (rollbackErrors) rollbackErrors.push(`unexpected entry at ${relPath} could not be inspected (${fsCode(error)})`);
-    return null;
-  }
-  if (existing === null) return null;
-  if (existing.isSymbolicLink()) {
-    try {
-      unlinkSync(relPath);
+      broker.unlinkAt(parentHandle, nameBuf);
       return null;
     } catch (error) {
-      if (rollbackErrors) rollbackErrors.push(`symlink at ${relPath} could not be unlinked (${fsCode(error)})`);
+      if (rollbackErrors) rollbackErrors.push(`symlink leaf could not be unlinked (${fsCode(error)})`);
       return null;
     }
   }
   try {
-    const quarantine = uniqueSibling('.pages-quarantine.');
-    renameSync(relPath, quarantine);
-    return quarantine;
+    const quarantine = uniqueNameAt(broker, parentHandle, '.pages-quarantine.');
+    broker.renameAtChecked(
+      parentHandle,
+      nameBuf,
+      parentHandle,
+      quarantine.nameBuf,
+      expectedFromStat(existing),
+    );
+    return quarantine.name;
   } catch (error) {
-    if (rollbackErrors) {
-      rollbackErrors.push(`unexpected entry at ${relPath} could not be quarantined (${fsCode(error)})`);
-    }
+    if (rollbackErrors) rollbackErrors.push(`unexpected entry could not be quarantined (${fsCode(error)})`);
     return null;
   }
 }
 
 /**
- * Removes only an owned backup directory relative to the pinned cwd whose
- * basename has an allowed prefix and contains exclusively allowlisted regular
- * files. Never follows symlinks.
+ * Removes only an owned backup directory relative to pinned `parentHandle`
+ * whose name has an allowed prefix and which contains exclusively allowlisted
+ * regular files. Never follows symlinks.
  */
-function safeRemoveOwnedDirectory(relPath, allowedPrefixes) {
-  let info;
-  try {
-    info = lstatSync(relPath, { bigint: true });
-  } catch (error) {
-    if (error && typeof error === 'object' && error.code === 'ENOENT') return;
-    throw new CheckError('ERR_PUBLISH_CLEANUP', 'owned backup directory could not be inspected');
-  }
-  if (info.isSymbolicLink() || !info.isDirectory()) {
+function safeRemoveOwnedDirAt(broker, parentHandle, dirNameBuf, allowedPrefixes) {
+  const stat = broker.statAt(parentHandle, dirNameBuf);
+  if (stat.type === 'missing') return;
+  if (stat.type !== 'dir') {
     throw new CheckError('ERR_PUBLISH_CLEANUP', 'owned backup path is not a real directory; refusing removal');
   }
-  const name = basename(relPath);
-  const prefixOk = allowedPrefixes.some((prefix) => name.startsWith(prefix));
-  if (!prefixOk) {
+  const name = safeNameFromBuffer(dirNameBuf);
+  if (name === null || !allowedPrefixes.some((prefix) => name.startsWith(prefix))) {
     throw new CheckError('ERR_PUBLISH_CLEANUP', 'refusing to remove a path outside owned artifacts backups');
   }
-  const entries = readdirSync(relPath, { withFileTypes: true, encoding: 'buffer' });
-  for (const dirent of entries) {
-    const entryName = dirent.name;
-    if (!Buffer.isBuffer(entryName)) {
-      throw new CheckError('ERR_PUBLISH_CLEANUP', 'backup directory returned a non-binary entry name');
-    }
-    const text = safeText(entryName);
-    if (text === null || !ALLOWED_PAGE_FILES.has(text)) {
-      throw new CheckError(
-        'ERR_PUBLISH_CLEANUP',
-        `refusing to remove owned backup containing unexpected entry ${safeDisplay(entryName.toString('latin1'))}`,
-      );
-    }
-    const entryBuf = Buffer.concat([
-      Buffer.from(`${relPath}/`, 'utf8'),
-      entryName,
-    ]);
-    const entryInfo = lstatSync(entryBuf, { bigint: true });
-    if (entryInfo.isSymbolicLink() || !entryInfo.isFile()) {
-      throw new CheckError(
-        'ERR_PUBLISH_CLEANUP',
-        `refusing to remove non-regular backup entry ${safeDisplay(text)}`,
-      );
-    }
-    unlinkSync(entryBuf);
-  }
-  rmdirSync(relPath);
-}
-
-function writeTempFileDurable(relTemp, content) {
-  let fd = null;
+  let childHandle = null;
   try {
-    fd = openSync(relTemp, 'wx', 0o644);
-    writeFileSync(fd, content);
-    fsyncSync(fd);
-  } catch (error) {
-    throw new CheckError('ERR_JSON_PATH', `could not write temporary size report (${fsCode(error)})`);
+    let opened;
+    try {
+      opened = broker.openDirAt(parentHandle, dirNameBuf, expectedFromStat(stat));
+    } catch (error) {
+      throw new CheckError('ERR_PUBLISH_CLEANUP', `owned backup directory could not be opened safely (${fsCode(error)})`);
+    }
+    childHandle = opened.handle;
+    const entries = broker.snapshotDir(childHandle);
+    for (const entry of entries) {
+      const entryName = safeNameFromBuffer(entry.nameBuf);
+      if (entryName === null || !ALLOWED_PAGE_FILES.has(entryName)) {
+        throw new CheckError(
+          'ERR_PUBLISH_CLEANUP',
+          `refusing to remove owned backup containing unexpected entry ${safeDisplay(entryName ?? entry.nameBuf.toString('latin1'))}`,
+        );
+      }
+      if (entry.type !== 'file') {
+        throw new CheckError(
+          'ERR_PUBLISH_CLEANUP',
+          `refusing to remove non-regular backup entry ${safeDisplay(entryName)}`,
+        );
+      }
+      broker.unlinkAt(childHandle, entry.nameBuf);
+    }
+    broker.closeHandle(childHandle);
+    childHandle = null;
+    broker.rmdirAt(parentHandle, dirNameBuf);
   } finally {
-    if (fd !== null) {
+    if (childHandle !== null) {
       try {
-        closeSync(fd);
+        broker.closeHandle(childHandle);
       } catch {
-        // ignore close failure after write error
+        // ignore close failure during cleanup
       }
     }
   }
@@ -352,18 +278,15 @@ function reportFromViolations(result, code, message) {
 /**
  * Publishes a complete staged static bundle to `<repo>/artifacts/pages` and
  * installs `<repo>/artifacts/cloudflare-pages-size-report.json` only after the
- * final gate succeeds on the published directory. On any error before commit,
- * both the previous published bundle and the previous size report are
- * restored (or left absent when they did not exist).
+ * final gate succeeds on the pinned published directory handle. On any error
+ * before commit, both the previous published bundle and the previous size
+ * report are restored (or left absent when they did not exist).
  *
  * `hooks` are programmatic test seams only (never read from CLI args or the
  * environment). Supported hooks: beforePagesSwap, beforeNewPagesRename,
  * afterPagesSwap, beforeReportRename, afterReportRename; plus
  * `failNewPagesRename` and `failReportRename` booleans for deterministic
  * failure injection. Hooks that throw trigger the normal rollback path.
- * Every hook is followed by parent-artifact identity revalidation and all
- * relative mutations run against the kernel-pinned artifacts cwd, so a parent
- * pathname redirect cannot redirect writes outside the opened artifacts dir.
  */
 export function publishBundle(options = {}) {
   const repoRootArg = options.repoRoot ?? DEFAULT_REPO_ROOT;
@@ -382,7 +305,6 @@ export function publishBundle(options = {}) {
     if (typeof hooks[name] === 'function') hooks[name](payload);
   };
 
-  const originalCwd = process.cwd();
   let repoReal;
   try {
     repoReal = realpathSync(resolve(repoRootArg));
@@ -390,21 +312,6 @@ export function publishBundle(options = {}) {
     throw new CheckError('ERR_PUBLISH_PATH', 'repository root could not be resolved');
   }
   const artifactsPath = join(repoReal, 'artifacts');
-  let artifactsInfo;
-  try {
-    artifactsInfo = lstatSync(artifactsPath, { bigint: true });
-  } catch {
-    throw new CheckError('ERR_PUBLISH_PATH', 'repository artifacts directory does not exist');
-  }
-  if (artifactsInfo.isSymbolicLink() || !artifactsInfo.isDirectory()) {
-    throw new CheckError('ERR_PUBLISH_PATH', 'repository artifacts path must be a real directory, not a symlink');
-  }
-  const artifactsReal = realpathSync(artifactsPath);
-  if (artifactsReal !== join(repoReal, 'artifacts')) {
-    throw new CheckError('ERR_PUBLISH_PATH', 'repository artifacts directory resolves outside the repository');
-  }
-  const artifactsIdentity = identityOf(artifactsInfo);
-
   const stageArg = options.stageDir;
   if (typeof stageArg !== 'string' || stageArg.length === 0 || stageArg.includes('\0')) {
     throw new CheckError('ERR_ARGS', 'stageDir must be an absolute staged bundle path');
@@ -417,72 +324,110 @@ export function publishBundle(options = {}) {
       'stageDir must be an owned artifacts/.pages-stage.* staging directory',
     );
   }
-  let stageParentReal;
-  try {
-    stageParentReal = realpathSync(dirname(stageCandidate));
-  } catch {
-    throw new CheckError('ERR_PUBLISH_PATH', 'staged bundle parent directory could not be resolved');
-  }
-  if (stageParentReal !== artifactsReal) {
-    throw new CheckError('ERR_PUBLISH_PATH', 'staged bundle must live directly inside repository artifacts');
-  }
-  let stageInfo;
-  try {
-    stageInfo = lstatSync(stageCandidate, { bigint: true });
-  } catch {
-    throw new CheckError('ERR_PUBLISH_PATH', 'staged bundle does not exist or cannot be inspected');
-  }
-  if (stageInfo.isSymbolicLink() || !stageInfo.isDirectory()) {
-    throw new CheckError('ERR_PUBLISH_PATH', 'staged bundle must be a real directory, not a symlink');
-  }
-  const stageIdentity = identityOf(stageInfo);
-  const stageRel = stageBasename;
-  const pagesRel = 'pages';
-  const reportRel = REPORT_BASENAME;
-
-  // Pin the process working directory to the opened artifacts inode. On POSIX
-  // the kernel cwd is a directory reference, so subsequent relative file
-  // operations stay in this artifacts directory even if its pathname is later
-  // renamed or replaced by a symlink. The original cwd is restored in finally.
-  let pinned = false;
-  try {
-    process.chdir(artifactsReal);
-    pinned = true;
-  } catch {
-    throw new CheckError('ERR_PUBLISH_PATH', 'could not pin working directory to repository artifacts');
+  if (stageBasename === PAGES_NAME || stageBasename.includes('/') || stageBasename.includes('\\')) {
+    throw new CheckError('ERR_PUBLISH_PATH', 'invalid staged bundle name');
   }
 
-  const revalidateParentArtifacts = () => {
-    let info;
+  const broker = new DirFdBroker();
+  const handle = (() => {
     try {
-      info = lstatSync(artifactsPath, { bigint: true });
-    } catch {
+      const opened = broker.openRoot(artifactsPath);
+      if (opened.real !== artifactsPath || opened.real !== join(repoReal, 'artifacts')) {
+        throw new CheckError('ERR_PUBLISH_PATH', 'repository artifacts directory resolves outside the repository');
+      }
+      return opened;
+    } catch (error) {
+      broker.close();
+      if (error instanceof CheckError) throw error;
       throw new CheckError(
-        'ERR_PUBLISH_PATH',
-        'repository artifacts directory path disappeared or cannot be inspected during publication',
+        error?.code ?? 'ERR_PUBLISH_PATH',
+        `repository artifacts directory could not be pinned safely (${error?.message ?? 'error'})`,
       );
     }
-    if (info.isSymbolicLink() || !info.isDirectory() || identityOf(info) !== artifactsIdentity) {
-      throw new CheckError(
-        'ERR_PUBLISH_PATH',
-        'repository artifacts directory path was replaced or redirected during publication; refusing to continue',
-      );
-    }
-  };
+  })();
 
   try {
-    revalidateParentArtifacts();
-    // Validate the stage relative to the pinned cwd and confirm its identity
-    // matches the pre-chdir lstat.
-    assertFlatBundleDirectory(stageRel, stageIdentity, 'staged bundle');
+    const artifactsHandle = handle.handle;
+    const artifactsIdentity = handle.identity;
+    const artifactsReal = handle.real;
+    const stageNameBuf = bufferName(stageBasename);
+    const pagesNameBuf = bufferName(PAGES_NAME);
+    const reportNameBuf = bufferName(REPORT_BASENAME);
 
-    // Full pre-publication gate on the staged bundle. Nothing has been altered
-    // yet; a failure here leaves the previous publication and report untouched.
-    const stageRootInfo = validateRelativeRoot(stageRel);
-    if (stageRootInfo.identity !== stageIdentity) {
-      throw new CheckError('ERR_PUBLISH_PATH', 'staged bundle identity changed before the staged gate');
+    const revalidateParent = () => {
+      const st = broker.statPath(artifactsPath);
+      if (st.type !== 'dir' || st.identity !== artifactsIdentity) {
+        throw new CheckError(
+          'ERR_PUBLISH_PATH',
+          'repository artifacts directory path was replaced or redirected during publication; refusing to continue',
+        );
+      }
+    };
+
+    const leafMatches = (nameBuf, identity, type) => {
+      let st;
+      try {
+        st = broker.statAt(artifactsHandle, nameBuf);
+      } catch {
+        return false;
+      }
+      return st.type === type && st.identity === identity;
+    };
+
+    revalidateParent();
+
+    // Open and validate the staged bundle relative to the pinned artifacts fd.
+    const stageStatAt = statOrThrow(broker, artifactsHandle, stageNameBuf, 'staged bundle');
+    if (stageStatAt.type !== 'dir') {
+      throw new CheckError(
+        'ERR_PUBLISH_PATH',
+        'stageDir must be an owned artifacts/.pages-stage.* real directory, not a symlink or file',
+      );
     }
-    const stageResult = checkStaticDirectory(stageRootInfo, { wasmOptVersion });
+    let stageOpen;
+    try {
+      stageOpen = broker.openDirAt(artifactsHandle, stageNameBuf, expectedFromStat(stageStatAt));
+    } catch (error) {
+      throw new CheckError(
+        'ERR_PUBLISH_PATH',
+        `staged bundle could not be opened relative to its pinned parent (${fsCode(error)})`,
+      );
+    }
+    const stageHandle = stageOpen.handle;
+    const stageIdentity = stageOpen.stat.identity;
+    const stageStat = stageOpen.stat;
+    assertFlatBundleDirHandle(broker, stageHandle, stageIdentity, 'staged bundle');
+
+    // Full pre-publication gate on the staged bundle through the pinned stage
+    // handle. Nothing has been altered yet; failure leaves prior publication
+    // and report untouched.
+    const stageResult = checkOpenedRoot({
+      broker,
+      rootHandle: stageHandle,
+      rootIdentity: stageIdentity,
+      rootPath: join(artifactsReal, stageBasename),
+      revalidateRoot: () => {
+        const parentSt = broker.statPath(artifactsPath);
+        if (parentSt.type !== 'dir' || parentSt.identity !== artifactsIdentity) {
+          return {
+            ok: false,
+            code: 'ERR_ROOT_CHANGED',
+            message: 'repository artifacts directory path was replaced or redirected during staged gate',
+          };
+        }
+        if (!leafMatches(stageNameBuf, stageIdentity, 'dir')) {
+          return {
+            ok: false,
+            code: 'ERR_ROOT_CHANGED',
+            message: 'staged bundle pathname identity changed during staged gate',
+          };
+        }
+        return { ok: true };
+      },
+      hooks: {},
+      warnBytes: null,
+      wasmOptVersion,
+    });
     if (!stageResult.withinLimit) {
       throw reportFromViolations(
         stageResult,
@@ -491,274 +436,457 @@ export function publishBundle(options = {}) {
       );
     }
 
-    // Pre-publication destination checks relative to pinned cwd.
-    let existingPagesInfo = null;
-    try {
-      existingPagesInfo = lstatOrNull(pagesRel, { bigint: true });
-    } catch (error) {
-      throw new CheckError('ERR_PUBLISH_PATH', `existing artifacts/pages could not be inspected (${fsCode(error)})`);
+    // Pre-publication destination checks relative to the pinned artifacts fd.
+    let previousPagesStat = null;
+    const pagesStatAtStart = statOrThrow(broker, artifactsHandle, pagesNameBuf, 'existing artifacts/pages');
+    if (pagesStatAtStart.type !== 'missing') {
+      if (pagesStatAtStart.type !== 'dir') {
+        throw new CheckError(
+          'ERR_PUBLISH_PATH',
+          'existing artifacts/pages must be a real directory, not a symlink or file',
+        );
+      }
+      let prevOpen;
+      try {
+        prevOpen = broker.openDirAt(artifactsHandle, pagesNameBuf, expectedFromStat(pagesStatAtStart));
+      } catch (error) {
+        throw new CheckError('ERR_PUBLISH_PATH', `existing artifacts/pages could not be opened safely (${fsCode(error)})`);
+      }
+      try {
+        assertFlatBundleDirHandle(broker, prevOpen.handle, prevOpen.stat.identity, 'existing artifacts/pages');
+      } finally {
+        try {
+          broker.closeHandle(prevOpen.handle);
+        } catch {
+          // ignore close failure after validation
+        }
+      }
+      previousPagesStat = prevOpen.stat;
     }
-    let pagesExist = false;
-    let previousPagesIdentity = null;
-    if (existingPagesInfo !== null) {
-      const checked = assertFlatBundleDirectory(pagesRel, null, 'existing artifacts/pages');
-      previousPagesIdentity = identityOf(checked);
-      pagesExist = true;
-    }
-    const previousReportInfo = assertReportTarget(reportRel, 'any', null);
-    const previousReportIdentity = previousReportInfo === null ? null : identityOf(previousReportInfo);
-    const previousReportSha =
-      previousReportInfo === null ? null : sha256Text(readFileSync(reportRel));
-    if (previousReportInfo !== null && previousReportSha === null) {
-      throw new CheckError('ERR_JSON_PATH', 'previous size report could not be read');
+    const pagesExist = previousPagesStat !== null;
+    const previousPagesIdentity = pagesExist ? previousPagesStat.identity : null;
+
+    // Previous size report: capture exact identity/content/mode and guard it
+    // with an owned hard link before any hook runs.
+    const reportStatAtStart = statOrThrow(broker, artifactsHandle, reportNameBuf, 'size report target');
+    let previousReportIdentity = null;
+    let previousReportSha = null;
+    let previousReportMode = null;
+    let previousReportStat = null;
+    if (reportStatAtStart.type !== 'missing') {
+      if (reportStatAtStart.type !== 'file') {
+        throw new CheckError(
+          'ERR_JSON_PATH',
+          'size report target must not be a symlink or non-regular entry',
+        );
+      }
+      let read;
+      try {
+        read = broker.readFileAt(artifactsHandle, reportNameBuf, {
+          expectedStat: expectedFromStat(reportStatAtStart),
+          maxBytes: REPORT_READ_MAX_BYTES,
+        });
+      } catch (error) {
+        throw new CheckError('ERR_JSON_PATH', `previous size report could not be verified (${fsCode(error)})`);
+      }
+      if (read.stat.identity !== reportStatAtStart.identity) {
+        throw new CheckError('ERR_JSON_PATH', 'previous size report identity changed during verification');
+      }
+      previousReportIdentity = reportStatAtStart.identity;
+      previousReportSha = read.sha256;
+      previousReportMode = read.stat.mode & 0o777;
+      previousReportStat = reportStatAtStart;
     }
 
-    // Preserve the previous report inode/content via a hard link guard before
-    // any hook can replace it at the report pathname. Cleanup removes only our
-    // guard link.
-    let reportGuardPath = null;
+    let reportGuardName = null;
+    let reportGuardBuf = null;
     if (previousReportIdentity !== null) {
-      reportGuardPath = uniqueSibling('.pages-report-guard.');
+      const guard = uniqueNameAt(broker, artifactsHandle, '.pages-report-guard.');
+      reportGuardName = guard.name;
+      reportGuardBuf = guard.nameBuf;
       try {
-        linkSync(reportRel, reportGuardPath);
+        broker.linkAt(artifactsHandle, reportNameBuf, artifactsHandle, reportGuardBuf);
       } catch (error) {
         throw new CheckError(
           'ERR_PUBLISH_PATH',
           `could not create the previous-report guard link (${fsCode(error)})`,
         );
       }
-      let guardInfo;
-      try {
-        guardInfo = lstatSync(reportGuardPath, { bigint: true });
-      } catch {
-        guardInfo = null;
-      }
-      if (guardInfo === null || !guardInfo.isFile() || identityOf(guardInfo) !== previousReportIdentity) {
+      const guardSt = broker.statAt(artifactsHandle, reportGuardBuf);
+      if (guardSt.type !== 'file' || guardSt.identity !== previousReportIdentity) {
         try {
-          unlinkSync(reportGuardPath);
+          broker.unlinkAt(artifactsHandle, reportGuardBuf);
         } catch {
           // own guard cleanup best effort
         }
-        reportGuardPath = null;
+        reportGuardName = null;
+        reportGuardBuf = null;
         throw new CheckError('ERR_PUBLISH_PATH', 'previous-report guard identity did not match');
       }
     }
 
-    let backupDir = null;
+    let backupDirName = null;
+    let backupDirBuf = null;
     let newPagesInstalled = false;
     let installedPagesIdentity = null;
-    let reportTempPath = null;
-    let reportBackupPath = null;
+    let installedPagesStat = null;
+    let reportTempName = null;
+    let reportTempBuf = null;
+    let reportTempStat = null;
+    let reportBackupName = null;
+    let reportBackupBuf = null;
     let reportInstalled = false;
     let installedReportIdentity = null;
-    let installedReportHash = null;
+    let installedReportSha = null;
+
+    const assertPagesPath = (phase) => {
+      if (!leafMatches(pagesNameBuf, installedPagesIdentity, 'dir')) {
+        throw new CheckError(
+          'ERR_PUBLISH_TARGET',
+          `artifacts/pages was replaced or moved during publication (${phase}); rolling back`,
+        );
+      }
+    };
+
+    const assertReportState = (phase) => {
+      let st;
+      try {
+        st = broker.statAt(artifactsHandle, reportNameBuf);
+      } catch (error) {
+        throw new CheckError('ERR_JSON_PATH', `size report target could not be inspected (${fsCode(error)})`);
+      }
+      if (previousReportIdentity === null) {
+        if (st.type !== 'missing') {
+          throw new CheckError(
+            'ERR_JSON_PATH',
+            `size report target appeared during publication (${phase}); refusing to overwrite it`,
+          );
+        }
+        return;
+      }
+      if (st.type !== 'file') {
+        throw new CheckError(
+          'ERR_JSON_PATH',
+          'size report target must not be a symlink or non-regular entry',
+        );
+      }
+      if (st.identity !== previousReportIdentity) {
+        throw new CheckError(
+          'ERR_JSON_PATH',
+          'size report target identity changed during publication; previous report is preserved and the replacement was not accepted',
+        );
+      }
+      let read;
+      try {
+        read = broker.readFileAt(artifactsHandle, reportNameBuf, {
+          expectedStat: expectedFromStat(st),
+          maxBytes: REPORT_READ_MAX_BYTES,
+        });
+      } catch (error) {
+        throw new CheckError('ERR_JSON_PATH', `size report target could not be verified (${fsCode(error)})`);
+      }
+      if (read.sha256 !== previousReportSha) {
+        throw new CheckError('ERR_JSON_PATH', 'size report target content changed during publication');
+      }
+    };
+
+    const readInstalledReportVerified = (expectedIdentity, expectedSha, expectedMode, phase) => {
+      let st;
+      try {
+        st = broker.statAt(artifactsHandle, reportNameBuf);
+      } catch (error) {
+        throw new CheckError('ERR_PUBLISH_REPORT', `installed size report could not be inspected (${fsCode(error)})`);
+      }
+      if (st.type !== 'file') {
+        throw new CheckError('ERR_PUBLISH_REPORT', `installed size report path was replaced (${phase})`);
+      }
+      if (st.identity !== expectedIdentity) {
+        throw new CheckError('ERR_PUBLISH_REPORT', `installed size report identity changed (${phase})`);
+      }
+      // Read through O_NOFOLLOW relative to the pinned directory; never read
+      // through a path that could have been swapped to a symlink.
+      let read;
+      try {
+        read = broker.readFileAt(artifactsHandle, reportNameBuf, {
+          expectedStat: { dev: identityParts(expectedIdentity).dev, ino: identityParts(expectedIdentity).ino },
+          maxBytes: REPORT_READ_MAX_BYTES,
+        });
+      } catch (error) {
+        throw new CheckError('ERR_PUBLISH_REPORT', `installed size report could not be read safely (${phase}; ${fsCode(error)})`);
+      }
+      if (read.sha256 !== expectedSha) {
+        throw new CheckError('ERR_PUBLISH_REPORT', `installed size report content changed (${phase})`);
+      }
+      if (expectedMode !== null && (read.stat.mode & 0o777) !== expectedMode) {
+        throw new CheckError('ERR_PUBLISH_REPORT', `installed size report mode changed (${phase})`);
+      }
+    };
 
     const restoreReport = (rollbackErrors) => {
+      // Remove our installed report leaf if still at the report pathname.
       if (reportInstalled) {
         try {
-          const current = lstatSync(reportRel, { bigint: true });
-          if (
-            !current.isSymbolicLink() &&
-            current.isFile() &&
-            identityOf(current) === installedReportIdentity
-          ) {
-            unlinkSync(reportRel);
-          } else {
-            // A hook replaced our installed report; move it aside safely so
-            // the previous report can be restored without deleting unknown or
-            // outside entries.
-            clearOrQuarantineLeaf(reportRel, rollbackErrors);
+          const cur = broker.statAt(artifactsHandle, reportNameBuf);
+          if (cur.type === 'file' && cur.identity === installedReportIdentity) {
+            broker.unlinkAt(artifactsHandle, reportNameBuf);
+          } else if (cur.type !== 'missing') {
+            clearOrQuarantineLeaf(broker, artifactsHandle, reportNameBuf, rollbackErrors);
           }
         } catch (error) {
-          if (!(error && typeof error === 'object' && error.code === 'ENOENT')) {
-            rollbackErrors.push(`installed size report could not be rolled back (${fsCode(error)})`);
-          }
+          rollbackErrors.push(`installed size report could not be rolled back (${fsCode(error)})`);
         }
         reportInstalled = false;
       }
-      if (reportTempPath !== null) {
+      if (reportTempBuf !== null) {
         try {
-          const tempInfo = lstatOrNull(reportTempPath, { bigint: true });
-          if (tempInfo !== null && !tempInfo.isSymbolicLink() && tempInfo.isFile()) {
-            unlinkSync(reportTempPath);
+          const tempSt = broker.statAt(artifactsHandle, reportTempBuf);
+          if (tempSt.type !== 'missing') {
+            if (
+              tempSt.type === 'file' &&
+              reportTempStat !== null &&
+              tempSt.identity === reportTempStat.identity
+            ) {
+              broker.unlinkAt(artifactsHandle, reportTempBuf);
+            } else {
+              clearOrQuarantineLeaf(broker, artifactsHandle, reportTempBuf, rollbackErrors);
+            }
           }
         } catch {
-          // Owned temp cleanup best effort; publication result already failed.
+          // Owned temp cleanup best effort; publication already failed.
         }
-        reportTempPath = null;
+        reportTempName = null;
+        reportTempBuf = null;
+        reportTempStat = null;
       }
 
       if (previousReportIdentity !== null) {
-        // Determine which owned copy still holds the original previous report.
-        const isOriginal = (path) => {
+        const isOriginalAt = (nameBuf) => {
           try {
-            const info = lstatOrNull(path, { bigint: true });
-            if (info === null || info.isSymbolicLink() || !info.isFile()) return false;
-            return identityOf(info) === previousReportIdentity;
+            const st = broker.statAt(artifactsHandle, nameBuf);
+            return st.type === 'file' && st.identity === previousReportIdentity;
           } catch {
             return false;
           }
         };
-        let source = null;
-        if (reportBackupPath !== null && isOriginal(reportBackupPath)) source = reportBackupPath;
-        else if (reportGuardPath !== null && isOriginal(reportGuardPath)) source = reportGuardPath;
-
-        let currentInfo = null;
+        let sourceBuf = null;
+        let sourceIsBackup = false;
+        if (reportBackupBuf !== null && isOriginalAt(reportBackupBuf)) {
+          sourceBuf = reportBackupBuf;
+          sourceIsBackup = true;
+        } else if (reportGuardBuf !== null && isOriginalAt(reportGuardBuf)) {
+          sourceBuf = reportGuardBuf;
+        }
+        let current = null;
         try {
-          currentInfo = lstatOrNull(reportRel, { bigint: true });
+          current = broker.statAt(artifactsHandle, reportNameBuf);
         } catch {
-          currentInfo = null;
+          current = { type: 'error' };
         }
-        if (
-          currentInfo !== null &&
-          !currentInfo.isSymbolicLink() &&
-          currentInfo.isFile() &&
-          identityOf(currentInfo) === previousReportIdentity
-        ) {
-          // Previous report is already at its pathname; drop duplicate links.
-          source = null;
-        } else if (source !== null) {
-          // Move/quarantine whatever currently occupies the report path (hook
-          // hijack, symlink or unrelated file) without following targets.
-          try {
-            clearOrQuarantineLeaf(reportRel, rollbackErrors);
-            renameSync(source, reportRel);
-            if (source === reportBackupPath) reportBackupPath = null;
-          } catch (error) {
-            rollbackErrors.push(`previous size report could not be restored (${fsCode(error)}; original retained at ${source})`);
+        const alreadyRestored =
+          current !== null && current.type === 'file' && current.identity === previousReportIdentity;
+        if (!alreadyRestored) {
+          if (sourceBuf !== null) {
+            try {
+              if (current !== null && current.type !== 'missing') {
+                clearOrQuarantineLeaf(broker, artifactsHandle, reportNameBuf, rollbackErrors);
+              }
+              const now = broker.statAt(artifactsHandle, reportNameBuf);
+              if (now.type !== 'missing') {
+                rollbackErrors.push('previous size report could not be restored because the report path is occupied');
+              } else {
+                broker.renameAtChecked(
+                  artifactsHandle,
+                  sourceBuf,
+                  artifactsHandle,
+                  reportNameBuf,
+                  expectedStatFromIdentity(previousReportIdentity),
+                );
+                if (sourceIsBackup) {
+                  reportBackupName = null;
+                  reportBackupBuf = null;
+                } else {
+                  reportGuardName = null;
+                  reportGuardBuf = null;
+                }
+                const restored = broker.statAt(artifactsHandle, reportNameBuf);
+                if (restored.type !== 'file' || restored.identity !== previousReportIdentity) {
+                  rollbackErrors.push('restored previous size report identity did not verify');
+                } else {
+                  try {
+                    const readBack = broker.readFileAt(artifactsHandle, reportNameBuf, {
+                      expectedStat: expectedStatFromIdentity(previousReportIdentity),
+                      maxBytes: REPORT_READ_MAX_BYTES,
+                    });
+                    if (readBack.sha256 !== previousReportSha || (readBack.stat.mode & 0o777) !== previousReportMode) {
+                      rollbackErrors.push('restored previous size report content or mode did not verify');
+                    }
+                  } catch (error) {
+                    rollbackErrors.push(`restored previous size report could not be verified (${fsCode(error)})`);
+                  }
+                }
+              }
+            } catch (error) {
+              rollbackErrors.push(`previous size report could not be restored (${fsCode(error)})`);
+            }
+          } else {
+            rollbackErrors.push('previous size report original inode could not be located for rollback');
           }
-        } else {
-          rollbackErrors.push('previous size report original inode could not be located for rollback');
         }
-      }
-      if (reportGuardPath !== null) {
+      } else {
+        // First publication: prior state had no report. Clear any leaf a hook
+        // may have planted so rollback returns to prior absence.
         try {
-          const guardInfo = lstatOrNull(reportGuardPath, { bigint: true });
-          if (
-            guardInfo !== null &&
-            !guardInfo.isSymbolicLink() &&
-            guardInfo.isFile() &&
-            identityOf(guardInfo) === previousReportIdentity
-          ) {
-            unlinkSync(reportGuardPath);
-          }
-        } catch {
-          // Owned guard cleanup best effort.
-        }
-        reportGuardPath = null;
-      }
-      if (reportBackupPath !== null) {
-        try {
-          const backupInfo = lstatOrNull(reportBackupPath, { bigint: true });
-          if (
-            backupInfo !== null &&
-            !backupInfo.isSymbolicLink() &&
-            backupInfo.isFile() &&
-            identityOf(backupInfo) === previousReportIdentity
-          ) {
-            unlinkSync(reportBackupPath);
-            reportBackupPath = null;
-          }
-        } catch {
-          // Leave backup for inspection if it no longer matches.
-        }
-      }
-      if (previousReportIdentity === null) {
-        // First build: prior state had no report. Remove any hook-planted leaf
-        // safely (symlink unlink or owned quarantine) so rollback returns to
-        // prior absence instead of leaving an unexpected report path.
-        try {
-          if (lstatOrNull(reportRel, { bigint: true }) !== null) {
-            clearOrQuarantineLeaf(reportRel, rollbackErrors);
+          const cur = broker.statAt(artifactsHandle, reportNameBuf);
+          if (cur.type !== 'missing') {
+            clearOrQuarantineLeaf(broker, artifactsHandle, reportNameBuf, rollbackErrors);
           }
         } catch (error) {
           rollbackErrors.push(`unexpected report leaf could not be cleared (${fsCode(error)})`);
+        }
+      }
+
+      // Remove our guard link if it still exists and holds the original inode.
+      if (reportGuardBuf !== null) {
+        try {
+          const guardSt = broker.statAt(artifactsHandle, reportGuardBuf);
+          if (guardSt.type === 'file' && guardSt.identity === previousReportIdentity) {
+            broker.unlinkAt(artifactsHandle, reportGuardBuf);
+          } else if (guardSt.type !== 'missing') {
+            rollbackErrors.push('previous-report guard changed unexpectedly; left in artifacts for inspection');
+          }
+        } catch {
+          // Guard cleanup best effort; publication already failed.
+        }
+        reportGuardName = null;
+        reportGuardBuf = null;
+      }
+      // Remove a redundant previous-report backup link if the original report
+      // has been restored (same inode).
+      if (reportBackupBuf !== null) {
+        try {
+          const backupSt = broker.statAt(artifactsHandle, reportBackupBuf);
+          if (backupSt.type === 'file' && backupSt.identity === previousReportIdentity) {
+            broker.unlinkAt(artifactsHandle, reportBackupBuf);
+            reportBackupName = null;
+            reportBackupBuf = null;
+          } else if (backupSt.type !== 'missing') {
+            rollbackErrors.push('previous size report backup changed unexpectedly; left in artifacts for inspection');
+          }
+        } catch {
+          // backup cleanup best effort
         }
       }
     };
 
     const restorePages = (rollbackErrors) => {
       if (newPagesInstalled) {
-        let currentInfo = null;
+        let current;
         try {
-          currentInfo = lstatOrNull(pagesRel, { bigint: true });
+          current = broker.statAt(artifactsHandle, pagesNameBuf);
         } catch {
-          currentInfo = null;
+          current = { type: 'error' };
         }
         if (
-          currentInfo !== null &&
-          !currentInfo.isSymbolicLink() &&
-          currentInfo.isDirectory() &&
-          identityOf(currentInfo) === installedPagesIdentity
+          current.type === 'dir' &&
+          installedPagesIdentity !== null &&
+          current.identity === installedPagesIdentity
         ) {
           try {
-            renameSync(pagesRel, stageRel);
-            newPagesInstalled = false;
-          } catch {
-            try {
-              const failedBundleDir = uniqueSibling('.pages-rollback.');
-              renameSync(pagesRel, failedBundleDir);
-              newPagesInstalled = false;
+            const stageNow = broker.statAt(artifactsHandle, stageNameBuf);
+            if (stageNow.type === 'missing') {
+              broker.renameAtChecked(
+                artifactsHandle,
+                pagesNameBuf,
+                artifactsHandle,
+                stageNameBuf,
+                expectedFromStat(installedPagesStat),
+              );
+            } else {
+              const rb = uniqueNameAt(broker, artifactsHandle, '.pages-rollback.');
+              broker.renameAtChecked(
+                artifactsHandle,
+                pagesNameBuf,
+                artifactsHandle,
+                rb.nameBuf,
+                expectedFromStat(installedPagesStat),
+              );
               try {
-                safeRemoveOwnedDirectory(failedBundleDir, ['.pages-rollback.']);
+                safeRemoveOwnedDirAt(broker, artifactsHandle, rb.nameBuf, ['.pages-rollback.']);
               } catch (cleanupError) {
-                rollbackErrors.push(`failed new bundle retained at ${failedBundleDir} (${cleanupError.code ?? 'error'})`);
+                rollbackErrors.push(`failed new bundle retained at ${rb.name} (${cleanupError.code ?? 'error'})`);
+              }
+            }
+          } catch (error) {
+            try {
+              const rb = uniqueNameAt(broker, artifactsHandle, '.pages-rollback.');
+              broker.renameAtChecked(
+                artifactsHandle,
+                pagesNameBuf,
+                artifactsHandle,
+                rb.nameBuf,
+                expectedFromStat(installedPagesStat),
+              );
+              try {
+                safeRemoveOwnedDirAt(broker, artifactsHandle, rb.nameBuf, ['.pages-rollback.']);
+              } catch (cleanupError) {
+                rollbackErrors.push(`failed new bundle retained at ${rb.name} (${cleanupError.code ?? 'error'})`);
               }
             } catch (moveError) {
               rollbackErrors.push(`failed new bundle could not be moved out of artifacts/pages (${fsCode(moveError)})`);
             }
           }
-        } else {
-          // A hook replaced the installed pages leaf with a symlink or other
-          // entry; clear/quarantine the leaf itself without following targets.
-          clearOrQuarantineLeaf(pagesRel, rollbackErrors);
-          newPagesInstalled = false;
+        } else if (current.type !== 'missing') {
+          // A hook replaced the installed pages leaf (symlink/other dir). Clear
+          // or quarantine the leaf itself without following targets; then the
+          // verified previous pages backup (if any) is restored below.
+          clearOrQuarantineLeaf(broker, artifactsHandle, pagesNameBuf, rollbackErrors);
         }
+        newPagesInstalled = false;
       }
-      if (backupDir !== null) {
-        let backupInfo = null;
+      if (backupDirBuf !== null) {
+        let backupInfo;
         try {
-          backupInfo = lstatOrNull(backupDir, { bigint: true });
+          backupInfo = broker.statAt(artifactsHandle, backupDirBuf);
         } catch {
-          backupInfo = null;
+          backupInfo = { type: 'error' };
         }
-        if (
-          backupInfo === null ||
-          backupInfo.isSymbolicLink() ||
-          !backupInfo.isDirectory() ||
-          identityOf(backupInfo) !== previousPagesIdentity
-        ) {
-          rollbackErrors.push(`previous artifacts/pages backup is missing or changed (${backupDir})`);
-          return;
-        }
-        // If something unexpected currently occupies artifacts/pages (for
-        // example a symlink planted by a hook), move/unlink that leaf safely
-        // before restoring the verified real backup directory.
-        try {
-          clearOrQuarantineLeaf(pagesRel, rollbackErrors);
-        } catch (error) {
-          rollbackErrors.push(`unexpected leaf at ${pagesRel} could not be cleared (${fsCode(error)})`);
-        }
-        try {
-          const stillThere = lstatOrNull(pagesRel, { bigint: true });
-          if (stillThere !== null) {
-            rollbackErrors.push('artifacts/pages is occupied by an unknown entry; previous backup retained');
-            return;
+        if (backupInfo.type !== 'dir' || backupInfo.identity !== previousPagesIdentity) {
+          rollbackErrors.push(`previous artifacts/pages backup is missing or changed (${backupDirName})`);
+        } else {
+          try {
+            const occupied = broker.statAt(artifactsHandle, pagesNameBuf);
+            if (occupied.type !== 'missing') {
+              clearOrQuarantineLeaf(broker, artifactsHandle, pagesNameBuf, rollbackErrors);
+            }
+            const after = broker.statAt(artifactsHandle, pagesNameBuf);
+            if (after.type !== 'missing') {
+              rollbackErrors.push('artifacts/pages is occupied by an unknown entry; previous backup retained');
+            } else {
+              broker.renameAtChecked(
+                artifactsHandle,
+                backupDirBuf,
+                artifactsHandle,
+                pagesNameBuf,
+                expectedFromStat(previousPagesStat),
+              );
+              const restored = broker.statAt(artifactsHandle, pagesNameBuf);
+              if (restored.type !== 'dir' || restored.identity !== previousPagesIdentity) {
+                rollbackErrors.push('restored previous artifacts/pages identity did not verify');
+              } else {
+                backupDirName = null;
+                backupDirBuf = null;
+              }
+            }
+          } catch (error) {
+            rollbackErrors.push(`previous artifacts/pages could not be restored (${fsCode(error)})`);
           }
-          renameSync(backupDir, pagesRel);
-          backupDir = null;
-        } catch (restoreError) {
-          rollbackErrors.push(
-            `previous artifacts/pages could not be restored (${fsCode(restoreError)}; backup retained as ${backupDir})`,
-          );
         }
-      }
-      if (backupDir === null && previousPagesIdentity === null && !newPagesInstalled) {
-        // First build: prior state had no pages directory. Remove any
-        // hook-planted leaf safely so rollback returns to prior absence.
+      } else if (previousPagesIdentity === null) {
+        // First publication: prior state had no pages directory.
         try {
-          if (lstatOrNull(pagesRel, { bigint: true }) !== null) {
-            clearOrQuarantineLeaf(pagesRel, rollbackErrors);
+          const cur = broker.statAt(artifactsHandle, pagesNameBuf);
+          if (cur.type !== 'missing') {
+            clearOrQuarantineLeaf(broker, artifactsHandle, pagesNameBuf, rollbackErrors);
           }
         } catch (error) {
           rollbackErrors.push(`unexpected pages leaf could not be cleared (${fsCode(error)})`);
@@ -768,34 +896,48 @@ export function publishBundle(options = {}) {
 
     try {
       hook('beforePagesSwap');
-      revalidateParentArtifacts();
-      // Revalidate leaves after the hook before mutating either of them.
+      revalidateParent();
       if (pagesExist) {
-        assertFlatBundleDirectory(pagesRel, previousPagesIdentity, 'existing artifacts/pages');
+        if (!leafMatches(pagesNameBuf, previousPagesIdentity, 'dir')) {
+          throw new CheckError(
+            'ERR_PUBLISH_TARGET',
+            'existing artifacts/pages changed while preparing publication; previous publication preserved',
+          );
+        }
       } else {
-        const appeared = lstatOrNull(pagesRel, { bigint: true });
-        if (appeared !== null) {
+        const appeared = broker.statAt(artifactsHandle, pagesNameBuf);
+        if (appeared.type !== 'missing') {
           throw new CheckError('ERR_PUBLISH_TARGET', 'artifacts/pages appeared during publication before swap');
         }
       }
-      assertReportTarget(reportRel, 'any', null);
+      assertReportState('before-pages-swap');
 
       if (pagesExist) {
-        backupDir = uniqueSibling('.pages-prev.');
-        renameSync(pagesRel, backupDir);
-        const backupInfo = lstatOrNull(backupDir, { bigint: true });
-        if (
-          backupInfo === null ||
-          backupInfo.isSymbolicLink() ||
-          !backupInfo.isDirectory() ||
-          identityOf(backupInfo) !== previousPagesIdentity
-        ) {
+        const backup = uniqueNameAt(broker, artifactsHandle, '.pages-prev.');
+        backupDirName = backup.name;
+        backupDirBuf = backup.nameBuf;
+        broker.renameAtChecked(
+          artifactsHandle,
+          pagesNameBuf,
+          artifactsHandle,
+          backupDirBuf,
+          expectedFromStat(previousPagesStat),
+        );
+        const backupInfo = broker.statAt(artifactsHandle, backupDirBuf);
+        if (backupInfo.type !== 'dir' || backupInfo.identity !== previousPagesIdentity) {
           try {
-            renameSync(backupDir, pagesRel);
+            broker.renameAtChecked(
+              artifactsHandle,
+              backupDirBuf,
+              artifactsHandle,
+              pagesNameBuf,
+              expectedFromStat(previousPagesStat),
+            );
           } catch {
             // fall through to error
           }
-          backupDir = null;
+          backupDirName = null;
+          backupDirBuf = null;
           throw new CheckError(
             'ERR_PUBLISH_TARGET',
             'existing artifacts/pages changed while preparing publication; previous publication preserved',
@@ -804,46 +946,79 @@ export function publishBundle(options = {}) {
       }
 
       hook('beforeNewPagesRename');
-      revalidateParentArtifacts();
+      revalidateParent();
       {
-        const leafNow = lstatOrNull(pagesRel, { bigint: true });
-        if (leafNow !== null) {
+        const occupied = broker.statAt(artifactsHandle, pagesNameBuf);
+        if (occupied.type !== 'missing') {
           throw new CheckError(
             'ERR_PUBLISH_TARGET',
             'artifacts/pages is unexpectedly occupied before installing the new bundle; refusing to overwrite it',
+          );
+        }
+        if (!leafMatches(stageNameBuf, stageIdentity, 'dir')) {
+          throw new CheckError(
+            'ERR_PUBLISH_TARGET',
+            'staged bundle changed or disappeared before installation; refusing to publish it',
           );
         }
       }
       if (hooks.failNewPagesRename === true) {
         throw new CheckError('ERR_PUBLISH_INJECTED', 'injected failure before renaming staged bundle into artifacts/pages');
       }
-      revalidateParentArtifacts();
-      renameSync(stageRel, pagesRel);
+      revalidateParent();
+      broker.renameAtChecked(
+        artifactsHandle,
+        stageNameBuf,
+        artifactsHandle,
+        pagesNameBuf,
+        expectedFromStat(stageStat),
+      );
       newPagesInstalled = true;
-      installedPagesIdentity = identityOf(lstatSync(pagesRel, { bigint: true }));
+      const installedSt = broker.statAt(artifactsHandle, pagesNameBuf);
+      if (installedSt.type !== 'dir' || installedSt.identity !== stageIdentity) {
+        throw new CheckError('ERR_PUBLISH_TARGET', 'installed artifacts/pages identity did not match the staged bundle');
+      }
+      installedPagesIdentity = stageIdentity;
+      installedPagesStat = installedSt;
+
+      broker.fsyncDir(artifactsHandle);
 
       hook('afterPagesSwap');
-      revalidateParentArtifacts();
-      {
-        const installedInfo = lstatSync(pagesRel, { bigint: true });
-        if (
-          installedInfo.isSymbolicLink() ||
-          !installedInfo.isDirectory() ||
-          identityOf(installedInfo) !== installedPagesIdentity
-        ) {
-          throw new CheckError(
-            'ERR_PUBLISH_TARGET',
-            'artifacts/pages was replaced during publication after installation; rolling back',
-          );
-        }
-      }
+      revalidateParent();
+      assertPagesPath('after-pages-swap');
 
-      // Final gate on the actual published directory (relative to pinned cwd).
-      const finalRootInfo = validateRelativeRoot(pagesRel);
-      if (finalRootInfo.identity !== installedPagesIdentity) {
-        throw new CheckError('ERR_PUBLISH_TARGET', 'published artifacts/pages identity changed before the final gate');
-      }
-      const finalResult = checkStaticDirectory(finalRootInfo, { wasmOptVersion });
+      // Final gate on the actual installed pages handle (pinned to the
+      // published directory inode) with parent/leaf pathname identity checked
+      // at every checkpoint. The resulting report hash list binds to the
+      // installed directory; a hook that moves/replaces pages before report
+      // installation is detected before any report rename.
+      const finalResult = checkOpenedRoot({
+        broker,
+        rootHandle: stageHandle,
+        rootIdentity: stageIdentity,
+        rootPath: join(artifactsReal, PAGES_NAME),
+        revalidateRoot: () => {
+          const parentSt = broker.statPath(artifactsPath);
+          if (parentSt.type !== 'dir' || parentSt.identity !== artifactsIdentity) {
+            return {
+              ok: false,
+              code: 'ERR_ROOT_CHANGED',
+              message: 'repository artifacts directory path was replaced or redirected during final gate',
+            };
+          }
+          if (!leafMatches(pagesNameBuf, installedPagesIdentity, 'dir')) {
+            return {
+              ok: false,
+              code: 'ERR_ROOT_CHANGED',
+              message: 'artifacts/pages pathname identity changed during final gate',
+            };
+          }
+          return { ok: true };
+        },
+        hooks: {},
+        warnBytes: null,
+        wasmOptVersion,
+      });
       if (!finalResult.withinLimit) {
         throw reportFromViolations(
           finalResult,
@@ -853,121 +1028,130 @@ export function publishBundle(options = {}) {
       }
 
       const reportText = `${JSON.stringify(finalResult.report, null, 2)}\n`;
-      const reportHash = sha256Text(reportText);
-      revalidateParentArtifacts();
-      reportTempPath = uniqueSibling('.pages-report.', '.tmp');
-      writeTempFileDurable(reportTempPath, reportText);
+      const reportContent = Buffer.from(reportText, 'utf8');
+      const reportHash = sha256Buffer(reportContent);
+      revalidateParent();
+      const temp = uniqueNameAt(broker, artifactsHandle, '.pages-report.', '.tmp');
+      reportTempName = temp.name;
+      reportTempBuf = temp.nameBuf;
+      let written;
+      try {
+        written = broker.writeNewAt(artifactsHandle, reportTempBuf, reportContent, 0o644);
+      } catch (error) {
+        throw new CheckError('ERR_JSON_PATH', `size report could not be written safely (${fsCode(error)})`);
+      }
+      reportTempStat = written.stat;
+      const tempStCheck = broker.statAt(artifactsHandle, reportTempBuf);
+      if (tempStCheck.type !== 'file' || tempStCheck.identity !== reportTempStat.identity) {
+        throw new CheckError('ERR_JSON_PATH', 'temporary size report identity did not verify after writing');
+      }
 
       hook('beforeReportRename');
-      revalidateParentArtifacts();
-      // Strict expected-identity check: a hook/concurrent actor that replaced
-      // the previous report with a different regular file (or symlink/dir)
-      // must be rejected before moving it or installing the new report.
-      assertReportTarget(
-        reportRel,
-        'expected',
-        previousReportIdentity,
-        previousReportSha,
-      );
+      revalidateParent();
+      assertPagesPath('before-report-rename');
+      assertReportState('before-report-rename');
       if (hooks.failReportRename === true) {
         throw new CheckError('ERR_PUBLISH_INJECTED', 'injected failure before installing the size report');
       }
-      revalidateParentArtifacts();
-      assertReportTarget(
-        reportRel,
-        'expected',
-        previousReportIdentity,
-        previousReportSha,
-      );
+      revalidateParent();
+      assertPagesPath('before-report-install');
+      assertReportState('before-report-install');
 
       if (previousReportIdentity !== null) {
-        reportBackupPath = uniqueSibling('.pages-report-prev.');
-        renameSync(reportRel, reportBackupPath);
-        const movedInfo = lstatOrNull(reportBackupPath, { bigint: true });
-        if (
-          movedInfo === null ||
-          movedInfo.isSymbolicLink() ||
-          !movedInfo.isFile() ||
-          identityOf(movedInfo) !== previousReportIdentity ||
-          sha256Text(readFileSync(reportBackupPath)) !== previousReportSha
-        ) {
-          throw new CheckError(
-            'ERR_PUBLISH_REPORT',
-            'previous size report changed while being backed up; restoring instead of installing the new report',
-          );
+        const backup = uniqueNameAt(broker, artifactsHandle, '.pages-report-prev.');
+        reportBackupName = backup.name;
+        reportBackupBuf = backup.nameBuf;
+        broker.renameAtChecked(
+          artifactsHandle,
+          reportNameBuf,
+          artifactsHandle,
+          reportBackupBuf,
+          expectedFromStat(previousReportStat),
+        );
+        const moved = broker.statAt(artifactsHandle, reportBackupBuf);
+        if (moved.type !== 'file' || moved.identity !== previousReportIdentity) {
+          throw new CheckError('ERR_PUBLISH_REPORT', 'previous size report changed while being backed up; restoring');
+        }
+        let backupRead;
+        try {
+          backupRead = broker.readFileAt(artifactsHandle, reportBackupBuf, {
+            expectedStat: expectedFromStat(previousReportStat),
+            maxBytes: REPORT_READ_MAX_BYTES,
+          });
+        } catch (error) {
+          throw new CheckError('ERR_PUBLISH_REPORT', `previous size report backup could not be verified (${fsCode(error)})`);
+        }
+        if (backupRead.sha256 !== previousReportSha || (backupRead.stat.mode & 0o777) !== previousReportMode) {
+          throw new CheckError('ERR_PUBLISH_REPORT', 'previous size report content or mode changed during backup');
+        }
+      } else {
+        const stillMissing = broker.statAt(artifactsHandle, reportNameBuf);
+        if (stillMissing.type !== 'missing') {
+          throw new CheckError('ERR_JSON_PATH', 'size report target appeared before installation');
         }
       }
-      revalidateParentArtifacts();
-      renameSync(reportTempPath, reportRel);
-      reportTempPath = null;
+      revalidateParent();
+      broker.renameAtChecked(
+        artifactsHandle,
+        reportTempBuf,
+        artifactsHandle,
+        reportNameBuf,
+        expectedFromStat(reportTempStat),
+      );
+      reportTempName = null;
+      reportTempBuf = null;
       reportInstalled = true;
-      installedReportIdentity = identityOf(lstatSync(reportRel, { bigint: true }));
-      installedReportHash = sha256Text(readFileSync(reportRel, 'utf8'));
-      if (installedReportHash !== reportHash) {
-        throw new CheckError('ERR_PUBLISH_REPORT', 'installed size report content did not match the staged report');
-      }
+      installedReportIdentity = reportTempStat.identity;
+      installedReportSha = reportHash;
+      readInstalledReportVerified(installedReportIdentity, reportHash, 0o644, 'after-report-install');
+      broker.fsyncDir(artifactsHandle);
 
       hook('afterReportRename');
-      revalidateParentArtifacts();
-      {
-        const reportInfo = lstatSync(reportRel, { bigint: true });
-        if (
-          reportInfo.isSymbolicLink() ||
-          !reportInfo.isFile() ||
-          identityOf(reportInfo) !== installedReportIdentity ||
-          sha256Text(readFileSync(reportRel, 'utf8')) !== installedReportHash
-        ) {
-          throw new CheckError(
-            'ERR_PUBLISH_REPORT',
-            'installed size report was replaced or changed after installation; rolling back',
-          );
-        }
-        const pagesInfo = lstatSync(pagesRel, { bigint: true });
-        if (
-          pagesInfo.isSymbolicLink() ||
-          !pagesInfo.isDirectory() ||
-          identityOf(pagesInfo) !== installedPagesIdentity
-        ) {
-          throw new CheckError(
-            'ERR_PUBLISH_TARGET',
-            'artifacts/pages was replaced after the final gate; rolling back',
-          );
-        }
+      revalidateParent();
+      assertPagesPath('after-report-rename');
+      readInstalledReportVerified(installedReportIdentity, reportHash, 0o644, 'after-report-rename-hook');
+      const reportStAfter = broker.statAt(artifactsHandle, reportNameBuf);
+      if (reportStAfter.type !== 'file' || reportStAfter.identity !== installedReportIdentity) {
+        throw new CheckError('ERR_PUBLISH_REPORT', 'installed size report identity changed after final hook');
       }
 
-      // Commit: remove owned guard/backups after successful verification.
+      // Commit: clean up owned guard/backup entries after successful
+      // verification. Cleanup failures are warnings, not publication failures.
       const cleanupWarnings = [];
-      revalidateParentArtifacts();
-      if (reportGuardPath !== null) {
+      revalidateParent();
+      if (reportGuardBuf !== null) {
         try {
-          unlinkSync(reportGuardPath);
+          const guardSt = broker.statAt(artifactsHandle, reportGuardBuf);
+          if (guardSt.type === 'file' && guardSt.identity === previousReportIdentity) {
+            broker.unlinkAt(artifactsHandle, reportGuardBuf);
+          } else if (guardSt.type !== 'missing') {
+            cleanupWarnings.push('previous-report guard changed unexpectedly; left in artifacts for inspection');
+          }
         } catch (error) {
-          cleanupWarnings.push(`previous-report guard link could not be removed (${fsCode(error)})`);
+          cleanupWarnings.push(`previous-report guard could not be removed (${fsCode(error)})`);
         }
-        reportGuardPath = null;
+        reportGuardName = null;
+        reportGuardBuf = null;
       }
-      if (reportBackupPath !== null) {
+      if (reportBackupBuf !== null) {
         try {
-          const backupInfo = lstatOrNull(reportBackupPath, { bigint: true });
-          if (
-            backupInfo !== null &&
-            !backupInfo.isSymbolicLink() &&
-            backupInfo.isFile() &&
-            identityOf(backupInfo) === previousReportIdentity
-          ) {
-            unlinkSync(reportBackupPath);
-            reportBackupPath = null;
-          } else {
+          const backupSt = broker.statAt(artifactsHandle, reportBackupBuf);
+          if (backupSt.type === 'file' && backupSt.identity === previousReportIdentity) {
+            broker.unlinkAt(artifactsHandle, reportBackupBuf);
+            reportBackupName = null;
+            reportBackupBuf = null;
+          } else if (backupSt.type !== 'missing') {
             cleanupWarnings.push('previous size report backup changed unexpectedly; left in artifacts for inspection');
           }
         } catch (error) {
           cleanupWarnings.push(`previous size report backup could not be removed (${fsCode(error)})`);
         }
       }
-      if (backupDir !== null) {
+      if (backupDirBuf !== null) {
         try {
-          safeRemoveOwnedDirectory(backupDir, ['.pages-prev.']);
-          backupDir = null;
+          safeRemoveOwnedDirAt(broker, artifactsHandle, backupDirBuf, ['.pages-prev.']);
+          backupDirName = null;
+          backupDirBuf = null;
         } catch (error) {
           cleanupWarnings.push(`previous pages backup could not be removed (${error.code ?? 'error'}); left in artifacts for inspection`);
         }
@@ -975,8 +1159,16 @@ export function publishBundle(options = {}) {
       return { report: finalResult.report, cleanupWarnings };
     } catch (error) {
       const rollbackErrors = [];
-      restoreReport(rollbackErrors);
-      restorePages(rollbackErrors);
+      try {
+        restoreReport(rollbackErrors);
+      } catch (rollbackError) {
+        rollbackErrors.push(`report rollback failed (${fsCode(rollbackError)})`);
+      }
+      try {
+        restorePages(rollbackErrors);
+      } catch (rollbackError) {
+        rollbackErrors.push(`pages rollback failed (${fsCode(rollbackError)})`);
+      }
       if (rollbackErrors.length > 0) {
         const failure = new CheckError(
           'ERR_PUBLISH_ROLLBACK',
@@ -988,13 +1180,7 @@ export function publishBundle(options = {}) {
       throw error;
     }
   } finally {
-    if (pinned) {
-      try {
-        process.chdir(originalCwd);
-      } catch {
-        // best effort restore; CLI process exits after result anyway
-      }
-    }
+    broker.close();
   }
 }
 
@@ -1038,9 +1224,9 @@ export function main(argv) {
     }
     return 0;
   } catch (error) {
-    const code = error instanceof CheckError ? error.code : 'ERR_PUBLISH';
+    const code = error instanceof CheckError || error instanceof FsOpError ? error.code : 'ERR_PUBLISH';
     process.stderr.write(`cloudflare-pages publish: [${code}] ${error.message}\n`);
-    return code === 'ERR_ARGS' ? 2 : 1;
+    return code === 'ERR_ARGS' || code === 'ERR_PLATFORM' ? 2 : 1;
   }
 }
 

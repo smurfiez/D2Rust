@@ -35,6 +35,8 @@ const REAL_REPO = resolve(HERE, '..', '..');
 const REAL_BUILD = join(HERE, 'build.sh');
 const REAL_CHECK = join(HERE, 'check-size.mjs');
 const REAL_PUBLISH = join(HERE, 'publish.mjs');
+const REAL_FSDIRFD = join(HERE, 'fsdirfd.mjs');
+const REAL_BROKER = join(HERE, 'fsbroker.py');
 const REAL_INDEX = join(REAL_REPO, 'apps', 'd2s-web', 'web', 'index.html');
 const SKIP = process.platform === 'win32';
 const WASM_MAGIC = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
@@ -144,6 +146,8 @@ function makeFakeRepo(t, prefix) {
   copyFileSync(REAL_BUILD, join(toolsDir, 'build.sh'));
   copyFileSync(REAL_CHECK, join(toolsDir, 'check-size.mjs'));
   copyFileSync(REAL_PUBLISH, join(toolsDir, 'publish.mjs'));
+  copyFileSync(REAL_FSDIRFD, join(toolsDir, 'fsdirfd.mjs'));
+  copyFileSync(REAL_BROKER, join(toolsDir, 'fsbroker.py'));
   chmodSync(join(toolsDir, 'build.sh'), 0o755);
   writeFileSync(join(repo, 'Cargo.toml'), '# fake repo root for build.sh tests\n');
   copyFileSync(REAL_INDEX, join(repo, 'apps', 'd2s-web', 'web', 'index.html'));
@@ -1020,4 +1024,246 @@ test('redirecting artifacts parent path after pages swap fails and rolls back un
   assert.equal(readFileSync(join(away, 'cloudflare-pages-size-report.json'), 'utf8'), oldReportText);
   assert.deepEqual(readdirSync(away).sort(), ['.pages-stage.parent-late', 'cloudflare-pages-size-report.json', 'pages']);
   assert.equal(readFileSync(join(away, '.pages-stage.parent-late', 'd2s_web_bg.wasm')).length, 48);
+});
+
+
+test('pages moved aside and symlinked to an outside valid bundle before report rename fails and restores old publication', { skip: SKIP }, (t) => {
+  const ctx = makePriorPublication(t, 'pages-outside-bundle');
+  const oldPages = snapshotPages(ctx.pages);
+  const oldReportText = readFileSync(ctx.report, 'utf8');
+  const oldReportInfo = lstatSync(ctx.report, { bigint: true });
+  const outsideBundle = join(ctx.root, 'outside-valid-bundle');
+  // Valid static bundle with a DIFFERENT wasm hash.
+  mkdirSync(outsideBundle);
+  writeFileSync(join(outsideBundle, 'index.html'), readFileSync(REAL_INDEX));
+  writeFileSync(
+    join(outsideBundle, 'd2s_web.js'),
+    'const wasmUrl = new URL("d2s_web_bg.wasm", import.meta.url);\nexport default wasmUrl;\n',
+  );
+  const outsideWasm = Buffer.alloc(56, 0x22);
+  for (let i = 0; i < WASM_MAGIC.length; i += 1) outsideWasm[i] = WASM_MAGIC[i];
+  writeFileSync(join(outsideBundle, 'd2s_web_bg.wasm'), outsideWasm);
+  const outsideBefore = {};
+  for (const name of readdirSync(outsideBundle)) {
+    outsideBefore[name] = sha256File(join(outsideBundle, name));
+  }
+  const stage = makeManualStage(ctx, { size: 48, name: '.pages-stage.outside-late' });
+  const movedNewBundle = join(ctx.root, 'new-bundle-moved-by-hook');
+  assert.throws(
+    () =>
+      publishBundle({
+        repoRoot: ctx.repo,
+        stageDir: stage,
+        wasmOptVersion: 'wasm-opt version 133 (version_133)',
+        hooks: {
+          beforeReportRename: () => {
+            renameSync(ctx.pages, movedNewBundle);
+            symlinkSync(outsideBundle, ctx.pages);
+          },
+        },
+      }),
+    /ERR_PUBLISH_TARGET|replaced or moved|replaced during publication/,
+  );
+  // Prior pages/report restored byte-for-byte at their original inodes.
+  assert.deepEqual(snapshotPages(ctx.pages), oldPages);
+  assert.equal(lstatSync(ctx.pages).isSymbolicLink(), false);
+  const restoredReport = lstatSync(ctx.report, { bigint: true });
+  assert.equal(restoredReport.ino, oldReportInfo.ino);
+  assert.equal(readFileSync(ctx.report, 'utf8'), oldReportText);
+  // Outside valid bundle is untouched; its distinct wasm hash never replaced
+  // the published report (no success with mismatched report hashes).
+  const outsideAfter = {};
+  for (const name of readdirSync(outsideBundle)) {
+    outsideAfter[name] = sha256File(join(outsideBundle, name));
+  }
+  assert.deepEqual(outsideAfter, outsideBefore);
+  const reportText = readFileSync(ctx.report, 'utf8');
+  assert.ok(!reportText.includes(sha256File(join(outsideBundle, 'd2s_web_bg.wasm'))));
+  // Hook moved the new bundle aside; it is left where the hook moved it, not
+  // mixed into restored pages.
+  assert.equal(existsSync(movedNewBundle), true);
+  assert.deepEqual(ownedLeftovers(ctx), []);
+  rmSync(stage, { recursive: true, force: true });
+  rmSync(movedNewBundle, { recursive: true, force: true });
+});
+
+test('pages replaced with a real outside valid bundle before report rename fails without success or mixed report', { skip: SKIP }, (t) => {
+  const ctx = makePriorPublication(t, 'pages-outside-real-bundle');
+  const oldPages = snapshotPages(ctx.pages);
+  const oldReportText = readFileSync(ctx.report, 'utf8');
+  const outsideBundle = join(ctx.root, 'outside-valid-real-bundle');
+  mkdirSync(outsideBundle);
+  writeFileSync(join(outsideBundle, 'index.html'), readFileSync(REAL_INDEX));
+  writeFileSync(
+    join(outsideBundle, 'd2s_web.js'),
+    'const wasmUrl = new URL("d2s_web_bg.wasm", import.meta.url);\nexport default wasmUrl;\n',
+  );
+  const outsideWasm = Buffer.alloc(60, 0x33);
+  for (let i = 0; i < WASM_MAGIC.length; i += 1) outsideWasm[i] = WASM_MAGIC[i];
+  writeFileSync(join(outsideBundle, 'd2s_web_bg.wasm'), outsideWasm);
+  const outsideHash = sha256File(join(outsideBundle, 'd2s_web_bg.wasm'));
+  const stage = makeManualStage(ctx, { size: 48, name: '.pages-stage.outside-real' });
+  const movedNewBundle = join(ctx.root, 'new-bundle-moved-by-hook-real');
+  assert.throws(
+    () =>
+      publishBundle({
+        repoRoot: ctx.repo,
+        stageDir: stage,
+        wasmOptVersion: 'wasm-opt version 133 (version_133)',
+        hooks: {
+          beforeReportRename: () => {
+            renameSync(ctx.pages, movedNewBundle);
+            renameSync(outsideBundle, ctx.pages);
+          },
+        },
+      }),
+    /ERR_PUBLISH_TARGET|replaced or moved|replaced during publication/,
+  );
+  assert.deepEqual(snapshotPages(ctx.pages), oldPages);
+  assert.equal(readFileSync(ctx.report, 'utf8'), oldReportText);
+  assert.ok(!readFileSync(ctx.report, 'utf8').includes(outsideHash));
+  // The hook moved the outside bundle into artifacts/pages; rollback
+  // quarantined that unknown directory safely (not deleted) so its content is
+  // recoverable, and old pages are restored.
+  const quarantined = readdirSync(ctx.artifacts).filter((name) => name.startsWith('.pages-quarantine.'));
+  assert.equal(quarantined.length, 1);
+  assert.equal(sha256File(join(ctx.artifacts, quarantined[0], 'd2s_web_bg.wasm')), outsideHash);
+  rmSync(join(ctx.artifacts, quarantined[0]), { recursive: true, force: true });
+  rmSync(stage, { recursive: true, force: true });
+  rmSync(movedNewBundle, { recursive: true, force: true });
+});
+
+test('redirecting artifacts parent path before report rename fails with no outside writes and rolls back under pinned dir', { skip: SKIP }, (t) => {
+  const ctx = makePriorPublication(t, 'parent-redirect-report');
+  const oldPages = snapshotPages(ctx.pages);
+  const oldReportText = readFileSync(ctx.report, 'utf8');
+  const away = join(ctx.root, 'artifacts-moved-before-report');
+  const outsideDir = join(ctx.root, 'outside-parent-report');
+  mkdirSync(outsideDir);
+  writeFileSync(join(outsideDir, 'outside-only.txt'), 'outside-untouched');
+  const stage = makeManualStage(ctx, { size: 48, name: '.pages-stage.parent-report' });
+  assert.throws(
+    () =>
+      publishBundle({
+        repoRoot: ctx.repo,
+        stageDir: stage,
+        wasmOptVersion: 'wasm-opt version 133 (version_133)',
+        hooks: {
+          beforeReportRename: () => {
+            renameSync(ctx.artifacts, away);
+            symlinkSync(outsideDir, ctx.artifacts);
+          },
+        },
+      }),
+    /ERR_PUBLISH_PATH|redirected|replaced/,
+  );
+  assert.deepEqual(readdirSync(outsideDir), ['outside-only.txt']);
+  assert.equal(readFileSync(join(outsideDir, 'outside-only.txt'), 'utf8'), 'outside-untouched');
+  assert.deepEqual(snapshotPages(join(away, 'pages')), oldPages);
+  assert.equal(readFileSync(join(away, 'cloudflare-pages-size-report.json'), 'utf8'), oldReportText);
+  assert.deepEqual(readdirSync(away).sort(), ['.pages-stage.parent-report', 'cloudflare-pages-size-report.json', 'pages']);
+  assert.equal(existsSync(join(ctx.artifacts, 'pages')), false);
+});
+
+test('late report symlink after report rename is rejected without reading outside target and old report restored', { skip: SKIP }, (t) => {
+  const ctx = makePriorPublication(t, 'late-report-symlink-after');
+  const oldPages = snapshotPages(ctx.pages);
+  const oldReportText = readFileSync(ctx.report, 'utf8');
+  const oldReportInfo = lstatSync(ctx.report, { bigint: true });
+  const outsideDir = join(ctx.root, 'outside-late-report');
+  mkdirSync(outsideDir);
+  const outsideTarget = join(outsideDir, 'outside-secret.json');
+  writeFileSync(outsideTarget, 'OUTSIDE-SECRET-REPORT-CONTENT');
+  const outsideBefore = sha256File(outsideTarget);
+  const stage = makeManualStage(ctx, { size: 48, name: '.pages-stage.late-after-report' });
+  assert.throws(
+    () =>
+      publishBundle({
+        repoRoot: ctx.repo,
+        stageDir: stage,
+        wasmOptVersion: 'wasm-opt version 133 (version_133)',
+        hooks: {
+          afterReportRename: () => {
+            rmSync(ctx.report);
+            symlinkSync(outsideTarget, ctx.report);
+          },
+        },
+      }),
+    /ERR_PUBLISH_REPORT|replaced|changed|record/,
+  );
+  assert.deepEqual(snapshotPages(ctx.pages), oldPages);
+  const restored = lstatSync(ctx.report, { bigint: true });
+  assert.equal(restored.isSymbolicLink(), false);
+  assert.equal(restored.isFile(), true);
+  assert.equal(restored.ino, oldReportInfo.ino);
+  assert.equal(readFileSync(ctx.report, 'utf8'), oldReportText);
+  assert.equal(sha256File(outsideTarget), outsideBefore);
+  assert.equal(readFileSync(outsideTarget, 'utf8'), 'OUTSIDE-SECRET-REPORT-CONTENT');
+  assert.deepEqual(ownedLeftovers(ctx), []);
+  assert.equal(existsSync(stage), true);
+  rmSync(stage, { recursive: true, force: true });
+});
+
+test('previous report mode 0600 is preserved on rollback while a successful new report is mode 0644', { skip: SKIP }, (t) => {
+  const ctx = makePriorPublication(t, 'report-mode');
+  chmodSync(ctx.report, 0o600);
+  const oldReportInfo = lstatSync(ctx.report, { bigint: true });
+  const oldReportText = readFileSync(ctx.report, 'utf8');
+  const oldPages = snapshotPages(ctx.pages);
+  const failingStage = makeManualStage(ctx, { size: 48, name: '.pages-stage.mode-fail' });
+  assert.throws(
+    () =>
+      publishBundle({
+        repoRoot: ctx.repo,
+        stageDir: failingStage,
+        wasmOptVersion: 'wasm-opt version 133 (version_133)',
+        hooks: {
+          beforeReportRename: () => {
+            rmSync(ctx.report);
+            writeFileSync(ctx.report, '{"hijacked":true}\n');
+            chmodSync(ctx.report, 0o644);
+          },
+        },
+      }),
+    /ERR_JSON_PATH|identity changed/,
+  );
+  assert.equal(lstatSync(ctx.report, { bigint: true }).ino, oldReportInfo.ino);
+  assert.equal(lstatSync(ctx.report).mode & 0o777, 0o600);
+  assert.equal(readFileSync(ctx.report, 'utf8'), oldReportText);
+  assert.deepEqual(snapshotPages(ctx.pages), oldPages);
+  const quarantined = readdirSync(ctx.artifacts).filter((name) => name.startsWith('.pages-quarantine.'));
+  assert.equal(quarantined.length, 1);
+  rmSync(join(ctx.artifacts, quarantined[0]), { force: true });
+  rmSync(failingStage, { recursive: true, force: true });
+
+  const okStage = makeManualStage(ctx, { size: 48, name: '.pages-stage.mode-ok' });
+  const ok = publishBundle({
+    repoRoot: ctx.repo,
+    stageDir: okStage,
+    wasmOptVersion: 'wasm-opt version 133 (version_133)',
+  });
+  assert.equal(ok.report.withinLimit, true);
+  assert.equal(lstatSync(ctx.report).mode & 0o777, 0o644);
+  assert.deepEqual(ownedLeftovers(ctx), []);
+});
+
+
+test('missing Python or failed dir_fd preflight fails build.sh before compiling', { skip: SKIP }, (t) => {
+  const ctx = makeFakeRepo(t, 'python-preflight');
+  const marker = join(ctx.root, 'cargo-was-invoked');
+  const falsePython = runBuild(ctx, [], {
+    env: { D2S_PYTHON: '/usr/bin/false', FAKE_CARGO_MARKER: marker },
+  });
+  assert.equal(falsePython.status, 1);
+  assert.match(falsePython.stderr, /Python dir_fd preflight failed/);
+  assert.equal(existsSync(marker), false);
+  assert.equal(existsSync(ctx.artifacts), false);
+
+  const missingPython = runBuild(ctx, [], {
+    env: { D2S_PYTHON: '/definitely/no/such/python', FAKE_CARGO_MARKER: marker },
+  });
+  assert.equal(missingPython.status, 1);
+  assert.match(missingPython.stderr, /Python 3 with stdlib dir_fd support is required/);
+  assert.equal(existsSync(marker), false);
+  assert.equal(existsSync(ctx.artifacts), false);
 });

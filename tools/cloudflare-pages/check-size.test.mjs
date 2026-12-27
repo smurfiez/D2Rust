@@ -140,10 +140,7 @@ test('valid bundle passes, report names bytes and sha256 exactly', (t) => {
   assert.equal(report.largestFile.bytes, expectedLargest.bytes);
   assert.equal(report.nonUtf8FileNameCount, 0);
   assert.equal(report.wasmOptVersion, null);
-  assert.ok(['descriptor-relative', 'revalidated-path'].includes(report.traversalMode));
-  if (process.platform === 'darwin') {
-    assert.equal(report.traversalMode, 'revalidated-path');
-  }
+  assert.equal(report.traversalMode, 'dirfd');
   assert.equal(report.rootIdentityRevalidated, true);
   // Human output lists every file with exact bytes and sha256.
   for (const entry of report.files) {
@@ -840,6 +837,41 @@ test('HTML entry validation checks executable imports, not comments or strings',
       html: '<script type="module">await import("./d2s_web.js");',
       expect: /unclosed or malformed/,
     },
+    {
+      name: 'style-rawtext-decoy',
+      html: '<style>/* <script type="module">import("./d2s_web.js")</script> */</style>',
+      expect: /no executable import/,
+    },
+    {
+      name: 'textarea-rcdata-decoy',
+      html: '<textarea><script type="module">import("./d2s_web.js")</script></textarea>',
+      expect: /no executable import/,
+    },
+    {
+      name: 'attribute-value-decoy',
+      html: '<div data-x="<script type=\'module\'>import(\'./d2s_web.js\')</script>"></div>',
+      expect: /no executable import/,
+    },
+    {
+      name: 'unclosed-comment-decoy',
+      html: '<!-- <script type="module">import("./d2s_web.js")</script>',
+      expect: /no executable import/,
+    },
+    {
+      name: 'slash-attribute-separator-src',
+      html: '<script/src="./evil.js"></script><script type="module">import("./d2s_web.js")</script>',
+      expect: /evil\.js/,
+    },
+    {
+      name: 'template-rawtext-decoy',
+      html: '<template><script type="module">import("./d2s_web.js")</script></template>',
+      expect: /no executable import/,
+    },
+    {
+      name: 'iframe-rawtext-decoy',
+      html: '<iframe><script type="module">import("./d2s_web.js")</script></iframe>',
+      expect: /no executable import/,
+    },
   ];
   for (const testCase of cases) {
     const pages = join(rootDir, testCase.name);
@@ -927,6 +959,46 @@ test('JS wasm reference must resolve to the required root module, not a subdir o
       name: 'nonliteral-url-arg-with-good',
       js: 'const good = new URL("d2s_web_bg.wasm", import.meta.url);\nconst bad = new URL(wasmName, import.meta.url);\n',
       expect: /non-literal new URL/,
+    },
+    {
+      name: 'nonliteral-url-arg-alone',
+      js: 'const bad = new URL(wasmSpecifier, import.meta.url);\n',
+      expect: /non-literal new URL/,
+    },
+    {
+      name: 'concat-subdir-with-good',
+      js: 'const good = new URL("d2s_web_bg.wasm", import.meta.url);\nconst bad = new URL("sub/decoy." + "wasm", import.meta.url);\n',
+      expect: /concatenation|sub\/decoy\.wasm/,
+    },
+    {
+      name: 'concat-root-escaping-suffix-with-good',
+      js: 'const good = new URL("d2s_web_bg.wasm", import.meta.url);\nconst bad = new URL("d2s_web_bg.wasm" + suffix, import.meta.url);\n',
+      expect: /concatenation/,
+    },
+    {
+      name: 'concat-static-root-with-good',
+      js: 'const good = new URL("d2s_web_bg.wasm", import.meta.url);\nconst bad = new URL("d2s_web." + "wasm", import.meta.url);\n',
+      expect: /concatenation/,
+    },
+    {
+      name: 'extra-argument-with-good',
+      js: 'const good = new URL("d2s_web_bg.wasm", import.meta.url);\nconst bad = new URL("d2s_web_bg.wasm", import.meta.url, extra);\n',
+      expect: /exact \(specifier, import\.meta\.url\) arguments/,
+    },
+    {
+      name: 'wrong-base-with-good',
+      js: 'const good = new URL("d2s_web_bg.wasm", import.meta.url);\nconst bad = new URL("d2s_web_bg.wasm", window.location.href);\n',
+      expect: /not resolved against import\.meta\.url/,
+    },
+    {
+      name: 'concat-wasm-outside-url',
+      js: 'const good = new URL("d2s_web_bg.wasm", import.meta.url);\nconst s = "sub/decoy." + "wasm";\n',
+      expect: /concatenation yields wasm specifier/,
+    },
+    {
+      name: 'dynamic-template-outside-url-with-good',
+      js: 'const good = new URL("d2s_web_bg.wasm", import.meta.url);\nconst s = `sub/decoy.wasm${tail}`;\n',
+      expect: /dynamic template literal/,
     },
   ];
   for (const testCase of cases) {
@@ -1035,4 +1107,150 @@ test('nested directory content swap before its own readdir hook is rejected', (t
     JSON.stringify(result.violations),
   );
   assert.ok(!result.report.files.some((file) => file.relativePath.includes('outside-only')));
+});
+
+
+test('HTML rawtext/attribute/comment decoys are ignored while a real executable import still passes', (t) => {
+  const rootDir = tempDir(t, 'html-decoys-positive');
+  const pages = join(rootDir, 'pages');
+  const html = [
+    '<!-- <script type="module">import("./d2s_web.js")</script> -->',
+    '<style>/* <script type="module">import("./d2s_web.js")</script> */</style>',
+    '<textarea><script type="module">import("./d2s_web.js")</script></textarea>',
+    '<div data-x="<script type=\'module\'>import(\'./d2s_web.js\')</script>"></div>',
+    '<template><script type="module">import("./not_the_glue.js")</script></template>',
+    '<iframe><script>import("./not_the_glue.js")</script></iframe>',
+    '<script type="module">await import("./d2s_web.js");</script>',
+  ].join('\n');
+  writeValidPages(pages, { 'index.html': Buffer.from(html) });
+  const result = runCli(['--root', pages]);
+  assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+});
+
+test('onAfterFileRead root symlink replacement never reads or reports outside secret hashes', (t) => {
+  const rootDir = tempDir(t, 'after-read-root-swap');
+  const pages = join(rootDir, 'pages');
+  const outside = join(rootDir, 'outside');
+  writeValidPages(pages, {
+    'a.bin': Buffer.from('inside-a'),
+    'b.bin': Buffer.from('inside-b'),
+  });
+  writeValidPages(outside, {
+    'b.bin': Buffer.from('OUTSIDE-SECRET-BYTES'),
+    'outside-only.txt': Buffer.from('OUTSIDE-ONLY'),
+  });
+  const outsideSecretSha = sha256(Buffer.from('OUTSIDE-SECRET-BYTES'));
+  const rootInfo = validateRoot(pages, rootDir);
+  const original = join(rootDir, 'original-pages');
+  let swapped = false;
+  const result = checkStaticDirectory(rootInfo, {
+    hooks: {
+      onAfterFileRead: ({ relativePath }) => {
+        if (relativePath === 'a.bin' && !swapped) {
+          swapped = true;
+          renameSync(pages, original);
+          symlinkSync(outside, pages);
+        }
+      },
+    },
+  });
+  assert.equal(swapped, true);
+  assert.equal(result.withinLimit, false);
+  assert.ok(result.violations.some((v) => v.code === 'ERR_ROOT_CHANGED'), JSON.stringify(result.violations));
+  assert.ok(!result.report.files.some((f) => f.relativePath === 'b.bin'));
+  const serialized = JSON.stringify(result.report);
+  assert.ok(!serialized.includes(outsideSecretSha), 'outside secret sha must never appear in report');
+  assert.ok(!serialized.includes('OUTSIDE-SECRET-BYTES'));
+  // The already-read inside file must not report a hash after the detected swap.
+  const aEntry = result.report.files.find((f) => f.relativePath === 'a.bin');
+  assert.ok(aEntry === undefined || aEntry.sha256 === null);
+});
+
+test('onAfterFileRead nested directory replacement never reads or reports outside secret hashes', (t) => {
+  const rootDir = tempDir(t, 'after-read-nested-swap');
+  const pages = join(rootDir, 'pages');
+  const outside = join(rootDir, 'outside');
+  writeValidPages(pages, {
+    'sub/a.bin': Buffer.from('inside-a'),
+    'sub/b.bin': Buffer.from('inside-b'),
+  });
+  mkdirSync(outside);
+  writeFileSync(join(outside, 'b.bin'), Buffer.from('OUTSIDE-NESTED-SECRET'));
+  const outsideSecretSha = sha256(Buffer.from('OUTSIDE-NESTED-SECRET'));
+  const rootInfo = validateRoot(pages, rootDir);
+  let swapped = false;
+  const result = checkStaticDirectory(rootInfo, {
+    hooks: {
+      onAfterFileRead: ({ relativePath }) => {
+        if (relativePath === 'sub/a.bin' && !swapped) {
+          swapped = true;
+          renameSync(join(pages, 'sub'), join(rootDir, 'original-sub'));
+          symlinkSync(outside, join(pages, 'sub'));
+        }
+      },
+    },
+  });
+  assert.equal(swapped, true);
+  assert.equal(result.withinLimit, false);
+  assert.ok(
+    result.violations.some((v) => v.code === 'ERR_DIR_CHANGED' || v.code === 'ERR_ROOT_CHANGED'),
+    JSON.stringify(result.violations),
+  );
+  const serialized = JSON.stringify(result.report);
+  assert.ok(!serialized.includes(outsideSecretSha));
+  assert.ok(!serialized.includes('OUTSIDE-NESTED-SECRET'));
+  assert.ok(!result.report.files.some((f) => f.relativePath === 'sub/b.bin'));
+});
+
+test('validateRoot detects pathname swap between initial lstat and realpath resolution', (t) => {
+  const rootDir = tempDir(t, 'validate-root-race');
+  const pages = join(rootDir, 'pages');
+  const outside = join(rootDir, 'outside');
+  writeValidPages(pages);
+  writeValidPages(outside, { 'outside-only.txt': Buffer.from('outside') });
+  let swapped = false;
+  assert.throws(
+    () =>
+      validateRoot(pages, rootDir, {
+        afterInitialLstat: () => {
+          swapped = true;
+          renameSync(pages, join(rootDir, 'original-pages'));
+          symlinkSync(outside, pages);
+        },
+      }),
+    /ERR_ROOT_CHANGED|root identity changed/,
+  );
+  assert.equal(swapped, true);
+});
+
+test('validateRoot detects real-directory replacement after realpath resolution', (t) => {
+  const rootDir = tempDir(t, 'validate-root-race-real');
+  const pages = join(rootDir, 'pages');
+  const outside = join(rootDir, 'outside');
+  writeValidPages(pages);
+  writeValidPages(outside, { 'outside-only.txt': Buffer.from('outside') });
+  let swapped = false;
+  assert.throws(
+    () =>
+      validateRoot(pages, rootDir, {
+        afterRealpath: () => {
+          swapped = true;
+          renameSync(pages, join(rootDir, 'original-pages'));
+          renameSync(outside, pages);
+        },
+      }),
+    /ERR_ROOT_CHANGED|opened root identity does not match/,
+  );
+  assert.equal(swapped, true);
+});
+
+
+test('unsupported Python/dir_fd platform fails typed with no path-based fallback', (t) => {
+  const rootDir = tempDir(t, 'platform-preflight');
+  const pages = join(rootDir, 'pages');
+  writeValidPages(pages);
+  const result = runCli(['--root', pages], { env: { ...process.env, D2S_PYTHON: '/bin/false' } });
+  assert.equal(result.status, 2);
+  assert.match(result.stderr, /\[ERR_PLATFORM\]/);
+  assert.ok(!result.stderr.includes('descriptor-relative'));
 });

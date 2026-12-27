@@ -18,20 +18,24 @@
 #   5. Copies the tracked `apps/d2s-web/web/index.html` into the fresh staged
 #      bundle and validates the complete staged bundle (allowlist, required
 #      entries, entry references, per-file cap, count gate).
-#   6. Publishes through `tools/cloudflare-pages/publish.mjs`: the previous
-#      `artifacts/pages` is kept as an owned backup, the complete staged
-#      directory is renamed into place, the full checker re-runs on the
-#      published directory, and only then is the diagnostic report atomically
+#   6. Publishes through `tools/cloudflare-pages/publish.mjs`: Python 3
+#      stdlib `dir_fd=` operations (via fsbroker.py / fsdirfd.mjs, preflighted
+#      early) pin the repository `artifacts` directory by an opened directory
+#      descriptor and identity (no path-based fallback; unsupported platforms
+#      fail typed). The previous `artifacts/pages` is kept as an owned backup,
+#      the complete staged directory is renamed into place relative to the
+#      pinned descriptor, the full checker re-runs on the pinned published
+#      directory handle, and only then is the diagnostic report atomically
 #      installed at `artifacts/cloudflare-pages-size-report.json` (ignored,
 #      never committed). Any failure before commit rolls back both
 #      `artifacts/pages` and the report to the previous complete publication
 #      (or leaves them absent on a first build). No per-file publication into
 #      `artifacts/pages` occurs, so a late error cannot leave a mixed bundle.
-#      It never purges `artifacts/` or an arbitrary directory; symlinks,
-#      non-regular entries, unexpected leftovers and paths escaping the
-#      repository artifacts folder are refused. No `.local/imports` media,
-#      packs, archives, server files, Worker code or Cloudflare configuration
-#      is included.
+#      Symlinks/other unexpected leaves are cleared or quarantined without
+#      following targets; the prior report is guarded by an owned hard link and
+#      strict identity/content checks. No `.local/imports` media, packs,
+#      archives, server files, Worker code or Cloudflare configuration is
+#      included.
 #
 # This is static packaging and size instrumentation only. It performs no
 # deployment, uses no Cloudflare account/token/config and makes no claim that
@@ -41,6 +45,8 @@
 # Usage: tools/cloudflare-pages/build.sh   (no arguments; safe from any cwd)
 # Optional environment:
 #   D2S_WASM_OPT  explicit wasm-opt executable path (must report version 133)
+#   D2S_PYTHON    explicit Python 3 interpreter name/path (must pass dir_fd
+#                 preflight; default python3)
 #
 # Provision the pinned optimizer locally (ignored tool folder, no global
 # install) if it is missing:
@@ -153,6 +159,23 @@ CARGO_BIN="$(command -v cargo 2>/dev/null || true)"
 [[ -n "$CARGO_BIN" ]] || die "cargo is required on PATH"
 NODE_BIN="$(command -v node 2>/dev/null || true)"
 [[ -n "$NODE_BIN" ]] || die "node is required on PATH"
+
+# Python 3 with stdlib dir_fd operations is required for descriptor-pinned
+# traversal/publication (no path-based fallback). Preflight before compiling.
+PYTHON_REQUEST="${D2S_PYTHON:-python3}"
+if [[ "$PYTHON_REQUEST" == */* ]]; then
+  if [[ -x "$PYTHON_REQUEST" && ! -d "$PYTHON_REQUEST" ]]; then
+    PYTHON_BIN="$PYTHON_REQUEST"
+  else
+    PYTHON_BIN=""
+  fi
+else
+  PYTHON_BIN="$(command -v "$PYTHON_REQUEST" 2>/dev/null || true)"
+fi
+[[ -n "$PYTHON_BIN" ]] || die "Python 3 with stdlib dir_fd support is required (expected python3; set D2S_PYTHON to an explicit interpreter)"
+[[ -f "$SCRIPT_DIR/fsbroker.py" && ! -L "$SCRIPT_DIR/fsbroker.py" ]] || die "fsbroker.py is missing"
+PREFLIGHT_OUTPUT="$("$PYTHON_BIN" "$SCRIPT_DIR/fsbroker.py" --preflight 2>&1)" || die "Python dir_fd preflight failed: $PREFLIGHT_OUTPUT"
+export D2S_PYTHON="$PYTHON_BIN"
 BINDGEN_BIN="$(command -v wasm-bindgen 2>/dev/null || true)"
 [[ -n "$BINDGEN_BIN" ]] || die "wasm-bindgen CLI is required (expected $EXPECTED_BINDGEN_VERSION)"
 BINDGEN_OUTPUT="$("$BINDGEN_BIN" --version 2>&1)" || die "wasm-bindgen --version failed"
@@ -206,6 +229,7 @@ NODE_VERSION="$("$NODE_BIN" --version 2>&1)" || die "node --version failed"
 CARGO_VERSION="$("$CARGO_BIN" --version 2>&1)" || die "cargo --version failed"
 printf 'cloudflare-pages build: cargo: %s\n' "$CARGO_VERSION"
 printf 'cloudflare-pages build: node: %s\n' "$NODE_VERSION"
+printf 'cloudflare-pages build: python dir_fd preflight: %s\n' "$PREFLIGHT_OUTPUT"
 printf 'cloudflare-pages build: wasm-bindgen: %s\n' "$BINDGEN_OUTPUT"
 printf 'cloudflare-pages build: wasm-opt (%s): %s\n' "$WASM_OPT_SOURCE" "$WASM_OPT_VERSION_OUTPUT"
 
