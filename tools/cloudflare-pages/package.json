@@ -1,0 +1,11 @@
+{
+  "name": "d2s-cloudflare-pages-tooling",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Pinned static HTML5/ECMAScript parsers for tools/cloudflare-pages; no runtime service or deploy config.",
+  "license": "MIT",
+  "dependencies": {
+    "acorn": "8.19.2",
+    "parse5": "8.1.1"
+  }
+}

@@ -37,6 +37,20 @@ export class FsOpError extends Error {
   }
 }
 
+/** Validates that a parsed broker response is a JSON object (never null/array/scalar). */
+export function validateBrokerResponse(response) {
+  return response !== null && typeof response === 'object' && !Array.isArray(response);
+}
+
+/** Strips path-like tokens and control characters from diagnostic text. */
+export function sanitizeDiagnostic(text) {
+  if (typeof text !== 'string') return 'filesystem operation failed';
+  let cleaned = text.replace(/(^|[\s('"`=])(?:[A-Za-z]:)?[/~][^\s,;()'"`]+/g, '$1<path>');
+  cleaned = cleaned.replace(/[^\x20-\x7e]/g, '?');
+  if (cleaned.length > 240) cleaned = `${cleaned.slice(0, 237)}...`;
+  return cleaned;
+}
+
 function sleep(ms) {
   Atomics.wait(SLEEP_ARRAY, 0, 0, ms);
 }
@@ -141,14 +155,21 @@ export class DirFdBroker {
         } catch {
           throw new FsOpError('ERR_BROKER', 'dir_fd broker returned invalid JSON');
         }
+        if (!validateBrokerResponse(response)) {
+          throw new FsOpError('ERR_BROKER', 'dir_fd broker returned a non-object response');
+        }
         if (response.id !== id) {
           throw new FsOpError('ERR_BROKER', 'dir_fd broker response id mismatch');
         }
         if (response.ok !== true) {
-          throw new FsOpError(
-            response.error?.code ?? 'ERR_BROKER',
-            response.error?.message ?? 'dir_fd broker operation failed',
+          const code = typeof response.error?.code === 'string' ? response.error.code : 'ERR_BROKER';
+          const message = sanitizeDiagnostic(
+            typeof response.error?.message === 'string' ? response.error.message : 'dir_fd broker operation failed',
           );
+          throw new FsOpError(code, message);
+        }
+        if (!Object.prototype.hasOwnProperty.call(response, 'result')) {
+          throw new FsOpError('ERR_BROKER', 'dir_fd broker response is missing result');
         }
         return response.result;
       }
@@ -234,6 +255,10 @@ export class DirFdBroker {
     return this.call('open_root', { path });
   }
 
+  openDir(path) {
+    return this.call('open_dir', { path });
+  }
+
   closeHandle(handle) {
     return this.call('close', { handle });
   }
@@ -292,7 +317,7 @@ export class DirFdBroker {
     }).results;
   }
 
-  renameAtChecked(srcHandle, srcNameBuf, dstHandle, dstNameBuf, expectedStat = null) {
+  renameAtChecked(srcHandle, srcNameBuf, dstHandle, dstNameBuf, expectedStat = null, expectDst = null) {
     return this.call('rename_at_checked', {
       src_handle: srcHandle,
       dst_handle: dstHandle,
@@ -300,6 +325,7 @@ export class DirFdBroker {
       dst_name_b64: dstNameBuf.toString('base64'),
       expected_dev: expectedStat?.dev ?? null,
       expected_ino: expectedStat?.ino ?? null,
+      expect_dst: expectDst,
     });
   }
 

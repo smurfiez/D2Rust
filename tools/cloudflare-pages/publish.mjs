@@ -350,19 +350,47 @@ export function publishBundle(options = {}) {
     const artifactsHandle = handle.handle;
     const artifactsIdentity = handle.identity;
     const artifactsReal = handle.real;
+    const artifactsAncestors = Array.isArray(handle.ancestors) ? handle.ancestors : [];
     const stageNameBuf = bufferName(stageBasename);
     const pagesNameBuf = bufferName(PAGES_NAME);
     const reportNameBuf = bufferName(REPORT_BASENAME);
 
+    const verifyAncestors = () => {
+      for (const ancestor of artifactsAncestors) {
+        const pathBuf = Buffer.from(ancestor.path_b64, 'base64');
+        const ancSt = broker.statPathBuf(pathBuf);
+        if (ancSt.type !== 'dir' || ancSt.identity !== ancestor.identity) {
+          return false;
+        }
+      }
+      return true;
+    };
     const revalidateParent = () => {
       const st = broker.statPath(artifactsPath);
-      if (st.type !== 'dir' || st.identity !== artifactsIdentity) {
+      if (st.type !== 'dir' || st.identity !== artifactsIdentity || !verifyAncestors()) {
         throw new CheckError(
           'ERR_PUBLISH_PATH',
-          'repository artifacts directory path was replaced or redirected during publication; refusing to continue',
+          'repository artifacts directory or an ancestor was replaced or redirected during publication; refusing to continue',
         );
       }
     };
+
+    // The staged bundle must be the owned artifacts-relative directory; an
+    // external path with a matching basename must never select another tree.
+    let stageParentReal;
+    try {
+      stageParentReal = realpathSync(dirname(stageCandidate));
+    } catch {
+      broker.closeHandle(artifactsHandle);
+      throw new CheckError('ERR_PUBLISH_PATH', 'staged bundle parent directory could not be resolved');
+    }
+    if (stageParentReal !== artifactsReal) {
+      broker.closeHandle(artifactsHandle);
+      throw new CheckError(
+        'ERR_PUBLISH_PATH',
+        'staged bundle must live directly inside the validated repository artifacts directory',
+      );
+    }
 
     const leafMatches = (nameBuf, identity, type) => {
       let st;
@@ -408,11 +436,11 @@ export function publishBundle(options = {}) {
       rootPath: join(artifactsReal, stageBasename),
       revalidateRoot: () => {
         const parentSt = broker.statPath(artifactsPath);
-        if (parentSt.type !== 'dir' || parentSt.identity !== artifactsIdentity) {
+        if (parentSt.type !== 'dir' || parentSt.identity !== artifactsIdentity || !verifyAncestors()) {
           return {
             ok: false,
             code: 'ERR_ROOT_CHANGED',
-            message: 'repository artifacts directory path was replaced or redirected during staged gate',
+            message: 'repository artifacts directory path or an ancestor was replaced or redirected during staged gate',
           };
         }
         if (!leafMatches(stageNameBuf, stageIdentity, 'dir')) {
@@ -999,11 +1027,11 @@ export function publishBundle(options = {}) {
         rootPath: join(artifactsReal, PAGES_NAME),
         revalidateRoot: () => {
           const parentSt = broker.statPath(artifactsPath);
-          if (parentSt.type !== 'dir' || parentSt.identity !== artifactsIdentity) {
+          if (parentSt.type !== 'dir' || parentSt.identity !== artifactsIdentity || !verifyAncestors()) {
             return {
               ok: false,
               code: 'ERR_ROOT_CHANGED',
-              message: 'repository artifacts directory path was replaced or redirected during final gate',
+              message: 'repository artifacts directory path or an ancestor was replaced or redirected during final gate',
             };
           }
           if (!leafMatches(pagesNameBuf, installedPagesIdentity, 'dir')) {
@@ -1155,6 +1183,18 @@ export function publishBundle(options = {}) {
         } catch (error) {
           cleanupWarnings.push(`previous pages backup could not be removed (${error.code ?? 'error'}); left in artifacts for inspection`);
         }
+      }
+      // Final host-path identity binding immediately before reporting success.
+      revalidateParent();
+      assertPagesPath('before-success-return');
+      readInstalledReportVerified(installedReportIdentity, reportHash, 0o644, 'before-success-return');
+      const finalReportSt = broker.statAt(artifactsHandle, reportNameBuf);
+      const finalPagesSt = broker.statAt(artifactsHandle, pagesNameBuf);
+      if (finalReportSt.type !== 'file' || finalReportSt.identity !== installedReportIdentity) {
+        throw new CheckError('ERR_PUBLISH_REPORT', 'installed size report changed before success return');
+      }
+      if (finalPagesSt.type !== 'dir' || finalPagesSt.identity !== installedPagesIdentity) {
+        throw new CheckError('ERR_PUBLISH_TARGET', 'artifacts/pages changed before success return');
       }
       return { report: finalResult.report, cleanupWarnings };
     } catch (error) {

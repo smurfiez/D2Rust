@@ -176,6 +176,11 @@ fi
 [[ -f "$SCRIPT_DIR/fsbroker.py" && ! -L "$SCRIPT_DIR/fsbroker.py" ]] || die "fsbroker.py is missing"
 PREFLIGHT_OUTPUT="$("$PYTHON_BIN" "$SCRIPT_DIR/fsbroker.py" --preflight 2>&1)" || die "Python dir_fd preflight failed: $PREFLIGHT_OUTPUT"
 export D2S_PYTHON="$PYTHON_BIN"
+# Pinned maintained HTML5/ECMAScript parsers (parse5, acorn) are required for
+# entry validation; missing/mismatched node_modules fails before compiling.
+[[ -f "$SCRIPT_DIR/parsers.mjs" && ! -L "$SCRIPT_DIR/parsers.mjs" ]] || die "parsers.mjs is missing"
+[[ -f "$SCRIPT_DIR/parser-preflight.mjs" && ! -L "$SCRIPT_DIR/parser-preflight.mjs" ]] || die "parser-preflight.mjs is missing"
+PARSER_PREFLIGHT_OUTPUT="$("$NODE_BIN" "$SCRIPT_DIR/parser-preflight.mjs" 2>&1)" || die "pinned parser preflight failed: $PARSER_PREFLIGHT_OUTPUT (provision with: npm --prefix tools/cloudflare-pages ci --ignore-scripts)"
 BINDGEN_BIN="$(command -v wasm-bindgen 2>/dev/null || true)"
 [[ -n "$BINDGEN_BIN" ]] || die "wasm-bindgen CLI is required (expected $EXPECTED_BINDGEN_VERSION)"
 BINDGEN_OUTPUT="$("$BINDGEN_BIN" --version 2>&1)" || die "wasm-bindgen --version failed"
@@ -230,6 +235,7 @@ CARGO_VERSION="$("$CARGO_BIN" --version 2>&1)" || die "cargo --version failed"
 printf 'cloudflare-pages build: cargo: %s\n' "$CARGO_VERSION"
 printf 'cloudflare-pages build: node: %s\n' "$NODE_VERSION"
 printf 'cloudflare-pages build: python dir_fd preflight: %s\n' "$PREFLIGHT_OUTPUT"
+printf 'cloudflare-pages build: parser preflight: %s\n' "$PARSER_PREFLIGHT_OUTPUT"
 printf 'cloudflare-pages build: wasm-bindgen: %s\n' "$BINDGEN_OUTPUT"
 printf 'cloudflare-pages build: wasm-opt (%s): %s\n' "$WASM_OPT_SOURCE" "$WASM_OPT_VERSION_OUTPUT"
 

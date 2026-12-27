@@ -26,6 +26,7 @@ import errno
 import hashlib
 import json
 import os
+import re
 import stat
 import sys
 import tempfile
@@ -34,7 +35,8 @@ O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
 O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 DIR_OPEN_FLAGS = os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
-FILE_OPEN_FLAGS = os.O_RDONLY | O_NOFOLLOW | O_CLOEXEC
+O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+FILE_OPEN_FLAGS = os.O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK
 CHUNK = 1024 * 1024
 
 
@@ -51,6 +53,17 @@ def fs_error_code(exc, default="ERR_IO"):
         if name:
             return f"ERR_{name}"
     return default
+
+
+def safe_message(text):
+    """Strips path-like tokens and control characters from diagnostic text."""
+    if not isinstance(text, str):
+        text = ""
+    cleaned = re.sub(r"(?:[A-Za-z]:)?[/\\][^\s,;()'\"]+", "<path>", text)
+    cleaned = "".join(ch if 32 <= ord(ch) < 127 else "?" for ch in cleaned)
+    if len(cleaned) > 240:
+        cleaned = cleaned[:237] + "..."
+    return cleaned
 
 
 def identity(st):
@@ -85,7 +98,7 @@ def stat_path(path, follow_symlinks=False):
     except FileNotFoundError:
         return {"type": "missing"}
     except OSError as exc:
-        return {"type": "error", "error_code": fs_error_code(exc), "message": str(exc)}
+        return {"type": "error", "error_code": fs_error_code(exc), "message": safe_message(str(exc))}
     return stat_fields(st)
 
 
@@ -164,51 +177,68 @@ class Broker:
     def op_shutdown(self, _request):
         return {"shutdown": True}
 
-    def op_open_root(self, request):
+    def _open_directory(self, request, reject_fs_root):
         path = request.get("path")
         if not isinstance(path, str) or path == "" or "\x00" in path:
             raise BrokerError("ERR_ARGS", "path must be a non-empty string")
         try:
             initial = os.lstat(path_to_bytes(path))
         except FileNotFoundError:
-            raise BrokerError("ERR_ROOT_MISSING", "root directory does not exist")
+            raise BrokerError("ERR_ROOT_MISSING" if reject_fs_root else "ERR_JSON_PATH", "directory does not exist")
         except OSError as exc:
-            raise BrokerError("ERR_ROOT_MISSING", f"root directory could not be inspected ({fs_error_code(exc)})")
+            raise BrokerError("ERR_ROOT_MISSING" if reject_fs_root else "ERR_JSON_PATH", f"directory could not be inspected ({fs_error_code(exc)})")
         if stat.S_ISLNK(initial.st_mode):
-            raise BrokerError("ERR_ROOT_SYMLINK", "root must not be a symbolic link")
+            raise BrokerError("ERR_ROOT_SYMLINK" if reject_fs_root else "ERR_JSON_PATH", "directory path must not be a symbolic link")
         if not stat.S_ISDIR(initial.st_mode):
-            raise BrokerError("ERR_ROOT_NOT_DIR", "root must be a regular directory")
+            raise BrokerError("ERR_ROOT_NOT_DIR" if reject_fs_root else "ERR_JSON_PATH", "path must be a regular directory")
         try:
             real = os.path.realpath(path_to_bytes(path))
         except OSError as exc:
-            raise BrokerError("ERR_ROOT_MISSING", f"root directory could not be resolved ({fs_error_code(exc)})")
+            raise BrokerError("ERR_ROOT_MISSING" if reject_fs_root else "ERR_JSON_PATH", f"directory could not be resolved ({fs_error_code(exc)})")
         try:
             real_st = os.lstat(real)
         except FileNotFoundError:
-            raise BrokerError("ERR_ROOT_MISSING", "resolved root directory does not exist")
+            raise BrokerError("ERR_ROOT_MISSING" if reject_fs_root else "ERR_JSON_PATH", "resolved directory does not exist")
         except OSError as exc:
-            raise BrokerError("ERR_ROOT_MISSING", f"resolved root could not be inspected ({fs_error_code(exc)})")
+            raise BrokerError("ERR_ROOT_MISSING" if reject_fs_root else "ERR_JSON_PATH", f"resolved directory could not be inspected ({fs_error_code(exc)})")
         if stat.S_ISLNK(real_st.st_mode) or not stat.S_ISDIR(real_st.st_mode):
-            raise BrokerError("ERR_ROOT_CHANGED", "resolved root changed type during root validation")
+            raise BrokerError("ERR_ROOT_CHANGED" if reject_fs_root else "ERR_JSON_PATH", "resolved directory changed type during validation")
         if (real_st.st_dev, real_st.st_ino) != (initial.st_dev, initial.st_ino):
-            raise BrokerError("ERR_ROOT_CHANGED", "root identity changed between initial inspection and realpath resolution")
+            raise BrokerError("ERR_ROOT_CHANGED" if reject_fs_root else "ERR_JSON_PATH", "directory identity changed between initial inspection and realpath resolution")
         real_text = os.fsdecode(real)
-        if os.path.dirname(real_text) == real_text or real_text == os.sep:
+        if reject_fs_root and (os.path.dirname(real_text) == real_text or real_text == os.sep):
             raise BrokerError("ERR_ROOT_UNSAFE", "root must not be a filesystem root")
         try:
             fd = os.open(real, DIR_OPEN_FLAGS)
         except OSError as exc:
-            raise BrokerError("ERR_ROOT_CHANGED", f"root directory could not be opened without following links ({fs_error_code(exc)})")
+            raise BrokerError("ERR_ROOT_CHANGED" if reject_fs_root else "ERR_JSON_PATH", f"directory could not be opened without following links ({fs_error_code(exc)})")
         try:
             fd_st = os.fstat(fd)
             if not stat.S_ISDIR(fd_st.st_mode) or (fd_st.st_dev, fd_st.st_ino) != (initial.st_dev, initial.st_ino):
-                raise BrokerError("ERR_ROOT_CHANGED", "opened root identity does not match the validated root")
+                raise BrokerError("ERR_ROOT_CHANGED" if reject_fs_root else "ERR_JSON_PATH", "opened directory identity does not match the validated directory")
             handle = self.add_handle(fd)
+            ancestors = []
+            if reject_fs_root:
+                parts = [p for p in real_text.split(os.sep) if p != ""]
+                current = os.sep
+                for part in parts[:-1]:
+                    current = os.path.join(current, part)
+                    anc_st = os.lstat(current)
+                    if stat.S_ISLNK(anc_st.st_mode) or not stat.S_ISDIR(anc_st.st_mode):
+                        raise BrokerError("ERR_ROOT_CHANGED", "an ancestor directory changed type during root validation")
+                    ancestors.append({
+                        "path_b64": b64(os.fsencode(current)),
+                        "identity": identity(anc_st),
+                        "dev": str(anc_st.st_dev),
+                        "ino": str(anc_st.st_ino),
+                        "type": "dir",
+                    })
             return {
                 "handle": handle,
                 "real": real_text,
                 "identity": identity(fd_st),
                 "stat": stat_fields(fd_st),
+                "ancestors": ancestors,
             }
         except Exception:
             try:
@@ -216,6 +246,12 @@ class Broker:
             except OSError:
                 pass
             raise
+
+    def op_open_root(self, request):
+        return self._open_directory(request, True)
+
+    def op_open_dir(self, request):
+        return self._open_directory(request, False)
 
     def op_close(self, request):
         self.close_handle(request.get("handle"))
@@ -244,7 +280,7 @@ class Broker:
         except FileNotFoundError:
             return {"type": "missing"}
         except OSError as exc:
-            return {"type": "error", "error_code": fs_error_code(exc), "message": str(exc)}
+            return {"type": "error", "error_code": fs_error_code(exc), "message": safe_message(str(exc))}
 
     def op_snapshot_dir(self, request):
         fd = self.get_fd(request.get("handle"))
@@ -260,7 +296,7 @@ class Broker:
                 fields = stat_at(fd, raw)
                 entry.update(fields)
             except OSError as exc:
-                entry.update({"type": "error", "error_code": fs_error_code(exc), "message": str(exc)})
+                entry.update({"type": "error", "error_code": fs_error_code(exc), "message": safe_message(str(exc))})
             entries.append((raw, entry))
         entries.sort(key=lambda item: item[0])
         return {"entries": [entry for _, entry in entries]}
@@ -279,7 +315,7 @@ class Broker:
             except FileNotFoundError:
                 fields = {"type": "missing"}
             except OSError as exc:
-                fields = {"type": "error", "error_code": fs_error_code(exc), "message": str(exc)}
+                fields = {"type": "error", "error_code": fs_error_code(exc), "message": safe_message(str(exc))}
             out.append(fields)
         return {"stats": out}
 
@@ -538,9 +574,13 @@ class Broker:
             raise BrokerError("ERR_JSON_PATH", "file must not be a symbolic link")
         if not stat.S_ISREG(lflat.st_mode):
             raise BrokerError("ERR_JSON_PATH", "file must be a regular file")
+        if lflat.st_size > max_bytes:
+            raise BrokerError("ERR_FILE_TOO_LARGE", "file exceeds the bounded verification read limit")
         if expected_dev is not None and expected_ino is not None:
             if str(lflat.st_dev) != str(expected_dev) or str(lflat.st_ino) != str(expected_ino):
                 raise BrokerError("ERR_JSON_PATH", "file identity changed; refusing to read replacement content")
+        temp_identity = (lflat.st_dev, lflat.st_ino)
+        temp_meta = (lflat.st_dev, lflat.st_ino, lflat.st_size, lflat.st_mtime_ns, lflat.st_ctime_ns, lflat.st_mode)
         try:
             ffd = os.open(name, FILE_OPEN_FLAGS, dir_fd=fd)
         except OSError as exc:
@@ -549,11 +589,15 @@ class Broker:
             st = os.fstat(ffd)
             if not stat.S_ISREG(st.st_mode):
                 raise BrokerError("ERR_JSON_PATH", "opened file is not regular")
-            if str(st.st_dev) != str(lflat.st_dev) or str(st.st_ino) != str(lflat.st_ino):
+            if (st.st_dev, st.st_ino) != temp_identity:
                 raise BrokerError("ERR_JSON_PATH", "opened file identity does not match inspected entry")
+            if (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_mode) != temp_meta:
+                raise BrokerError("ERR_FILE_CHANGED", "opened file metadata does not match pre-open snapshot")
             if expected_dev is not None and expected_ino is not None:
                 if str(st.st_dev) != str(expected_dev) or str(st.st_ino) != str(expected_ino):
                     raise BrokerError("ERR_JSON_PATH", "opened file identity does not match expected identity")
+            if st.st_size > max_bytes:
+                raise BrokerError("ERR_FILE_TOO_LARGE", "file exceeds the bounded verification read limit")
             chunks = []
             total = 0
             while True:
@@ -573,13 +617,8 @@ class Broker:
                 ffd = None
             except OSError as exc:
                 raise BrokerError(fs_error_code(exc, "ERR_JSON_PATH"), f"file close failed on success path ({fs_error_code(exc)})")
-            if (st_after.st_dev, st_after.st_ino, st_after.st_size, st_after.st_mtime_ns, st_after.st_ctime_ns) != (
-                st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
-            ) or total != st.st_size:
+            if (st_after.st_dev, st_after.st_ino, st_after.st_size, st_after.st_mtime_ns, st_after.st_ctime_ns, st_after.st_mode) != temp_meta or total != st.st_size:
                 raise BrokerError("ERR_FILE_CHANGED", "file changed while being read")
-            # Re-stat the pathname relative to the pinned directory; if it was
-            # swapped to a symlink or another file after open, fail without
-            # reading/returning the replacement.
             try:
                 live = os.stat(name, dir_fd=fd, follow_symlinks=False)
                 live_ok = stat.S_ISREG(live.st_mode) and (live.st_dev, live.st_ino) == (st.st_dev, st.st_ino)
@@ -610,13 +649,14 @@ class Broker:
         return {"synced": True}
 
     def op_rename_at_checked(self, request):
-        """rename_at with an expected source identity checked immediately before."""
+        """rename_at with expected source and (optionally) destination state checked immediately before."""
         src_fd = self.get_fd(request.get("src_handle"))
         dst_fd = self.get_fd(request.get("dst_handle"))
         src = name_from_b64(request.get("src_name_b64"))
         dst = name_from_b64(request.get("dst_name_b64"))
         expected_dev = request.get("expected_dev")
         expected_ino = request.get("expected_ino")
+        expect_dst = request.get("expect_dst")
         try:
             st = os.stat(src, dir_fd=src_fd, follow_symlinks=False)
         except FileNotFoundError:
@@ -626,6 +666,25 @@ class Broker:
         if expected_dev is not None and expected_ino is not None:
             if str(st.st_dev) != str(expected_dev) or str(st.st_ino) != str(expected_ino):
                 raise BrokerError("ERR_ENTRY_CHANGED", "source entry identity changed before rename")
+        if expect_dst is not None:
+            try:
+                dst_st = os.stat(dst, dir_fd=dst_fd, follow_symlinks=False)
+                dst_info = stat_fields(dst_st)
+            except FileNotFoundError:
+                dst_info = {"type": "missing"}
+            except OSError as exc:
+                raise BrokerError(fs_error_code(exc), f"destination entry could not be inspected ({fs_error_code(exc)})")
+            mode = expect_dst.get("mode") if isinstance(expect_dst, dict) else None
+            if mode == "missing":
+                if dst_info["type"] != "missing":
+                    raise BrokerError("ERR_ENTRY_CHANGED", "destination entry appeared before rename")
+            elif mode == "identity":
+                if dst_info.get("type") != expect_dst.get("type", "file"):
+                    raise BrokerError("ERR_ENTRY_CHANGED", "destination entry type changed before rename")
+                if str(dst_info.get("dev")) != str(expect_dst.get("dev")) or str(dst_info.get("ino")) != str(expect_dst.get("ino")):
+                    raise BrokerError("ERR_ENTRY_CHANGED", "destination entry identity changed before rename")
+            else:
+                raise BrokerError("ERR_ARGS", "invalid expect_dst mode")
         try:
             os.rename(src, dst, src_dir_fd=src_fd, dst_dir_fd=dst_fd)
         except OSError as exc:
@@ -669,7 +728,7 @@ def preflight():
     except BrokerError:
         raise
     except Exception as exc:
-        raise BrokerError("ERR_PLATFORM", f"dir_fd operations are unavailable on this platform/Python ({fs_error_code(exc)}: {exc})")
+        raise BrokerError("ERR_PLATFORM", f"dir_fd operations are unavailable on this platform/Python ({fs_error_code(exc)})")
     finally:
         try:
             os.rmdir(root)
@@ -682,7 +741,7 @@ def main():
         try:
             preflight()
         except BrokerError as exc:
-            print(json.dumps({"ok": False, "error": {"code": exc.code, "message": exc.message}}))
+            print(json.dumps({"ok": False, "error": {"code": exc.code, "message": safe_message(exc.message)}}))
             return 1
         print(json.dumps({
             "ok": True,
@@ -695,7 +754,7 @@ def main():
     try:
         preflight()
     except BrokerError as exc:
-        print(json.dumps({"id": None, "ok": False, "error": {"code": exc.code, "message": exc.message}}), flush=True)
+        print(json.dumps({"id": None, "ok": False, "error": {"code": exc.code, "message": safe_message(exc.message)}}), flush=True)
         return 1
     stdin = sys.stdin.buffer
     stdout = sys.stdout
@@ -710,20 +769,25 @@ def main():
                 stdout.write(json.dumps({"id": None, "ok": False, "error": {"code": "ERR_ARGS", "message": "invalid JSON request"}}) + "\n")
                 stdout.flush()
                 continue
-            req_id = request.get("id")
+            if not isinstance(request, dict):
+                stdout.write(json.dumps({"id": None, "ok": False, "error": {"code": "ERR_ARGS", "message": "broker request must be a JSON object"}}) + "\n")
+                stdout.flush()
+                continue
+            raw_id = request.get("id")
+            req_id = raw_id if isinstance(raw_id, (int, str)) and not isinstance(raw_id, bool) else None
             op = request.get("op")
             handler = getattr(broker, f"op_{op}", None) if isinstance(op, str) else None
             try:
                 if handler is None:
-                    raise BrokerError("ERR_ARGS", f"unknown broker operation: {op!r}")
+                    raise BrokerError("ERR_ARGS", "unknown or invalid broker operation")
                 result = handler(request)
                 response = {"id": req_id, "ok": True, "result": result}
             except BrokerError as exc:
-                response = {"id": req_id, "ok": False, "error": {"code": exc.code, "message": exc.message}}
+                response = {"id": req_id, "ok": False, "error": {"code": exc.code, "message": safe_message(exc.message)}}
             except OSError as exc:
-                response = {"id": req_id, "ok": False, "error": {"code": fs_error_code(exc), "message": str(exc)}}
+                response = {"id": req_id, "ok": False, "error": {"code": fs_error_code(exc), "message": f"filesystem operation failed ({fs_error_code(exc)})"}}
             except Exception as exc:  # never crash the broker without a typed response
-                response = {"id": req_id, "ok": False, "error": {"code": "ERR_INTERNAL", "message": f"{type(exc).__name__}: {exc}"}}
+                response = {"id": req_id, "ok": False, "error": {"code": "ERR_INTERNAL", "message": f"internal broker error ({type(exc).__name__})"}}
             stdout.write(json.dumps(response) + "\n")
             stdout.flush()
             if op == "shutdown":

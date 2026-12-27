@@ -10,6 +10,13 @@ gate for the D2Rust Classic WASM shell:
   broker (preflighted; no path-based fallback) and its synchronous Node
   client. All traversal, reads, hashes and publication mutations are relative
   to already-open directory file descriptors with `O_NOFOLLOW` on children.
+- `package.json`, `package-lock.json`, `parsers.mjs`,
+  `parser-preflight.mjs` — pinned maintained parser dependencies: parse5
+  8.1.1 (HTML5 tokenizer/tree construction), acorn 8.19.2 (ECMAScript parser)
+  and entities 9.0.0 (parse5 dependency), exact versions and integrity hashes
+  in the lockfile. `node_modules/` is ignored by git; provision with
+  `npm --prefix tools/cloudflare-pages ci --ignore-scripts` (no install
+  scripts run, no runtime download by this tooling).
 - `publish.mjs` — bundle-atomic publication with rollback: validates the
   complete staged bundle through a pinned fold handle, swaps the complete
   directory into `artifacts/pages` relative to the pinned artifacts
@@ -60,9 +67,20 @@ semantics are enabled, and no Rust/Cargo dependency is added.
 - **wasm-opt:** must be binaryen version 133 from cargo crate
   `wasm-opt` 0.133.0 and report exactly
   `wasm-opt version 133 (version_133)`.
-- **Node:** only built-in modules are used; Node is already required by the
-  repository. The synchronous pipe client uses Node's child pipe descriptors
-  (validated on Node v26.15.1) and fails typed if unavailable.
+- **Node:** Node is already required by the repository. Built-in modules are
+  used except for the two pinned parser packages below. The synchronous pipe
+  client uses Node's child pipe descriptors (validated on Node v26.15.1) and
+  fails typed if unavailable.
+- **Pinned maintained parsers (required):** HTML is parsed by
+  `parse5@8.1.1` (with `entities@9.0.0`, lockfile integrity hashes) and
+  ECMAScript is parsed by `acorn@8.19.2` (lockfile integrity hashes). The
+  packages are installed under ignored `tools/cloudflare-pages/node_modules`
+  with `npm --prefix tools/cloudflare-pages ci --ignore-scripts` (no package
+  install hooks run). `parser-preflight.mjs` checks the exact package versions
+  and parse functions; `build.sh` runs it before compiling, and the checker
+  raises typed `ERR_PARSER_DEP` if the dependencies are missing or
+  mismatched. There is no fallback regex/tokenizer and no download at scan
+  time.
 - **Python 3 (required):** tools/cloudflare-pages/fsbroker.py uses only the
   Python 3 standard library and requires POSIX `dir_fd=` primitives:
   `os.open(..., dir_fd=, O_DIRECTORY|O_NOFOLLOW)` / `os.rename(src_dir_fd=,
@@ -310,47 +328,56 @@ node tools/cloudflare-pages/check-size.mjs \
   non-UTF8 names are rendered with `\xNN` escapes and counted in
   `nonUtf8FileNameCount`) and exact bytes where one exists. Filesystem error
   messages are reduced to error codes so absolute host paths are not echoed.
-- **Entry-point content checks (exact executable references, bounded
-  tokenizers):**
-  - `index.html` is validated by a bounded HTML tokenizer, not substring
-    matching: HTML comments (including unclosed comments to EOF), doctypes,
-    quoted/unquoted attributes with `/` as an attribute separator, rawtext/
-    RCDATA elements (`script`, `style`, `textarea`, `title`, `xmp`, `iframe`,
-    `noembed`, `noframes`, `noscript`, `plaintext`) and inert `<template>`
-    content are handled. `<script>` substrings inside style/textarea raw
-    text, attribute values, comments, templates, iframes or unclosed comments
-    are not executable and do not count. Foreign content (`svg`/`math`) is
-    rejected unsupported. Every executable script element must have `src`
-    exactly `./d2s_web.js` or no `src` with an allowed JavaScript/module type
-    whose tokenized inline module specifiers (static/side-effect/export-from/
-    literal dynamic import) are all exactly `./d2s_web.js`; duplicate script
-    attributes, unsupported types, non-literal dynamic imports and unclosed
-    script elements are rejected; at least one executable entry reference is
-    required. A script with `/src` syntax is recognized as `src` and rejected
-    if not the exact glue path.
-  - `d2s_web.js` is validated by the bounded JS tokenizer: comments, strings,
-    static/dynamic template literals, regex literals and punctuation are
-    distinguished (no interpreter/eval). Every executable string or
-    static-template literal containing `.wasm` must be a plain relative/root
-    specifier resolving to exactly root `d2s_web_bg.wasm`; dynamic templates
-    containing `.wasm` and dynamic/static concatenation chains that yield or
-    could yield `.wasm` are rejected or resolved exactly (subdir/decoy/query/
-    parent-traversal/foreign references fail). Every `new URL(...)` call must
-    be exactly `new URL("d2s_web_bg.wasm", import.meta.url)` (or `./`/root
-    equivalent resolving to the same root module); non-literal/identifier
-    arguments, string concatenations, dynamic templates, wrong bases, extra
-    arguments, wrong modules and additional/conflicting calls are rejected
-    even when a good static call also exists. At least one exact executable
-    `new URL(...)` reference is required; URL identifier use outside the exact
-    call, `typeof`/`instanceof` checks and allowed blob URL APIs is rejected.
+- **Entry-point content checks (maintained parsers, narrowed pinned-bundle
+  contract):** HTML is parsed by the maintained HTML5 parser `parse5`;
+  executable script elements come from the real parsed tree (comments,
+  attributes, rawtext/RCDATA, template inertness and foreign content are
+  handled by the parser). JavaScript (inline module scripts and generated
+  glue) is parsed by the maintained ECMAScript parser `acorn`; the complete
+  AST including template substitutions and all scopes is walked statically.
+  This is a fail-closed contract for the **pinned generated application bundle
+  shape**, not a general JavaScript interpreter/sandbox; any executable code
+  outside that narrow shape fails:
+  - `index.html`: parse errors fail closed (browser-compatible legacy
+    `--!>` comment close and missing-doctype diagnostics are accepted only
+    where parse5 produces the standard DOM); foreign content (`svg`/`math`) and
+    `<base>` elements are rejected; only executable `<script type="module">`
+    elements are allowed. Any default/classic script, `type=text/javascript`
+    or other non-module type (including NBSP-prefixed type values, ASCII
+    whitespace only trimmed), `nomodule` attribute or unsupported script
+    element fails. External module `src` must be exactly `./d2s_web.js` (and
+    have no inline content); inline modules may only import `./d2s_web.js`
+    statically, side-effect/export-from or via a literal dynamic import, and
+    must be valid ECMAScript module syntax under the pinned acorn parser.
+    Template substitutions are parsed as executable code: `${new URL(...)}`,
+    `${import(...)}`, `${await import(...)}` etc. are validated like any other
+    expression, never ignored as template text. At least one executable module
+    reference to `./d2s_web.js` is required.
+  - `d2s_web.js` (glue): only the pinned static-bundle module shape is
+    accepted (no static/dynamic module import/export-from in glue). Every
+    executable `.wasm` string/static-template must resolve exactly to root
+    `d2s_web_bg.wasm`; dynamic templates and concatenations that contain or
+    could form wasm fragments (including split fragments such as `"evil.wa" +
+    variable` and `` `evil.wa${"sm"}` ``) are rejected. Every `new URL(...)`
+    call must be exactly `new URL("d2s_web_bg.wasm", import.meta.url)` (or
+    `./`/root-slash equivalent resolving to the same root module); identifiers,
+    concatenations, templates, extra arguments, wrong bases, decoys and
+    additional/conflicting calls fail even alongside a good call. URL identifier
+    uses are limited to that exact call, `typeof`/`instanceof`, and pinned blob
+    URL APIs (`createObjectURL`/`revokeObjectURL`); computed global access such
+    as `globalThis["URL"]` and aliases are rejected. `new` expressions are
+    limited to the pinned constructor allowlist for the glue and inline page
+    script; dynamic-evaluation/reflection identifiers (`eval`, `Function`,
+    `constructor`, `Proxy`, etc.) are rejected. At least one exact executable
+    `new URL(...)` module reference is required.
   - `d2s_web_bg.wasm` must be a non-empty regular file whose first 8 bytes are
-    the WebAssembly magic and version `00 61 73 6d 01 00 00 00`. Every
-    `.wasm` file in the output (including any additional static wasm module)
-    is checked for the same real header, so a text file renamed to `.wasm`
-    fails.
+    the WebAssembly magic and version `00 61 73 6d 01 00 00 00`; every `.wasm`
+    file in the output is checked for the same real header.
+  - Diagnostics carry structural codes and generic messages only: offending
+    specifiers, literals and absolute private paths are never echoed into
+    stdout, stderr or the JSON report (relative filenames and exact byte counts
+    are retained for budget/IO errors).
   - A directory with a required entry's name is rejected as missing.
-  - This is a bounded static structure audit for the pinned static entry
-    shape, not a general HTML5/JavaScript parser or interpreter.
 - **No code execution:** the checker never executes, imports or
   JavaScript-evaluates downloaded/scanned HTML, JS or wasm. It only reads
   bytes, hashes them and statically tokenizes the entry HTML/JS references
@@ -376,16 +403,20 @@ node tools/cloudflare-pages/check-size.mjs \
 
 ## Concurrency, traversal and operator-supported contract
 
-**Operator-supported contract:** a single build/publisher writer for
-`<repo>/artifacts` at a time, with no concurrent external mutation of the
-validated write tree during a scan/publication. The deterministic hook
-regressions simulate persistent pathname replacements at named checkpoints
-(root, nested real directory, file read hooks, leaf symlink/directory, parent
-path redirect, report hijack at before/after report rename) and require
-rejection or guarded rollback. Pathname mutations performed by this tool go
-through pinned `dir_fd=` handles, so a swapped pathname (even a transient
-one inserted between two syscalls) cannot redirect **our** reads, hashes,
-writes, renames, links or unlinks to an outside tree.
+**Operator-supported contract (explicit threat model):** this is a static
+build artifact gate for a trusted, single-writer checked-out repository. It
+is **not** a general secure filesystem daemon and does not claim protection
+against an arbitrary concurrent same-user attacker racing the process within
+single syscalls or restoring all observable file metadata between checkpoints.
+What is enforced: adversarial static bundle contents, symlinks/path escapes,
+replacement of the validation/root/output pathnames at checkpoints (including
+ancestor directory redirection), report symlink/hijack at checkpoints, and
+all of this tool's own reads/hashes/writes/renames/links/unlinks performed via
+pinned `dir_fd=` handles with `O_NOFOLLOW`/`O_NONBLOCK`. The deterministic
+hook regressions simulate persistent pathname replacements at named
+checkpoints (root, ancestors, nested real directory, file read hooks, leaf
+symlink/directory, parent/ancestor path redirect, report hijack at
+before/after report rename) and require rejection or guarded rollback.
 
 - **Descriptor-pinned traversal:** `check-size.mjs`/`publish.mjs` use
   `fsbroker.py` (Python 3 stdlib) over `dir_fd=` syscalls. The root is opened
@@ -414,23 +445,40 @@ writes, renames, links or unlinks to an outside tree.
   replaced root or nested path cannot make the checker open or hash an outside
   file. Violating/aborted scans never include an outside file hash; detected
   file-path replacement discards the hash.
-- **Remaining residual limits (not claimed race-proof):** the tool does not
-  take a filesystem snapshot or lock. A hostile concurrent same-user writer
-  that modifies the *content* of an already-opened original file in place can
-  race the read; the broker compares pre-open, post-read fstat identity/size/
-  mtime/ctime and read byte count and rejects observed changes, but a writer
-  able to restore all observable metadata between those checkpoints (or write
-  through an already-open descriptor with unobservable metadata on some
-  filesystems) is not detectable by portable stdlib APIs. Similarly, a
-  concurrent writer that mutates original directory entries while a readdir/
-  hash pass is in progress is outside the single-writer contract; all opens are
-  pinned and pathname swaps fail closed at checkpoints, but a scan is not an
-  atomic snapshot of concurrently edited content. Directory/file rename
-  semantics across process crash are not journaled (owned backup/stage
-  entries may remain for manual recovery, never mixed contents). Linux
-  execution of the Python `dir_fd=` path is not yet tested on a Linux runner;
-  macOS with Python 3.15.3 is the validated host. Unsupported platforms fail
-  the preflight with `ERR_PLATFORM` and never fall back to path traversal.
+- **Ancestor/parent identity and nonblocking IO:** `open_root` records the
+  dev:ino identity of every ancestor directory of the canonical root;
+  checkpoints revalidate the root pathname and every ancestor path/type
+  (renaming a parent aside and replacing it with a symlink to the moved tree
+  fails `ERR_ROOT_CHANGED`, and publisher parent/ancestor redirects fail with
+  no outside writes). File opens use `O_RDONLY|O_NOFOLLOW|O_NONBLOCK`, require
+  regular-file fstat before reading, and verify the pre-open metadata snapshot
+  before/after reading; a FIFO swapped in after enumeration fails typedly
+  without blocking. Broker JSON requests/responses must be objects; malformed
+  JSON or non-object values receive typed `ERR_ARGS`/`ERR_BROKER` errors
+  without a traceback, and `writeJsonReport` uses a pinned parent dir_fd,
+  exclusive temp create, expected source/destination-state checked rename and
+  no path-based write/rename. Publication requires the staged directory to be
+  inside the validated artifacts directory (external paths with matching
+  basenames are rejected).
+- **Remaining residual limits (explicit, not claimed race-proof):** the tool
+  does not take a filesystem snapshot or lock. A hostile concurrent same-user
+  writer that modifies the *content* of an already-opened original file in
+  place can race the read; the broker compares pre-open, post-read fstat
+  identity/size/mtime/ctime and read byte count and rejects observed changes,
+  but a writer able to restore all observable metadata between those
+  checkpoints (or mutate an already-open original tree while restoring
+  metadata/path state between checkpoints) is outside this trusted
+  single-writer contract and is not detectable by portable stdlib APIs.
+  Similarly, a concurrent writer mutating original directory entries while a
+  readdir/hash pass is in progress is outside the single-writer contract; all
+  opens are pinned and pathname/ancestor swaps fail closed at checkpoints, but
+  a scan is not an atomic snapshot of concurrently edited content. Directory/
+  file rename semantics across process crash are not journaled (owned
+  backup/stage entries may remain for manual recovery, never mixed contents).
+  Linux execution of the Python `dir_fd=` path is not yet tested on a Linux
+  runner; macOS with Python 3.15.3 is the validated host. Unsupported
+  platforms fail the preflight with `ERR_PLATFORM` and never fall back to path
+  traversal.
 
 ## Platform limits and deployment caveats
 
@@ -471,7 +519,7 @@ node --test tools/cloudflare-pages/check-size.test.mjs \
 ```
 
 The `node:test` suites cover the original 23 tests (17 checker, 6 build
-script) plus all correction/re-review regressions (34 checker, 28 build = 62
+script) plus all correction/re-review regressions (41 checker, 31 build = 72
 tests in this worktree; optional generated-glue test runs when ignored
 generated output is present).
 
@@ -538,6 +586,24 @@ generated output is present).
   **late report symlink after report rename rejected with O_NOFOLLOW fd read
   (no outside content/hash read) and old report restored**; **old report mode
   0600 preserved on rollback while new report is mode 0644**.
+
+- Maintained-parser and latest re-review regressions: pinned tracked
+  `index.html` and real generated `d2s_web.js` positive controls; HTML5 `--!>`
+  comment close bad/good cases, raw `</script foo="\"><!--\">` case,
+  default/classic script, `type=text/javascript src=...`, `nomodule`, NBSP
+  type, `<base>`, template `${new URL(...)}` / `${import(...)}` /
+  `${await import(...)}` substitutions, 260-binding import with a later decoy
+  import, inline syntax error, and template-substitution positive control;
+  ECMAScript AST cases for template substitutions, non-literal `new URL`,
+  division/regex context, `globalThis["URL"]` computed alias and direct
+  computed `new`, split `"evil.wa" + variable`, dynamic template
+  `` `evil.wa${"sm"}` ``, syntax error, and glue static import; diagnostics and
+  JSON report redaction of `/Users/...` private paths and offending specifiers;
+  standalone `writeJsonReport` pinned parent replacement; ancestor directory
+  swap during scan; final-root-hook swap; broker FIFO swap nonblocking and
+  malformed JSON protocol typed errors; external staged-bundle path refusal;
+  repository ancestor redirect; and missing/mismatched pinned parser
+  dependency preflight failure.
 
 ## Observed evidence (this worktree, local only)
 
@@ -618,32 +684,37 @@ Measured on macOS 26.6.2 arm64 (Darwin), using this worktree at base commit
     `missing-network.json`. No fake fallback is served.
   - Browser session and both localhost servers were closed/stopped after the
     run; no leftover processes remained.
-- **Post-DeepSeek-correction real build/publication run** (`build-9.log`,
-  ignored): Python dir_fd preflight `{"ok": true, "python": "3.15.3",
-  "platform": "darwin", "dir_fd": true}` printed before compile; cargo raw
-  52,202,885 / post-bindgen 53,477,650 / optimized 23,610,806; publisher
-  printed `final gate passed` with the same 5 files and hashes,
-  `traversalMode: "dirfd"`, `rootIdentityRevalidated: true`,
+- **Post-Kimi/DeepSeek-parser correction real build/publication run**
+  (`build-10.log`, ignored): Python dir_fd preflight `{"ok": true, "python":
+  "3.15.3", "platform": "darwin", "dir_fd": true}`; parser preflight
+  `{"ok":true,"parse5":"8.1.1","acorn":"8.19.2","entities":"9.0.0"}` printed
+  before compile; cargo raw 52,202,885 / post-bindgen 53,477,650 / optimized
+  23,610,806; publisher printed `final gate passed` with the same 5 files and
+  hashes, `traversalMode: "dirfd"`, `rootIdentityRevalidated: true`,
   `withinLimit: true`; `artifacts/pages` mode 0755; artifacts contained only
   `pages/` and the report file (no `.pages-prev.*`, `.pages-stage.*`,
   `.pages-report*`, `.pages-quarantine.*` or guard leftovers). Browser smoke
-  was re-run against this final published directory with the same
-  positive/negative results above (CANVAS 1280x577, sprites 291, floor cells
-  289, typed 404 without pack mount; session/servers closed).
+  was re-run against this published directory with the same positive/negative
+  results above (CANVAS 1280x577, sprites 291, floor cells 289, typed 404
+  without pack mount; session/servers closed).
 - **Tests/checks run:** `node --test tools/cloudflare-pages/check-size.test.mjs
-  tools/cloudflare-pages/build.test.mjs` — **62/62 pass** in this worktree
-  (34 checker incl. real generated glue and platform-preflight failure, 28
-  build/publisher incl. platform-preflight failure); all original 23 tests
+  tools/cloudflare-pages/build.test.mjs` — **72/72 pass** in this worktree
+  (41 checker incl. real generated glue, pinned HTML, parser/redaction/FIFO/
+  ancestor cases; 31 build/publisher incl. Python/parser preflight, external
+  stage refusal, ancestor redirect and rollback cases); all original 23 tests
   remain and pass. `node tools/asset-check/check-assets.mjs` — `asset-policy
-  OK (196 tracked files inspected)` (expected updated count after new
-  fsbroker.py/fsdirfd.mjs are tracked in the commit). `cargo fmt --all --
+  OK (202 tracked files inspected)` (expected updated count after the new
+  package/parser files are tracked in the commit). `cargo fmt --all --
   --check` pass; `git diff --check` pass; `cargo test -p d2s-web --locked
   --offline` — 9 tests passed, 0 failed (doc-tests: 0); `Cargo.lock`
-  unchanged. Real-repo negative controls: `D2S_WASM_OPT=/definitely/not/a/wasm-opt`
-  exits 1 before compile and leaves `artifacts/pages` unchanged; passing any
-  argument exits 2. Re-review hostile swap/hijack regressions are exercised
-  against isolated temporary fake repositories so the real published artifacts
-  are not mutated.
+  unchanged. Parser dependencies were installed with
+  `npm --prefix tools/cloudflare-pages ci --ignore-scripts` from the committed
+  exact-version/integrity `package-lock.json`; `node_modules` stays ignored and
+  no parser package install scripts were run. Real-repo negative controls:
+  `D2S_WASM_OPT=/definitely/not/a/wasm-opt` exits 1 before compile and leaves
+  `artifacts/pages` unchanged; passing any argument exits 2. Hostile
+  swap/hijack/parser regressions are exercised against isolated temporary
+  fake repositories so the real published artifacts are not mutated.
 
 This evidence covers the bounded Gate 1 Classic presentation smoke on a local
 localhost host only. It is **not** a Cloudflare deployment, account test, full

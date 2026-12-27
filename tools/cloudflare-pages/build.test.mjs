@@ -13,6 +13,7 @@ import { createHash } from 'node:crypto';
 import {
   chmodSync,
   copyFileSync,
+  cpSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -37,6 +38,9 @@ const REAL_CHECK = join(HERE, 'check-size.mjs');
 const REAL_PUBLISH = join(HERE, 'publish.mjs');
 const REAL_FSDIRFD = join(HERE, 'fsdirfd.mjs');
 const REAL_BROKER = join(HERE, 'fsbroker.py');
+const REAL_PARSERS = join(HERE, 'parsers.mjs');
+const REAL_PARSER_PREFLIGHT = join(HERE, 'parser-preflight.mjs');
+const REAL_NODE_MODULES = join(HERE, 'node_modules');
 const REAL_INDEX = join(REAL_REPO, 'apps', 'd2s-web', 'web', 'index.html');
 const SKIP = process.platform === 'win32';
 const WASM_MAGIC = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
@@ -148,6 +152,9 @@ function makeFakeRepo(t, prefix) {
   copyFileSync(REAL_PUBLISH, join(toolsDir, 'publish.mjs'));
   copyFileSync(REAL_FSDIRFD, join(toolsDir, 'fsdirfd.mjs'));
   copyFileSync(REAL_BROKER, join(toolsDir, 'fsbroker.py'));
+  copyFileSync(REAL_PARSERS, join(toolsDir, 'parsers.mjs'));
+  copyFileSync(REAL_PARSER_PREFLIGHT, join(toolsDir, 'parser-preflight.mjs'));
+  cpSync(REAL_NODE_MODULES, join(toolsDir, 'node_modules'), { recursive: true });
   chmodSync(join(toolsDir, 'build.sh'), 0o755);
   writeFileSync(join(repo, 'Cargo.toml'), '# fake repo root for build.sh tests\n');
   copyFileSync(REAL_INDEX, join(repo, 'apps', 'd2s-web', 'web', 'index.html'));
@@ -1266,4 +1273,107 @@ test('missing Python or failed dir_fd preflight fails build.sh before compiling'
   assert.match(missingPython.stderr, /Python 3 with stdlib dir_fd support is required/);
   assert.equal(existsSync(marker), false);
   assert.equal(existsSync(ctx.artifacts), false);
+});
+
+
+test('publishBundle refuses an external staged bundle path with a matching basename', { skip: SKIP }, (t) => {
+  const ctx = makePriorPublication(t, 'external-stage');
+  const oldPages = snapshotPages(ctx.pages);
+  const oldReport = readFileSync(ctx.report, 'utf8');
+  const externalParent = join(ctx.root, 'elsewhere');
+  mkdirSync(externalParent, { recursive: true });
+  const externalStage = makeManualStage({ ...ctx, artifacts: externalParent }, {
+    size: 48,
+    name: '.pages-stage.external',
+  });
+  // Also place a same-named directory inside artifacts; the external path must
+  // still be rejected and must never select the artifacts entry by basename.
+  const internalDecoy = join(ctx.artifacts, '.pages-stage.external');
+  mkdirSync(internalDecoy);
+  writeFileSync(join(internalDecoy, 'index.html'), readFileSync(REAL_INDEX));
+  writeFileSync(
+    join(internalDecoy, 'd2s_web.js'),
+    'const wasmUrl = new URL("d2s_web_bg.wasm", import.meta.url);\nexport default wasmUrl;\n',
+  );
+  const wasm = Buffer.alloc(40);
+  for (let i = 0; i < WASM_MAGIC.length; i += 1) wasm[i] = WASM_MAGIC[i];
+  writeFileSync(join(internalDecoy, 'd2s_web_bg.wasm'), wasm);
+  assert.throws(
+    () =>
+      publishBundle({
+        repoRoot: ctx.repo,
+        stageDir: externalStage,
+        wasmOptVersion: 'wasm-opt version 133 (version_133)',
+      }),
+    /ERR_PUBLISH_PATH|directly inside the validated repository artifacts/,
+  );
+  assert.deepEqual(snapshotPages(ctx.pages), oldPages);
+  assert.equal(readFileSync(ctx.report, 'utf8'), oldReport);
+  assert.equal(readdirSync(externalParent).includes('pages'), false);
+  assert.deepEqual(ownedLeftovers(ctx), []);
+  rmSync(externalStage, { recursive: true, force: true });
+  rmSync(internalDecoy, { recursive: true, force: true });
+});
+
+test('redirecting a repository ancestor directory to an outside symlink before pages swap fails with no outside writes', { skip: SKIP }, (t) => {
+  const ctx = makePriorPublication(t, 'ancestor-redirect');
+  const oldPages = snapshotPages(ctx.pages);
+  const oldReport = readFileSync(ctx.report, 'utf8');
+  const repoMoved = join(ctx.root, 'repo-moved-ancestor');
+  const outsideDir = join(ctx.root, 'outside-ancestor');
+  mkdirSync(outsideDir);
+  writeFileSync(join(outsideDir, 'outside-only.txt'), 'outside-untouched');
+  const stage = makeManualStage(ctx, { size: 48, name: '.pages-stage.ancestor' });
+  assert.throws(
+    () =>
+      publishBundle({
+        repoRoot: ctx.repo,
+        stageDir: stage,
+        wasmOptVersion: 'wasm-opt version 133 (version_133)',
+        hooks: {
+          beforePagesSwap: () => {
+            renameSync(ctx.repo, repoMoved);
+            symlinkSync(repoMoved, ctx.repo);
+          },
+        },
+      }),
+    /ERR_PUBLISH_PATH|ancestor|replaced or redirected/,
+  );
+  assert.deepEqual(readdirSync(outsideDir), ['outside-only.txt']);
+  assert.equal(readFileSync(join(outsideDir, 'outside-only.txt'), 'utf8'), 'outside-untouched');
+  // Original pinned artifacts tree (now at the moved repository path) keeps
+  // the prior publication/report/stage untouched; rollback ran under pinned fd.
+  assert.deepEqual(snapshotPages(join(repoMoved, 'artifacts', 'pages')), oldPages);
+  assert.equal(
+    readFileSync(join(repoMoved, 'artifacts', 'cloudflare-pages-size-report.json'), 'utf8'),
+    oldReport,
+  );
+  assert.deepEqual(
+    readdirSync(join(repoMoved, 'artifacts')).sort(),
+    ['.pages-stage.ancestor', 'cloudflare-pages-size-report.json', 'pages'],
+  );
+  assert.equal(lstatSync(ctx.repo).isSymbolicLink(), true);
+  rmSync(join(repoMoved, 'artifacts', '.pages-stage.ancestor'), { recursive: true, force: true });
+});
+
+test('missing or mismatched pinned parser dependencies fail build.sh before compiling', { skip: SKIP }, (t) => {
+  const ctx = makeFakeRepo(t, 'parser-preflight');
+  const marker = join(ctx.root, 'cargo-was-invoked');
+  rmSync(join(ctx.repo, 'tools', 'cloudflare-pages', 'node_modules'), { recursive: true, force: true });
+  const missing = runBuild(ctx, [], { env: { FAKE_CARGO_MARKER: marker } });
+  assert.equal(missing.status, 1);
+  assert.match(missing.stderr, /pinned parser preflight failed/);
+  assert.equal(existsSync(marker), false);
+  assert.equal(existsSync(ctx.artifacts), false);
+
+  const wrong = makeFakeRepo(t, 'parser-preflight-wrong');
+  const pkgPath = join(wrong.repo, 'tools', 'cloudflare-pages', 'node_modules', 'acorn', 'package.json');
+  const pkg = JSON.parse(readFileSync(pkgPath, 'utf8'));
+  pkg.version = '8.0.0';
+  writeFileSync(pkgPath, JSON.stringify(pkg));
+  const mismatch = runBuild(wrong, [], { env: { FAKE_CARGO_MARKER: marker } });
+  assert.equal(mismatch.status, 1);
+  assert.match(mismatch.stderr, /pinned parser preflight failed/);
+  assert.equal(existsSync(marker), false);
+  assert.equal(existsSync(wrong.artifacts), false);
 });

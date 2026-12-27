@@ -60,6 +60,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import { fileURLToPath } from 'node:url';
 
 import { DirFdBroker, FsOpError, preflightDirFd } from './fsdirfd.mjs';
+import { loadParsers, parsersSync } from './parsers.mjs';
 
 /** Hard uncompressed per-file limit: 25 MiB. Never configurable by env or CLI. */
 export const HARD_CAP_BYTES = 25 * 1024 * 1024; // 26_214_400
@@ -86,6 +87,13 @@ const WASM_OPT_VERSION_PATTERN = /^[A-Za-z0-9 .()_+:-]{1,96}$/;
 const utf8Fatal = new TextDecoder('utf-8', { fatal: true });
 const DIR_OPEN_FLAGS =
   fsConstants.O_RDONLY | (fsConstants.O_DIRECTORY ?? 0) | (fsConstants.O_NOFOLLOW ?? 0);
+let parserLoadFailure = null;
+try {
+  await loadParsers();
+} catch (error) {
+  parserLoadFailure = error;
+}
+
 
 /** Typed failure for argument/path problems (exit code 2). */
 export class CheckError extends Error {
@@ -335,323 +343,46 @@ function dedupeViolations(violations) {
   });
 }
 
-// ---------------------------------------------------------------------------
-// Bounded static JS tokenizer, HTML tokenizer and entry-reference validation.
+// Maintained-parser static validation of the pinned HTML/JS entry shape.
 //
-// These are NOT a general JavaScript interpreter or a browser HTML parser.
-// They lex comments, strings, template literals (tracking dynamic
-// substitutions separately), regex literals and punctuation, and implement a
-// bounded HTML tokenizer with comments, quoted attributes, rawtext/RCDATA
-// elements (script, style, textarea, title, xmp, iframe, noembed, noframes,
-// noscript, plaintext), template inertness and foreign-content rejection so
-// that entry references are validated from executable script elements only.
-// No scanned content is ever executed or evaluated.
-// ---------------------------------------------------------------------------
+// HTML is parsed with parse5 (HTML5 tree construction/tokenizer, pinned
+// version) and executable `<script type="module">` elements are extracted from
+// the real DOM tree: comments, attribute values, rawtext/RCDATA elements,
+// inert template contents and foreign content are handled by the HTML5 parser
+// rather than substring heuristics. JavaScript (inline module scripts and the
+// generated glue) is parsed with acorn (ECMAScript parser, pinned version);
+// every syntax node including template substitutions is walked statically.
+// Nothing is executed or evaluated. This is a fail-closed structural audit for
+// the pinned generated static entry shape (module script type, exact
+// ./d2s_web.js import, exact root d2s_web_bg.wasm module URL, bounded
+// constructor/identifier shape) — not a general JavaScript sandbox or replay
+// proof. Diagnostics never echo scanned literals/specifiers, only relative
+// filenames, byte counts and structural codes/messages.
 
-const REGEX_PREFIX_KEYWORDS = new Set([
-  'return', 'throw', 'case', 'delete', 'void', 'typeof', 'instanceof', 'in',
-  'of', 'new', 'yield', 'await', 'else', 'do', 'try', 'finally',
-]);
-const ALLOWED_SCRIPT_TYPES = new Set([
-  '', 'module', 'text/javascript', 'application/javascript', 'text/ecmascript',
-  'application/ecmascript',
-]);
 const STATIC_BASE_URL = 'https://d2s.invalid/d2s_web.js';
-const RAW_TEXT_ELEMENTS = new Set([
-  'script', 'style', 'textarea', 'title', 'xmp', 'iframe', 'noembed', 'noframes',
-  'noscript',
+const HTML_NAMESPACE = 'http://www.w3.org/1999/xhtml';
+const GLOBAL_OBJECT_NAMES = new Set([
+  'globalThis', 'window', 'self', 'global', 'top', 'parent', 'frames',
+]);
+const DANGEROUS_IDENTIFIERS = new Set([
+  'eval', 'Function', 'constructor', 'AsyncFunction', 'GeneratorFunction', 'Proxy', 'require',
 ]);
 const ALLOWED_URL_PROPERTIES = new Set(['createObjectURL', 'revokeObjectURL']);
+const GLUE_ALLOWED_CONSTRUCTORS = new Set([
+  'Error', 'Uint8Array', 'Array', 'MessageChannel', 'AbortController',
+  'IntersectionObserver', 'Promise', 'ResizeObserver', 'Object', 'Worker', 'Request',
+  'Blob', 'FinalizationRegistry', 'DataView', 'Float32Array', 'Int16Array', 'Int32Array',
+  'Int8Array', 'Uint16Array', 'Uint32Array', 'TextDecoder', 'TextEncoder',
+]);
+const GLUE_ALLOWED_MEMBER_CONSTRUCTORS = new Set(['WebAssembly.Module', 'WebAssembly.Instance']);
+const HTML_INLINE_ALLOWED_CONSTRUCTORS = new Set(['Error', 'Promise', 'URLSearchParams']);
+const HTML_INLINE_ALLOWED_MEMBER_CONSTRUCTORS = new Set([]);
 
-function tokenizeJs(source) {
-  const tokens = [];
-  let i = 0;
-  let prev = null;
-  let malformed = false;
-  let tokenDepth = 0;
-  let suppressEmit = 0;
-
-  const emit = (token) => {
-    if (suppressEmit === 0) tokens.push(token);
-    prev = token;
-    return token;
-  };
-
-  const regexAllowed = () => {
-    if (prev === null) return true;
-    if (prev.type === 'ident') return REGEX_PREFIX_KEYWORDS.has(prev.value);
-    if (prev.type === 'punct') return !(prev.value === ')' || prev.value === ']' || prev.value === '}');
-    return false;
-  };
-
-  const readEscape = () => {
-    if (i + 1 >= source.length) {
-      malformed = true;
-      i = source.length;
-      return '';
-    }
-    const esc = source[i + 1];
-    i += 2;
-    switch (esc) {
-      case 'n': return '\n';
-      case 'r': return '\r';
-      case 't': return '\t';
-      case 'b': return '\b';
-      case 'f': return '\f';
-      case 'v': return '\v';
-      case '0': return '\0';
-      case 'x': {
-        const hex = source.slice(i, i + 2);
-        if (/^[0-9a-fA-F]{2}$/.test(hex)) {
-          i += 2;
-          return String.fromCharCode(parseInt(hex, 16));
-        }
-        return 'x';
-      }
-      case 'u': {
-        if (source[i] === '{') {
-          const close = source.indexOf('}', i + 1);
-          if (close > i + 1) {
-            const hex = source.slice(i + 1, close);
-            if (/^[0-9a-fA-F]{1,6}$/.test(hex)) {
-              const value = parseInt(hex, 16);
-              if (value <= 0x10ffff) {
-                i = close + 1;
-                return String.fromCodePoint(value);
-              }
-            }
-          }
-          return 'u';
-        }
-        const hex = source.slice(i, i + 4);
-        if (/^[0-9a-fA-F]{4}$/.test(hex)) {
-          i += 4;
-          return String.fromCharCode(parseInt(hex, 16));
-        }
-        return 'u';
-      }
-      case '\r':
-        if (source[i] === '\n') i += 1;
-        return '';
-      case '\n':
-        return '';
-      default:
-        return esc;
-    }
-  };
-
-  const skipSpaceComments = () => {
-    while (i < source.length) {
-      const ch = source[i];
-      if (/\s/.test(ch)) {
-        i += 1;
-        continue;
-      }
-      if (ch === '/' && source[i + 1] === '/') {
-        i += 2;
-        while (i < source.length && source[i] !== '\n' && source[i] !== '\r') i += 1;
-        continue;
-      }
-      if (ch === '/' && source[i + 1] === '*') {
-        const end = source.indexOf('*/', i + 2);
-        if (end === -1) {
-          malformed = true;
-          i = source.length;
-          return;
-        }
-        i = end + 2;
-        continue;
-      }
-      break;
-    }
-  };
-
-  const scanBracedExpression = () => {
-    if (tokenDepth >= MAX_TOKEN_DEPTH) {
-      malformed = true;
-      return false;
-    }
-    tokenDepth += 1;
-    suppressEmit += 1;
-    let depth = 1;
-    try {
-      while (i < source.length) {
-        skipSpaceComments();
-        if (i >= source.length) return false;
-        const ch = source[i];
-        if (ch === '}') {
-          i += 1;
-          depth -= 1;
-          if (depth === 0) return true;
-          emit({ type: 'punct', value: '}' });
-          continue;
-        }
-        if (ch === '{') {
-          i += 1;
-          depth += 1;
-          emit({ type: 'punct', value: '{' });
-          continue;
-        }
-        scanOneToken();
-        if (malformed) return false;
-      }
-      return false;
-    } finally {
-      suppressEmit -= 1;
-      tokenDepth -= 1;
-    }
-  };
-
-  const scanTemplate = () => {
-    i += 1;
-    let text = '';
-    let dynamic = false;
-    while (i < source.length) {
-      const ch = source[i];
-      if (ch === '`') {
-        i += 1;
-        return { text, dynamic };
-      }
-      if (ch === '\\') {
-        text += readEscape();
-        continue;
-      }
-      if (ch === '$' && source[i + 1] === '{') {
-        dynamic = true;
-        i += 2;
-        if (!scanBracedExpression()) {
-          malformed = true;
-          return { text, dynamic };
-        }
-        continue;
-      }
-      text += ch;
-      i += 1;
-    }
-    malformed = true;
-    return { text, dynamic };
-  };
-
-  const scanString = (quote) => {
-    i += 1;
-    let value = '';
-    let terminated = false;
-    while (i < source.length) {
-      const ch = source[i];
-      if (ch === quote) {
-        i += 1;
-        terminated = true;
-        break;
-      }
-      if (ch === '\\') {
-        value += readEscape();
-        continue;
-      }
-      if (ch === '\n' || ch === '\r') break;
-      value += ch;
-      i += 1;
-    }
-    if (!terminated) {
-      malformed = true;
-      return null;
-    }
-    return value;
-  };
-
-  const scanRegex = () => {
-    i += 1;
-    let inClass = false;
-    let terminated = false;
-    while (i < source.length) {
-      const ch = source[i];
-      if (ch === '\\') {
-        if (i + 1 >= source.length) break;
-        i += 2;
-        continue;
-      }
-      if (ch === '\n' || ch === '\r') break;
-      if (ch === '[') inClass = true;
-      else if (ch === ']') inClass = false;
-      else if (ch === '/' && !inClass) {
-        i += 1;
-        terminated = true;
-        break;
-      }
-      i += 1;
-    }
-    if (!terminated) {
-      malformed = true;
-      return;
-    }
-    while (i < source.length && /[A-Za-z]/.test(source[i])) i += 1;
-    emit({ type: 'regex' });
-  };
-
-  function scanOneToken() {
-    skipSpaceComments();
-    if (i >= source.length || malformed) return false;
-    const ch = source[i];
-    if (ch === '\'' || ch === '"') {
-      const value = scanString(ch);
-      if (value !== null) emit({ type: 'string', value });
-      return true;
-    }
-    if (ch === '`') {
-      const result = scanTemplate();
-      emit(
-        result.dynamic
-          ? { type: 'template-dynamic', value: result.text }
-          : { type: 'template', value: result.text },
-      );
-      return true;
-    }
-    if (ch === '/') {
-      const next = source[i + 1];
-      if (next === '/' || next === '*') {
-        skipSpaceComments();
-        return true;
-      }
-      if (regexAllowed()) {
-        scanRegex();
-        return true;
-      }
-      if (next === '=') {
-        i += 2;
-        emit({ type: 'punct', value: '/=' });
-      } else {
-        i += 1;
-        emit({ type: 'punct', value: '/' });
-      }
-      return true;
-    }
-    if (/[A-Za-z_$]/.test(ch)) {
-      let end = i + 1;
-      while (end < source.length && /[A-Za-z0-9_$]/.test(source[end])) end += 1;
-      const word = source.slice(i, end);
-      i = end;
-      emit({ type: 'ident', value: word });
-      return true;
-    }
-    if (/[0-9]/.test(ch) || (ch === '.' && /[0-9]/.test(source[i + 1] ?? ''))) {
-      let end = i + 1;
-      while (end < source.length && /[0-9A-Za-z_.]/.test(source[end])) end += 1;
-      i = end;
-      emit({ type: 'number' });
-      return true;
-    }
-    i += 1;
-    emit({ type: 'punct', value: ch });
-    return true;
+function parserDependencyCheck() {
+  if (parserLoadFailure !== null) {
+    throw new CheckError('ERR_PARSER_DEP', parserLoadFailure.message);
   }
-
-  while (i < source.length && !malformed) {
-    if (!scanOneToken()) break;
-  }
-  return { tokens, malformed };
-}
-
-function isStringish(token) {
-  return token.type === 'string' || token.type === 'template' || token.type === 'template-dynamic';
+  return parsersSync();
 }
 
 function resolveRootAssetSpecifier(specifier) {
@@ -683,761 +414,569 @@ function isWasmLikeLiteral(value) {
   return typeof value === 'string' && value.toLowerCase().includes('.wasm');
 }
 
-function findMatchingParen(tokens, openIndex) {
-  let depth = 0;
-  for (let index = openIndex; index < tokens.length; index += 1) {
-    const token = tokens[index];
-    if (token.type !== 'punct') continue;
-    if (token.value === '(') depth += 1;
-    else if (token.value === ')') {
-      depth -= 1;
-      if (depth === 0) return index;
-      if (depth < 0) return -1;
-    }
-  }
-  return -1;
+function looksLikeWasmFragment(value) {
+  return typeof value === 'string' && /\.wa/i.test(value);
 }
 
-function splitCallArguments(tokens, openIndex, closeIndex) {
-  const args = [];
-  let current = [];
-  let depth = 0;
-  for (let index = openIndex + 1; index < closeIndex; index += 1) {
-    const token = tokens[index];
-    if (token.type === 'punct') {
-      if (token.value === '(' || token.value === '[' || token.value === '{') depth += 1;
-      else if (token.value === ')' || token.value === ']' || token.value === '}') depth -= 1;
-      else if (token.value === ',' && depth === 0) {
-        args.push(current);
-        current = [];
-        continue;
-      }
-    }
-    current.push(token);
-  }
-  if (current.length > 0 || args.length > 0) args.push(current);
-  return args;
+function templateQuasiValue(quasi) {
+  const cooked = quasi?.value?.cooked;
+  if (typeof cooked === 'string') return cooked;
+  const raw = quasi?.value?.raw;
+  return typeof raw === 'string' ? raw : null;
 }
 
-function isExactImportMetaUrl(tokens) {
+function astStaticString(node) {
+  if (!node || typeof node !== 'object') return null;
+  if (node.type === 'Literal' && typeof node.value === 'string') return node.value;
+  if (node.type === 'TemplateLiteral') {
+    if (node.expressions.length !== 0) return null;
+    const pieces = [];
+    for (const quasi of node.quasis) {
+      const value = templateQuasiValue(quasi);
+      if (value === null) return null;
+      pieces.push(value);
+    }
+    return pieces.join('');
+  }
+  if (node.type === 'BinaryExpression' && node.operator === '+') {
+    const left = astStaticString(node.left);
+    if (left === null) return null;
+    const right = astStaticString(node.right);
+    if (right === null) return null;
+    return left + right;
+  }
+  return null;
+}
+
+function collectConcatLeaves(node, pieces, allStaticRef) {
+  if (node && node.type === 'BinaryExpression' && node.operator === '+') {
+    collectConcatLeaves(node.left, pieces, allStaticRef);
+    collectConcatLeaves(node.right, pieces, allStaticRef);
+    return;
+  }
+  const value = astStaticString(node);
+  if (value !== null) {
+    pieces.push(value);
+  } else {
+    allStaticRef.value = false;
+  }
+}
+
+function isImportMetaUrl(node) {
   return (
-    tokens.length === 5 &&
-    tokens[0].type === 'ident' &&
-    tokens[0].value === 'import' &&
-    tokens[1].type === 'punct' &&
-    tokens[1].value === '.' &&
-    tokens[2].type === 'ident' &&
-    tokens[2].value === 'meta' &&
-    tokens[3].type === 'punct' &&
-    tokens[3].value === '.' &&
-    tokens[4].type === 'ident' &&
-    tokens[4].value === 'url'
+    node !== null &&
+    typeof node === 'object' &&
+    node.type === 'MemberExpression' &&
+    node.computed === false &&
+    node.property?.type === 'Identifier' &&
+    node.property.name === 'url' &&
+    node.object?.type === 'MetaProperty' &&
+    node.object.meta?.type === 'Identifier' &&
+    node.object.meta.name === 'import' &&
+    node.object.property?.type === 'Identifier' &&
+    node.object.property.name === 'meta'
   );
 }
 
-function describeArg(tokens) {
-  if (tokens.length === 1 && (tokens[0].type === 'string' || tokens[0].type === 'template')) {
-    return safeDisplay(tokens[0].value);
-  }
-  if (tokens.length === 1 && tokens[0].type === 'template-dynamic') {
-    return 'a dynamic template';
-  }
-  if (tokens.length === 1 && tokens[0].type === 'ident') {
-    return `identifier ${safeDisplay(tokens[0].value)}`;
-  }
-  if (tokens.length > 1 && tokens.some((token) => token.type === 'punct' && token.value === '+')) {
-    return 'a concatenation expression';
-  }
-  return 'a non-literal expression';
+function isIdentifierNamed(node, name) {
+  return node !== null && typeof node === 'object' && node.type === 'Identifier' && node.name === name;
 }
 
-function operandSpanLeft(tokens, index) {
-  // Returns [start, endExclusive] for one primary operand ending at index.
-  const token = tokens[index];
-  if (token === undefined) return null;
-  if (isStringish(token) || token.type === 'ident' || token.type === 'number' || token.type === 'regex') {
-    return [index, index + 1];
-  }
-  if (token.type === 'punct' && token.value === ')') {
-    let depth = 0;
-    for (let cursor = index; cursor >= 0; cursor -= 1) {
-      const item = tokens[cursor];
-      if (item.type !== 'punct') continue;
-      if (item.value === ')') depth += 1;
-      else if (item.value === '(') {
-        depth -= 1;
-        if (depth === 0) return [cursor, index + 1];
-      }
-    }
-  }
+function memberStaticPropertyName(node) {
+  if (node.computed) return astStaticString(node.property);
+  if (node.property?.type === 'Identifier') return node.property.name;
+  if (node.property?.type === 'PrivateIdentifier') return `#${node.property.name}`;
   return null;
 }
 
-function operandSpanRight(tokens, index) {
-  const token = tokens[index];
-  if (token === undefined) return null;
-  if (isStringish(token) || token.type === 'ident' || token.type === 'number' || token.type === 'regex') {
-    return [index, index + 1];
+function isAllowedUrlIdentifierContext(node, parent, key) {
+  if (parent === null) return false;
+  if (parent.type === 'UnaryExpression' && parent.operator === 'typeof' && key === 'argument') return true;
+  if (parent.type === 'BinaryExpression' && parent.operator === 'instanceof' && key === 'right') return true;
+  if (
+    parent.type === 'MemberExpression' &&
+    parent.computed === false &&
+    key === 'object' &&
+    parent.property?.type === 'Identifier' &&
+    ALLOWED_URL_PROPERTIES.has(parent.property.name)
+  ) {
+    return true;
   }
-  if (token.type === 'punct' && token.value === '(') {
-    let depth = 0;
-    for (let cursor = index; cursor < tokens.length; cursor += 1) {
-      const item = tokens[cursor];
-      if (item.type !== 'punct') continue;
-      if (item.value === '(') depth += 1;
-      else if (item.value === ')') {
-        depth -= 1;
-        if (depth === 0) return [index, cursor + 1];
-      }
-    }
-  }
-  return null;
+  return false;
 }
 
-function validateAdditiveChains(tokens, violations) {
-  const visited = new Set();
-  for (let index = 0; index < tokens.length; index += 1) {
-    const token = tokens[index];
-    if (token.type !== 'punct' || token.value !== '+') continue;
-    // Find the operand immediately left and right of this '+'.
-    const left = operandSpanLeft(tokens, index - 1);
-    if (left === null) continue;
-    const right = operandSpanRight(tokens, index + 1);
-    if (right === null) continue;
-    let start = left[0];
-    let end = right[1];
-    // Extend the chain across neighboring '+' operators at the same simple
-    // token level (operands are single tokens or parenthesized groups).
-    for (;;) {
-      if (start >= 1 && tokens[start - 1].type === 'punct' && tokens[start - 1].value === '+') {
-        const prev = operandSpanLeft(tokens, start - 2);
-        if (prev === null) break;
-        start = prev[0];
-        continue;
-      }
-      break;
+/**
+ * Validates a parsed acorn module AST for the pinned static entry shape.
+ * `mode` is "glue" for d2s_web.js or "html-inline" for inline module scripts.
+ * Returns `{ entryReferences }`; violations are appended to `outViolations`
+ * as `{code, message}` with no scanned source literals in messages.
+ */
+function validateModuleAst(moduleAst, mode, outViolations) {
+  const isGlue = mode === 'glue';
+  const violationCode = isGlue ? 'ERR_JS_WASM_REF' : 'ERR_HTML_JS_REF';
+  const shapeCode = isGlue ? 'ERR_JS_MODULE_SHAPE' : 'ERR_HTML_JS_REF';
+  const add = (code, message) => outViolations.push({ code, message });
+
+  const globalAliases = new Set();
+  const acceptedUrlCallees = new Set();
+  const state = { entryReferences: 0, validModuleUrls: 0 };
+
+  // Collect simple local aliases of global objects for computed-member checks.
+  (function collectAliases(node) {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) {
+      for (const item of node) collectAliases(item);
+      return;
     }
-    for (;;) {
-      if (end < tokens.length && tokens[end].type === 'punct' && tokens[end].value === '+') {
-        const next = operandSpanRight(tokens, end + 1);
-        if (next === null) break;
-        end = next[1];
-        continue;
-      }
-      break;
+    if (
+      node.type === 'VariableDeclarator' &&
+      node.id?.type === 'Identifier' &&
+      node.init?.type === 'Identifier' &&
+      GLOBAL_OBJECT_NAMES.has(node.init.name)
+    ) {
+      globalAliases.add(node.id.name);
     }
-    const key = `${start}:${end}`;
-    if (visited.has(key)) continue;
-    visited.add(key);
-    // Split operands on top-level '+' within [start, end).
-    const operands = [];
-    let cursor = start;
-    let depth = 0;
-    let currentStart = start;
-    while (cursor < end) {
-      const item = tokens[cursor];
-      if (item.type === 'punct') {
-        if (item.value === '(' || item.value === '[' || item.value === '{') depth += 1;
-        else if (item.value === ')' || item.value === ']' || item.value === '}') depth -= 1;
-        else if (item.value === '+' && depth === 0) {
-          operands.push(tokens.slice(currentStart, cursor));
-          currentStart = cursor + 1;
-        }
-      }
-      cursor += 1;
+    for (const key of Object.keys(node)) {
+      if (key === 'type' || key === 'start' || key === 'end') continue;
+      const value = node[key];
+      if (value && typeof value === 'object') collectAliases(value);
     }
-    operands.push(tokens.slice(currentStart, end));
-    let allStatic = true;
-    let dynamic = false;
-    const staticPieces = [];
-    let hasDynamicLiteral = false;
-    for (const operand of operands) {
-      if (operand.length === 1 && (operand[0].type === 'string' || operand[0].type === 'template')) {
-        staticPieces.push(operand[0].value);
-      } else if (operand.length === 1 && operand[0].type === 'template-dynamic') {
-        dynamic = true;
-        allStatic = false;
-        if (isWasmLikeLiteral(operand[0].value)) {
-          hasDynamicLiteral = true;
-          staticPieces.push(operand[0].value);
-        }
+  })(moduleAst);
+
+  const checkStaticString = (value) => {
+    if (typeof value !== 'string') return;
+    if (isWasmLikeLiteral(value)) {
+      const resolved = resolveRootAssetSpecifier(value);
+      if (resolved !== REQUIRED_ENTRIES.wasm) {
+        add(
+          violationCode,
+          'wasm specifier does not resolve to the required root module d2s_web_bg.wasm',
+        );
+      }
+    }
+    if (value === 'URL') {
+      add(
+        shapeCode,
+        'a static string resolving to the URL global name is not allowed in executable code',
+      );
+    }
+  };
+
+  const validateModuleSpecifier = (sourceNode, kind) => {
+    if (sourceNode?.type === 'Literal' && typeof sourceNode.value === 'string') {
+      if (isGlue) {
+        add(shapeCode, `JavaScript glue contains a module ${kind}; only the pinned static bundle shape is allowed`);
+        return;
+      }
+      if (sourceNode.value === REQUIRED_GLUE_SPECIFIER) {
+        state.entryReferences += 1;
       } else {
-        dynamic = true;
-        allStatic = false;
+        add(
+          violationCode,
+          `module script ${kind} specifier is not the required static glue path ./d2s_web.js`,
+        );
       }
+      return;
     }
-    const knownJoined = staticPieces.join('');
-    if (allStatic) {
-      if (isWasmLikeLiteral(knownJoined)) {
-        const resolved = resolveRootAssetSpecifier(knownJoined);
-        if (resolved !== REQUIRED_ENTRIES.wasm) {
-          violations.push({
-            code: 'ERR_JS_WASM_REF',
-            message: `JavaScript glue concatenation yields wasm specifier ${safeDisplay(knownJoined)} that does not resolve to the required root module ${REQUIRED_ENTRIES.wasm}`,
-          });
+    if (isGlue) {
+      add(shapeCode, `JavaScript glue contains a module ${kind} with a non-static specifier`);
+    } else {
+      add(
+        violationCode,
+        `module script ${kind} specifier is not a static string literal; entry reference cannot be verified`,
+      );
+    }
+  };
+
+  const visit = (node, parent, key) => {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) {
+      for (const item of node) visit(item, parent, key);
+      return;
+    }
+    if (typeof node.type !== 'string') return;
+
+    switch (node.type) {
+      case 'ImportDeclaration':
+        validateModuleSpecifier(node.source, 'import');
+        break;
+      case 'ExportNamedDeclaration':
+        if (node.source) validateModuleSpecifier(node.source, 'export-from');
+        break;
+      case 'ExportAllDeclaration':
+        validateModuleSpecifier(node.source, 'export-from');
+        break;
+      case 'ImportExpression':
+        if (isGlue) {
+          add(shapeCode, 'JavaScript glue contains a dynamic import(); only the pinned static bundle shape is allowed');
+        } else if (node.source?.type === 'Literal' && typeof node.source.value === 'string') {
+          if (node.source.value === REQUIRED_GLUE_SPECIFIER) {
+            state.entryReferences += 1;
+          } else {
+            add(
+              violationCode,
+              'dynamic import() specifier is not the required static glue path ./d2s_web.js',
+            );
+          }
+        } else {
+          add(
+            violationCode,
+            'dynamic import() argument is not a static string literal; entry reference cannot be verified',
+          );
         }
+        break;
+      case 'Literal':
+        if (typeof node.value === 'string') checkStaticString(node.value);
+        break;
+      case 'TemplateLiteral': {
+        if (node.expressions.length === 0) {
+          const value = astStaticString(node);
+          if (value !== null) checkStaticString(value);
+        } else {
+          const quasis = node.quasis.map(templateQuasiValue);
+          if (quasis.some((value) => isWasmLikeLiteral(value) || looksLikeWasmFragment(value))) {
+            add(
+              violationCode,
+              'dynamic template literal contains wasm specifier text and cannot be uniquely verified',
+            );
+          }
+        }
+        break;
       }
-    } else if (dynamic && (isWasmLikeLiteral(knownJoined) || hasDynamicLiteral)) {
-      violations.push({
-        code: 'ERR_JS_WASM_REF',
-        message: 'JavaScript glue has a dynamic string/template concatenation that could reference a wasm module and cannot be uniquely verified',
-      });
+      case 'BinaryExpression': {
+        if (node.operator === '+') {
+          const combined = astStaticString(node);
+          if (combined !== null) {
+            checkStaticString(combined);
+          } else {
+            const pieces = [];
+            const allStaticRef = { value: true };
+            collectConcatLeaves(node, pieces, allStaticRef);
+            const staticJoined = pieces.join('');
+            if (
+              isWasmLikeLiteral(staticJoined) ||
+              pieces.some((piece) => isWasmLikeLiteral(piece) || looksLikeWasmFragment(piece))
+            ) {
+              add(
+                violationCode,
+                'dynamic string concatenation could form a wasm specifier and cannot be uniquely verified',
+              );
+            }
+            if (staticJoined === 'URL') {
+              add(
+                shapeCode,
+                'a dynamic string concatenation resolving to the URL global name is not allowed',
+              );
+            }
+          }
+        }
+        break;
+      }
+      case 'NewExpression': {
+        const callee = node.callee;
+        if (isIdentifierNamed(callee, 'URL')) {
+          acceptedUrlCallees.add(callee);
+          const args = node.arguments;
+          let valid = false;
+          if (args.length === 2) {
+            const first = args[0];
+            const second = args[1];
+            if (first?.type === 'Literal' && typeof first.value === 'string') {
+              const resolved = resolveRootAssetSpecifier(first.value);
+              if (resolved !== REQUIRED_ENTRIES.wasm) {
+                add(
+                  violationCode,
+                  'new URL wasm specifier does not resolve to the required root module d2s_web_bg.wasm',
+                );
+              } else if (!isImportMetaUrl(second)) {
+                add(
+                  violationCode,
+                  'new URL wasm reference is not resolved against import.meta.url',
+                );
+              } else {
+                valid = true;
+              }
+            } else {
+              add(
+                violationCode,
+                'new URL module reference argument is not a static string literal and cannot be uniquely verified',
+              );
+            }
+          } else {
+            add(
+              violationCode,
+              'new URL expression does not have the exact (specifier, import.meta.url) arguments',
+            );
+          }
+          if (valid) state.validModuleUrls += 1;
+        } else {
+          const propName = callee?.type === 'MemberExpression' ? memberStaticPropertyName(callee) : null;
+          if (callee?.type === 'MemberExpression' && propName === 'URL') {
+            add(
+              shapeCode,
+              'new expression uses a URL-named member callee outside the allowed pinned module reference shape',
+            );
+          } else if (callee?.type === 'Identifier' && !isGlue && HTML_INLINE_ALLOWED_CONSTRUCTORS.has(callee.name)) {
+            // allowed pinned inline constructor
+          } else if (callee?.type === 'Identifier' && isGlue && GLUE_ALLOWED_CONSTRUCTORS.has(callee.name)) {
+            // allowed pinned glue constructor
+          } else if (
+            callee?.type === 'MemberExpression' &&
+            !callee.computed &&
+            callee.object?.type === 'Identifier' &&
+            callee.object.name === 'WebAssembly' &&
+            callee.property?.type === 'Identifier' &&
+            (isGlue
+              ? GLUE_ALLOWED_MEMBER_CONSTRUCTORS.has(`WebAssembly.${callee.property.name}`)
+              : HTML_INLINE_ALLOWED_MEMBER_CONSTRUCTORS.has(`WebAssembly.${callee.property.name}`))
+          ) {
+            // allowed pinned WebAssembly constructor
+          } else {
+            add(
+              shapeCode,
+              'new expression uses a constructor outside the pinned static bundle shape',
+            );
+          }
+        }
+        break;
+      }
+      case 'MemberExpression': {
+        const propName = memberStaticPropertyName(node);
+        if (propName === 'URL') {
+          add(
+            shapeCode,
+            'URL-named member access is not allowed in executable code outside the pinned module reference shape',
+          );
+        }
+        if (node.computed) {
+          const objectIsGlobal =
+            (node.object?.type === 'Identifier' &&
+              (GLOBAL_OBJECT_NAMES.has(node.object.name) || globalAliases.has(node.object.name))) ||
+            node.object?.type === 'ThisExpression';
+          if (objectIsGlobal) {
+            add(
+              shapeCode,
+              'computed member access on a global object is not allowed in the pinned static bundle shape',
+            );
+          }
+        }
+        break;
+      }
+      case 'Identifier': {
+        if (node.name === 'URL') {
+          const accepted =
+            acceptedUrlCallees.has(node) ||
+            isAllowedUrlIdentifierContext(node, parent, key);
+          if (!accepted) {
+            add(
+              shapeCode,
+              'URL identifier is used outside the allowed pinned module-reference/typeof/instanceof/blob-URL shape',
+            );
+          }
+        } else if (DANGEROUS_IDENTIFIERS.has(node.name)) {
+          add(
+            shapeCode,
+            'dynamic code evaluation or reflection identifier is not allowed in the pinned static bundle shape',
+          );
+        }
+        break;
+      }
+      default:
+        break;
     }
+
+    for (const childKey of Object.keys(node)) {
+      if (childKey === 'type' || childKey === 'start' || childKey === 'end') continue;
+      const child = node[childKey];
+      if (Array.isArray(child)) {
+        for (const item of child) {
+          if (item && typeof item === 'object' && typeof item.type === 'string') {
+            visit(item, node, childKey);
+          }
+        }
+      } else if (child && typeof child === 'object' && typeof child.type === 'string') {
+        visit(child, node, childKey);
+      }
+    }
+  };
+
+  visit(moduleAst, null, null);
+  return state;
+}
+
+function parseModuleWithAcorn(text, parsers) {
+  try {
+    const ast = parsers.acorn.parse(text, {
+      sourceType: 'module',
+      ecmaVersion: 'latest',
+      allowHashBang: true,
+    });
+    return { ast, error: null };
+  } catch {
+    return { ast: null, error: true };
   }
 }
 
 /**
- * Bounded validation of the generated JavaScript glue:
- *   - all tokenization is static; comments/regex/strings/templates are
- *     distinguished and no code is evaluated;
- *   - executable string/static-template literals containing `.wasm` must be a
- *     plain relative/root specifier resolving to exactly root
- *     `d2s_web_bg.wasm`; dynamic templates or concatenations that could form a
- *     wasm specifier are rejected;
- *   - every `new URL(...)` call must be exactly
- *     `new URL("d2s_web_bg.wasm", import.meta.url)` (or `./`/root-slash
- *     equivalent resolving to the same root module). Non-literal arguments,
- *     identifiers, concatenations, dynamic templates, other bases and
- *     additional/conflicting calls are rejected even when a good call exists;
- *   - at least one exact executable module URL reference is required;
- *   - URL identifier uses other than the exact new URL reference, `typeof`/
- *     `instanceof` checks and `createObjectURL`/`revokeObjectURL` calls are
- *     rejected (pinned glue-shape audit).
+ * Validates the generated JavaScript glue entry using the pinned ECMAScript
+ * parser and the narrow executable shape audit above.
  */
-function validateJsEntry(text) {
+function validateJsEntry(text, parsers) {
   const violations = [];
-  const { tokens, malformed } = tokenizeJs(text);
-  if (malformed) {
+  const parsed = parseModuleWithAcorn(text, parsers);
+  if (parsed.error) {
     violations.push({
-      code: 'ERR_JS_WASM_REF',
-      message: 'JavaScript glue could not be tokenized safely (malformed or unsupported syntax)',
+      code: 'ERR_JS_SYNTAX',
+      message: 'JavaScript glue is not valid ECMAScript module syntax under the pinned parser',
     });
     return { violations };
   }
-  const wasmLiterals = [];
-  for (const token of tokens) {
-    if (isStringish(token) && isWasmLikeLiteral(token.value)) {
-      if (token.type === 'template-dynamic') {
-        violations.push({
-          code: 'ERR_JS_WASM_REF',
-          message: 'JavaScript glue has a dynamic template literal containing .wasm; it cannot be uniquely verified as the required static module',
-        });
-        continue;
-      }
-      wasmLiterals.push(token);
-    }
-  }
-  for (const literalToken of wasmLiterals) {
-    const resolved = resolveRootAssetSpecifier(literalToken.value);
-    if (resolved !== REQUIRED_ENTRIES.wasm) {
-      violations.push({
-        code: 'ERR_JS_WASM_REF',
-        message: `JavaScript glue references wasm specifier ${safeDisplay(literalToken.value)} that does not resolve to the required root module ${REQUIRED_ENTRIES.wasm}`,
-      });
-    }
-  }
-  validateAdditiveChains(tokens, violations);
-
-  let validModuleUrlReferences = 0;
-  const acceptedUrlTokenIndices = new Set();
-  for (let index = 0; index < tokens.length; index += 1) {
-    const token = tokens[index];
-    if (token.type !== 'ident' || token.value !== 'new') continue;
-    let urlIndex = -1;
-    let openIndex = -1;
-    if (tokens[index + 1]?.type === 'ident' && tokens[index + 1].value === 'URL') {
-      urlIndex = index + 1;
-      openIndex = index + 2;
-    } else if (
-      tokens[index + 1]?.type === 'ident' &&
-      tokens[index + 1].value === 'globalThis' &&
-      tokens[index + 2]?.type === 'punct' &&
-      tokens[index + 2].value === '.' &&
-      tokens[index + 3]?.type === 'ident' &&
-      tokens[index + 3].value === 'URL'
-    ) {
-      urlIndex = index + 3;
-      openIndex = index + 4;
-    }
-    if (urlIndex === -1) continue;
-    const open = tokens[openIndex];
-    if (open?.type !== 'punct' || open.value !== '(') {
-      violations.push({
-        code: 'ERR_JS_WASM_REF',
-        message: 'JavaScript glue contains a new URL expression that is not the exact required static module reference',
-      });
-      continue;
-    }
-    const closeIndex = findMatchingParen(tokens, openIndex);
-    if (closeIndex === -1) {
-      violations.push({
-        code: 'ERR_JS_WASM_REF',
-        message: 'JavaScript glue new URL(...) expression is malformed or unterminated',
-      });
-      continue;
-    }
-    const args = splitCallArguments(tokens, openIndex, closeIndex);
-    const arg0 = args[0] ?? [];
-    const arg1 = args[1] ?? [];
-    let valid = false;
-    if (args.length === 2) {
-      const arg0IsSingleStatic =
-        arg0.length === 1 && (arg0[0].type === 'string' || arg0[0].type === 'template');
-      if (arg0IsSingleStatic) {
-        const resolved = resolveRootAssetSpecifier(arg0[0].value);
-        if (resolved !== REQUIRED_ENTRIES.wasm) {
-          violations.push({
-            code: 'ERR_JS_WASM_REF',
-            message: `JavaScript glue new URL(${safeDisplay(arg0[0].value)}, ...) does not resolve to the required root module ${REQUIRED_ENTRIES.wasm}`,
-          });
-        } else if (!isExactImportMetaUrl(arg1)) {
-          violations.push({
-            code: 'ERR_JS_WASM_REF',
-            message: 'JavaScript glue new URL wasm reference is not resolved against import.meta.url',
-          });
-        } else {
-          valid = true;
-        }
-      } else if (arg0.length === 1 && arg0[0].type === 'template-dynamic') {
-        violations.push({
-          code: 'ERR_JS_WASM_REF',
-          message: 'JavaScript glue has a dynamic template literal in a new URL(...) expression; it cannot be uniquely verified as the required root module',
-        });
-      } else if (arg0.length === 1 && arg0[0].type === 'ident') {
-        violations.push({
-          code: 'ERR_JS_WASM_REF',
-          message: `JavaScript glue has a non-literal new URL(...) argument (identifier ${safeDisplay(arg0[0].value)}); module reference cannot be uniquely verified`,
-        });
-      } else if (arg0.some((item) => item.type === 'punct' && item.value === '+')) {
-        violations.push({
-          code: 'ERR_JS_WASM_REF',
-          message: 'JavaScript glue has a new URL(...) concatenation argument; module reference cannot be uniquely verified',
-        });
-      } else {
-        violations.push({
-          code: 'ERR_JS_WASM_REF',
-          message: `JavaScript glue has a non-literal new URL(...) argument (${describeArg(arg0)}); module reference cannot be uniquely verified`,
-        });
-      }
-    } else {
-      violations.push({
-        code: 'ERR_JS_WASM_REF',
-        message: 'JavaScript glue new URL(...) expression does not have the exact (specifier, import.meta.url) arguments',
-      });
-    }
-    if (valid) {
-      validModuleUrlReferences += 1;
-      acceptedUrlTokenIndices.add(urlIndex);
-    }
-  }
-  if (validModuleUrlReferences === 0) {
+  const state = validateModuleAst(parsed.ast, 'glue', violations);
+  if (state.validModuleUrls === 0) {
     violations.push({
       code: 'ERR_JS_WASM_REF',
-      message: `JavaScript glue has no executable new URL("${REQUIRED_ENTRIES.wasm}", import.meta.url) module reference`,
+      message:
+        'JavaScript glue has no executable new URL("d2s_web_bg.wasm", import.meta.url) module reference',
     });
   }
-  // Restrict other URL identifier uses to the pinned glue's known safe APIs.
-  for (let index = 0; index < tokens.length; index += 1) {
-    const token = tokens[index];
-    if (token.type !== 'ident' || token.value !== 'URL') continue;
-    if (acceptedUrlTokenIndices.has(index)) continue;
-    const prev = tokens[index - 1];
-    const next = tokens[index + 1];
-    if (prev?.type === 'ident' && (prev.value === 'typeof' || prev.value === 'instanceof')) continue;
-    if (
-      next?.type === 'punct' &&
-      next.value === '.' &&
-      tokens[index + 2]?.type === 'ident' &&
-      ALLOWED_URL_PROPERTIES.has(tokens[index + 2].value)
-    ) {
-      continue;
-    }
-    violations.push({
-      code: 'ERR_JS_WASM_REF',
-      message: 'JavaScript glue uses the URL identifier outside the allowed pinned module-reference/typeof/instanceof/blob-URL API shape',
-    });
+  const deduped = dedupeViolations(
+    violations.map((violation) => ({
+      ...violation,
+      relativePath: null,
+      bytes: null,
+    })),
+  );
+  return { violations: deduped };
+}
+
+function parse5TextContent(node) {
+  let out = '';
+  for (const child of node?.childNodes ?? []) {
+    if (child.nodeName === '#text' && typeof child.value === 'string') out += child.value;
   }
-  const seen = new Set();
-  return {
-    violations: violations.filter((violation) => {
-      const key = `${violation.code}|${violation.message}`;
-      if (seen.has(key)) return false;
-      seen.add(key);
-      return true;
-    }),
-  };
+  return out;
 }
 
-function isHtmlSpace(ch) {
-  return ch === ' ' || ch === '\t' || ch === '\n' || ch === '\f' || ch === '\r';
-}
-
-function isAsciiAlpha(ch) {
-  return ch !== undefined && /[A-Za-z]/.test(ch);
+function htmlAttrMap(node) {
+  const map = new Map();
+  let duplicates = false;
+  for (const attr of node.attrs ?? []) {
+    if (map.has(attr.name)) duplicates = true;
+    map.set(attr.name, attr.value);
+  }
+  return { map, duplicates };
 }
 
 /**
- * Parses a start or end tag at `start` ('<'). Returns null when the '<' does
- * not begin a valid tag. Handles quoted/unquoted attributes with '/' treated
- * as an attribute separator (HTML5 tag state) and reports malformed/unclosed
- * tags fail-closed.
+ * Validates the tracked page HTML using the pinned HTML5 parser (parse5):
+ * parse errors fail closed, foreign content is rejected, only executable
+ * `<script type="module">` elements (outside inert template contents) are
+ * considered, external script src must be exactly ./d2s_web.js, and inline
+ * modules are parsed/validated with acorn including template substitutions.
  */
-function parseHtmlTag(text, start, isEndTag) {
-  let i = start + (isEndTag ? 2 : 1);
-  let name = '';
-  while (i < text.length && !isHtmlSpace(text[i]) && text[i] !== '/' && text[i] !== '>') {
-    name += text[i];
-    i += 1;
-  }
-  if (name === '' || !/^[A-Za-z][A-Za-z0-9:-]*$/.test(name)) {
-    return null;
-  }
-  const attrs = [];
-  const seen = new Set();
-  let duplicateAttr = null;
-  let malformed = false;
-  let closed = false;
-  let selfClosing = false;
-  while (i < text.length) {
-    while (i < text.length && (isHtmlSpace(text[i]) || text[i] === '/')) {
-      if (text[i] === '/' && text[i + 1] === '>') selfClosing = true;
-      i += 1;
-    }
-    if (i >= text.length) {
-      malformed = true;
-      break;
-    }
-    if (text[i] === '>') {
-      i += 1;
-      closed = true;
-      break;
-    }
-    let attrName = '';
-    while (
-      i < text.length &&
-      !isHtmlSpace(text[i]) &&
-      text[i] !== '=' &&
-      text[i] !== '/' &&
-      text[i] !== '>'
-    ) {
-      attrName += text[i];
-      i += 1;
-    }
-    if (attrName === '') {
-      malformed = true;
-      i += 1;
-      continue;
-    }
-    const lowerName = attrName.toLowerCase();
-    if (seen.has(lowerName)) duplicateAttr = lowerName;
-    seen.add(lowerName);
-    while (i < text.length && isHtmlSpace(text[i])) i += 1;
-    let value = '';
-    if (text[i] === '=') {
-      i += 1;
-      while (i < text.length && isHtmlSpace(text[i])) i += 1;
-      if (i < text.length && (text[i] === '"' || text[i] === '\'')) {
-        const quote = text[i];
-        i += 1;
-        const valueStart = i;
-        while (i < text.length && text[i] !== quote) i += 1;
-        if (i >= text.length) {
-          malformed = true;
-          value = text.slice(valueStart);
-        } else {
-          value = text.slice(valueStart, i);
-          i += 1;
-        }
-      } else {
-        const valueStart = i;
-        while (i < text.length && !isHtmlSpace(text[i]) && text[i] !== '>') i += 1;
-        value = text.slice(valueStart, i);
-      }
-    }
-    attrs.push({ name: lowerName, value });
-  }
-  return {
-    name: name.toLowerCase(),
-    attrs,
-    duplicateAttr,
-    selfClosing,
-    closed,
-    malformed,
-    end: i,
-    isEndTag,
-  };
-}
-
-function getAttr(tag, name) {
-  const found = tag.attrs.find((attr) => attr.name === name);
-  return found === undefined ? null : found.value;
-}
-
-function findRawTextEnd(text, from, name) {
-  const pattern = new RegExp(`</${name}(?=[\\t\\n\\f\\r />])`, 'ig');
-  pattern.lastIndex = from;
-  const match = pattern.exec(text);
-  return match === null ? -1 : match.index;
-}
-
-/**
- * Bounded HTML tokenizer / entry validation:
- *   - comments (including unclosed comments running to EOF), doctypes and
- *     bogus comments are skipped;
- *   - tags and attributes are parsed with quoted values, unquoted values and
- *     '/' as an attribute separator so `<script/src=...>` is recognized as a
- *     script with `src`;
- *   - rawtext/RCDATA elements (script, style, textarea, title, xmp, iframe,
- *     noembed, noframes, noscript, plaintext) consume their content so a
- *     `<script>` substring inside CSS/textarea/plain text is not executable;
- *   - template elements are inert for script execution;
- *   - foreign content (svg/math) is rejected unsupported;
- *   - every executable script element (outside templates) must either have
- *     `src` exactly equal to ./d2s_web.js, or have no src with an allowed
- *     JavaScript/module type whose inline module specifiers (static import,
- *     side-effect import, export-from, literal dynamic import) are all exactly
- *     ./d2s_web.js; non-literal dynamic imports and unsupported script types
- *     are rejected; at least one executable entry reference is required.
- */
-function validateHtmlEntry(text) {
+function validateHtmlEntry(text, parsers) {
   const violations = [];
-  const htmlLength = text.length;
-  let i = 0;
-  let templateDepth = 0;
-  let entryReferences = 0;
-
   const add = (message) => violations.push({ code: 'ERR_HTML_JS_REF', message });
 
-  while (i < htmlLength) {
-    const ch = text[i];
-    if (ch !== '<') {
-      i += 1;
-      continue;
+  const parseErrors = [];
+  let doc;
+  try {
+    doc = parsers.parse5.parse(text, {
+      sourceCodeLocationInfo: false,
+      scriptingEnabled: true,
+      onParseError: (error) => {
+        parseErrors.push(error);
+      },
+    });
+  } catch {
+    add('HTML could not be parsed with the HTML5 parser (malformed or unsupported input)');
+    return { violations: dedupeViolations(violations) };
+  }
+  const realParseErrors = parseErrors.filter(
+    (error) => error?.code !== 'missing-doctype' && error?.code !== 'incorrectly-closed-comment',
+  );
+  if (realParseErrors.length > 0) {
+    add('HTML did not parse cleanly with the HTML5 parser (malformed or unclosed markup)');
+  }
+
+  let entryReferences = 0;
+  const seenForeign = new Set();
+
+  const visit = (node, insideTemplate) => {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) {
+      for (const item of node) visit(item, insideTemplate);
+      return;
     }
-    if (text.startsWith('<!--', i)) {
-      if (text.startsWith('<!-->', i)) {
-        i += 5;
-        continue;
+    const tagName = typeof node.tagName === 'string' ? node.tagName.toLowerCase() : null;
+    const isElement = tagName !== null;
+    const inTemplate = insideTemplate || tagName === 'template';
+    if (isElement && node.namespaceURI && node.namespaceURI !== HTML_NAMESPACE) {
+      if (!seenForeign.has(node.namespaceURI)) {
+        seenForeign.add(node.namespaceURI);
+        add('HTML foreign content (non-HTML namespace) is not supported in this static entry');
       }
-      if (text.startsWith('<!--->', i)) {
-        i += 6;
-        continue;
+    }
+    if (isElement && tagName === 'base' && !insideTemplate && node.namespaceURI === HTML_NAMESPACE) {
+      add('HTML base element is not allowed in this static entry');
+    }
+    if (isElement && tagName === 'script' && !insideTemplate && node.namespaceURI === HTML_NAMESPACE) {
+      const { map: attrs, duplicates } = htmlAttrMap(node);
+      if (duplicates) {
+        add('HTML module script has duplicate attributes');
       }
-      const end = text.indexOf('-->', i + 4);
-      if (end === -1) {
-        i = htmlLength;
-        break;
+      if (attrs.has('nomodule')) {
+        add('HTML script with nomodule is not allowed in this static entry');
       }
-      i = end + 3;
-      continue;
-    }
-    if (text.startsWith('<!', i) || text.startsWith('<?', i)) {
-      const end = text.indexOf('>', i + 2);
-      i = end === -1 ? htmlLength : end + 1;
-      continue;
-    }
-    if (text.startsWith('</', i)) {
-      const endTag = parseHtmlTag(text, i, true);
-      if (endTag === null) {
-        i += 2;
-        continue;
-      }
-      if (endTag.name === 'template' && templateDepth > 0) templateDepth -= 1;
-      i = endTag.end;
-      continue;
-    }
-    const startTag = parseHtmlTag(text, i, false);
-    if (startTag === null) {
-      i += 1;
-      continue;
-    }
-    i = startTag.end;
-    if (!startTag.closed || startTag.malformed) {
-      add(`HTML tag <${startTag.name}> is malformed or unclosed`);
-      if (startTag.end >= htmlLength) break;
-    }
-    const name = startTag.name;
-    if (name === 'svg' || name === 'math') {
-      add(`HTML foreign content <${name}> is not supported in this static entry`);
-      continue;
-    }
-    if (name === 'template') {
-      templateDepth += 1;
-      continue;
-    }
-    if (RAW_TEXT_ELEMENTS.has(name) || name === 'plaintext') {
-      let contentStart = i;
-      let contentEnd = -1;
-      let afterEnd = htmlLength;
-      let endTagFound = false;
-      if (name === 'plaintext') {
-        contentEnd = htmlLength;
+      const rawType = attrs.get('type') ?? '';
+      const typeValue = rawType.replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, '').toLowerCase();
+      if (typeValue !== 'module') {
+        add('HTML script is not an ECMAScript module script; only type=module is allowed');
       } else {
-        const found = findRawTextEnd(text, contentStart, name);
-        if (found === -1) {
-          contentEnd = htmlLength;
-        } else {
-          endTagFound = true;
-          contentEnd = found;
-          const close = text.indexOf('>', found + 2 + name.length);
-          afterEnd = close === -1 ? htmlLength : close + 1;
-        }
-      }
-      if (name === 'script' && templateDepth === 0) {
-        if (startTag.duplicateAttr !== null) {
-          add(`HTML script has duplicate attribute ${safeDisplay(startTag.duplicateAttr)}`);
-        }
-        const src = getAttr(startTag, 'src');
-        const type = (getAttr(startTag, 'type') ?? '').trim().toLowerCase();
-        if (!ALLOWED_SCRIPT_TYPES.has(type)) {
-          add(`HTML script has unsupported type ${safeDisplay(type)}; only executable JavaScript/module scripts are allowed`);
-        }
-        if (!endTagFound && name !== 'plaintext') {
-          add('HTML script element is unclosed or malformed');
-        }
+        const src = attrs.has('src') ? attrs.get('src') : null;
         if (src !== null) {
-          if (src === REQUIRED_GLUE_SPECIFIER) {
-            entryReferences += 1;
+          const inlineText = parse5TextContent(node);
+          if (src !== REQUIRED_GLUE_SPECIFIER) {
+            add('HTML module script src is not the required static glue path ./d2s_web.js');
+          } else if (inlineText.trim() !== '') {
+            add('HTML module script with src must not contain inline script content');
           } else {
-            add(`HTML script src ${safeDisplay(src)} is not the required static glue path ${REQUIRED_GLUE_SPECIFIER}`);
+            entryReferences += 1;
           }
         } else {
-          const body = text.slice(contentStart, contentEnd);
-          if (body.trim() !== '') {
-            const { tokens, malformed } = tokenizeJs(body);
-            if (malformed) {
-              add('HTML inline script could not be tokenized safely (malformed or unsupported syntax)');
+          const inlineText = parse5TextContent(node);
+          if (inlineText.trim() !== '') {
+            const parsed = parseModuleWithAcorn(inlineText, parsers);
+            if (parsed.error) {
+              add('HTML inline module script is not valid ECMAScript module syntax under the pinned parser');
             } else {
-              const { specifiers, problems } = collectModuleSpecifiers(tokens);
-              for (const problem of problems) add(`HTML inline script ${problem}`);
-              for (const { specifier } of specifiers) {
-                if (specifier === REQUIRED_GLUE_SPECIFIER) {
-                  entryReferences += 1;
-                } else {
-                  add(`HTML inline script imports ${safeDisplay(specifier)}; only the static glue path ${REQUIRED_GLUE_SPECIFIER} is allowed`);
-                }
-              }
               const inlineViolations = [];
-              validateAdditiveChains(tokens, inlineViolations);
-              for (const inlineViolation of inlineViolations) {
-                add(inlineViolation.message);
+              const state = validateModuleAst(parsed.ast, 'html-inline', inlineViolations);
+              for (const violation of inlineViolations) {
+                // Inline module reference/shape issues use ERR_HTML_JS_REF code.
+                violations.push({ code: 'ERR_HTML_JS_REF', message: violation.message });
               }
+              entryReferences += state.entryReferences;
             }
           }
         }
       }
-      i = afterEnd;
-      continue;
     }
-    // Other non-rawtext elements: their attribute values were parsed above, so
-    // markup-looking text inside quoted attributes is not treated as a tag.
-  }
-  if (entryReferences === 0) {
-    add(`HTML entry has no executable import of the normal static glue path ${REQUIRED_GLUE_SPECIFIER}`);
-  }
-  const seen = new Set();
-  return {
-    violations: violations.filter((violation) => {
-      const key = `${violation.code}|${violation.message}`;
-      if (seen.has(key)) return false;
-      seen.add(key);
-      return true;
-    }),
+    if (node.tagName === 'template' && node.content) {
+      visit(node.content.childNodes ?? [], true);
+    }
+    for (const child of node.childNodes ?? []) visit(child, inTemplate);
+    if (node.content) {
+      // parse5 templates expose children only through node.content; do not double-walk.
+      if (node.tagName !== 'template') visit(node.content.childNodes ?? [], inTemplate);
+    }
   };
-}
+  visit(doc, false);
 
-function collectModuleSpecifiers(tokens) {
-  const specifiers = [];
-  const problems = [];
-  for (let index = 0; index < tokens.length; index += 1) {
-    const token = tokens[index];
-    if (token.type === 'ident' && token.value === 'import') {
-      const previous = tokens[index - 1];
-      if (previous && previous.type === 'punct' && previous.value === '.') continue;
-      const next = tokens[index + 1];
-      if (!next) continue;
-      if (next.type === 'punct' && next.value === '.') continue; // import.meta
-      if (next.type === 'punct' && next.value === '(') {
-        const arg = tokens[index + 2];
-        const after = tokens[index + 3];
-        if (
-          arg &&
-          arg.type === 'string' &&
-          after &&
-          after.type === 'punct' &&
-          (after.value === ')' || after.value === ',')
-        ) {
-          specifiers.push({ specifier: arg.value, kind: 'dynamic', index });
-        } else {
-          problems.push(
-            'dynamic import() argument is not a static string literal; entry reference cannot be verified',
-          );
-        }
-        continue;
-      }
-      if (next.type === 'string') {
-        specifiers.push({ specifier: next.value, kind: 'side-effect', index });
-        continue;
-      }
-      for (let cursor = index + 1; cursor < tokens.length && cursor < index + 200; cursor += 1) {
-        const item = tokens[cursor];
-        if (item.type === 'punct' && (item.value === ';' || item.value === '(')) break;
-        if (
-          item.type === 'ident' &&
-          item.value === 'from' &&
-          tokens[cursor + 1] &&
-          tokens[cursor + 1].type === 'string'
-        ) {
-          specifiers.push({ specifier: tokens[cursor + 1].value, kind: 'static', index });
-          break;
-        }
-      }
-      continue;
-    }
-    if (token.type === 'ident' && token.value === 'export') {
-      const next = tokens[index + 1];
-      if (!next) continue;
-      if (
-        next.type === 'ident' &&
-        ['default', 'const', 'let', 'var', 'function', 'class', 'async'].includes(next.value)
-      ) {
-        continue;
-      }
-      for (let cursor = index + 1; cursor < tokens.length && cursor < index + 200; cursor += 1) {
-        const item = tokens[cursor];
-        if (item.type === 'punct' && item.value === ';') break;
-        if (
-          item.type === 'ident' &&
-          item.value === 'from' &&
-          tokens[cursor + 1] &&
-          tokens[cursor + 1].type === 'string'
-        ) {
-          specifiers.push({ specifier: tokens[cursor + 1].value, kind: 'export-from', index });
-          break;
-        }
-        if (
-          item.type === 'ident' &&
-          (item.value === 'export' || item.value === 'import') &&
-          cursor !== index
-        ) {
-          break;
-        }
-      }
-      if (tokens[index + 1]?.type === 'punct' && tokens[index + 1].value === '*') {
-        for (let cursor = index + 2; cursor < tokens.length && cursor < index + 200; cursor += 1) {
-          if (
-            tokens[cursor].type === 'ident' &&
-            tokens[cursor].value === 'from' &&
-            tokens[cursor + 1]?.type === 'string'
-          ) {
-            specifiers.push({ specifier: tokens[cursor + 1].value, kind: 'export-from', index });
-            break;
-          }
-        }
-      }
-    }
+  if (entryReferences === 0) {
+    add('HTML entry has no executable module import of the normal static glue path ./d2s_web.js');
   }
-  return { specifiers, problems };
+  return { violations: dedupeViolations(violations) };
 }
 
 // ---------------------------------------------------------------------------
@@ -1970,6 +1509,11 @@ export function checkOpenedRoot(options) {
     rootIdentityRevalidated = false;
   }
   hook('onAfterRootFinalRevalidation', { mode: 'dirfd', rootIdentityRevalidated });
+  if (rootIdentityRevalidated) {
+    if (!verifyRoot('final-after-hook')) {
+      rootIdentityRevalidated = false;
+    }
+  }
 
   if (warnBytes !== null) {
     for (const entry of filesInternal) {
@@ -2047,7 +1591,8 @@ export function checkOpenedRoot(options) {
   const html = requireEntry(REQUIRED_ENTRIES.html, 'HTML');
   if (html !== null && html.bytes > 0) {
     const text = html.textContent ? html.textContent.toString('utf8') : '';
-    for (const violation of validateHtmlEntry(text).violations) {
+    const parsers = parserDependencyCheck();
+    for (const violation of validateHtmlEntry(text, parsers).violations) {
       addViolation({
         code: violation.code,
         relativePath: html.relativePath,
@@ -2059,7 +1604,8 @@ export function checkOpenedRoot(options) {
   const js = requireEntry(REQUIRED_ENTRIES.js, 'JavaScript');
   if (js !== null && js.bytes > 0) {
     const text = js.textContent ? js.textContent.toString('utf8') : '';
-    for (const violation of validateJsEntry(text).violations) {
+    const parsers = parserDependencyCheck();
+    for (const violation of validateJsEntry(text, parsers).violations) {
       addViolation({
         code: violation.code,
         relativePath: js.relativePath,
@@ -2188,7 +1734,7 @@ export function checkStaticDirectory(rootInfo, options = {}) {
       return { report, violations: report.violations, warnings: [], withinLimit: false };
     }
     rootHandle = opened.handle;
-    if (opened.identity !== rootInfo.identity) {
+    if (opened.identity !== rootInfo.identity || opened.real !== rootInfo.real) {
       broker.closeHandle(rootHandle);
       rootHandle = null;
       const violations = [{
@@ -2209,6 +1755,7 @@ export function checkStaticDirectory(rootInfo, options = {}) {
       return { report, violations: report.violations, warnings: [], withinLimit: false };
     }
     const rootRealBuf = Buffer.from(rootInfo.real, 'utf8');
+    const ancestors = Array.isArray(opened.ancestors) ? opened.ancestors : [];
     const revalidateRoot = () => {
       const st = broker.statPath(rootInfo.real);
       if (st.type !== 'dir' || st.identity !== rootInfo.identity) {
@@ -2216,6 +1763,16 @@ export function checkStaticDirectory(rootInfo, options = {}) {
           ok: false,
           message: 'root directory pathname identity changed or was replaced during scan',
         };
+      }
+      for (const ancestor of ancestors) {
+        const pathBuf = Buffer.from(ancestor.path_b64, 'base64');
+        const ancSt = broker.statPathBuf(pathBuf);
+        if (ancSt.type !== 'dir' || ancSt.identity !== ancestor.identity) {
+          return {
+            ok: false,
+            message: 'an ancestor directory of the root changed identity or type during scan',
+          };
+        }
       }
       return { ok: true };
     };
@@ -2247,20 +1804,134 @@ export function checkStaticDirectory(rootInfo, options = {}) {
  * directories; never creates parent directories and never writes anywhere
  * but the explicit `--json` destination.
  */
-export function writeJsonReport(jsonArg, cwd, rootReal, report) {
-  const realTarget = checkJsonDestination(jsonArg, cwd, rootReal);
-  const tempName = `.${basename(realTarget)}.tmp-${process.pid}-${randomBytes(6).toString('hex')}`;
-  const tempPath = join(dirname(realTarget), tempName);
+export function writeJsonReport(jsonArg, cwd, rootReal, report, options = {}) {
+  const hook = (name, payload) => {
+    if (typeof options?.hooks?.[name] === 'function') options.hooks[name](payload);
+  };
+  if (
+    typeof jsonArg !== 'string' ||
+    jsonArg.length === 0 ||
+    jsonArg.includes('\0') ||
+    jsonArg.endsWith('/') ||
+    jsonArg.endsWith('\\')
+  ) {
+    throw new CheckError('ERR_JSON_PATH', '--json requires a file path outside the scanned root');
+  }
+  const targetRaw = resolve(cwd, jsonArg);
+  const base = basename(targetRaw);
+  if (base === '' || base === '.' || base === '..' || base.includes('\0') || base.includes('/') || base.includes('\\')) {
+    throw new CheckError('ERR_JSON_PATH', '--json requires a concrete report filename');
+  }
+  const parentRaw = dirname(targetRaw);
+  let parentInfo;
   try {
-    writeFileSync(tempPath, `${JSON.stringify(report, null, 2)}\n`, { flag: 'wx', mode: 0o644 });
-    renameSync(tempPath, realTarget);
+    parentInfo = statSync(parentRaw);
   } catch {
+    throw new CheckError('ERR_JSON_PATH', '--json parent directory does not exist');
+  }
+  if (!parentInfo.isDirectory()) {
+    throw new CheckError('ERR_JSON_PATH', '--json parent is not a directory');
+  }
+  let parentReal;
+  try {
+    parentReal = realpathSync(parentRaw);
+  } catch {
+    throw new CheckError('ERR_JSON_PATH', '--json parent directory could not be resolved');
+  }
+  const realTarget = join(parentReal, base);
+  const relToRoot = relative(rootReal, realTarget);
+  const insideRoot =
+    relToRoot === '' ||
+    (!isAbsolute(relToRoot) && relToRoot !== '..' && !relToRoot.startsWith(`..${sep}`));
+  if (insideRoot) {
+    throw new CheckError(
+      'ERR_JSON_PATH',
+      '--json report path must be outside the scanned root (a report inside the root would alter the inventory)',
+    );
+  }
+  const targetBuf = Buffer.from(base, 'utf8');
+  const tempName = `.d2s-size-report.tmp-${process.pid}-${randomBytes(8).toString('hex')}`;
+  const tempBuf = Buffer.from(tempName, 'utf8');
+  const content = Buffer.from(`${JSON.stringify(report, null, 2)}\n`, 'utf8');
+  let broker = null;
+  let parentHandle = null;
+  let tempWritten = false;
+  try {
+    broker = new DirFdBroker();
+    let opened;
     try {
-      unlinkSync(tempPath);
-    } catch {
-      // Best effort cleanup of our own temporary file only.
+      opened = broker.openDir(parentReal);
+    } catch (error) {
+      throw new CheckError('ERR_JSON_PATH', `--json parent directory could not be pinned safely (${error?.code ?? 'error'})`);
     }
-    throw new CheckError('ERR_JSON_PATH', '--json report could not be written atomically');
+    parentHandle = opened.handle;
+    if (opened.real !== parentReal) {
+      throw new CheckError('ERR_JSON_PATH', '--json parent directory changed identity or resolution during write');
+    }
+    hook('afterParentOpened', {});
+    if (broker.statPath(parentReal).type !== 'dir' || broker.statPath(parentReal).identity !== opened.identity) {
+      // Pathname identity is rechecked before continuing; all writes still use
+      // the pinned descriptor so a swapped parent path cannot redirect them.
+      throw new CheckError('ERR_JSON_PATH', '--json parent directory path identity changed before write');
+    }
+    let existing;
+    try {
+      existing = broker.statAt(parentHandle, targetBuf);
+    } catch {
+      throw new CheckError('ERR_JSON_PATH', '--json target could not be inspected');
+    }
+    if (existing.type !== 'missing') {
+      if (existing.type !== 'file') {
+        throw new CheckError('ERR_JSON_PATH', '--json target must not be a symlink or non-regular entry');
+      }
+    }
+    let tempStat;
+    try {
+      const written = broker.writeNewAt(parentHandle, tempBuf, content, 0o644);
+      tempWritten = true;
+      tempStat = written.stat;
+    } catch {
+      throw new CheckError('ERR_JSON_PATH', '--json report could not be written atomically');
+    }
+    const expectDst =
+      existing.type === 'missing'
+        ? { mode: 'missing' }
+        : { mode: 'identity', type: 'file', dev: existing.dev, ino: existing.ino };
+    try {
+      broker.renameAtChecked(
+        parentHandle,
+        tempBuf,
+        parentHandle,
+        targetBuf,
+        { dev: tempStat.dev, ino: tempStat.ino },
+        expectDst,
+      );
+      tempWritten = false;
+    } catch {
+      throw new CheckError('ERR_JSON_PATH', '--json report could not be written atomically');
+    }
+    const installed = broker.statAt(parentHandle, targetBuf);
+    if (installed.type !== 'file' || installed.identity !== tempStat.identity) {
+      throw new CheckError('ERR_JSON_PATH', '--json report identity verification failed after write');
+    }
+  } finally {
+    if (broker !== null && parentHandle !== null && tempWritten) {
+      try {
+        broker.unlinkAt(parentHandle, tempBuf);
+      } catch {
+        // best effort cleanup of our own temp file
+      }
+    }
+    if (broker !== null) {
+      if (parentHandle !== null) {
+        try {
+          broker.closeHandle(parentHandle);
+        } catch {
+          // ignore close failure
+        }
+      }
+      broker.close();
+    }
   }
 }
 
