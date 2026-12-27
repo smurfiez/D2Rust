@@ -82,6 +82,7 @@ mod normal_input;
 mod normal_presentation;
 mod normal_projection;
 mod normal_session;
+mod normal_status;
 
 pub use crate::host::{NormalController, NormalHostError, NormalSaveBundle};
 pub use crate::normal_input::{
@@ -107,6 +108,12 @@ pub use crate::normal_projection::{
 pub use crate::normal_session::{
     NormalSession, NormalSessionAction, NormalSessionActionOutcome, NormalSessionAdvance,
     NormalSessionError,
+};
+pub use crate::normal_status::{
+    NORMAL_MANA_GLOBE_INFO_LABEL, NORMAL_STATUS_TIME_UNITS_PER_SECOND, NormalCombatStatus,
+    NormalCooldownStatus, NormalKnownSkillStatus, NormalLifeStatus, NormalManaGlobeMeaning,
+    NormalManaStatus, NormalProgressStatus, NormalSkillStatus, NormalStatusError,
+    normal_combat_status,
 };
 
 /// Crate schema version for the host projection contract.
