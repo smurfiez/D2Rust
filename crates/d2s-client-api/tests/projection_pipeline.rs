@@ -2,9 +2,9 @@ mod common;
 
 use common::*;
 use d2s_client_api::{
-    AnimSemantic, AnimState, ApplyOutcome, CursorError, Delta, EntityUpdate, Facing, FrameBody,
-    FrameCursor, FramePublisher, Keyframe, Position, PresentationEntityId, PresentationEvent,
-    ProjectedEntity, ProjectionAdapter, ProjectionCheckpoint, ProjectionError,
+    AnimSemantic, AnimState, ApplyOutcome, ClientAnimation, CursorError, Delta, EntityUpdate,
+    Facing, FrameBody, FrameCursor, FramePublisher, Keyframe, Position, PresentationEntityId,
+    PresentationEvent, ProjectedEntity, ProjectionAdapter, ProjectionCheckpoint, ProjectionError,
     ProjectionPublishError, ReadOnlyProjectionView, ResumeBoundary, SoundId, Tick, UiScreen,
     UiSnapshot, VisualId,
 };
@@ -42,7 +42,7 @@ fn projected(x: i32) -> ProjectedEntity {
         variant: 1,
         position: Position::from_raw(x, 0),
         facing: Facing::EAST,
-        animation: AnimState::new(AnimSemantic::Idle, 0, 1, 0, Some(30)),
+        animation: ClientAnimation::known(AnimState::new(AnimSemantic::Idle, 0, 1, 0, Some(30))),
     }
 }
 

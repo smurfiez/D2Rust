@@ -2,10 +2,10 @@ mod common;
 
 use common::*;
 use d2s_client_api::{
-    AnimSemantic, AnimState, Appearance, CursorError, Delta, EntityUpdate, FRAME_SCHEMA_VERSION,
-    Facing, Frame, FrameBody, FrameCursor, FramePublisher, Keyframe, Position, PresentationEntity,
-    PresentationEntityId, PresentationEvent, ProtocolError, PublishError, SoundId, Tick,
-    TickDuration, UI_SCHEMA_VERSION, UiScreen, UiSnapshot, VisualId,
+    AnimSemantic, AnimState, Appearance, ClientAnimation, CursorError, Delta, EntityUpdate,
+    FRAME_SCHEMA_VERSION, Facing, Frame, FrameBody, FrameCursor, FramePublisher, Keyframe,
+    Position, PresentationEntity, PresentationEntityId, PresentationEvent, ProtocolError,
+    PublishError, SoundId, Tick, TickDuration, UI_SCHEMA_VERSION, UiScreen, UiSnapshot, VisualId,
 };
 
 fn update(id: PresentationEntityId, x: i32) -> EntityUpdate {
@@ -147,7 +147,13 @@ fn publisher_rejects_invalid_inputs_without_advancing_sequence_or_mutating_state
     {
         let mut d = Delta::empty();
         let mut bad = update(PresentationEntityId::new(0, g), 1);
-        bad.animation = Some(AnimState::new(AnimSemantic::Idle, 0, 1, 0, Some(0)));
+        bad.animation = Some(ClientAnimation::known(AnimState::new(
+            AnimSemantic::Idle,
+            0,
+            1,
+            0,
+            Some(0),
+        )));
         d.updates = vec![bad];
         cases.push((
             d,
@@ -757,7 +763,7 @@ fn direct_reader_rejects_bad_payloads_that_bypass_publisher_construction() {
         2,
         1,
         vec![PresentationEntity {
-            animation: AnimState::new(AnimSemantic::Idle, 0, 0, 0, Some(0)),
+            animation: ClientAnimation::known(AnimState::new(AnimSemantic::Idle, 0, 0, 0, Some(0))),
             ..entity(0, g, 0)
         }],
         UiSnapshot::none(0),

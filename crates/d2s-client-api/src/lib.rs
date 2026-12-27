@@ -14,7 +14,8 @@
 //!   [`UiScreen::None`]. A delta has an exact base snapshot and `Option` UI
 //!   where `None` means unchanged.
 //! - Existing entities change through one canonical [`EntityUpdate`] with
-//!   optional position/facing/animation/appearance facets. Retired slots are
+//!   optional position/facing/animation/appearance facets. `animation: None`
+//!   preserves the previous exact animation availability; retired slots are
 //!   never reused within a generation.
 //! - Reconstruction applies retire, spawn, updates, cosmetic events, and UI
 //!   only after full validation. Any rejection latches `needs_keyframe`; a
@@ -105,6 +106,26 @@
 //!    cannot change authoritative generation; a stale generation/session
 //!    keyframe cannot restore through that path.
 //!
+//! # Animation availability (frame protocol v3)
+//!
+//! Every authoritative animation facet (`PresentationEntity::animation`,
+//! `ProjectedEntity::animation` and the optional `EntityUpdate::animation`
+//! facet) uses [`ClientAnimation`]: either [`ClientAnimation::Known`] with a
+//! complete semantic [`AnimState`], or [`ClientAnimation::Unavailable`] with an
+//! explicit typed [`AnimationUnavailable`] reason. Unavailability is
+//! first-class stable data, never an incidental UI error and never a fabricated
+//! idle pose/frame/sequence. Optional update facets use `None` only to mean
+//! "unchanged", preserving the exact prior `Known` or `Unavailable` state.
+//!
+//! [`FRAME_SCHEMA_VERSION`] is `3`. The version-2 body did not carry animation
+//! availability; v2 frames are explicitly rejected as unsupported (no implicit
+//! migration to known/idle) and every v3 frame payload digest intentionally
+//! covers the availability tag/reason as well as the schema version. Strict
+//! canonical decoding ([`ClientAnimation::decode_canonical`]) rejects unknown
+//! availability tags, semantic discriminants, duration tags and unavailable
+//! reasons rather than defaulting. This is a new client protocol, not a legacy
+//! replay compatibility claim.
+//!
 //! # Geometry/digest portability
 //!
 //! Payload digests cover canonical raw Q16.16 integers. For cross-platform
@@ -131,8 +152,9 @@ mod ui;
 pub use cursor::{ApplyOutcome, ApplyReceipt, CursorError, FrameCursor, ResumeBoundary};
 pub use digest::PayloadDigest;
 pub use entity::{
-    AnimError, AnimSemantic, AnimState, Appearance, CosmeticEventError, EntityUpdate,
-    EntityUpdateError, FloatingTextId, PresentationEntity, PresentationEvent, SoundId, VisualId,
+    AnimError, AnimSemantic, AnimState, AnimationCodecError, AnimationUnavailable, Appearance,
+    ClientAnimation, CosmeticEventError, EntityUpdate, EntityUpdateError, FloatingTextId,
+    PresentationEntity, PresentationEvent, SoundId, VisualId,
 };
 pub use frame::{
     Delta, FRAME_SCHEMA_VERSION, Frame, FrameBody, FrameHeader, Keyframe, ProtocolError,
