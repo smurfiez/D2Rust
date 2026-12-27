@@ -91,6 +91,7 @@ pub mod png_decode;
 pub mod provenance;
 pub mod source;
 pub mod terrain;
+pub mod ui;
 pub mod validate;
 
 pub use direction::{
