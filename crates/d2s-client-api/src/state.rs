@@ -226,6 +226,8 @@ pub(crate) fn apply_validated_delta(
                 entity.facing = facing;
             }
             if let Some(animation) = update.animation {
+                // A missing facet leaves the prior exact Known/Unavailable state
+                // untouched; an explicit Some(Unavailable(..)) is real state.
                 entity.animation = animation;
             }
             if let Some(appearance) = update.appearance {

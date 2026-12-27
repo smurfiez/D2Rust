@@ -11,9 +11,12 @@
 //! - this is the bounded Normal Sorceress Act I **movement + opening hand**
 //!   slice, not a complete Act I or full game;
 //! - authoritative animation/profile facts are not modelled by the current
-//!   controller, so a projection without caller-supplied typed semantic clip
-//!   facts fails explicitly with [`NormalProjectionError::AnimationUnavailable`]
-//!   instead of forging `Idle`/`Move`/`Attack`/fps/frame values;
+//!   controller, so the hero projection carries explicit typed
+//!   [`d2s_client_api::ClientAnimation::Unavailable`] with
+//!   [`d2s_client_api::AnimationUnavailable::HeroAnimationNotModelled`] unless
+//!   the caller supplies validated typed semantic clip facts (which become
+//!   explicit `ClientAnimation::Known`); publication is honest with typed
+//!   unavailability and never forges `Idle`/`Move`/`Attack`/fps/frame values;
 //! - the Normal slice provides no other actor projections yet, surfaced as the
 //!   explicit [`NormalActorBoundary::NoActorProjection`] boundary (never
 //!   fabricated `FoeState` ids or synthetic distances);

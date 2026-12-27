@@ -12,13 +12,19 @@
 //! the publisher history unchanged, so retrying the same view at a valid tick
 //! publishes the same movement/UI/events. There is no public mutating
 //! "reconcile only" step that could advance the baseline before acceptance.
+//!
+//! Reconciliation forwards each entity's typed [`crate::ClientAnimation`]
+//! availability verbatim (`Known` semantic state or explicit `Unavailable`
+//! reason). It never substitutes an idle default for missing source animation
+//! facts, and Known<->Unavailable transitions are ordinary deterministic state
+//! changes in keyframes/deltas with unchanged slot/generation identity.
 
 use core::fmt;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use crate::entity::{
-    AnimError, AnimState, Appearance, EntityUpdate, PresentationEntity, PresentationEvent,
+    AnimError, Appearance, ClientAnimation, EntityUpdate, PresentationEntity, PresentationEvent,
 };
 use crate::frame::{Delta, Keyframe, PublishedFrame};
 use crate::geometry::{Facing, Position};
@@ -28,13 +34,18 @@ use crate::ui::{UI_SCHEMA_VERSION, UiSchemaError, UiSnapshot};
 
 /// Projection data for one authoritative entity, derived read-only from the
 /// model/simulator view.
+///
+/// `animation` is the typed [`ClientAnimation`] availability contract: a known
+/// semantic state or an explicit unavailable reason. Reconciliation forwards
+/// it verbatim and never substitutes an idle default for missing source
+/// animation facts.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct ProjectedEntity {
     pub visual: crate::entity::VisualId,
     pub variant: u16,
     pub position: Position,
     pub facing: Facing,
-    pub animation: AnimState,
+    pub animation: ClientAnimation,
 }
 
 impl ProjectedEntity {
@@ -43,7 +54,7 @@ impl ProjectedEntity {
     }
 
     pub fn validate(self) -> Result<(), AnimError> {
-        self.animation.validate().map(|_| ())
+        self.animation.validate()
     }
 }
 
@@ -872,7 +883,7 @@ mod tests {
     use super::*;
     use crate::cursor::ApplyOutcome;
     use crate::cursor::FrameCursor;
-    use crate::entity::{AnimSemantic, VisualId};
+    use crate::entity::{AnimSemantic, AnimState, AnimationUnavailable, VisualId};
     use crate::frame::FrameBody;
     use crate::geometry::FixedCoord;
     use crate::ids::SessionId;
@@ -904,7 +915,13 @@ mod tests {
             variant: 0,
             position: Position::from_raw(x, 0),
             facing: Facing::EAST,
-            animation: AnimState::new(AnimSemantic::Idle, 0, 1, 0, Some(10)),
+            animation: ClientAnimation::known(AnimState::new(
+                AnimSemantic::Idle,
+                0,
+                1,
+                0,
+                Some(10),
+            )),
         }
     }
 
@@ -1043,7 +1060,8 @@ mod tests {
         assert!(publisher.current_snapshot().is_none());
 
         let mut invalid = projected(0);
-        invalid.animation.duration_ticks = Some(0);
+        invalid.animation =
+            ClientAnimation::known(AnimState::new(AnimSemantic::Idle, 0, 1, 0, Some(0)));
         let bad_anim = TestView {
             entities: vec![(1, invalid)],
             ui: None,
@@ -1131,5 +1149,23 @@ mod tests {
         assert_eq!(cursor.entities().next().unwrap().position.x.raw(), 9);
         assert_eq!(cursor.ui().unwrap().revision, 2);
         assert!(matches!(cursor.ui().unwrap().screen, UiScreen::Death));
+    }
+
+    #[test]
+    fn unavailable_animation_is_first_class_and_never_defaults_to_idle() {
+        let unavailable = ClientAnimation::unavailable(
+            AnimationUnavailable::ActorModeDoesNotDistinguishIdleWalkOrStand,
+        );
+        assert_eq!(unavailable.validate(), Ok(()));
+        let projected_unavailable = ProjectedEntity {
+            animation: unavailable,
+            ..projected(0)
+        };
+        assert_eq!(projected_unavailable.validate(), Ok(()));
+        assert_eq!(projected_unavailable.animation, unavailable);
+        assert_ne!(
+            projected_unavailable.animation,
+            ClientAnimation::known(AnimState::new(AnimSemantic::Idle, 0, 1, 0, Some(10)))
+        );
     }
 }

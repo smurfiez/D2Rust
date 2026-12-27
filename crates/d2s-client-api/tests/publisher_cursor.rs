@@ -4,9 +4,9 @@ use std::sync::Arc;
 
 use common::*;
 use d2s_client_api::{
-    AnimSemantic, AnimState, ApplyOutcome, CursorError, Delta, EntityUpdate, FrameBody,
-    FrameCursor, FramePublisher, Keyframe, MAX_RETAINED_FRAMES, Position, PresentationEvent,
-    PublishError, SoundId, Tick, UiScreen, UiSnapshot, VisualId,
+    AnimSemantic, AnimState, ApplyOutcome, ClientAnimation, CursorError, Delta, EntityUpdate,
+    FrameBody, FrameCursor, FramePublisher, Keyframe, MAX_RETAINED_FRAMES, Position,
+    PresentationEvent, PublishError, SoundId, Tick, UiScreen, UiSnapshot, VisualId,
 };
 
 #[test]
@@ -914,7 +914,7 @@ fn animation_sequence_change_and_ui_revisions_are_visible_to_consumers() {
     let mut publisher = FramePublisher::new(s, g);
     let mut cursor = FrameCursor::new();
     let mut first = entity(0, g, 0);
-    first.animation = AnimState::new(AnimSemantic::Idle, 0, 5, 0, Some(10));
+    first.animation = ClientAnimation::known(AnimState::new(AnimSemantic::Idle, 0, 5, 0, Some(10)));
     cursor
         .apply(
             publisher
@@ -944,7 +944,7 @@ fn animation_sequence_change_and_ui_revisions_are_visible_to_consumers() {
         .unwrap();
 
     let mut next = first;
-    next.animation = AnimState::new(AnimSemantic::Move, 1, 6, 0, Some(8));
+    next.animation = ClientAnimation::known(AnimState::new(AnimSemantic::Move, 1, 6, 0, Some(8)));
     let mut update = EntityUpdate::new(next.id);
     update.animation = Some(next.animation);
     let frame = publisher
@@ -960,8 +960,11 @@ fn animation_sequence_change_and_ui_revisions_are_visible_to_consumers() {
     let stored = cursor
         .entity(d2s_client_api::PresentationEntityId::new(0, g))
         .unwrap();
-    assert_eq!(stored.animation.sequence, 6);
-    assert_eq!(stored.animation.semantic, AnimSemantic::Move);
+    let ClientAnimation::Known(stored_animation) = stored.animation else {
+        panic!("expected known animation");
+    };
+    assert_eq!(stored_animation.sequence, 6);
+    assert_eq!(stored_animation.semantic, AnimSemantic::Move);
 
     // UI delta with UiScreen::None explicitly clears UI, distinct from
     // delta.ui == None which preserved it above.

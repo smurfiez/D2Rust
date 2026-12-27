@@ -483,7 +483,7 @@ fn inspect_converts_authoritative_normal_hero_position_and_facing_exactly() {
     );
     assert_eq!(
         inspection.hero.animation,
-        sim::ProjectionField::Unavailable(sim::ProjectionUnavailable::AnimationStateNotModelled)
+        api::ClientAnimation::Unavailable(api::AnimationUnavailable::HeroAnimationNotModelled)
     );
     assert_eq!(inspection.actors, NormalActorBoundary::NoActorProjection);
     assert_eq!(
@@ -674,36 +674,28 @@ fn opening_hand_pick_is_between_tick_and_frame_publication_preserves_ui_revision
 }
 
 #[test]
-fn unavailable_animation_is_typed_and_publisher_history_is_transactional() {
+fn unavailable_animation_is_typed_and_publishes_without_fake_idle() {
     let mut host = host(0);
     let baseline = host.export_save().unwrap();
     let empty = NormalAnimationFacts::new();
+    let hero_key = host.view().hero_key();
+    let unavailable =
+        api::ClientAnimation::Unavailable(api::AnimationUnavailable::HeroAnimationNotModelled);
 
-    let error = host.publish_frame(&empty).unwrap_err();
-    assert_eq!(
-        error,
-        NormalHostError::Projection(NormalProjectionError::AnimationUnavailable {
-            key: host.view().hero_key(),
-            reason: sim::ProjectionUnavailable::AnimationStateNotModelled,
-        })
-    );
-    assert_eq!(host.publisher().history_len(), 0);
-    assert_eq!(host.publisher().next_sequence().unwrap(), 1);
-    assert!(host.latest_frame().is_none());
-    assert_eq!(host.view().ui_revision().get(), 1);
-    assert_same_save(&host.export_save().unwrap(), &baseline);
-
-    // Inspection still exposes real position/facing while animation stays typed
-    // unavailable; nothing is fabricated to make publication pass.
+    // Inspection exposes the exact typed unavailable reason alongside genuine
+    // raw position/facing; nothing is inferred from movement or state.
     let inspection = host.inspect().unwrap();
+    assert_eq!(inspection.hero.key, hero_key);
     assert_eq!(inspection.hero.position, api::Position::from_raw(0, 0));
     assert_eq!(inspection.hero.facing, api::Facing::EAST);
-    assert_eq!(
-        inspection.hero.animation,
-        sim::ProjectionField::Unavailable(sim::ProjectionUnavailable::AnimationStateNotModelled)
-    );
+    assert_eq!(inspection.hero.animation, unavailable);
+    let empty_projection = NormalProjectionView::try_new(host.view(), &empty).unwrap();
+    assert_eq!(empty_projection.entities().len(), 1);
+    assert_eq!(empty_projection.entities()[0].0, hero_key);
+    assert_eq!(empty_projection.entities()[0].1.animation, unavailable);
 
-    let hero_key = host.view().hero_key();
+    // Invalid or unknown animation facts still fail closed before publishing and
+    // leave the publisher stream untouched.
     let mut invalid = NormalAnimationFacts::new();
     assert_eq!(
         invalid.insert(
@@ -716,6 +708,7 @@ fn unavailable_animation_is_typed_and_publisher_history_is_transactional() {
     let idle = api::AnimState::new(api::AnimSemantic::Idle, 0, 1, 0, Some(30));
     let mut valid = NormalAnimationFacts::new();
     valid.insert(hero_key, idle).unwrap();
+    assert_eq!(valid.get(hero_key), Some(api::ClientAnimation::Known(idle)));
     let unknown_key =
         sim::DomainEntityKey::new(sim::GenerationId::new(9), sim::DomainEntityId::Hero);
     let mut with_unknown = valid.clone();
@@ -729,10 +722,13 @@ fn unavailable_animation_is_typed_and_publisher_history_is_transactional() {
     );
     assert_eq!(host.publisher().history_len(), 0);
     assert_eq!(host.publisher().next_sequence().unwrap(), 1);
+    assert!(host.latest_frame().is_none());
 
-    // Supplying genuine typed semantic clip facts publishes the sealed keyframe
-    // at sequence 1 with exact stream identity and no forged fields.
-    let frame = host.publish_frame(&valid).unwrap();
+    // Without caller clip facts the host publishes an honest frame carrying
+    // explicit typed `Unavailable` (never fabricated `Idle`) under frame schema
+    // v3, without mutating Game state or RNG authority.
+    assert_eq!(api::FRAME_SCHEMA_VERSION, 3);
+    let frame = host.publish_frame(&empty).unwrap();
     assert!(frame.is_keyframe());
     assert_eq!(
         frame.snapshot(),
@@ -759,13 +755,20 @@ fn unavailable_animation_is_typed_and_publisher_history_is_transactional() {
     );
     assert_eq!(entity.position, api::Position::from_raw(0, 0));
     assert_eq!(entity.facing, api::Facing::EAST);
-    assert_eq!(entity.animation, idle);
+    assert_eq!(entity.animation, unavailable);
+    assert_ne!(entity.animation, api::ClientAnimation::Known(idle));
     assert_eq!(entity.appearance, _hero_appearance());
     assert_eq!(keyframe.ui.revision, 1);
     assert!(keyframe.cosmetic_events.is_empty());
+    assert_eq!(host.view().ui_revision().get(), 1);
+    assert_eq!(host.publisher().history_len(), 1);
+    assert_eq!(host.publisher().next_sequence().unwrap(), 2);
+    assert_eq!(host.latest_frame().unwrap().snapshot().seq, 1);
+    assert_same_save(&host.export_save().unwrap(), &baseline);
+    let hero_presentation_id = entity.id;
 
-    // A successful real movement tick followed by a failed publication attempt
-    // must not corrupt publisher sequence/history or the adapter baseline.
+    // A real movement tick publishes a delta with position present and the
+    // `animation: None` facet preserving the previous exact `Unavailable`.
     admit_move(
         &mut host,
         1,
@@ -776,17 +779,8 @@ fn unavailable_animation_is_typed_and_publisher_history_is_transactional() {
     let report = step_stepped(&mut host);
     assert_eq!(report.tick, tick(1));
     assert_eq!(authoritative_position(&host), (HERO_SPEED_PER_TICK_RAW, 0));
-    let error = host.publish_frame(&empty).unwrap_err();
-    assert!(matches!(
-        error,
-        NormalHostError::Projection(NormalProjectionError::AnimationUnavailable { .. })
-    ));
-    assert_eq!(host.publisher().history_len(), 1);
-    assert_eq!(host.publisher().next_sequence().unwrap(), 2);
-    assert_eq!(host.latest_frame().unwrap().snapshot().seq, 1);
-
     let save_before_delta = host.export_save().unwrap();
-    let frame = host.publish_frame(&valid).unwrap();
+    let frame = host.publish_frame(&empty).unwrap();
     assert_eq!(frame.snapshot().seq, 2);
     assert_eq!(
         frame.header().base,
@@ -794,13 +788,13 @@ fn unavailable_animation_is_typed_and_publisher_history_is_transactional() {
     );
     assert_eq!(api::validate_header_shape(frame.header(), false), Ok(()));
     let api::FrameBody::Delta(delta) = frame.body() else {
-        panic!("expected delta after successful retry");
+        panic!("expected delta");
     };
     assert_eq!(api::validate_delta_shape(frame.header(), delta), Ok(()));
     assert_eq!(delta.spawns.len(), 0);
     assert_eq!(delta.retired.len(), 0);
     assert_eq!(delta.updates.len(), 1);
-    assert_eq!(delta.updates[0].id, entity.id);
+    assert_eq!(delta.updates[0].id, hero_presentation_id);
     assert_eq!(
         delta.updates[0].position,
         Some(api::Position::from_raw(HERO_SPEED_PER_TICK_RAW, 0))
@@ -816,6 +810,56 @@ fn unavailable_animation_is_typed_and_publisher_history_is_transactional() {
     );
     assert_same_save(&host.export_save().unwrap(), &save_before_delta);
     assert_eq!(host.publisher().history_len(), 2);
+
+    // Supplying genuine validated semantic clip facts transitions the same live
+    // presentation slot to explicit `Known` without mutating authoritative state.
+    let frame = host.publish_frame(&valid).unwrap();
+    assert_eq!(frame.snapshot().seq, 3);
+    assert_eq!(
+        frame.header().base,
+        Some(frame.snapshot().with_seq_for_test(2))
+    );
+    let api::FrameBody::Delta(delta) = frame.body() else {
+        panic!("expected animation update delta");
+    };
+    assert_eq!(api::validate_delta_shape(frame.header(), delta), Ok(()));
+    assert_eq!(delta.spawns.len(), 0);
+    assert_eq!(delta.retired.len(), 0);
+    assert_eq!(delta.updates.len(), 1);
+    assert_eq!(delta.updates[0].id, hero_presentation_id);
+    assert_eq!(delta.updates[0].position, None);
+    assert_eq!(delta.updates[0].facing, None);
+    assert_eq!(
+        delta.updates[0].animation,
+        Some(api::ClientAnimation::Known(idle))
+    );
+    assert_eq!(delta.updates[0].appearance, None);
+    assert_eq!(delta.ui, None);
+    assert_same_save(&host.export_save().unwrap(), &save_before_delta);
+    assert_eq!(host.publisher().history_len(), 3);
+
+    // Removing facts again is a real typed `Known -> Unavailable` update, never
+    // an omitted/`None` facet or an inferred Idle pose.
+    let frame = host.publish_frame(&empty).unwrap();
+    assert_eq!(frame.snapshot().seq, 4);
+    assert_eq!(
+        frame.header().base,
+        Some(frame.snapshot().with_seq_for_test(3))
+    );
+    let api::FrameBody::Delta(delta) = frame.body() else {
+        panic!("expected unavailable transition delta");
+    };
+    assert_eq!(api::validate_delta_shape(frame.header(), delta), Ok(()));
+    assert_eq!(delta.updates.len(), 1);
+    assert_eq!(delta.updates[0].id, hero_presentation_id);
+    assert_eq!(delta.updates[0].position, None);
+    assert_eq!(delta.updates[0].facing, None);
+    assert_eq!(delta.updates[0].animation, Some(unavailable));
+    assert_eq!(delta.updates[0].appearance, None);
+    assert_eq!(delta.ui, None);
+    assert_same_save(&host.export_save().unwrap(), &save_before_delta);
+    assert_eq!(host.publisher().history_len(), 4);
+    assert_eq!(host.latest_frame().unwrap().snapshot().seq, 4);
 }
 
 trait SnapshotTestExt {
@@ -1239,7 +1283,7 @@ fn save_bundle_preserves_game_export_and_resumes_stream_from_checkpoint() {
     assert_eq!(inspection.ui.revision, save.ui_revision());
     assert_eq!(
         inspection.hero.animation,
-        sim::ProjectionField::Unavailable(sim::ProjectionUnavailable::AnimationStateNotModelled)
+        api::ClientAnimation::Unavailable(api::AnimationUnavailable::HeroAnimationNotModelled)
     );
     // The loaded controller's own export is exactly the saved value.
     assert_same_save(&loaded.export_save().unwrap(), &save);

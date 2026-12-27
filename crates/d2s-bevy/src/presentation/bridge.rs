@@ -28,7 +28,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use bevy::prelude::Resource;
 
 use super::view::{
-    AnimStateView, AppearanceView, CosmeticEventPayloadView, CosmeticEventView, DeltaView,
+    AppearanceView, ClientAnimationView, CosmeticEventPayloadView, CosmeticEventView, DeltaView,
     EntityUpdateView, FacingView, FrameHeaderView, GenerationId, KeyframeView,
     PRESENTATION_VIEW_SCHEMA_VERSION, PositionView, PresentationEntityId, PresentationEntityView,
     PresentationFrameView, PresentationPayloadView, SessionId, SnapshotId, Tick, TickDurationView,
@@ -309,7 +309,7 @@ pub struct PresentationEntityState {
     id: PresentationEntityId,
     position: PositionView,
     facing: FacingView,
-    animation: AnimStateView,
+    animation: ClientAnimationView,
     appearance: AppearanceView,
     pub(crate) motion_serial: u64,
     pub(crate) reset_serial: u64,
@@ -331,8 +331,9 @@ impl PresentationEntityState {
         self.facing
     }
 
-    /// Latest accepted animation state.
-    pub fn animation(&self) -> AnimStateView {
+    /// Latest accepted typed animation availability (`Known` semantic state or
+    /// explicit closed `Unavailable` reason; never an inferred idle fallback).
+    pub fn animation(&self) -> ClientAnimationView {
         self.animation
     }
 
@@ -869,7 +870,11 @@ impl PresentationBridge {
                 state.facing = facing;
             }
             if let Some(animation) = update.animation {
-                let sequence_changed = state.animation.sequence != animation.sequence;
+                // `None` above preserves the previous exact availability. A
+                // present facet compares typed sequence/availability so
+                // Known<->Unavailable transitions reset presentation timing
+                // without ever fabricating an idle sequence.
+                let sequence_changed = state.animation.sequence() != animation.sequence();
                 state.animation = animation;
                 if sequence_changed {
                     state.reset_serial = fresh_serial(&mut next_serial);
@@ -1099,7 +1104,9 @@ fn validate_update_values(update: &EntityUpdateView) -> Result<(), FrameRejectio
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::presentation::view::{KeyframeView, SnapshotId};
+    use crate::presentation::view::{
+        AnimStateView, AnimationUnavailableView, KeyframeView, SnapshotId,
+    };
 
     fn snapshot(session: u64, generation: u32, seq: u64) -> SnapshotId {
         SnapshotId::new(SessionId(session), GenerationId(generation), seq)
@@ -1112,7 +1119,7 @@ mod tests {
                 generation: GenerationId(generation),
             },
             PositionView::new(x, y),
-            AnimStateView::idle(1),
+            ClientAnimationView::Known(AnimStateView::idle(1)),
             AppearanceView::placeholder(1, [0.87, 0.31, 0.15], [10.0, 10.0]),
         )
     }
@@ -1317,7 +1324,7 @@ mod tests {
         let spawn = PresentationEntityView::new(
             id3,
             PositionView::new(1.0, 2.0),
-            AnimStateView::idle(1),
+            ClientAnimationView::Known(AnimStateView::idle(1)),
             green,
         );
         let mut delta = DeltaView {
@@ -1382,6 +1389,92 @@ mod tests {
         assert_eq!(a.reset_serial, a_before.reset_serial);
         assert_eq!(bridge.ui(), &UiSnapshotView::screen(2, 11));
         assert!(bridge.last_cosmetic_events().is_empty());
+    }
+
+    #[test]
+    fn unavailable_animation_is_preserved_and_never_defaulted_to_idle() {
+        let unavailable =
+            ClientAnimationView::Unavailable(AnimationUnavailableView::HeroAnimationNotModelled);
+        let actor_unavailable = ClientAnimationView::Unavailable(
+            AnimationUnavailableView::ActorModeDoesNotDistinguishIdleWalkOrStand,
+        );
+        let mut bridge = PresentationBridge::new();
+        let snap = snapshot(1, 0, 1);
+        let id = PresentationEntityId {
+            slot: 1,
+            generation: GenerationId(0),
+        };
+        let entity = PresentationEntityView::new(
+            id,
+            PositionView::ORIGIN,
+            unavailable,
+            AppearanceView::placeholder(1, [0.5, 0.5, 0.5], [10.0, 10.0]),
+        );
+        bridge
+            .apply_frame(keyframe_frame(
+                snap,
+                1,
+                vec![entity],
+                UiSnapshotView::none(),
+            ))
+            .unwrap();
+        assert_eq!(bridge.entity(id).unwrap().animation(), unavailable);
+
+        // Position-only update (`animation: None`) preserves the exact
+        // unavailable state instead of inventing Known/Idle.
+        let position_only = EntityUpdateView::new(id).with_position(PositionView::new(4.0, 0.0));
+        bridge
+            .apply_frame(delta_frame(
+                snapshot(1, 0, 2),
+                snap,
+                2,
+                DeltaView {
+                    updates: vec![position_only],
+                    ..DeltaView::empty()
+                },
+            ))
+            .unwrap();
+        let after_position = bridge.entity(id).unwrap().clone();
+        assert_eq!(after_position.position(), PositionView::new(4.0, 0.0));
+        assert_eq!(after_position.animation(), unavailable);
+
+        // Explicit typed unavailable updates are real changes, distinct from
+        // `None` and from any known idle state.
+        bridge
+            .apply_frame(delta_frame(
+                snapshot(1, 0, 3),
+                snapshot(1, 0, 2),
+                3,
+                DeltaView {
+                    updates: vec![EntityUpdateView::new(id).with_animation(actor_unavailable)],
+                    ..DeltaView::empty()
+                },
+            ))
+            .unwrap();
+        let after_reason = bridge.entity(id).unwrap().clone();
+        assert_eq!(after_reason.animation(), actor_unavailable);
+        assert_ne!(
+            after_reason.animation(),
+            ClientAnimationView::Known(AnimStateView::idle(1))
+        );
+
+        // Transitioning from unavailable to a known semantic state resets the
+        // presentation reset serial just like a known sequence change.
+        let known_idle = ClientAnimationView::Known(AnimStateView::idle(1));
+        bridge
+            .apply_frame(delta_frame(
+                snapshot(1, 0, 4),
+                snapshot(1, 0, 3),
+                4,
+                DeltaView {
+                    updates: vec![EntityUpdateView::new(id).with_animation(known_idle)],
+                    ..DeltaView::empty()
+                },
+            ))
+            .unwrap();
+        let after_known = bridge.entity(id).unwrap().clone();
+        assert_eq!(after_known.animation(), known_idle);
+        assert_ne!(after_known.reset_serial, after_reason.reset_serial);
     }
 
     #[test]
@@ -1506,7 +1599,7 @@ mod tests {
                                 generation: GenerationId(1),
                             },
                             PositionView::ORIGIN,
-                            AnimStateView::idle(1),
+                            ClientAnimationView::Known(AnimStateView::idle(1)),
                             AppearanceView::placeholder(1, [0.0, 0.0, 0.0], [1.0, 1.0]),
                         )],
                         ..DeltaView::empty()
@@ -1555,10 +1648,12 @@ mod tests {
                     snap,
                     2,
                     DeltaView {
-                        updates: vec![EntityUpdateView::new(id1).with_animation(AnimStateView {
-                            duration_ticks: Some(0),
-                            ..AnimStateView::idle(1)
-                        })],
+                        updates: vec![EntityUpdateView::new(id1).with_animation(
+                            ClientAnimationView::Known(AnimStateView {
+                                duration_ticks: Some(0),
+                                ..AnimStateView::idle(1)
+                            }),
+                        )],
                         ..DeltaView::empty()
                     },
                 ),
@@ -1636,7 +1731,7 @@ mod tests {
                 generation: GenerationId(0),
             },
             PositionView::new(3.0, 4.0),
-            AnimStateView::idle(1),
+            ClientAnimationView::Known(AnimStateView::idle(1)),
             AppearanceView::placeholder(4, [0.0, 0.5, 1.0], [6.0, 6.0]),
         );
         let outcome = bridge

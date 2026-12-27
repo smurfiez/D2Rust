@@ -620,9 +620,11 @@ impl NormalController {
     /// sequence's keyframe or delta. A first publication, restored/loaded host
     /// or pending [`Self::request_keyframe`] hint produces a complete keyframe.
     ///
-    /// Conversion/validation failures (for example missing animation facts) are
-    /// returned typed with adapter baseline, publisher history and controller
-    /// state unchanged, so retrying with valid facts publishes the same frame.
+    /// Conversion/validation failures (for example invalid or unknown animation
+    /// facts) are returned typed with adapter baseline, publisher history and
+    /// controller state unchanged, so retrying with valid facts publishes the
+    /// same frame. Missing facts are not a failure: the authoritative hero
+    /// animation is published as explicit typed `ClientAnimation::Unavailable`.
     pub fn publish_frame(
         &mut self,
         animation_facts: &NormalAnimationFacts,

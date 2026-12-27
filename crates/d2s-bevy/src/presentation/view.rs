@@ -295,6 +295,81 @@ impl AnimStateView {
     }
 }
 
+/// Closed renderer-local reason a presentation entity's semantic animation is
+/// explicitly unavailable.
+///
+/// Mirrors the reviewed client animation availability contract without open
+/// strings or invented fallback poses. These reasons are preserved as typed
+/// presentation truth; the renderer must not convert them into `Idle`, another
+/// [`AnimSemanticView`], or a fabricated classic player pose.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AnimationUnavailableView {
+    /// The current Normal hero has no authoritative semantic animation timeline.
+    HeroAnimationNotModelled,
+    /// Source `MonsterMode::Normal` covers idle/chase/stand and does not
+    /// distinguish idle/walk/stand.
+    ActorModeDoesNotDistinguishIdleWalkOrStand,
+}
+
+/// Typed semantic animation availability carried by the presentation view.
+///
+/// `Known` carries a complete semantic [`AnimStateView`]; `Unavailable` carries
+/// an explicit closed [`AnimationUnavailableView`] reason. Optional update
+/// facets use `Option<ClientAnimationView>` where `None` means the animation
+/// facet is unchanged (preserving the previous exact `Known` or `Unavailable`
+/// state), never unavailability.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ClientAnimationView {
+    /// Authoritative known semantic animation state.
+    Known(AnimStateView),
+    /// Explicit typed unavailability; never a default or fallback pose.
+    Unavailable(AnimationUnavailableView),
+}
+
+impl ClientAnimationView {
+    /// Constructs a known semantic animation view.
+    pub const fn known(state: AnimStateView) -> Self {
+        Self::Known(state)
+    }
+
+    /// Constructs an explicit unavailable animation view.
+    pub const fn unavailable(reason: AnimationUnavailableView) -> Self {
+        Self::Unavailable(reason)
+    }
+
+    /// Known semantic state, if any.
+    pub const fn known_state(self) -> Option<AnimStateView> {
+        match self {
+            Self::Known(state) => Some(state),
+            Self::Unavailable(_) => None,
+        }
+    }
+
+    /// Explicit unavailable reason, if any.
+    pub const fn unavailable_reason(self) -> Option<AnimationUnavailableView> {
+        match self {
+            Self::Known(_) => None,
+            Self::Unavailable(reason) => Some(reason),
+        }
+    }
+
+    /// Known presentation sequence number used to reset interpolation/playhead
+    /// on semantic sequence changes. Explicit unavailability has no sequence.
+    pub const fn sequence(self) -> Option<u32> {
+        match self {
+            Self::Known(state) => Some(state.sequence),
+            Self::Unavailable(_) => None,
+        }
+    }
+
+    pub(crate) fn is_valid(self) -> bool {
+        match self {
+            Self::Known(state) => state.is_valid(),
+            Self::Unavailable(_) => true,
+        }
+    }
+}
+
 /// Complete presentation entity carried by a keyframe or delta spawn.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PresentationEntityView {
@@ -304,8 +379,9 @@ pub struct PresentationEntityView {
     pub position: PositionView,
     /// Current facing.
     pub facing: FacingView,
-    /// Current semantic animation state.
-    pub animation: AnimStateView,
+    /// Current typed semantic animation availability (known or explicitly
+    /// unavailable; never an implicit idle default).
+    pub animation: ClientAnimationView,
     /// Current appearance.
     pub appearance: AppearanceView,
 }
@@ -315,7 +391,7 @@ impl PresentationEntityView {
     pub const fn new(
         id: PresentationEntityId,
         position: PositionView,
-        animation: AnimStateView,
+        animation: ClientAnimationView,
         appearance: AppearanceView,
     ) -> Self {
         Self {
@@ -346,8 +422,11 @@ pub struct EntityUpdateView {
     pub position: Option<PositionView>,
     /// Optional replacement facing.
     pub facing: Option<FacingView>,
-    /// Optional replacement animation; sequence changes reset interpolation.
-    pub animation: Option<AnimStateView>,
+    /// Optional replacement animation availability; `None` keeps the previous
+    /// exact `Known` or `Unavailable` state. Known sequence changes reset
+    /// interpolation; explicit unavailability is a real typed change, never
+    /// conflated with `None`.
+    pub animation: Option<ClientAnimationView>,
     /// Optional replacement appearance.
     pub appearance: Option<AppearanceView>,
 }
@@ -377,7 +456,7 @@ impl EntityUpdateView {
     }
 
     /// Sets the animation facet.
-    pub const fn with_animation(mut self, animation: AnimStateView) -> Self {
+    pub const fn with_animation(mut self, animation: ClientAnimationView) -> Self {
         self.animation = Some(animation);
         self
     }

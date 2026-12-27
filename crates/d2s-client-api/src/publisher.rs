@@ -252,9 +252,11 @@ fn validate_routine_cadence(tick: Tick, due: Option<Tick>) -> Result<u64, Publis
 /// keyframe cadence anchor.
 ///
 /// The checkpoint is never a mutable game state or controller: it is
-/// presentation data only. A restore refuses inconsistent checkpoints with a
-/// typed [`PublishError::InvalidCheckpoint`] instead of silently resetting
-/// sequence/slots.
+/// presentation data only. Entities carry the typed
+/// [`crate::ClientAnimation`] availability (`Known` or explicit `Unavailable`)
+/// and restore preserves that exact state. A restore refuses inconsistent
+/// checkpoints with a typed [`PublishError::InvalidCheckpoint`] instead of
+/// silently resetting sequence/slots or fabricating animation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PublisherCheckpoint {
     pub session: SessionId,

@@ -4,11 +4,11 @@ use std::sync::Arc;
 
 use common::*;
 use d2s_client_api::{
-    AnimSemantic, AnimState, ApplyOutcome, CursorError, Facing, FrameCursor, FramePublisher,
-    GenerationId, Keyframe, Position, PresentationEntityId, PresentationResumeCheckpoint,
-    PresentationResumeError, ProjectedEntity, ProjectionAdapter, ProjectionCheckpoint,
-    ProjectionError, PublishError, PublisherCheckpoint, ReadOnlyProjectionView, ResumeBoundary,
-    SessionId, Tick, UiScreen, UiSnapshot, VisualId,
+    AnimSemantic, AnimState, ApplyOutcome, ClientAnimation, CursorError, Facing, FrameCursor,
+    FramePublisher, GenerationId, Keyframe, Position, PresentationEntityId,
+    PresentationResumeCheckpoint, PresentationResumeError, ProjectedEntity, ProjectionAdapter,
+    ProjectionCheckpoint, ProjectionError, PublishError, PublisherCheckpoint,
+    ReadOnlyProjectionView, ResumeBoundary, SessionId, Tick, UiScreen, UiSnapshot, VisualId,
 };
 
 #[derive(Clone, Default)]
@@ -37,7 +37,7 @@ fn projected(x: i32) -> ProjectedEntity {
         variant: 1,
         position: Position::from_raw(x, 0),
         facing: Facing::EAST,
-        animation: AnimState::new(AnimSemantic::Idle, 0, 1, 0, Some(30)),
+        animation: ClientAnimation::known(AnimState::new(AnimSemantic::Idle, 0, 1, 0, Some(30))),
     }
 }
 
@@ -312,7 +312,7 @@ fn resume_boundary_and_checkpoint_validation_rejects_before_cursor_mutation() {
         PublishError::Protocol(d2s_client_api::ProtocolError::UnorderedEntities { .. })
     ));
     let mut bad_anim = entity(0, g, 1);
-    bad_anim.animation.duration_ticks = Some(0);
+    bad_anim.animation = invalid_known_animation();
     assert!(matches!(
         ResumeBoundary::new(
             snap(s, g, 1),
@@ -438,7 +438,7 @@ fn resume_boundary_and_checkpoint_validation_rejects_before_cursor_mutation() {
     c.ui.schema = 77;
     bad_cases.push(c);
     let mut c = valid_cp.clone();
-    c.entities[0].animation.duration_ticks = Some(0);
+    c.entities[0].animation = invalid_known_animation();
     bad_cases.push(c);
     let mut c = valid_cp.clone();
     c.entities = vec![entity(1, g, 0), entity(0, g, 0)];
@@ -840,7 +840,7 @@ fn checkpoint_validators_reject_malformed_fields_shared_by_restore_and_resume() 
     c.entities = vec![entity(0, g, 0), entity(0, g, 0)];
     expect_pub_bad(&c);
     let mut c = base_pub.clone();
-    c.entities[0].animation.duration_ticks = Some(0);
+    c.entities[0].animation = invalid_known_animation();
     expect_pub_bad(&c);
     let mut c = base_pub.clone();
     c.entities = vec![entity(0, generation(9), 0)];
@@ -909,7 +909,7 @@ fn checkpoint_validators_reject_malformed_fields_shared_by_restore_and_resume() 
     c.presentation[0].id = PresentationEntityId::new(0, generation(6));
     expect_proj_bad(&c);
     let mut c = base_proj.clone();
-    c.presentation[0].animation.duration_ticks = Some(0);
+    c.presentation[0].animation = invalid_known_animation();
     expect_proj_bad(&c);
     let mut c = base_proj.clone();
     c.last_ui = Some(UiSnapshot {

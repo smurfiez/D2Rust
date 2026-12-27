@@ -2,7 +2,7 @@
 
 use core::fmt;
 
-use crate::entity::{EntityUpdate, PresentationEntity, PresentationEvent};
+use crate::entity::{ClientAnimation, EntityUpdate, PresentationEntity, PresentationEvent};
 use crate::frame::{Delta, Frame, FrameBody, FrameHeader, Keyframe};
 use crate::ids::PresentationEntityId;
 use crate::sha256::sha256;
@@ -138,18 +138,12 @@ fn encode_entity(out: &mut Encoder, entity: &PresentationEntity) {
     out.u16(entity.appearance.variant);
 }
 
-fn encode_animation(out: &mut Encoder, animation: &crate::entity::AnimState) {
-    out.u8(animation.semantic.discriminant());
-    out.u16(animation.variant);
-    out.u32(animation.sequence);
-    out.u32(animation.elapsed_ticks);
-    match animation.duration_ticks {
-        Some(duration) => {
-            out.u8(1);
-            out.u32(duration);
-        }
-        None => out.u8(0),
-    }
+fn encode_animation(out: &mut Encoder, animation: &ClientAnimation) {
+    // Delegates to the single canonical encoding: an availability tag first,
+    // then either the complete known AnimState fields or the unavailable reason
+    // discriminant. This version of the protocol intentionally changes every
+    // frame digest instead of reusing v2 body bytes.
+    animation.encode_canonical(&mut out.bytes);
 }
 
 fn encode_delta(out: &mut Encoder, delta: &Delta) {

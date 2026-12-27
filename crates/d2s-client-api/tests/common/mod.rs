@@ -3,9 +3,10 @@
 use std::sync::Arc;
 
 use d2s_client_api::{
-    AnimSemantic, AnimState, Appearance, CANONICAL_TICK_DURATION, Delta, FRAME_SCHEMA_VERSION,
-    Facing, Frame, FrameBody, FrameHeader, GenerationId, Keyframe, Position, PresentationEntity,
-    PresentationEntityId, PublishedFrame, SessionId, SnapshotId, Tick, UiSnapshot, VisualId,
+    AnimSemantic, AnimState, Appearance, CANONICAL_TICK_DURATION, ClientAnimation, Delta,
+    FRAME_SCHEMA_VERSION, Facing, Frame, FrameBody, FrameHeader, GenerationId, Keyframe, Position,
+    PresentationEntity, PresentationEntityId, PublishedFrame, SessionId, SnapshotId, Tick,
+    UiSnapshot, VisualId,
 };
 
 pub fn session(raw: u64) -> SessionId {
@@ -25,9 +26,13 @@ pub fn entity(slot: u32, generation_id: GenerationId, x: i32) -> PresentationEnt
         id: PresentationEntityId::new(slot, generation_id),
         position: Position::from_raw(x, 0),
         facing: Facing::EAST,
-        animation: AnimState::new(AnimSemantic::Idle, 0, 0, 0, Some(10)),
+        animation: ClientAnimation::known(AnimState::new(AnimSemantic::Idle, 0, 0, 0, Some(10))),
         appearance: Appearance::new(VisualId(1), 0),
     }
+}
+
+pub fn invalid_known_animation() -> ClientAnimation {
+    ClientAnimation::known(AnimState::new(AnimSemantic::Idle, 0, 0, 0, Some(0)))
 }
 
 pub fn keyframe_header(

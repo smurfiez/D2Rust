@@ -13,7 +13,13 @@ use crate::ui::UiSnapshot;
 
 /// Current frame protocol schema. Incompatible changes require a new version
 /// and review; there is no implicit migration.
-pub const FRAME_SCHEMA_VERSION: u16 = 2;
+///
+/// Version 3 replaced every authoritative animation facet with the typed
+/// [`crate::ClientAnimation`] availability contract (`Known` semantic state or
+/// explicit `Unavailable` reason). Version 2 frames are explicitly unsupported
+/// by [`validate_header_shape`] and rejected by the cursor/publisher; they are
+/// never migrated into a known/idle animation.
+pub const FRAME_SCHEMA_VERSION: u16 = 3;
 
 /// The frame header shared by keyframes and deltas.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -443,7 +449,8 @@ impl fmt::Display for ProtocolError {
 impl std::error::Error for ProtocolError {}
 
 /// Validate schema, tick duration and base/snapshot shape independent of a
-/// reader's current state.
+/// reader's current state. Only frame schema v3 is accepted; v2 frames are
+/// explicitly rejected and never migrated into known/idle animation.
 pub fn validate_header_shape(header: &FrameHeader, is_keyframe: bool) -> Result<(), ProtocolError> {
     if header.schema != FRAME_SCHEMA_VERSION {
         return Err(ProtocolError::UnsupportedFrameSchema {
@@ -681,7 +688,7 @@ fn validate_sorted_entities(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::entity::{AnimSemantic, AnimState, Appearance, VisualId};
+    use crate::entity::{AnimSemantic, AnimState, Appearance, ClientAnimation, VisualId};
     use crate::geometry::{Facing, Position};
     use crate::ids::{GenerationId, SessionId};
     use crate::ui::UiScreen;
@@ -695,7 +702,7 @@ mod tests {
             id: PresentationEntityId::new(slot, generation()),
             position: Position::ZERO,
             facing: Facing::EAST,
-            animation: AnimState::new(AnimSemantic::Idle, 0, 0, 0, Some(1)),
+            animation: ClientAnimation::known(AnimState::new(AnimSemantic::Idle, 0, 0, 0, Some(1))),
             appearance: Appearance::new(VisualId(1), 0),
         }
     }
@@ -739,6 +746,16 @@ mod tests {
             Err(ProtocolError::ZeroSequence { .. })
         ));
 
+        let mut v2 = header(1, None);
+        v2.schema = 2;
+        assert_eq!(
+            validate_header_shape(&v2, true),
+            Err(ProtocolError::UnsupportedFrameSchema {
+                found: 2,
+                expected: FRAME_SCHEMA_VERSION,
+            })
+        );
+
         let mut wrong = delta;
         wrong.tick_duration = TickDuration::new(1, 60);
         assert!(matches!(
@@ -765,7 +782,8 @@ mod tests {
         );
 
         let mut bad = entity(0);
-        bad.animation.duration_ticks = Some(0);
+        bad.animation =
+            ClientAnimation::known(AnimState::new(AnimSemantic::Idle, 0, 0, 0, Some(0)));
         let invalid = Keyframe::new(vec![bad], UiSnapshot::none(0));
         assert!(matches!(
             validate_keyframe_shape(&h, &invalid),
@@ -807,7 +825,13 @@ mod tests {
             validate_delta_shape(&h, &empty_update),
             Err(ProtocolError::EmptyEntityUpdate { id: entity(0).id })
         );
-        update.animation = Some(AnimState::new(AnimSemantic::Idle, 0, 0, 0, Some(0)));
+        update.animation = Some(ClientAnimation::known(AnimState::new(
+            AnimSemantic::Idle,
+            0,
+            0,
+            0,
+            Some(0),
+        )));
         let mut bad_anim = Delta::empty();
         bad_anim.updates.push(update);
         assert!(matches!(
