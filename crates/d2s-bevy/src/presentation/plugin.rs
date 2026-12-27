@@ -14,7 +14,7 @@ use bevy::time::Virtual;
 
 use super::bridge::PresentationBridge;
 use super::view::{
-    AnimStateView, AppearanceView, FacingView, PresentationEntityId, PresentationFrameView,
+    AppearanceView, ClientAnimationView, FacingView, PresentationEntityId, PresentationFrameView,
 };
 
 /// Maximum frames consumed from one cursor per `Update`.
@@ -102,16 +102,20 @@ pub struct PresentationFacing(pub FacingView);
 #[derive(Component, Debug, Clone, Copy, PartialEq)]
 pub struct PresentationAppearance(pub AppearanceView);
 
-/// Presentation-side semantic animation state and playhead.
+/// Presentation-side semantic animation availability and playhead.
 ///
+/// `state` preserves the bridge's typed `ClientAnimationView`: a `Known`
+/// semantic state or an explicit closed `Unavailable` reason. Explicit
+/// unavailability is never converted into `Idle` or another procedural pose;
+/// its presentation playhead stays at zero. For known state,
 /// `playhead_seconds` advances only from presentation virtual time while
 /// unpaused; it never changes simulation state or animation sequence numbers.
 /// Playhead timing is presentation-only and safe to differ without changing
 /// simulation, saves or command acceptance.
 #[derive(Component, Debug, Clone, PartialEq)]
 pub struct PresentationAnimation {
-    /// Latest accepted animation state from the bridge.
-    pub state: AnimStateView,
+    /// Latest accepted typed animation availability from the bridge.
+    pub state: ClientAnimationView,
     /// Presentation-local elapsed animation time.
     pub playhead_seconds: f64,
 }
@@ -353,12 +357,17 @@ fn sync_presentation_render_state(
         facing.0 = state.facing();
         appearance.0 = view_appearance;
 
-        let sequence_changed = animation.state.sequence != state.animation().sequence;
+        let next_animation = state.animation();
+        let sequence_changed = animation.state.sequence() != next_animation.sequence();
         if sequence_changed {
             animation.playhead_seconds = 0.0;
         }
-        animation.state = state.animation();
-        if !paused && !sequence_changed && !resume_reset {
+        animation.state = next_animation;
+        if next_animation.known_state().is_none() {
+            // Explicit unavailability has no presentation playhead and is
+            // never advanced as if it were an idle or procedural animation.
+            animation.playhead_seconds = 0.0;
+        } else if !paused && !sequence_changed && !resume_reset {
             animation.playhead_seconds += delta_seconds;
         }
     }
@@ -393,9 +402,10 @@ mod tests {
     use super::*;
     use crate::presentation::bridge::FrameRejection;
     use crate::presentation::view::{
-        AnimSemanticView, AppearanceView, CosmeticEventView, DeltaView, EntityUpdateView,
-        GenerationId, KeyframeView, PositionView, PresentationEntityView, SessionId, SnapshotId,
-        Tick, TickDurationView, UiSnapshotView, VerifiedPayloadDigest,
+        AnimSemanticView, AnimStateView, AnimationUnavailableView, AppearanceView,
+        CosmeticEventView, DeltaView, EntityUpdateView, GenerationId, KeyframeView, PositionView,
+        PresentationEntityView, SessionId, SnapshotId, Tick, TickDurationView, UiSnapshotView,
+        VerifiedPayloadDigest,
     };
 
     const RENDER_STEP: Duration = Duration::from_millis(10);
@@ -599,7 +609,7 @@ mod tests {
         x: f32,
         y: f32,
         appearance: AppearanceView,
-        anim: AnimStateView,
+        anim: ClientAnimationView,
     ) -> PresentationEntityView {
         PresentationEntityView::new(
             id(slot, generation),
@@ -649,8 +659,22 @@ mod tests {
             snap1,
             1,
             vec![
-                entity(1, 0, 0.0, 0.0, red_appearance(), AnimStateView::idle(1)),
-                entity(2, 0, 5.0, 5.0, blue_appearance(), AnimStateView::idle(1)),
+                entity(
+                    1,
+                    0,
+                    0.0,
+                    0.0,
+                    red_appearance(),
+                    ClientAnimationView::Known(AnimStateView::idle(1)),
+                ),
+                entity(
+                    2,
+                    0,
+                    5.0,
+                    5.0,
+                    blue_appearance(),
+                    ClientAnimationView::Known(AnimStateView::idle(1)),
+                ),
             ],
             UiSnapshotView::screen(1, 10),
         ));
@@ -686,7 +710,7 @@ mod tests {
                     1.0,
                     2.0,
                     green_appearance(),
-                    AnimStateView::idle(1),
+                    ClientAnimationView::Known(AnimStateView::idle(1)),
                 )],
                 updates: vec![
                     EntityUpdateView::new(id(1, 0)).with_position(PositionView::new(10.0, 0.0)),
@@ -740,7 +764,7 @@ mod tests {
                     99.0,
                     99.0,
                     blue_appearance(),
-                    AnimStateView::idle(1),
+                    ClientAnimationView::Known(AnimStateView::idle(1)),
                 )],
                 updates: vec![
                     EntityUpdateView::new(id(1, 0)).with_position(PositionView::new(50.0, 50.0)),
@@ -779,7 +803,7 @@ mod tests {
                 7.0,
                 7.0,
                 blue_appearance(),
-                AnimStateView::idle(1),
+                ClientAnimationView::Known(AnimStateView::idle(1)),
             )],
             UiSnapshotView::none(),
         ));
@@ -809,7 +833,7 @@ mod tests {
                 7.0,
                 7.0,
                 blue_appearance(),
-                AnimStateView::idle(1),
+                ClientAnimationView::Known(AnimStateView::idle(1)),
             )],
             UiSnapshotView::none(),
         ));
@@ -831,7 +855,7 @@ mod tests {
                 0.0,
                 0.0,
                 red_appearance(),
-                AnimStateView::idle(1),
+                ClientAnimationView::Known(AnimStateView::idle(1)),
             )],
             UiSnapshotView::none(),
         ));
@@ -850,7 +874,7 @@ mod tests {
                     0.0,
                     0.0,
                     red_appearance(),
-                    AnimStateView::idle(1),
+                    ClientAnimationView::Known(AnimStateView::idle(1)),
                 )],
                 retired: vec![id(1, 0)],
                 ..DeltaView::empty()
@@ -878,7 +902,7 @@ mod tests {
                 0.0,
                 0.0,
                 red_appearance(),
-                AnimStateView::idle(1),
+                ClientAnimationView::Known(AnimStateView::idle(1)),
             )],
             UiSnapshotView::screen(1, 1),
         );
@@ -921,7 +945,7 @@ mod tests {
                 0.0,
                 0.0,
                 red_appearance(),
-                AnimStateView::idle(1),
+                ClientAnimationView::Known(AnimStateView::idle(1)),
             )],
             UiSnapshotView::none(),
         ));
@@ -935,7 +959,7 @@ mod tests {
                 updates: vec![
                     EntityUpdateView::new(id(1, 0))
                         .with_position(PositionView::new(20.0, 0.0))
-                        .with_animation(AnimStateView::idle(1)),
+                        .with_animation(ClientAnimationView::Known(AnimStateView::idle(1))),
                 ],
                 ..DeltaView::empty()
             },
@@ -953,13 +977,13 @@ mod tests {
                 updates: vec![
                     EntityUpdateView::new(id(1, 0))
                         .with_position(PositionView::new(30.0, 0.0))
-                        .with_animation(AnimStateView {
+                        .with_animation(ClientAnimationView::Known(AnimStateView {
                             semantic: AnimSemanticView::Move,
                             variant: 1,
                             sequence: 2,
                             elapsed_ticks: 0,
                             duration_ticks: None,
-                        }),
+                        })),
                 ],
                 ..DeltaView::empty()
             },
@@ -967,7 +991,82 @@ mod tests {
         harness.update();
         let rendered = harness.rendered();
         assert_approx(rendered[&id(1, 0)].x, 30.0);
-        assert_eq!(rendered[&id(1, 0)].animation.state.sequence, 2);
+        assert_eq!(rendered[&id(1, 0)].animation.state.sequence(), Some(2));
+        assert_eq!(rendered[&id(1, 0)].animation.playhead_seconds, 0.0);
+    }
+
+    #[test]
+    fn unavailable_animation_is_preserved_without_idle_or_playhead() {
+        let mut harness = Harness::new();
+        let unavailable =
+            ClientAnimationView::Unavailable(AnimationUnavailableView::HeroAnimationNotModelled);
+        let actor_unavailable = ClientAnimationView::Unavailable(
+            AnimationUnavailableView::ActorModeDoesNotDistinguishIdleWalkOrStand,
+        );
+        let snap1 = snapshot(1, 0, 1);
+        harness.push(keyframe_frame(
+            snap1,
+            1,
+            vec![entity(1, 0, 0.0, 0.0, red_appearance(), unavailable)],
+            UiSnapshotView::none(),
+        ));
+        harness.update();
+        assert_eq!(
+            harness.bridge().entity(id(1, 0)).unwrap().animation(),
+            unavailable
+        );
+        let rendered = harness.rendered();
+        assert_eq!(rendered[&id(1, 0)].animation.state, unavailable);
+        assert_eq!(rendered[&id(1, 0)].animation.playhead_seconds, 0.0);
+        assert_ne!(
+            rendered[&id(1, 0)].animation.state,
+            ClientAnimationView::Known(AnimStateView::idle(1))
+        );
+
+        // Presentation virtual time advances but explicit unavailability has no
+        // playhead and is never animated as if it were an idle/known state.
+        harness.update();
+        harness.update();
+        let rendered = harness.rendered();
+        assert_eq!(rendered[&id(1, 0)].animation.state, unavailable);
+        assert_eq!(rendered[&id(1, 0)].animation.playhead_seconds, 0.0);
+
+        // Position-only delta (`animation: None`) preserves the exact reason.
+        let snap2 = snapshot(1, 0, 2);
+        harness.push(delta_frame(
+            snap2,
+            snap1,
+            2,
+            DeltaView {
+                updates: vec![
+                    EntityUpdateView::new(id(1, 0)).with_position(PositionView::new(8.0, 0.0)),
+                ],
+                ..DeltaView::empty()
+            },
+        ));
+        harness.update();
+        assert_eq!(
+            harness.bridge().entity(id(1, 0)).unwrap().position(),
+            PositionView::new(8.0, 0.0)
+        );
+        let rendered = harness.rendered();
+        assert_eq!(rendered[&id(1, 0)].animation.state, unavailable);
+        assert_eq!(rendered[&id(1, 0)].animation.playhead_seconds, 0.0);
+
+        // A closed typed reason change stays unavailable with zero playhead.
+        let snap3 = snapshot(1, 0, 3);
+        harness.push(delta_frame(
+            snap3,
+            snap2,
+            3,
+            DeltaView {
+                updates: vec![EntityUpdateView::new(id(1, 0)).with_animation(actor_unavailable)],
+                ..DeltaView::empty()
+            },
+        ));
+        harness.update();
+        let rendered = harness.rendered();
+        assert_eq!(rendered[&id(1, 0)].animation.state, actor_unavailable);
         assert_eq!(rendered[&id(1, 0)].animation.playhead_seconds, 0.0);
     }
 
@@ -984,7 +1083,7 @@ mod tests {
                 0.0,
                 0.0,
                 red_appearance(),
-                AnimStateView::idle(1),
+                ClientAnimationView::Known(AnimStateView::idle(1)),
             )],
             UiSnapshotView::none(),
         ));
@@ -1068,7 +1167,7 @@ mod tests {
                 0.0,
                 0.0,
                 red_appearance(),
-                AnimStateView::idle(1),
+                ClientAnimationView::Known(AnimStateView::idle(1)),
             )],
             UiSnapshotView::none(),
         ));
@@ -1098,8 +1197,22 @@ mod tests {
             snap,
             1,
             vec![
-                entity(1, 0, 0.0, 0.0, red_appearance(), AnimStateView::idle(1)),
-                entity(2, 0, 5.0, 5.0, blue_appearance(), AnimStateView::idle(1)),
+                entity(
+                    1,
+                    0,
+                    0.0,
+                    0.0,
+                    red_appearance(),
+                    ClientAnimationView::Known(AnimStateView::idle(1)),
+                ),
+                entity(
+                    2,
+                    0,
+                    5.0,
+                    5.0,
+                    blue_appearance(),
+                    ClientAnimationView::Known(AnimStateView::idle(1)),
+                ),
             ],
             UiSnapshotView::screen(1, 10),
         );
@@ -1252,7 +1365,7 @@ mod tests {
                 9.0,
                 9.0,
                 blue_appearance(),
-                AnimStateView::idle(1),
+                ClientAnimationView::Known(AnimStateView::idle(1)),
             )],
             UiSnapshotView::screen(1, 10),
         );

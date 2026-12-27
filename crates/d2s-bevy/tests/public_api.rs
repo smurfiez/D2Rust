@@ -1,5 +1,6 @@
 //! Public API contract for the shared Classic 2D presentation helper.
 
+use d2s_bevy::presentation::view::ClientAnimationView;
 use d2s_bevy::{
     APP_NAME, APP_VERSION, AnimStateView, App, AppExit, AppearanceView, CANVAS_SELECTOR,
     ClassicPresentationPlugin, DeltaView, GATE_LABEL, GenerationId, KeyframeView, PositionView,
@@ -35,7 +36,7 @@ fn public_bridge_accepts_a_keyframe_without_simulation_types() {
     let entity = PresentationEntityView::new(
         id,
         PositionView::new(2.0, 3.0),
-        AnimStateView::idle(1),
+        ClientAnimationView::Known(AnimStateView::idle(1)),
         AppearanceView::placeholder(7, [0.2, 0.4, 0.6], [12.0, 12.0]),
     );
     let frame = PresentationFrameView::keyframe(

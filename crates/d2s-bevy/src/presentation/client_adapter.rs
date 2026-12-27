@@ -46,9 +46,13 @@
 //!   `f64` fixed-point values to finite display-space `f32` components
 //!   (`1 world unit = 1 logical display unit`). Raw Q16.16 integers are never
 //!   reinterpreted as pixels and converted values are presentation-only.
-//! - Animation semantics map exhaustively one-to-one for idle/move/attack/
-//!   cast/hit/death/dead/spawn/interact, preserving variant, sequence, elapsed
-//!   and optional duration ticks. Zero duration is rejected explicitly.
+//! - Animation availability maps exhaustively: `ClientAnimation::Known` maps
+//!   one-to-one for idle/move/attack/cast/hit/death/dead/spawn/interact,
+//!   preserving variant, sequence, elapsed and optional duration ticks (zero
+//!   duration is rejected explicitly); `ClientAnimation::Unavailable` maps its
+//!   closed reason to the typed [`AnimationUnavailableView`] and is never
+//!   converted into `Idle` or another fallback pose. Optional update facets
+//!   preserve `None` as "unchanged" for both Known and Unavailable.
 //! - UI screens map through one canonical [`UiScreenClass`] table. Every
 //!   present screen (`MainMenu`, `Hud`, `LevelUp`, `Pause`, `Death`) is distinct
 //!   from `None`; HUD values and level-up card offers (including opaque
@@ -76,23 +80,24 @@ use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use d2s_client_api::{
-    AnimSemantic, AnimState, Appearance, ApplyOutcome, ApplyReceipt, CANONICAL_TICK_DURATION,
-    CardOfferUi, CursorError, EntityUpdate, FRAME_SCHEMA_VERSION, Facing, FacingError, FixedCoord,
-    FrameBody, FrameCursor, FrameHeader, HudUi, Position, PresentationEntity,
-    PresentationEntityId as ClientEntityId, PresentationEvent, PresentationResumeCheckpoint,
-    PresentationResumeError, PublishedFrame, ResumeBoundary, SessionId as ClientSessionId,
-    SnapshotId as ClientSnapshotId, Tick as ClientTick, UI_SCHEMA_VERSION, UiScreen, UiSnapshot,
-    UiTextId,
+    AnimSemantic, AnimationUnavailable, Appearance, ApplyOutcome, ApplyReceipt,
+    CANONICAL_TICK_DURATION, CardOfferUi, ClientAnimation, CursorError, EntityUpdate,
+    FRAME_SCHEMA_VERSION, Facing, FacingError, FixedCoord, FrameBody, FrameCursor, FrameHeader,
+    HudUi, Position, PresentationEntity, PresentationEntityId as ClientEntityId, PresentationEvent,
+    PresentationResumeCheckpoint, PresentationResumeError, PublishedFrame, ResumeBoundary,
+    SessionId as ClientSessionId, SnapshotId as ClientSnapshotId, Tick as ClientTick,
+    UI_SCHEMA_VERSION, UiScreen, UiSnapshot, UiTextId,
 };
 
 use super::plugin::PresentationFrameCursor;
 use super::view::{
-    AnimSemanticView, AnimStateView, AppearanceView, CardOfferView, CosmeticEventKind,
-    CosmeticEventPayloadView, CosmeticEventView, DeltaView, EntityUpdateView, FacingView,
-    FrameHeaderView, GenerationId, HudUiView, KeyframeView, PositionView, PresentationEntityId,
-    PresentationEntityView, PresentationFrameView, PresentationPayloadView, SessionId, SnapshotId,
-    Tick, TickDurationView, UiScreenClass, UiScreenSemanticView, UiSnapshotView, UiTextIdView,
-    UnknownUiScreenId, VerifiedPayloadDigest, VisualIdView,
+    AnimSemanticView, AnimStateView, AnimationUnavailableView, AppearanceView, CardOfferView,
+    ClientAnimationView, CosmeticEventKind, CosmeticEventPayloadView, CosmeticEventView, DeltaView,
+    EntityUpdateView, FacingView, FrameHeaderView, GenerationId, HudUiView, KeyframeView,
+    PositionView, PresentationEntityId, PresentationEntityView, PresentationFrameView,
+    PresentationPayloadView, SessionId, SnapshotId, Tick, TickDurationView, UiScreenClass,
+    UiScreenSemanticView, UiSnapshotView, UiTextIdView, UnknownUiScreenId, VerifiedPayloadDigest,
+    VisualIdView,
 };
 
 /// Maximum number of sealed frame handles accepted by
@@ -984,23 +989,41 @@ fn map_anim_semantic(semantic: AnimSemantic) -> AnimSemanticView {
     }
 }
 
-fn map_animation(
-    animation: &AnimState,
-    entity: ClientEntityId,
-) -> Result<AnimStateView, ClientMapError> {
-    if animation.duration_ticks == Some(0) {
-        return Err(ClientMapError::InvalidAnimationDuration {
-            slot: entity.slot,
-            generation: entity.generation.get(),
-        });
+fn map_animation_unavailable(reason: AnimationUnavailable) -> AnimationUnavailableView {
+    match reason {
+        AnimationUnavailable::HeroAnimationNotModelled => {
+            AnimationUnavailableView::HeroAnimationNotModelled
+        }
+        AnimationUnavailable::ActorModeDoesNotDistinguishIdleWalkOrStand => {
+            AnimationUnavailableView::ActorModeDoesNotDistinguishIdleWalkOrStand
+        }
     }
-    Ok(AnimStateView {
-        semantic: map_anim_semantic(animation.semantic),
-        variant: animation.variant,
-        sequence: animation.sequence,
-        elapsed_ticks: animation.elapsed_ticks,
-        duration_ticks: animation.duration_ticks,
-    })
+}
+
+fn map_animation(
+    animation: &ClientAnimation,
+    entity: ClientEntityId,
+) -> Result<ClientAnimationView, ClientMapError> {
+    match animation {
+        ClientAnimation::Known(state) => {
+            if state.duration_ticks == Some(0) {
+                return Err(ClientMapError::InvalidAnimationDuration {
+                    slot: entity.slot,
+                    generation: entity.generation.get(),
+                });
+            }
+            Ok(ClientAnimationView::Known(AnimStateView {
+                semantic: map_anim_semantic(state.semantic),
+                variant: state.variant,
+                sequence: state.sequence,
+                elapsed_ticks: state.elapsed_ticks,
+                duration_ticks: state.duration_ticks,
+            }))
+        }
+        ClientAnimation::Unavailable(reason) => Ok(ClientAnimationView::Unavailable(
+            map_animation_unavailable(*reason),
+        )),
+    }
 }
 
 fn map_appearance(appearance: Appearance) -> AppearanceView {
@@ -1207,14 +1230,14 @@ mod tests {
     use bevy::prelude::*;
     use bevy::time::TimeUpdateStrategy;
     use d2s_client_api::{
-        AnimSemantic, AnimState, Appearance, CANONICAL_TICK_DURATION, CardOfferUi, Delta,
-        EntityUpdate, FRAME_SCHEMA_VERSION, Facing, FixedCoord, FloatingTextId, Frame, FrameBody,
-        FrameHeader, FramePublisher, GenerationId as ClientGenerationId, HudUi, Keyframe,
-        LevelUpUi, Position, PresentationEntity, PresentationEntityId as ClientEntityId,
-        PresentationEvent, ProjectedEntity, ProjectionAdapter, ProtocolError,
-        ReadOnlyProjectionView, SessionId as ClientSessionId, SnapshotId as ClientSnapshotId,
-        SoundId, Tick as ClientTick, TickDuration as ClientTickDuration, UiScreen, UiSnapshot,
-        UiTextId, VisualId,
+        AnimSemantic, AnimState, AnimationUnavailable, Appearance, CANONICAL_TICK_DURATION,
+        CardOfferUi, ClientAnimation, Delta, EntityUpdate, FRAME_SCHEMA_VERSION, Facing,
+        FixedCoord, FloatingTextId, Frame, FrameBody, FrameHeader, FramePublisher,
+        GenerationId as ClientGenerationId, HudUi, Keyframe, LevelUpUi, Position,
+        PresentationEntity, PresentationEntityId as ClientEntityId, PresentationEvent,
+        ProjectedEntity, ProjectionAdapter, ProtocolError, ReadOnlyProjectionView,
+        SessionId as ClientSessionId, SnapshotId as ClientSnapshotId, SoundId, Tick as ClientTick,
+        TickDuration as ClientTickDuration, UiScreen, UiSnapshot, UiTextId, VisualId,
     };
 
     use super::*;
@@ -1248,7 +1271,13 @@ mod tests {
             id: ClientEntityId::new(slot, generation),
             position: Position::from_raw(raw_x, 0),
             facing: Facing::EAST,
-            animation: AnimState::new(AnimSemantic::Idle, 0, 1, 0, Some(30)),
+            animation: ClientAnimation::Known(AnimState::new(
+                AnimSemantic::Idle,
+                0,
+                1,
+                0,
+                Some(30),
+            )),
             appearance: Appearance::new(VisualId::new(1), 0),
         }
     }
@@ -1433,11 +1462,13 @@ mod tests {
         let mut diagonal_entity = client_entity(0, generation, 3 * 65536 + 32768);
         diagonal_entity.position = Position::from_raw(3 * 65536 + 32768, -2 * 65536 - 16384);
         diagonal_entity.facing = Facing::from_fixed_vector(65536, 65536).unwrap();
-        diagonal_entity.animation = AnimState::new(AnimSemantic::Cast, 7, 42, 13, Some(30));
+        diagonal_entity.animation =
+            ClientAnimation::Known(AnimState::new(AnimSemantic::Cast, 7, 42, 13, Some(30)));
         diagonal_entity.appearance = Appearance::new(VisualId::new(9), 2);
         let mut second_entity = client_entity(1, generation, -65536);
         second_entity.facing = Facing::from_cardinal(6).unwrap();
-        second_entity.animation = AnimState::new(AnimSemantic::Interact, 1, 3, 4, None);
+        second_entity.animation =
+            ClientAnimation::Known(AnimState::new(AnimSemantic::Interact, 1, 3, 4, None));
 
         let source_frame = seal_keyframe(
             7,
@@ -1450,7 +1481,7 @@ mod tests {
             ),
         );
         assert_eq!(source_frame.header().schema, FRAME_SCHEMA_VERSION);
-        assert_eq!(FRAME_SCHEMA_VERSION, 2);
+        assert_eq!(FRAME_SCHEMA_VERSION, 3);
         assert_eq!(PRESENTATION_VIEW_SCHEMA_VERSION, 1);
 
         let (source, _state) = QueueSource::new(vec![source_frame.clone()]);
@@ -1492,11 +1523,14 @@ mod tests {
         let diagonal = 46_341.0 / 65_536.0;
         assert_approx(first.facing.x, diagonal);
         assert_approx(first.facing.y, diagonal);
-        assert_eq!(first.animation.semantic, AnimSemanticView::Cast);
-        assert_eq!(first.animation.variant, 7);
-        assert_eq!(first.animation.sequence, 42);
-        assert_eq!(first.animation.elapsed_ticks, 13);
-        assert_eq!(first.animation.duration_ticks, Some(30));
+        let ClientAnimationView::Known(first_animation) = first.animation else {
+            panic!("known animation must map to Known, not Unavailable");
+        };
+        assert_eq!(first_animation.semantic, AnimSemanticView::Cast);
+        assert_eq!(first_animation.variant, 7);
+        assert_eq!(first_animation.sequence, 42);
+        assert_eq!(first_animation.elapsed_ticks, 13);
+        assert_eq!(first_animation.duration_ticks, Some(30));
         assert_eq!(first.appearance.visual, VisualIdView(9));
         assert_eq!(first.appearance.variant, 2);
         assert!(first.appearance.is_valid());
@@ -1505,8 +1539,11 @@ mod tests {
         assert_approx(second.position.x, -1.0);
         assert_approx(second.facing.x, 0.0);
         assert_approx(second.facing.y, -1.0);
-        assert_eq!(second.animation.semantic, AnimSemanticView::Interact);
-        assert_eq!(second.animation.duration_ticks, None);
+        let ClientAnimationView::Known(second_animation) = second.animation else {
+            panic!("known animation must map to Known, not Unavailable");
+        };
+        assert_eq!(second_animation.semantic, AnimSemanticView::Interact);
+        assert_eq!(second_animation.duration_ticks, None);
 
         assert_eq!(keyframe.ui.revision, 12);
         assert_eq!(keyframe.ui.screen, UiScreenView::Present { screen_id: 2 });
@@ -1715,13 +1752,34 @@ mod tests {
         for (source, expected) in semantics {
             assert_eq!(map_anim_semantic(source), expected);
         }
-        let zero_anim = AnimState::new(AnimSemantic::Attack, 2, 3, 4, Some(0));
+        let zero_anim =
+            ClientAnimation::Known(AnimState::new(AnimSemantic::Attack, 2, 3, 4, Some(0)));
         assert_eq!(
             map_animation(&zero_anim, client_id(4, 2)),
             Err(ClientMapError::InvalidAnimationDuration {
                 slot: 4,
                 generation: 2,
             })
+        );
+        assert_eq!(
+            map_animation(
+                &ClientAnimation::Unavailable(AnimationUnavailable::HeroAnimationNotModelled),
+                client_id(4, 2)
+            ),
+            Ok(ClientAnimationView::Unavailable(
+                AnimationUnavailableView::HeroAnimationNotModelled
+            ))
+        );
+        assert_eq!(
+            map_animation(
+                &ClientAnimation::Unavailable(
+                    AnimationUnavailable::ActorModeDoesNotDistinguishIdleWalkOrStand
+                ),
+                client_id(4, 2)
+            ),
+            Ok(ClientAnimationView::Unavailable(
+                AnimationUnavailableView::ActorModeDoesNotDistinguishIdleWalkOrStand
+            ))
         );
         let empty_update = EntityUpdate::new(client_id(4, 2));
         assert_eq!(
@@ -1806,13 +1864,20 @@ mod tests {
         );
 
         let mut spawn_entity = client_entity(3, generation, 8 * 65_536);
-        spawn_entity.animation = AnimState::new(AnimSemantic::Spawn, 4, 10, 2, Some(15));
+        spawn_entity.animation =
+            ClientAnimation::Known(AnimState::new(AnimSemantic::Spawn, 4, 10, 2, Some(15)));
 
         let mut update_position_facing = EntityUpdate::new(client_id(0, 1));
         update_position_facing.position = Some(Position::from_raw(5 * 65_536, 65_536));
         update_position_facing.facing = Some(Facing::from_fixed_vector(-65_536, 0).unwrap());
         let mut update_animation = EntityUpdate::new(client_id(1, 1));
-        update_animation.animation = Some(AnimState::new(AnimSemantic::Attack, 3, 9, 2, Some(12)));
+        update_animation.animation = Some(ClientAnimation::Known(AnimState::new(
+            AnimSemantic::Attack,
+            3,
+            9,
+            2,
+            Some(12),
+        )));
 
         let events = vec![
             PresentationEvent::Effect {
@@ -1913,13 +1978,13 @@ mod tests {
         assert_eq!(delta.updates[1].facing, None);
         assert_eq!(
             delta.updates[1].animation,
-            Some(AnimStateView {
+            Some(ClientAnimationView::Known(AnimStateView {
                 semantic: AnimSemanticView::Attack,
                 variant: 3,
                 sequence: 9,
                 elapsed_ticks: 2,
                 duration_ticks: Some(12),
-            })
+            }))
         );
         assert_eq!(delta.updates[1].appearance, None);
         assert_eq!(
@@ -2021,6 +2086,126 @@ mod tests {
         assert_eq!(status.stats.idempotent_replays, 1);
         assert_eq!(status.stats.cursor_rejections, 0);
         assert_eq!(status.last_error, None);
+    }
+
+    #[test]
+    fn unavailable_animation_maps_typed_and_delta_none_preserves_known_and_unavailable() {
+        let generation = ClientGenerationId::new(1);
+        let mut known_entity = client_entity(0, generation, 0);
+        known_entity.animation =
+            ClientAnimation::Known(AnimState::new(AnimSemantic::Idle, 0, 7, 0, Some(30)));
+        let mut unavailable_hero = client_entity(1, generation, 65_536);
+        unavailable_hero.animation =
+            ClientAnimation::Unavailable(AnimationUnavailable::HeroAnimationNotModelled);
+        let mut unavailable_actor = client_entity(2, generation, 2 * 65_536);
+        unavailable_actor.animation = ClientAnimation::Unavailable(
+            AnimationUnavailable::ActorModeDoesNotDistinguishIdleWalkOrStand,
+        );
+        let source_keyframe = seal_keyframe(
+            51,
+            1,
+            1,
+            0,
+            Keyframe::new(
+                vec![known_entity, unavailable_hero, unavailable_actor],
+                UiSnapshot::new(1, sample_hud(80)),
+            ),
+        );
+        let mut update_known = EntityUpdate::new(client_id(0, 1));
+        update_known.position = Some(Position::from_raw(65_536, 0));
+        let mut update_unavailable = EntityUpdate::new(client_id(1, 1));
+        update_unavailable.facing = Some(Facing::from_fixed_vector(-65_536, 0).unwrap());
+        let mut update_reason = EntityUpdate::new(client_id(2, 1));
+        update_reason.animation = Some(ClientAnimation::Unavailable(
+            AnimationUnavailable::HeroAnimationNotModelled,
+        ));
+        let source_delta = seal_delta(
+            51,
+            1,
+            2,
+            1,
+            1,
+            Delta {
+                spawns: Vec::new(),
+                updates: vec![update_known, update_unavailable, update_reason],
+                retired: Vec::new(),
+                cosmetic_events: Vec::new(),
+                ui: None,
+            },
+        );
+
+        let (source, state) = QueueSource::new(vec![source_keyframe]);
+        let mut adapter = ClientFrameAdapter::new(source);
+        let mut bridge = PresentationBridge::new();
+        let keyframe_view = adapter.next_validated_frame().unwrap();
+        let PresentationPayloadView::Keyframe(keyframe) = &keyframe_view.payload else {
+            panic!("expected keyframe payload");
+        };
+        let known_view = ClientAnimationView::Known(AnimStateView {
+            semantic: AnimSemanticView::Idle,
+            variant: 0,
+            sequence: 7,
+            elapsed_ticks: 0,
+            duration_ticks: Some(30),
+        });
+        let hero_unavailable =
+            ClientAnimationView::Unavailable(AnimationUnavailableView::HeroAnimationNotModelled);
+        let actor_unavailable = ClientAnimationView::Unavailable(
+            AnimationUnavailableView::ActorModeDoesNotDistinguishIdleWalkOrStand,
+        );
+        assert_eq!(keyframe.entities[0].animation, known_view);
+        assert_eq!(keyframe.entities[1].animation, hero_unavailable);
+        assert_eq!(keyframe.entities[2].animation, actor_unavailable);
+        assert_eq!(
+            bridge.apply_frame(keyframe_view).unwrap(),
+            FrameOutcome::AppliedKeyframe {
+                lifecycle_reset: true,
+                entity_count: 3,
+            }
+        );
+
+        state.lock().unwrap().frames.push_back(source_delta.clone());
+        let delta_view = adapter.next_validated_frame().expect("delta maps");
+        let PresentationPayloadView::Delta(delta) = &delta_view.payload else {
+            panic!("expected delta payload");
+        };
+        // `animation: None` stays `None` for both Known and Unavailable entities;
+        // explicit unavailable is a real typed facet, never omitted to mean idle.
+        assert_eq!(delta.updates[0].position, Some(PositionView::new(1.0, 0.0)));
+        assert_eq!(delta.updates[0].animation, None);
+        assert_eq!(delta.updates[1].animation, None);
+        assert_eq!(delta.updates[2].animation, Some(hero_unavailable));
+        assert_eq!(
+            bridge.apply_frame(delta_view).unwrap(),
+            FrameOutcome::AppliedDelta {
+                spawned: 0,
+                updated: 3,
+                retired: 0,
+            }
+        );
+        // Existing Known animation maps unchanged and None preserves it.
+        let id0 = PresentationEntityId {
+            slot: 0,
+            generation: GenerationId(1),
+        };
+        let id1 = PresentationEntityId {
+            slot: 1,
+            generation: GenerationId(1),
+        };
+        let id2 = PresentationEntityId {
+            slot: 2,
+            generation: GenerationId(1),
+        };
+        assert_eq!(bridge.entity(id0).unwrap().animation(), known_view);
+        assert_approx(bridge.entity(id0).unwrap().position().x, 1.0);
+        // Unavailable remains exact and is never rewritten as Known idle.
+        assert_eq!(bridge.entity(id1).unwrap().animation(), hero_unavailable);
+        assert_eq!(bridge.entity(id2).unwrap().animation(), hero_unavailable);
+        assert_ne!(
+            bridge.entity(id1).unwrap().animation(),
+            ClientAnimationView::Known(AnimStateView::idle(1))
+        );
+        assert_eq!(bridge.accepted_frame_count(), 2);
     }
 
     fn assert_idempotent_delta_replay(
@@ -3096,7 +3281,13 @@ mod tests {
                     variant: 1,
                     position: Position::from_raw(3 * 65_536, 4 * 65_536),
                     facing: Facing::from_cardinal(1).unwrap(),
-                    animation: AnimState::new(AnimSemantic::Move, 2, 5, 1, Some(20)),
+                    animation: ClientAnimation::Known(AnimState::new(
+                        AnimSemantic::Move,
+                        2,
+                        5,
+                        1,
+                        Some(20),
+                    )),
                 },
             )],
             ui: UiSnapshot::new(1, sample_hud(10)),
@@ -3119,7 +3310,14 @@ mod tests {
         assert_approx(state_entity.position().x, 3.0);
         assert_approx(state_entity.position().y, 4.0);
         assert_approx(state_entity.facing().x, 46_341.0 / 65_536.0);
-        assert_eq!(state_entity.animation().semantic, AnimSemanticView::Move);
+        assert_eq!(
+            state_entity
+                .animation()
+                .known_state()
+                .expect("known Move animation")
+                .semantic,
+            AnimSemanticView::Move
+        );
         assert_eq!(state_entity.appearance().visual, VisualIdView(4));
         assert_eq!(state_entity.appearance().variant, 1);
         assert_eq!(

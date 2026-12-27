@@ -7,21 +7,26 @@
 //! coordinate-axis reinterpretation). Sprite/cardinal selection belongs to a
 //! later renderer/profile layer.
 //!
-//! Animation is deliberately fallible: the bounded Normal controller has no
-//! authoritative animation timeline, so the projection reports
-//! `ProjectionField::Unavailable(AnimationStateNotModelled)` for inspection and
-//! refuses to materialize a client [`ProjectedEntity`] (which requires a
-//! concrete [`AnimState`]) unless the caller supplies legitimate typed semantic
-//! clip facts keyed by the exact authoritative [`DomainEntityKey`]. Nothing in
-//! this module infers `Idle`/`Move`/`Attack`, fps or frame numbers.
+//! Animation is transported as the typed client [`ClientAnimation`] availability
+//! contract. The bounded Normal controller has no authoritative animation
+//! timeline and reports
+//! `ProjectionField::Unavailable(AnimationStateNotModelled)` for the hero, which
+//! maps honestly to
+//! `ClientAnimation::Unavailable(AnimationUnavailable::HeroAnimationNotModelled)`;
+//! publication therefore succeeds with explicit unavailability rather than
+//! refusing to build or forging `Idle`/`Move`/`Attack`/fps/frame values.
+//! Caller-supplied legitimate typed semantic clip facts keyed by the exact
+//! authoritative [`DomainEntityKey`] become `ClientAnimation::Known(...)` only
+//! after their fields are validated. Nothing in this module infers animation.
 
 use std::collections::BTreeMap;
 use std::fmt;
 
 use d2s_client_api::{
-    AnimState, Appearance, CANONICAL_TICK_DURATION, CardOfferUi, Facing, FacingError, FixedCoord,
-    GenerationId, HudUi, LevelUpUi, Position, ProjectedEntity, ReadOnlyProjectionView, SessionId,
-    Tick, TickDuration, UiSchemaError, UiScreen, UiSnapshot, UiTextId, VisualId,
+    AnimState, AnimationUnavailable, Appearance, CANONICAL_TICK_DURATION, CardOfferUi,
+    ClientAnimation, Facing, FacingError, FixedCoord, GenerationId, HudUi, LevelUpUi, Position,
+    ProjectedEntity, ReadOnlyProjectionView, SessionId, Tick, TickDuration, UiSchemaError,
+    UiScreen, UiSnapshot, UiTextId, VisualId,
 };
 use d2s_sim::game::{GameModeKind, NormalProfileIdentity, NormalUnsupportedMechanism};
 use d2s_sim::projection::{UiProjectionScreen, WorldFacing, WorldPosition};
@@ -85,9 +90,11 @@ pub enum NormalProjectionError {
         key: DomainEntityKey,
         error: FacingError,
     },
-    /// No typed semantic animation facts were supplied for this entity. The
-    /// host refuses to fabricate a clip/frame; the underlying reason is the
-    /// authoritative typed unavailability.
+    /// The authoritative projection reported an animation unavailability reason
+    /// this bounded Normal hero mapping does not understand. The current hero
+    /// reason (`AnimationStateNotModelled`) maps to the typed client
+    /// unavailable state instead of failing; any other source reason fails
+    /// closed rather than being guessed or replaced with a pose.
     AnimationUnavailable {
         key: DomainEntityKey,
         reason: ProjectionUnavailable,
@@ -194,14 +201,17 @@ pub struct NormalEntityView {
     pub position: Position,
     pub facing: Facing,
     pub appearance: Appearance,
-    /// `Unavailable(AnimationStateNotModelled)` unless real typed semantic clip
-    /// facts were optionally supplied during projection preparation.
-    pub animation: ProjectionField<AnimState>,
+    /// Explicit typed client animation availability: the authoritative hero
+    /// maps to `Unavailable(HeroAnimationNotModelled)` unless real validated
+    /// typed semantic clip facts were supplied during projection preparation,
+    /// in which case this is `Known(state)`. Never an inferred idle pose.
+    pub animation: ClientAnimation,
 }
 
 /// Read-only inspection of the authoritative Normal view. This is available
-/// even before animation profile/asset metadata exists; publishing a full
-/// `PresentationEntity` still requires concrete typed animation facts.
+/// even before animation profile/asset metadata exists: the hero's animation
+/// is explicit typed `Unavailable(HeroAnimationNotModelled)`, which is valid
+/// first-class presentation data for publication as well as inspection.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NormalInspection {
     pub meta: NormalFrameMeta,
@@ -219,12 +229,14 @@ pub struct NormalInspection {
 /// The host does not derive animation from movement, attack state, distance,
 /// cooldown or default values. Callers may only pass actual typed semantic clip
 /// facts keyed by an existing authoritative [`DomainEntityKey`]; entries are
-/// validated (`AnimState::validate`, finite/typed fields only) and forwarded
-/// unchanged with the bounded mapping. Keys not present in the current view are
-/// rejected as [`NormalProjectionError::UnknownAnimationKey`].
+/// validated (`AnimState::validate`, finite/typed fields only) and stored as
+/// explicit `ClientAnimation::Known(state)` with the bounded mapping. Absence
+/// of facts keeps the authoritative typed unavailable state; it is never
+/// wrapped into `Known` or an idle pose. Keys not present in the current view
+/// are rejected as [`NormalProjectionError::UnknownAnimationKey`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NormalAnimationFacts {
-    states: BTreeMap<DomainEntityKey, AnimState>,
+    states: BTreeMap<DomainEntityKey, ClientAnimation>,
 }
 
 impl NormalAnimationFacts {
@@ -232,8 +244,9 @@ impl NormalAnimationFacts {
         Self::default()
     }
 
-    /// Insert validated typed semantic clip facts. A zero-duration animation is
-    /// rejected explicitly.
+    /// Insert validated typed semantic clip facts as explicit
+    /// `ClientAnimation::Known`. A zero-duration animation is rejected
+    /// explicitly rather than wrapped.
     pub fn insert(
         &mut self,
         key: DomainEntityKey,
@@ -242,11 +255,11 @@ impl NormalAnimationFacts {
         state
             .validate()
             .map_err(|_| NormalProjectionError::InvalidAnimation { key })?;
-        self.states.insert(key, state);
+        self.states.insert(key, ClientAnimation::Known(state));
         Ok(())
     }
 
-    pub fn get(&self, key: DomainEntityKey) -> Option<AnimState> {
+    pub fn get(&self, key: DomainEntityKey) -> Option<ClientAnimation> {
         self.states.get(&key).copied()
     }
 
@@ -374,9 +387,10 @@ impl fmt::Debug for NormalProjectionView<'_> {
 
 impl<'a> NormalProjectionView<'a> {
     /// Build a validated projection view from the authoritative borrow plus
-    /// caller-supplied typed semantic clip facts. Every entity must have
-    /// concrete validated animation facts; otherwise this returns
-    /// [`NormalProjectionError::AnimationUnavailable`] and nothing is mutated.
+    /// caller-supplied typed semantic clip facts. Entities with validated facts
+    /// carry explicit `ClientAnimation::Known`; entities without facts carry the
+    /// authoritative typed `ClientAnimation::Unavailable` reason and remain
+    /// valid for honest publication. Nothing is mutated.
     pub fn try_new(
         view: GameView<'a>,
         animation_facts: &NormalAnimationFacts,
@@ -386,12 +400,6 @@ impl<'a> NormalProjectionView<'a> {
         let (entity_views, actors) = collect_entity_views(&view, Some(animation_facts))?;
         let mut entities = Vec::with_capacity(entity_views.len());
         for (key, entity) in entity_views {
-            let animation = match entity.animation {
-                ProjectionField::Available(state) => state,
-                ProjectionField::Unavailable(reason) => {
-                    return Err(NormalProjectionError::AnimationUnavailable { key, reason });
-                }
-            };
             entities.push((
                 key,
                 ProjectedEntity {
@@ -399,7 +407,7 @@ impl<'a> NormalProjectionView<'a> {
                     variant: entity.appearance.variant,
                     position: entity.position,
                     facing: entity.facing,
-                    animation,
+                    animation: entity.animation,
                 },
             ));
         }
@@ -543,28 +551,22 @@ fn convert_hero(
             return Err(NormalProjectionError::FacingUnavailable { key, reason });
         }
     };
-    let source_reason = match animation {
-        ProjectionField::Unavailable(reason) => reason,
+    let source_animation = match animation {
+        ProjectionField::Unavailable(reason) => match reason {
+            ProjectionUnavailable::AnimationStateNotModelled => {
+                ClientAnimation::Unavailable(AnimationUnavailable::HeroAnimationNotModelled)
+            }
+            other => {
+                return Err(NormalProjectionError::AnimationUnavailable { key, reason: other });
+            }
+        },
         // `AnimationProjection` is intentionally uninhabited: the current
         // authoritative model cannot supply animation through it.
         ProjectionField::Available(never) => match never {},
     };
-    let animation = match facts {
-        None => ProjectionField::Unavailable(source_reason),
-        Some(facts) => match facts.get(key) {
-            Some(state) => {
-                state
-                    .validate()
-                    .map_err(|_| NormalProjectionError::InvalidAnimation { key })?;
-                ProjectionField::Available(state)
-            }
-            None => {
-                return Err(NormalProjectionError::AnimationUnavailable {
-                    key,
-                    reason: source_reason,
-                });
-            }
-        },
+    let animation = match facts.and_then(|facts| facts.get(key)) {
+        Some(animation) => animation,
+        None => source_animation,
     };
     Ok(NormalEntityView {
         key,
