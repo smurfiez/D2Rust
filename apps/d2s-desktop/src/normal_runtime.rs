@@ -1122,6 +1122,15 @@ impl NormalRuntime {
     }
 
     #[cfg(test)]
+    pub(crate) fn push_sealed_frame_for_hud_fault_test(&self, frame: Arc<PublishedFrame>) {
+        self.frame_queue
+            .lock()
+            .expect("HUD fault test locks sealed frame queue")
+            .push(frame)
+            .expect("HUD fault test queue has capacity");
+    }
+
+    #[cfg(test)]
     pub(crate) fn poison_frame_queue_for_test(&self) {
         let queue = self.frame_queue.clone();
         let _ = std::thread::spawn(move || {
@@ -2029,6 +2038,18 @@ impl NormalRuntime {
                 detail: detail.to_owned(),
             });
         }
+    }
+
+    /// Whether an existing fatal presentation latch forbids further accepted
+    /// HUD frames. The publisher uses this read-only observation to distinguish
+    /// a live-renderer/adapter `Ok(None)` fault from an ordinary no-new-frame
+    /// update and to clear stale paint before status is drawn. It never creates,
+    /// clears or replaces a controller/renderer error and never advances or
+    /// recovers any presentation state.
+    pub(crate) fn classic_hud_presentation_faulted(&self, live: &ClassicLiveRuntimeStatus) -> bool {
+        self.fault.is_some()
+            || live.error().is_some()
+            || self.adapter_shared.snapshot().latch_error.is_some()
     }
 
     /// Latch an explicit external typed HUD failure (for example a bounded

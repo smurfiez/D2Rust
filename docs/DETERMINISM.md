@@ -34,6 +34,17 @@ D2Rust must reproduce D2 Survivors mechanics, not emulate its JavaScript runtime
 
 Arithmetic precision is selected and tested per mechanic. This is not a legacy-JavaScript f64 emulation project. Any change of type, rounding mode or evaluation order on an implemented rule requires a semantic fixture and review. Platform- or toolchain-dependent transcendental functions require owned deterministic behavior before they enter authoritative state transitions.
 
+### Normal upgrade ordering arithmetic
+
+The Normal level-2 catalog foundation compares exact mathematical forms of weighted keys, without evaluating transcendental powers. Its caller-supplied gameplay samples are canonical `u32` values interpreted exactly as `u = raw / 2^32`. For weights 1, 2 and 4 respectively, the monotone keys `u^(1/w)` are compared through checked integer scores `raw^4`, `raw^2 << 64` and `raw << 96`, derived by raising the keys to their common fourth power and scaling by `2^128`. All scores fit `u128`. Equal exact scores retain the original pool order with an explicit pool-index tie break. Raw RNG generation, pool order and draw counts are not changed by this representation.
+
+This is a deliberate D2Rust numeric rule, **not a claim of source-floating-point order equivalence**. The pinned source instead computes floating-point keys, whose rounding can break mathematical ties differently. Its permutation must not be inferred from the integer result at those boundaries. The semantic fixture uses this level-2 Fire pool case:
+
+- inputs: raw draws `[65536, 0, 0, 16777216, 0, 0, 0, 0, 0, 1]`, weights `[2, 1, 1, 1, 1, 1, 1, 1, 1, 4]`;
+- exact D2Rust outcome: `[0, 3, 9]` (three exact ties), versus the pinned source's stable order `[0, 9, 3]`.
+
+The fixture records the differing outcomes rather than describing a coincident port. A later authoritative offer integration must separately review this chosen numeric ordering, preserve the sampled hand's immutable identities, and bind accepted indices/commands to that hand rather than reinterpret an index after a new roll. Native and WASM arithmetic must agree.
+
 ### Early world geometry
 
 The ordinary-world contract is in [EARLY-ENCOUNTER.md](EARLY-ENCOUNTER.md). Authoritative positions and vectors are newly implemented bounded Q16.16 integers in `d2s-model`, with explicit construction, arithmetic, normalization, and conversion guards. The raw transport coordinate representation happens to match `d2s-client-api`'s presentation coordinates, but simulation arithmetic and conversion into presentation remain separate steps.
