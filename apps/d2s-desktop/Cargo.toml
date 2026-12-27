@@ -28,12 +28,7 @@ d2s-client-api = { path = "../../crates/d2s-client-api" }
 d2s-content = { path = "../../crates/d2s-content" }
 d2s-host = { path = "../../crates/d2s-host" }
 d2s-sim = { path = "../../crates/d2s-sim" }
+d2s-classic-assets = { path = "../../crates/d2s-classic-assets" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 bevy = { version = "=0.20.1", default-features = false, features = ["x11", "wayland"] }
-
-# Test-only in-memory prepared Classic live scene fixtures (same public
-# construction helpers as the existing d2s-bevy live-scene tests). No media
-# bytes or real pack data are compiled into tests.
-[dev-dependencies]
-d2s-classic-assets = { path = "../../crates/d2s-classic-assets" }

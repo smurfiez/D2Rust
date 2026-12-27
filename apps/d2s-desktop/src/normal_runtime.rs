@@ -41,6 +41,9 @@ use bevy::prelude::Resource;
 #[cfg(test)]
 use d2s_bevy::AdapterStatus;
 use d2s_bevy::canonical_ui_text_id;
+use d2s_bevy::classic::hud::{
+    ClassicHudAcceptedFrame, ClassicHudFrameMeta, ClassicHudRuntime, ClassicHudScreenKind,
+};
 use d2s_bevy::classic::live_scene::ClassicLiveProjectileAppearance;
 use d2s_bevy::classic::visual::{ClassicFallen1Mode, ClassicHeroMode};
 use d2s_bevy::{
@@ -57,9 +60,9 @@ use d2s_content::normal_runtime::{
     NormalRuntimeError as ContentBundleError, ValidatedNormalContentBundle, normal_static_content,
 };
 use d2s_host::{
-    NormalCommandAction, NormalCommandInput, NormalHostError, NormalMoveInput,
+    NormalCombatStatus, NormalCommandAction, NormalCommandInput, NormalHostError, NormalMoveInput,
     NormalOpeningChoiceFacts, NormalOpeningOfferFacts, NormalPresentationStep, NormalSession,
-    NormalSessionError, opening_skill_title_text_id,
+    NormalSessionError, NormalStatusError, opening_skill_title_text_id,
 };
 use d2s_sim::game::{NormalFixtureOpening, NormalGameInit, NormalStagedFixture};
 use d2s_sim::monster::{MonsterId, MonsterKind};
@@ -69,6 +72,15 @@ use d2s_sim::normal_world::StagedSpawnRequest;
 use d2s_sim::opening::OpeningSkill;
 use d2s_sim::projection::{UiRevision, WorldFacing, WorldPosition};
 use d2s_sim::{CommandId, SessionId};
+
+// Declared as a child module of the runtime adapter so the new typed HUD
+// mapping/adapter lives in its own file without editing the integration-owned
+// entrypoint module declarations; the frontend reaches it through the typed
+// `NormalRuntime` methods below.
+#[path = "normal_hud.rs"]
+pub(crate) mod normal_hud;
+
+use self::normal_hud::{classic_hud_accepted_frame, classic_hud_frame_meta};
 /// Honest product identity shown in the window title and console diagnostics.
 pub const PROTOTYPE_LABEL: &str = "bounded staged Normal prototype";
 /// Base native window title before dynamic status is appended.
@@ -357,6 +369,25 @@ pub enum NormalRuntimeError {
     },
     InvalidMovement(MovementError),
     Adapter(ClientAdapterError),
+    CombatStatus(NormalStatusError),
+    CombatStatusIdentity {
+        snapshot: PresentSnapshotId,
+    },
+    // Constructed by the typed HUD adapter seam and its unit tests; the
+    // frontend wiring (owned separately) reaches these through the runtime.
+    #[allow(dead_code)]
+    Hud {
+        detail: String,
+    },
+    #[allow(dead_code)]
+    HudRuntime {
+        detail: String,
+    },
+    #[allow(dead_code)]
+    HudIdentity {
+        snapshot: PresentSnapshotId,
+        reason: &'static str,
+    },
     Renderer {
         detail: String,
     },
@@ -398,6 +429,11 @@ impl NormalRuntimeError {
             Self::UiRevisionInvalid { .. } => "NORMAL_UI_REVISION_INVALID",
             Self::InvalidMovement(_) => "NORMAL_INVALID_MOVEMENT",
             Self::Adapter(_) => "NORMAL_ADAPTER_ERROR",
+            Self::CombatStatus(_) => "NORMAL_COMBAT_STATUS_ERROR",
+            Self::CombatStatusIdentity { .. } => "NORMAL_COMBAT_STATUS_IDENTITY",
+            Self::Hud { .. } => "NORMAL_HUD_ERROR",
+            Self::HudRuntime { .. } => "NORMAL_HUD_RUNTIME_ERROR",
+            Self::HudIdentity { .. } => "NORMAL_HUD_IDENTITY_ERROR",
             Self::Renderer { .. } => "NORMAL_RENDERER_ERROR",
             Self::RendererOutOfSync { .. } => "NORMAL_RENDERER_OUT_OF_SYNC",
         }
@@ -528,6 +564,24 @@ impl std::fmt::Display for NormalRuntimeError {
                 write!(f, "keyboard movement input is invalid: {error}")
             }
             Self::Adapter(error) => write!(f, "sealed presentation frame adapter failed: {error}"),
+            Self::CombatStatus(error) => {
+                write!(f, "bounded Normal combat status failed: {error}")
+            }
+            Self::CombatStatusIdentity { snapshot } => write!(
+                f,
+                "bounded Normal combat status has no matching sealed publication for accepted snapshot {snapshot:?}"
+            ),
+            Self::Hud { detail } => write!(f, "bounded Classic HUD frame rejected: {detail}"),
+            Self::HudRuntime { detail } => {
+                write!(
+                    f,
+                    "bounded Classic HUD runtime rejected the frame: {detail}"
+                )
+            }
+            Self::HudIdentity { snapshot, reason } => write!(
+                f,
+                "bounded Classic HUD frame identity drift at snapshot {snapshot:?}: {reason}"
+            ),
             Self::Renderer { detail } => {
                 write!(f, "classic live scene rejected presentation: {detail}")
             }
@@ -594,6 +648,14 @@ pub struct NormalUiModel {
     pub accepted_snapshot: Option<PresentSnapshotId>,
     pub screen_class: Option<UiScreenClass>,
     pub error_description: Option<String>,
+    /// Whether the bounded Classic HUD frame for the accepted snapshot is
+    /// actually installed in the live [`ClassicHudRuntime`] (false for the
+    /// legacy no-HUD [`NormalRuntime::ui_model`] diagnostics path).
+    pub hud_ready: bool,
+    /// True when an accepted UI exists with no fault but its bounded Classic
+    /// HUD frame is not yet installed (queued/pending or cleared). Readiness
+    /// stays false until the actual frame is installed.
+    pub hud_pending: bool,
 }
 
 /// Bounded shared sealed-frame queue handle. The same `Arc<Mutex<...>>` is held
@@ -662,6 +724,12 @@ impl ClassicLiveMotionCursor for SharedMotionCursor {
 struct PresentedMeta {
     tick_raw: u64,
     opening: NormalOpeningOfferFacts,
+    /// Validated read-only status captured from the *same* immutable
+    /// authoritative borrow as the sealed frame at publication time. This copy
+    /// is the only status source for the corresponding accepted HUD frame;
+    /// the current controller view is never read later to build it.
+    #[allow(dead_code)]
+    combat_status: NormalCombatStatus,
 }
 
 #[derive(Clone, Debug)]
@@ -729,6 +797,7 @@ pub struct NormalRuntime {
     queue_poisoned: Arc<AtomicBool>,
     keyframe_request_pending: Arc<AtomicBool>,
     presented: BTreeMap<PresentSnapshotId, PresentedMeta>,
+    hud_expected_meta: Option<ClassicHudFrameMeta>,
     input: InputState,
     next_command_id_raw: u64,
     fault: Option<NormalRuntimeError>,
@@ -779,7 +848,7 @@ impl NormalRuntime {
     ) -> Result<Self, NormalRuntimeError> {
         let session_id = SessionId::new(PROTOTYPE_SESSION_ID)
             .map_err(|_| NormalRuntimeError::InvalidSessionId)?;
-        let session = NormalSession::new_staged(
+        let mut session = NormalSession::new_staged(
             NormalGameInit::fresh_start(seed, session_id),
             content.base_manifest(),
             content.opening_manifest(),
@@ -787,6 +856,12 @@ impl NormalRuntime {
             fixture,
         )
         .map_err(NormalRuntimeError::SessionInit)?;
+        // Explicit same-publication bounded combat-status opt-in. Failure is
+        // typed and leaves the constructed session's authority/timing
+        // untouched; no app or placeholder status is created.
+        session
+            .enable_bounded_combat_status_presentation()
+            .map_err(NormalRuntimeError::CombatStatus)?;
         let frame_queue = BoundedSealedFrameQueue::new(PROTOTYPE_QUEUE_CAPACITY).map_err(|e| {
             NormalRuntimeError::QueueConfig {
                 detail: e.to_string(),
@@ -816,6 +891,7 @@ impl NormalRuntime {
             queue_poisoned,
             keyframe_request_pending,
             presented: BTreeMap::new(),
+            hud_expected_meta: None,
             input: InputState::default(),
             next_command_id_raw: 1,
             fault: None,
@@ -1269,6 +1345,7 @@ impl NormalRuntime {
     fn publish_step(
         &mut self,
         step: &NormalPresentationStep,
+        combat_status: NormalCombatStatus,
     ) -> Result<PresentSnapshotId, NormalRuntimeError> {
         let motion = Self::motion_sidecar_from_step(step)?;
         let snapshot = Self::base_snapshot_from_step(step);
@@ -1278,6 +1355,7 @@ impl NormalRuntime {
             PresentedMeta {
                 tick_raw: step.tick().0,
                 opening: step.opening_offer().clone(),
+                combat_status,
             },
         );
         self.prune_presented();
@@ -1499,7 +1577,38 @@ impl NormalRuntime {
         let had_between_tick = advance.between_tick.is_some();
         let mut published_snapshot = None;
         if let Some(step) = advance.presentation.as_ref() {
-            match self.publish_step(step) {
+            // The opted-in session retains its bounded companion for exactly
+            // this publication. It is accepted only when it is the identical
+            // sealed frame/identity/tick/status pair returned for this window;
+            // an older "latest" companion can never be paired with a newer
+            // step and the current controller is never consulted here.
+            let (identity_ok, paired_status) = match self.session.latest_combat_presentation() {
+                Some(companion) => {
+                    let step_header = step.frame().header();
+                    let companion_header = companion.frame().header();
+                    let ok = std::sync::Arc::ptr_eq(companion.frame(), step.frame())
+                        && companion.snapshot() == step.snapshot()
+                        && companion.tick() == step.tick()
+                        && companion.presentation().snapshot() == step.snapshot()
+                        && companion.presentation().tick() == step.tick()
+                        && companion_header.snapshot == step_header.snapshot
+                        && companion_header.tick == step_header.tick;
+                    (ok, Some(*companion.status()))
+                }
+                None => (false, None),
+            };
+            let snapshot = Self::base_snapshot_from_step(step);
+            if !identity_ok {
+                let error = NormalRuntimeError::CombatStatusIdentity { snapshot };
+                self.set_fault(error.clone());
+                return Err(error);
+            }
+            let Some(combat_status) = paired_status else {
+                let error = NormalRuntimeError::CombatStatusIdentity { snapshot };
+                self.set_fault(error.clone());
+                return Err(error);
+            };
+            match self.publish_step(step, combat_status) {
                 Ok(snapshot) => published_snapshot = Some(snapshot),
                 Err(error) => {
                     self.set_fault(error.clone());
@@ -1905,13 +2014,198 @@ impl NormalRuntime {
         }
     }
 
+    /// Observe the bounded Classic HUD runtime's latched error (if any) and
+    /// latch it as the explicit typed [`NormalRuntimeError::HudRuntime`] fault.
+    /// The foundation only stores its typed apply/anchor error as diagnostic
+    /// text in `last_error`; this wrapper preserves that text and makes the
+    /// halt visible/typed instead of swallowing it. Never marks readiness.
+    #[allow(dead_code)]
+    pub fn observe_classic_hud(&mut self, hud: &ClassicHudRuntime) {
+        if self.fault.is_some() {
+            return;
+        }
+        if let Some(detail) = hud.last_error() {
+            self.set_fault(NormalRuntimeError::HudRuntime {
+                detail: detail.to_owned(),
+            });
+        }
+    }
+
+    /// Latch an explicit external typed HUD failure (for example a bounded
+    /// inbox push failure reported by the frontend's classic HUD system). The
+    /// first fatal fault is preserved; readiness can never claim a HUD frame.
+    #[allow(dead_code)]
+    pub fn latch_classic_hud_error(&mut self, error: NormalRuntimeError) {
+        self.set_fault(error);
+    }
+
+    /// Accepted snapshot whose bounded Classic HUD frame is actually installed
+    /// and coherent in `hud`: the foundation accepted the exact expected frame
+    /// metadata, holds the matching prepared plan, has no latched error, and a
+    /// non-empty screen owns its root and real page assets (an explicitly
+    /// empty Pause/None screen owns no root/paint assets). Returns `None` on
+    /// any runtime fault, pending/queued frame, cleared HUD or mismatch.
+    pub fn classic_hud_installed_snapshot(
+        &self,
+        hud: &ClassicHudRuntime,
+    ) -> Option<PresentSnapshotId> {
+        if self.fault.is_some() {
+            return None;
+        }
+        let expected = self.hud_expected_meta?;
+        if hud.last_error().is_some() {
+            return None;
+        }
+        if hud.last_accepted() != Some(expected) {
+            return None;
+        }
+        let plan = hud.current_plan()?;
+        if plan.meta != expected {
+            return None;
+        }
+        let installed = match plan.screen {
+            ClassicHudScreenKind::PlayingHud | ClassicHudScreenKind::OpeningFirstHand => {
+                !plan.paint.is_empty() && hud.root_entity().is_some() && hud.page_assets().is_some()
+            }
+            ClassicHudScreenKind::PausedEmpty | ClassicHudScreenKind::HiddenEmpty => {
+                plan.paint.is_empty() && hud.root_entity().is_none()
+            }
+        };
+        installed.then_some(expected.snapshot())
+    }
+
+    /// Typed read-only HUD frame getter for the frontend's ordered HUD stage.
+    ///
+    /// Returns `Ok(Some(frame))` only after the adapter fully accepted the
+    /// frame, the live Classic scene is actively rendering that exact accepted
+    /// snapshot, a same-publication combat-status copy exists for it, and the
+    /// frame meta/UI revision/screen/offer structure validates. It reads the
+    /// adapter-accepted `UiSnapshotView` only (never pending/raw UI), records
+    /// the expected frame metadata, and returns `Ok(None)` when no new frame is
+    /// needed (or the runtime is already faulted). Any invalid/mismatched
+    /// state latches a typed [`NormalRuntimeError`], returns `Err`, and the
+    /// caller is expected to clear the bounded HUD; readiness stays false.
+    ///
+    /// This method never pushes to an inbox, touches Bevy assets/entities or
+    /// spawns a camera; the frontend owns those presentation steps.
+    #[allow(dead_code)]
+    pub fn classic_hud_frame_for_accepted(
+        &mut self,
+        live: &ClassicLiveRuntimeStatus,
+        hud: &ClassicHudRuntime,
+    ) -> Result<Option<ClassicHudAcceptedFrame>, NormalRuntimeError> {
+        if self.fault.is_some() {
+            return Ok(None);
+        }
+        if let Some(detail) = hud.last_error() {
+            let error = NormalRuntimeError::HudRuntime {
+                detail: detail.to_owned(),
+            };
+            self.set_fault(error.clone());
+            return Err(error);
+        }
+        if live.error().is_some() {
+            // The existing renderer observer latches the typed live error;
+            // never build a HUD frame for a failed/stale live scene.
+            return Ok(None);
+        }
+        let adapter = self.adapter_shared.snapshot();
+        if adapter.latch_error.is_some()
+            || adapter.needs_keyframe
+            || adapter.recovery_request_outstanding
+        {
+            return Ok(None);
+        }
+        let Some(accepted) = adapter.accepted_snapshot else {
+            return Ok(None);
+        };
+        let Some(ui) = adapter.last_ui else {
+            return Ok(None);
+        };
+        let Some(active) = live.active() else {
+            return Ok(None);
+        };
+        if active.snapshot != accepted {
+            return Ok(None);
+        }
+        let Some(meta) = self.presented.get(&accepted).cloned() else {
+            let error = NormalRuntimeError::CombatStatusIdentity { snapshot: accepted };
+            self.set_fault(error.clone());
+            return Err(error);
+        };
+        let hud_meta = match classic_hud_frame_meta(accepted, meta.tick_raw, ui.revision) {
+            Ok(meta) => meta,
+            Err(error) => {
+                let error = NormalRuntimeError::Hud {
+                    detail: error.to_string(),
+                };
+                self.set_fault(error.clone());
+                return Err(error);
+            }
+        };
+        if let Some(last) = self.hud_expected_meta
+            && let Err(reason) = classic_hud_meta_transition(last, hud_meta)
+        {
+            let error = NormalRuntimeError::HudIdentity {
+                snapshot: accepted,
+                reason,
+            };
+            self.set_fault(error.clone());
+            return Err(error);
+        }
+        if self.hud_expected_meta == Some(hud_meta)
+            && self.classic_hud_installed_snapshot(hud) == Some(accepted)
+        {
+            return Ok(None);
+        }
+        let frame =
+            match classic_hud_accepted_frame(hud_meta, &meta.combat_status, ui, &meta.opening) {
+                Ok(frame) => frame,
+                Err(error) => {
+                    let error = NormalRuntimeError::Hud {
+                        detail: error.to_string(),
+                    };
+                    self.set_fault(error.clone());
+                    return Err(error);
+                }
+            };
+        self.hud_expected_meta = Some(hud_meta);
+        Ok(Some(frame))
+    }
+
     /// Compute the typed UI model and diagnostics from the accepted frame UI
     /// and the actual live-scene status. This is also the observer that halts
-    /// advancement when the renderer reports a sticky error.
+    /// advancement when the renderer reports a sticky error. Legacy no-HUD
+    /// diagnostics path; the integrated app calls [`Self::ui_model_with_hud`]
+    /// so readiness also requires the actual installed bounded HUD frame.
     pub fn ui_model(&mut self, live: &ClassicLiveRuntimeStatus) -> NormalUiModel {
+        self.ui_model_internal(live, None)
+    }
+
+    /// Compute the typed UI model with the bounded Classic HUD readiness gate:
+    /// `ready` additionally requires the actual accepted HUD frame to be
+    /// installed and anchored to the accepted snapshot in `hud`. While the
+    /// frame is queued/pending or the HUD was cleared, readiness is false and
+    /// the model carries the explicit pending marker.
+    #[allow(dead_code)]
+    pub fn ui_model_with_hud(
+        &mut self,
+        live: &ClassicLiveRuntimeStatus,
+        hud: &ClassicHudRuntime,
+    ) -> NormalUiModel {
+        self.observe_classic_hud(hud);
+        self.ui_model_internal(live, Some(hud))
+    }
+
+    fn ui_model_internal(
+        &mut self,
+        live: &ClassicLiveRuntimeStatus,
+        hud: Option<&ClassicHudRuntime>,
+    ) -> NormalUiModel {
         self.observe_renderer(live);
         let status = self.adapter_shared.snapshot();
         let accepted = status.accepted_snapshot;
+        let hud_installed = hud.and_then(|hud| self.classic_hud_installed_snapshot(hud));
         let mut ready = false;
         let mut screen_class = None;
         let mut error_description = None;
@@ -2063,8 +2357,13 @@ impl NormalRuntime {
                 body = format!("ERROR {}: {}", fault.code(), fault);
                 false
             };
+            let hud_requirement_ok = match hud {
+                Some(_) => hud_installed == Some(snapshot),
+                None => true,
+            };
             if self.fault.is_none()
                 && screen_ready
+                && hud_requirement_ok
                 && let Some(info) = live.active()
             {
                 ready = info.snapshot == snapshot
@@ -2078,6 +2377,8 @@ impl NormalRuntime {
                 "awaiting first validated presentation frame and loaded classic scene".to_string();
         }
 
+        let hud_ready = hud.is_some() && accepted.is_some() && hud_installed == accepted;
+        let hud_pending = hud.is_some() && accepted.is_some() && self.fault.is_none() && !hud_ready;
         let ready_text = if ready { "READY" } else { "LOADING/HALTED" };
         let mut title = format!(
             "{PROTOTYPE_WINDOW_TITLE} | {ready_text} | {body} | keys: WASD/Arrows move, 1/2/3 pick opening card, Esc pause/resume | {PROTOTYPE_LABEL}, not full Act I or complete classic HUD"
@@ -2087,9 +2388,15 @@ impl NormalRuntime {
         {
             title.push_str(&format!(" | NOTE {}: {}", visible.code(), visible));
         }
+        if hud_pending {
+            title.push_str(" | HUD unavailable pending (NORMAL_HUD_PENDING)");
+        }
         let mut console_line = format!(
             "{PROTOTYPE_WINDOW_TITLE} | ready={ready} | accepted={accepted:?} | screen={screen_class:?} | {body}"
         );
+        if hud_pending {
+            console_line.push_str(" | hud=pending");
+        }
         if let Some(error) = &error_description {
             console_line.push_str(&format!(" | error={error}"));
         } else if let Some(visible) = &self.visible_error {
@@ -2105,6 +2412,8 @@ impl NormalRuntime {
             accepted_snapshot: accepted,
             screen_class,
             error_description,
+            hud_ready,
+            hud_pending,
         };
         #[cfg(test)]
         {
@@ -2119,6 +2428,44 @@ impl NormalRuntime {
             .map(|meta| meta.tick_raw)
             .unwrap_or_else(|| self.session.view().tick().get())
     }
+}
+
+/// Monotonic accepted-HUD frame metadata transition guard matching the
+/// foundation's frame identity contract within one session: a generation may
+/// never regress, and within one generation the snapshot sequence, tick and
+/// UI revision may not regress (same sequence with a different tick/revision
+/// is an identity conflict). Session changes are accepted as a fresh identity.
+#[allow(dead_code)]
+fn classic_hud_meta_transition(
+    last: ClassicHudFrameMeta,
+    next: ClassicHudFrameMeta,
+) -> Result<(), &'static str> {
+    let last_snapshot = last.snapshot();
+    let next_snapshot = next.snapshot();
+    if last_snapshot.session != next_snapshot.session {
+        return Ok(());
+    }
+    if next_snapshot.generation < last_snapshot.generation {
+        return Err("HUD snapshot generation regressed");
+    }
+    if next_snapshot.generation != last_snapshot.generation {
+        return Ok(());
+    }
+    if next_snapshot.seq < last_snapshot.seq {
+        return Err("HUD snapshot sequence regressed");
+    }
+    if next.tick().0 < last.tick().0 {
+        return Err("HUD tick regressed");
+    }
+    if next.ui_revision() < last.ui_revision() {
+        return Err("HUD UI revision regressed");
+    }
+    if next_snapshot.seq == last_snapshot.seq
+        && (next.tick() != last.tick() || next.ui_revision() != last.ui_revision())
+    {
+        return Err("same HUD snapshot sequence with different tick or UI revision");
+    }
+    Ok(())
 }
 
 /// Map the paired authoritative motion stage to the bounded staged-art hero
@@ -2592,6 +2939,227 @@ mod tests {
         };
         assert_eq!(level.offer, d2s_sim::game::LevelUpOffer::OpeningFirstPick);
         assert!(opening_choices_match_level(&choices, &level.cards));
+    }
+
+    #[test]
+    fn bounded_status_opt_in_pairs_each_publication_with_same_window_status() {
+        use d2s_sim::game::PlayState;
+
+        let mut runtime = NormalRuntime::new(DEFAULT_PROTOTYPE_SEED).expect("fresh runtime");
+        assert!(
+            runtime.session.bounded_combat_status_presentation_enabled(),
+            "NormalRuntime opts into bounded status presentation at startup"
+        );
+        let awaiting = ClassicLiveRuntimeStatus::default();
+
+        // Tick-0 keyframe publication carries the validated initial status.
+        let tick0 = runtime
+            .advance_frame(0.0, &awaiting)
+            .expect("tick-0 window");
+        let snapshot0 = tick0.published_snapshot.expect("tick-0 publication");
+        let meta0 = runtime.presented.get(&snapshot0).cloned().expect("meta0");
+        assert_eq!(meta0.tick_raw, 0);
+        let host0 = d2s_host::normal_combat_status(&runtime.session.view())
+            .expect("validated host status at tick 0");
+        assert_eq!(meta0.combat_status, host0);
+        assert_eq!(meta0.combat_status.skill().known_skill(), None);
+
+        // Tick 1 opens the canonical first hand.
+        let opening = runtime
+            .advance_frame(1.0 / 30.0, &awaiting)
+            .expect("opening tick window");
+        let snapshot_opening = opening.published_snapshot.expect("opening publication");
+        let meta_opening = runtime
+            .presented
+            .get(&snapshot_opening)
+            .cloned()
+            .expect("opening meta");
+        assert_eq!(meta_opening.tick_raw, 1);
+        let host_opening = d2s_host::normal_combat_status(&runtime.session.view())
+            .expect("validated host status at opening tick");
+        assert_eq!(meta_opening.combat_status, host_opening);
+
+        // Pick the actual displayed middle card through canonical typed input.
+        let chosen_skill = match runtime.session.view().state() {
+            PlayState::LevelUp(level) => {
+                assert_eq!(level.offer, d2s_sim::game::LevelUpOffer::OpeningFirstPick);
+                level.cards[1].skill
+            }
+            other => panic!("expected opening LevelUp, got {other:?}"),
+        };
+        let revision =
+            UiRevision::new(runtime.session.view().ui_revision().get()).expect("revision");
+        runtime
+            .enqueue_input_for_test(NormalCommandInput::new(
+                CommandId::new(1).expect("command id"),
+                Some(revision),
+                NormalCommandAction::PickOpeningCard {
+                    skill: chosen_skill,
+                },
+            ))
+            .expect("admit actual opening pick");
+
+        // Zero-second between-tick pick publishes a new snapshot at the same
+        // authoritative tick with the newly known skill status.
+        let pick = runtime.advance_frame(0.0, &awaiting).expect("pick window");
+        let snapshot_pick = pick.published_snapshot.expect("pick publication");
+        let meta_pick = runtime
+            .presented
+            .get(&snapshot_pick)
+            .cloned()
+            .expect("pick meta");
+        assert_eq!(meta_pick.tick_raw, 1);
+        assert_eq!(
+            meta_pick.combat_status.skill().known_skill(),
+            Some(chosen_skill)
+        );
+        let host_pick = d2s_host::normal_combat_status(&runtime.session.view())
+            .expect("validated host status at pick");
+        assert_eq!(meta_pick.combat_status, host_pick);
+
+        // Tick 2 auto-casts the known skill; the same-window status has the
+        // real positive cooldown.
+        let tick2 = runtime
+            .advance_frame(1.0 / 30.0, &awaiting)
+            .expect("autocast tick window");
+        let snapshot2 = tick2.published_snapshot.expect("tick-2 publication");
+        let meta2 = runtime.presented.get(&snapshot2).cloned().expect("meta2");
+        assert_eq!(meta2.tick_raw, 2);
+        let cooldown2 = meta2
+            .combat_status
+            .skill()
+            .cooldown()
+            .expect("known skill cooldown at tick 2");
+        assert!(cooldown2.remaining_units() > 0);
+        assert!(!cooldown2.ready());
+        let host2 = d2s_host::normal_combat_status(&runtime.session.view())
+            .expect("validated host status at tick 2");
+        assert_eq!(meta2.combat_status, host2);
+
+        // Tick 3 advances the controller's cooldown further. The stored tick-2
+        // metadata must still carry the tick-2 status copy, not a later read of
+        // the current controller; the older opening/tick-0 copies remain
+        // unlearned.
+        let tick3 = runtime
+            .advance_frame(1.0 / 30.0, &awaiting)
+            .expect("next tick window");
+        let snapshot3 = tick3.published_snapshot.expect("tick-3 publication");
+        let meta3 = runtime.presented.get(&snapshot3).cloned().expect("meta3");
+        let cooldown3 = meta3
+            .combat_status
+            .skill()
+            .cooldown()
+            .expect("known skill cooldown at tick 3");
+        assert!(
+            cooldown3.remaining_units() < cooldown2.remaining_units()
+                || (cooldown3.ready() && !cooldown2.ready())
+        );
+        let host3 = d2s_host::normal_combat_status(&runtime.session.view())
+            .expect("validated host status at tick 3");
+        assert_eq!(meta3.combat_status, host3);
+        assert_ne!(meta2.combat_status, host3);
+        assert_eq!(
+            runtime
+                .presented
+                .get(&snapshot2)
+                .expect("stored tick-2 meta")
+                .combat_status,
+            meta2.combat_status,
+            "tick-2 presented status copy is immutable after later ticks"
+        );
+        assert_eq!(
+            runtime
+                .presented
+                .get(&snapshot0)
+                .expect("stored tick-0 meta")
+                .combat_status
+                .skill()
+                .known_skill(),
+            None,
+            "tick-0 presented status never mutates into the later known skill"
+        );
+        assert_eq!(
+            meta2.combat_status.mana().current(),
+            meta2.combat_status.mana().max(),
+            "full mana globe is never invented as consumed"
+        );
+        assert_eq!(meta2.combat_status.life().current_half(), 160);
+        assert_eq!(meta2.combat_status.life().max_half(), 160);
+        assert_eq!(meta2.combat_status.life().shown().current, 80);
+        assert_eq!(meta2.combat_status.life().shown().max, 80);
+    }
+
+    #[test]
+    fn classic_hud_meta_transition_guards_identity_drift() {
+        let meta = |seq: u64, tick: u64, revision: u64| {
+            ClassicHudFrameMeta::new(
+                PresentSnapshotId::new(PresentSessionId(1), PresentGenerationId(1), seq),
+                PresentTick(tick),
+                revision,
+            )
+            .expect("valid meta")
+        };
+        let base = meta(5, 4, 3);
+        assert!(classic_hud_meta_transition(base, meta(5, 4, 3)).is_ok());
+        assert!(classic_hud_meta_transition(base, meta(6, 5, 4)).is_ok());
+        // Between-tick pick: sequence and revision advance at the same tick.
+        assert!(classic_hud_meta_transition(base, meta(6, 4, 4)).is_ok());
+        // Same snapshot sequence with different tick/revision is drift.
+        assert!(classic_hud_meta_transition(base, meta(5, 5, 3)).is_err());
+        assert!(classic_hud_meta_transition(base, meta(5, 4, 4)).is_err());
+        // Sequence, tick and revision may never regress in one generation.
+        assert!(classic_hud_meta_transition(base, meta(4, 4, 3)).is_err());
+        assert!(classic_hud_meta_transition(base, meta(6, 3, 4)).is_err());
+        assert!(classic_hud_meta_transition(base, meta(6, 5, 2)).is_err());
+        // A new generation/session is accepted as a fresh identity.
+        let next_gen = ClassicHudFrameMeta::new(
+            PresentSnapshotId::new(PresentSessionId(1), PresentGenerationId(2), 1),
+            PresentTick(0),
+            0,
+        )
+        .expect("valid next-generation meta");
+        assert!(classic_hud_meta_transition(base, next_gen).is_ok());
+        let next_session = ClassicHudFrameMeta::new(
+            PresentSnapshotId::new(PresentSessionId(2), PresentGenerationId(1), 1),
+            PresentTick(0),
+            0,
+        )
+        .expect("valid next-session meta");
+        assert!(classic_hud_meta_transition(base, next_session).is_ok());
+    }
+
+    #[test]
+    fn hud_readiness_is_false_until_actual_installed_frame_and_on_typed_fault() {
+        let mut runtime = NormalRuntime::new(DEFAULT_PROTOTYPE_SEED).expect("fresh runtime");
+        let hud = ClassicHudRuntime::new();
+        let live = ClassicLiveRuntimeStatus::default();
+        assert_eq!(runtime.classic_hud_installed_snapshot(&hud), None);
+        assert!(
+            runtime
+                .classic_hud_frame_for_accepted(&live, &hud)
+                .expect("no accepted frame is not a fault")
+                .is_none()
+        );
+        let model = runtime.ui_model_with_hud(&live, &hud);
+        assert!(!model.ready);
+        assert!(!model.hud_ready);
+        assert!(!model.hud_pending);
+
+        // A typed HUD runtime failure latches a visible code and never claims
+        // readiness or an installed HUD snapshot.
+        runtime.latch_classic_hud_error(NormalRuntimeError::HudRuntime {
+            detail: "foundation HUD apply rejected".to_string(),
+        });
+        assert_eq!(
+            runtime.fault.as_ref().map(|error| error.code()),
+            Some("NORMAL_HUD_RUNTIME_ERROR")
+        );
+        assert_eq!(runtime.classic_hud_installed_snapshot(&hud), None);
+        let model = runtime.ui_model_with_hud(&live, &hud);
+        assert!(!model.ready);
+        assert!(!model.hud_ready);
+        assert!(!model.hud_pending);
+        assert!(model.title.contains("NORMAL_HUD_RUNTIME_ERROR"));
     }
 
     #[test]

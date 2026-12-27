@@ -4371,6 +4371,10 @@ fn spawn_prepared_hud(
         .spawn((
             ClassicHudRoot,
             ClassicHudMarker,
+            // Visibility's required components install the inherited/view
+            // visibility expected by Bevy's parent validator and propagation
+            // systems on every real HUD child before their first update.
+            Visibility::default(),
             root_transform,
             root_global,
         ))

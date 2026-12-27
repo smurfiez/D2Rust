@@ -3,8 +3,11 @@
 //! Exactly one `ClassicLiveScenePlugin` owns the camera/floor/sprite scene and
 //! the single bounded drain of `PresentationFrameSource` + shared motion
 //! sidecars. The static `ClassicPresentationPlugin` / colored-square fallback
-//! and the static probe `ClassicScenePlugin` are never composed here. The app
-//! does not add a `FixedUpdate` simulation loop; each `Update` supplies the
+//! and the static probe `ClassicScenePlugin` are never composed here. One
+//! `ClassicHudPlugin` consumes the real source UI pack and follows that same
+//! camera; it never creates another camera or reports ready from scene metadata
+//! without a matching accepted HUD plan. The app does not add a `FixedUpdate`
+//! simulation loop; each `Update` supplies the
 //! actual `Time<Virtual>` frame seconds to `NormalSession::advance_window`
 //! through [`NormalRuntime::advance_frame`]. Input edges are processed in a
 //! system ordered before the advance, and window title/console diagnostics are
@@ -19,20 +22,40 @@ use bevy::prelude::*;
 use bevy::time::{TimeUpdateStrategy, Virtual};
 use bevy::window::{PrimaryWindow, WindowResolution};
 
+use d2s_bevy::classic::hud::{
+    ClassicHudOverlayAnchor, ClassicHudPlugin, ClassicHudRuntime, ClassicHudSystems,
+};
+#[cfg(test)]
+use d2s_bevy::prepare_classic_live_scene;
 use d2s_bevy::{
     ClassicLiveScenePlugin, ClassicLiveSceneProfile, ClassicLiveSceneSystems,
-    PreparedClassicLiveScene, prepare_classic_live_scene,
+    PreparedClassicLiveScene, prepare_classic_live_scene_from_pack,
 };
+use d2s_classic_assets::LocalClassicPack;
+use d2s_classic_assets::ui::ClassicUiAssets;
 
 use crate::normal_runtime::{
     NormalRuntime, NormalStartupError, PROTOTYPE_WINDOW_TITLE, PrototypeKey,
     prototype_projectile_appearance, prototype_scene_profile,
 };
 
+#[path = "normal_hud_visuals.rs"]
+mod normal_hud_visuals;
+use normal_hud_visuals::install_normal_hud_graphics;
+
 /// Validated startup products produced before any Bevy app/window exists.
 pub struct PreparedNormalStartup {
-    pub runtime: NormalRuntime,
+    pub runtime: PreparedNormalRuntime,
     pub prepared: PreparedClassicLiveScene,
+}
+
+/// The unchanged desktop entrypoint passes this value directly into native app
+/// construction. It pairs the logic-owned runtime with independently validated
+/// Classic UI source assets; no filesystem path or ambient global is consulted
+/// later while Bevy is running.
+pub struct PreparedNormalRuntime {
+    runtime: NormalRuntime,
+    hud_assets: ClassicUiAssets,
 }
 
 /// Validate verified Normal content/session and the real Classic pack/provenance
@@ -44,9 +67,34 @@ pub fn prepare_normal_startup(
     seed: u32,
 ) -> Result<PreparedNormalStartup, NormalStartupError> {
     let runtime = NormalRuntime::new(seed).map_err(NormalStartupError::Normal)?;
-    let prepared = prepare_classic_live_scene(pack_root, provenance)
-        .map_err(NormalStartupError::ClassicLive)?;
-    Ok(PreparedNormalStartup { runtime, prepared })
+    // One verified reader supplies both the existing live scene and the exact
+    // bounded UI loader. There is no parallel pack-root enumeration, source
+    // fallback, or metadata-only HUD startup path.
+    let pack = LocalClassicPack::open(pack_root, provenance)
+        .map_err(|error| hud_prepare_error(format!("CLASSIC_UI_PACK_OPEN_ERROR: {error}")))?;
+    let hud_assets = ClassicUiAssets::from_reader_default(&pack)
+        .map_err(|error| hud_prepare_error(format!("CLASSIC_UI_ASSET_LOAD_ERROR: {error}")))?;
+    println!(
+        "[d2s-normal-hud] validated source UI manifest={} manifest_bytes={} manifest_sha256={}",
+        hud_assets.manifest_path(),
+        hud_assets.manifest_source_byte_len(),
+        hud_assets.manifest_source_sha256_hex(),
+    );
+    let prepared =
+        prepare_classic_live_scene_from_pack(pack).map_err(NormalStartupError::ClassicLive)?;
+    Ok(PreparedNormalStartup {
+        runtime: PreparedNormalRuntime {
+            runtime,
+            hud_assets,
+        },
+        prepared,
+    })
+}
+
+fn hud_prepare_error(reason: String) -> NormalStartupError {
+    NormalStartupError::ClassicLive(d2s_bevy::ClassicLiveSceneError::InvalidPreparedScene {
+        reason,
+    })
 }
 
 /// Named ordered system sets for the app-side Normal pipeline.
@@ -106,10 +154,20 @@ fn add_normal_runtime_systems(app: &mut App) {
 /// the restricted Bevy feature set from `d2s-bevy`, the real
 /// `ClassicLiveScenePlugin` live scene, and one frame consumer.
 pub fn build_normal_runtime_app(
-    runtime: NormalRuntime,
+    runtime: PreparedNormalRuntime,
     prepared: PreparedClassicLiveScene,
 ) -> Result<App, NormalStartupError> {
-    build_normal_app_with_plugins(runtime, prepared, prototype_scene_profile(), false)
+    let PreparedNormalRuntime {
+        runtime,
+        hud_assets,
+    } = runtime;
+    build_normal_app_with_optional_hud(
+        runtime,
+        prepared,
+        prototype_scene_profile(),
+        false,
+        Some(hud_assets),
+    )
 }
 
 /// Build a headless app using the same runtime systems and the real
@@ -124,12 +182,29 @@ pub fn build_normal_headless_app(
     build_normal_app_with_plugins(runtime, prepared, prototype_scene_profile(), true)
 }
 
+#[cfg(test)]
 fn build_normal_app_with_plugins(
-    mut runtime: NormalRuntime,
+    runtime: NormalRuntime,
     prepared: PreparedClassicLiveScene,
     profile: ClassicLiveSceneProfile,
     headless: bool,
 ) -> Result<App, NormalStartupError> {
+    build_normal_app_with_optional_hud(runtime, prepared, profile, headless, None)
+}
+
+fn build_normal_app_with_optional_hud(
+    mut runtime: NormalRuntime,
+    prepared: PreparedClassicLiveScene,
+    profile: ClassicLiveSceneProfile,
+    headless: bool,
+    hud_assets: Option<ClassicUiAssets>,
+) -> Result<App, NormalStartupError> {
+    if !headless && hud_assets.is_none() {
+        return Err(hud_prepare_error(
+            "CLASSIC_UI_ASSET_LOAD_ERROR: native startup requires validated HUD source assets"
+                .to_owned(),
+        ));
+    }
     let plugin = ClassicLiveScenePlugin::new_with_projectiles(
         prepared,
         profile,
@@ -155,6 +230,24 @@ fn build_normal_app_with_plugins(
         );
     }
     app.add_plugins(plugin);
+    if let Some(hud_assets) = hud_assets {
+        app.add_plugins(ClassicHudPlugin::new(
+            hud_assets,
+            ClassicHudOverlayAnchor::CALIBRATION,
+        ));
+        // The single live camera is never duplicated. Accepted semantic frames
+        // publish after live-camera/HUD-anchor sync, apply in the approved
+        // foundation, then report/clear typed failures before window status.
+        app.configure_sets(
+            Update,
+            ClassicHudSystems::SyncAnchor.after(ClassicLiveSceneSystems::SyncRenderState),
+        );
+        app.configure_sets(
+            Update,
+            NormalRuntimeSystems::Ui.after(ClassicHudSystems::ApplyFrames),
+        );
+        install_normal_hud_graphics(&mut app);
+    }
     app.insert_resource(frame_source);
     app.insert_resource(motion_source);
     app.insert_resource(runtime);
@@ -223,9 +316,15 @@ fn normal_input_system(
 fn normal_ui_system(
     mut runtime: ResMut<NormalRuntime>,
     live: Res<d2s_bevy::ClassicLiveRuntimeStatus>,
+    hud: Option<Res<ClassicHudRuntime>>,
     mut windows: Query<&mut Window, With<PrimaryWindow>>,
 ) {
-    let model = runtime.ui_model(&live);
+    let model = if let Some(hud) = hud {
+        runtime.ui_model_with_hud(&live, &hud)
+    } else {
+        // Legacy scene-only deterministic tests deliberately omit the HUD.
+        runtime.ui_model(&live)
+    };
     if let Some(mut window) = windows.iter_mut().next() {
         if window.title != model.title {
             window.title = model.title.clone();

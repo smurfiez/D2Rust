@@ -3759,6 +3759,211 @@ fn empty_pause_and_none_anchor_updates_retain_accepted_state() {
 }
 
 // ---------------------------------------------------------------------------
+// Real propagated hierarchy / visibility regressions
+// ---------------------------------------------------------------------------
+
+fn assert_propagated_hud_graph(
+    app: &mut App,
+    anchor: ClassicHudOverlayAnchor,
+    root: Entity,
+    expected_children: usize,
+) -> BTreeSet<Entity> {
+    let world = app.world();
+    assert_eq!(world.get::<Visibility>(root), Some(&Visibility::Inherited));
+    assert!(world.get::<InheritedVisibility>(root).is_some());
+    assert!(world.get::<ViewVisibility>(root).is_some());
+    let children = world
+        .get::<Children>(root)
+        .expect("HUD root has a real Children relationship");
+    let children_set: BTreeSet<Entity> = children.iter().collect();
+    assert_eq!(children.len(), expected_children);
+    assert_eq!(children_set.len(), expected_children);
+    let runtime = world.resource::<ClassicHudRuntime>();
+    assert_eq!(
+        children_set,
+        runtime
+            .sprite_entities()
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+    );
+    assert_eq!(runtime.root_entity(), Some(root));
+    let plan = runtime.current_plan().expect("nonempty HUD plan");
+    assert!(plan.text_runs.iter().any(|run| run.shadow));
+    if plan.screen == ClassicHudScreenKind::PlayingHud {
+        assert!(
+            plan.paint.iter().any(|paint| {
+                matches!(paint.kind, ClassicHudPaintKind::VerticalGradient { .. })
+            })
+        );
+    }
+    assert_eq!(
+        world.get::<GlobalTransform>(root).unwrap().translation(),
+        world.get::<Transform>(root).unwrap().translation
+    );
+
+    for entity in children_set.iter().copied() {
+        assert_eq!(world.get::<ChildOf>(entity).unwrap().parent(), root);
+        assert_eq!(
+            world.get::<Visibility>(entity),
+            Some(&Visibility::Inherited)
+        );
+        assert!(world.get::<InheritedVisibility>(entity).unwrap().get());
+        assert!(world.get::<ViewVisibility>(entity).is_some());
+        let info = world.get::<ClassicHudSpriteInfo>(entity).unwrap();
+        let local = world.get::<Transform>(entity).unwrap();
+        let expected_local = classic_hud_local_translation(info.paint.rect, info.paint.z).unwrap();
+        let expected_world =
+            classic_hud_world_translation(anchor, info.paint.rect, info.paint.z).unwrap();
+        assert_eq!(local.translation.to_array(), expected_local);
+        assert_eq!(
+            world
+                .get::<GlobalTransform>(entity)
+                .unwrap()
+                .translation()
+                .to_array(),
+            expected_world,
+            "root camera anchor is applied exactly once"
+        );
+    }
+    children_set
+}
+
+fn assert_retired_hud_entities_are_gone(app: &mut App, retired: &BTreeSet<Entity>) {
+    let world = app.world();
+    for entity in retired {
+        assert!(
+            world.get_entity(*entity).is_err(),
+            "retired HUD entity survived its accepted empty/replacement screen: {entity:?}"
+        );
+    }
+}
+
+#[test]
+fn hud_root_visibility_propagates_and_empty_transitions_do_not_orphan_children() {
+    enum Phase {
+        Playing,
+        Opening,
+        Paused,
+        None,
+    }
+
+    let anchor = ClassicHudOverlayAnchor::from_camera_translation([37.0, -19.0, 0.0]).unwrap();
+    let mut app = App::new();
+    app.add_plugins(MinimalPlugins);
+    // Real LogPlugin preserves the B0004 warning as observable test evidence;
+    // this regression must never depend on suppressing it.
+    app.add_plugins(bevy::log::LogPlugin::default());
+    app.add_plugins(bevy::transform::TransformPlugin);
+    app.add_plugins(bevy::camera::visibility::VisibilityPlugin);
+    app.add_plugins(ClassicHudPlugin::new(synthetic_ui_assets(), anchor));
+    // VisibilityPlugin's installed bounds system also reads this 3D asset
+    // collection. Supply exactly the resource its real system needs without
+    // introducing a renderer or substituting a stub visibility pass.
+    app.init_resource::<Assets<bevy::mesh::skinning::SkinnedMeshInverseBindposes>>();
+    app.update();
+
+    let status = status_with_life_and_xp(160, 160, 2);
+    let first = apply_classic_hud_frame(
+        app.world_mut(),
+        playing_frame(meta(1, 1), status, hud_view_from_status(status, 5)),
+    )
+    .unwrap();
+    // This update runs the actual Bevy Transform/Visibility propagation and
+    // Last-schedule parent-component validator used by the native app.
+    app.update();
+    let mut retired = assert_propagated_hud_graph(
+        &mut app,
+        anchor,
+        first.root.expect("visible HUD root"),
+        first.sprite_count,
+    );
+    retired.insert(first.root.unwrap());
+    println!(
+        "[hud-visibility] initial root={:?} children={} paint={} text_runs={}",
+        first.root, first.sprite_count, first.paint_count, first.text_run_count
+    );
+
+    for (index, phase) in [
+        Phase::Paused,
+        Phase::Playing,
+        Phase::None,
+        Phase::Opening,
+        Phase::Paused,
+        Phase::Playing,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let m = meta(index as u64 + 2, index as u64 + 2);
+        let result = match phase {
+            Phase::Playing => apply_classic_hud_frame(
+                app.world_mut(),
+                playing_frame(m, status, hud_view_from_status(status, 5)),
+            ),
+            Phase::Opening => apply_classic_hud_frame(
+                app.world_mut(),
+                opening_frame(m, status, canonical_offers(), canonical_choices()),
+            ),
+            Phase::Paused => apply_classic_hud_frame(
+                app.world_mut(),
+                ClassicHudAcceptedFrame::new(
+                    m,
+                    status,
+                    UiSnapshotView::from_semantic(m.ui_revision(), UiScreenSemanticView::Pause),
+                    ClassicHudOpeningOffer::NotDisplayed,
+                ),
+            ),
+            Phase::None => apply_classic_hud_frame(
+                app.world_mut(),
+                ClassicHudAcceptedFrame::new(
+                    m,
+                    status,
+                    UiSnapshotView::from_semantic(m.ui_revision(), UiScreenSemanticView::None),
+                    ClassicHudOpeningOffer::NotDisplayed,
+                ),
+            ),
+        };
+        let report = result.unwrap();
+        app.update();
+        assert_retired_hud_entities_are_gone(&mut app, &retired);
+        assert_eq!(app.world().resource::<Assets<Image>>().len(), 10);
+        assert_eq!(app.world().resource::<Assets<Mesh>>().len(), 1);
+        assert_eq!(app.world().resource::<Assets<ColorMaterial>>().len(), 1);
+        if report.root.is_none() {
+            assert_eq!(report.sprite_count, 0);
+            assert_eq!(hud_entity_count(&mut app), 0);
+            continue;
+        }
+        retired = assert_propagated_hud_graph(
+            &mut app,
+            anchor,
+            report.root.unwrap(),
+            report.sprite_count,
+        );
+        retired.insert(report.root.unwrap());
+    }
+
+    let reset = reset_classic_hud(app.world_mut()).unwrap();
+    assert_eq!(reset.removed_images, 10);
+    assert_eq!(reset.removed_meshes, 1);
+    assert_eq!(reset.removed_materials, 1);
+    app.update();
+    assert_retired_hud_entities_are_gone(&mut app, &retired);
+    assert_eq!(hud_entity_count(&mut app), 0);
+    assert_eq!(app.world().resource::<Assets<Image>>().len(), 0);
+    assert_eq!(app.world().resource::<Assets<Mesh>>().len(), 0);
+    assert_eq!(app.world().resource::<Assets<ColorMaterial>>().len(), 0);
+    println!(
+        "[hud-visibility] reset retired_entities={} live_markers={} images={} meshes={} materials={}",
+        retired.len(),
+        hud_entity_count(&mut app),
+        app.world().resource::<Assets<Image>>().len(),
+        app.world().resource::<Assets<Mesh>>().len(),
+        app.world().resource::<Assets<ColorMaterial>>().len()
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Real-asset opt-in tests (read-only local snapshot)
 // ---------------------------------------------------------------------------
 
