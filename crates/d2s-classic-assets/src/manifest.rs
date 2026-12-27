@@ -15,11 +15,158 @@ use crate::geometry::{
 };
 use crate::path::AssetRelPath;
 
+/// Exact reduced positive rational source frame rate preserved from a manifest
+/// numeric `fps` field.
+///
+/// Display-only `f64` clip math may keep using [`AnimationTiming::fps`], but
+/// authoritative source-timed animation (for example Classic Fallen1 `A1`/`A2`
+/// attack timing) must use this exact rational so no decimal/float rounding can
+/// change a frame clock. Components are stored reduced and validated non-zero;
+/// values that cannot be represented exactly as a bounded rational are rejected
+/// at parse time rather than guessed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ExactSourceFps {
+    numerator: u64,
+    denominator: u64,
+}
+
+impl ExactSourceFps {
+    /// Construct a reduced positive rational, rejecting zero and any value
+    /// that cannot be represented as a finite positive `f64` for display.
+    pub fn new(numerator: u64, denominator: u64) -> Option<Self> {
+        if numerator == 0 || denominator == 0 {
+            return None;
+        }
+        let divisor = gcd_u64(numerator, denominator);
+        let rate = Self {
+            numerator: numerator / divisor,
+            denominator: denominator / divisor,
+        };
+        let display = rate.to_f64();
+        if !display.is_finite() || display <= 0.0 {
+            return None;
+        }
+        Some(rate)
+    }
+
+    /// Preserve the exact rational value of a finite positive `f64`'s shortest
+    /// decimal representation (for example `12.5` -> `25/2`,
+    /// `20.3125` -> `325/16`). Non-positive, non-finite or unrepresentable
+    /// values return `None`.
+    pub fn from_f64(fps: f64) -> Option<Self> {
+        if !fps.is_finite() || fps <= 0.0 {
+            return None;
+        }
+        let (numerator, denominator) = parse_decimal_rational(&fps.to_string())?;
+        Self::new(
+            u64::try_from(numerator).ok()?,
+            u64::try_from(denominator).ok()?,
+        )
+    }
+
+    pub const fn numerator(self) -> u64 {
+        self.numerator
+    }
+
+    pub const fn denominator(self) -> u64 {
+        self.denominator
+    }
+
+    pub fn to_f64(self) -> f64 {
+        self.numerator as f64 / self.denominator as f64
+    }
+
+    pub const fn is_valid(self) -> bool {
+        self.numerator > 0 && self.denominator > 0 && gcd_u64(self.numerator, self.denominator) == 1
+    }
+}
+
+const fn gcd_u64(mut left: u64, mut right: u64) -> u64 {
+    while right != 0 {
+        let remainder = left % right;
+        left = right;
+        right = remainder;
+    }
+    left
+}
+
+fn parse_decimal_rational(text: &str) -> Option<(u128, u128)> {
+    let text = text.strip_prefix('+').unwrap_or(text);
+    if text.is_empty() || text.starts_with('-') {
+        return None;
+    }
+    let (mantissa, exponent) = match text.find(['e', 'E']) {
+        Some(index) => {
+            let exponent: i32 = text[index + 1..].parse().ok()?;
+            if !(-400..=400).contains(&exponent) {
+                return None;
+            }
+            (&text[..index], exponent)
+        }
+        None => (text, 0),
+    };
+    if mantissa.is_empty() {
+        return None;
+    }
+    let mut digits = String::with_capacity(mantissa.len());
+    let mut fractional_digits = 0i32;
+    let mut seen_dot = false;
+    for ch in mantissa.chars() {
+        match ch {
+            '0'..='9' => {
+                digits.push(ch);
+                if seen_dot {
+                    fractional_digits = fractional_digits.checked_add(1)?;
+                }
+            }
+            '.' if !seen_dot && !digits.is_empty() => seen_dot = true,
+            _ => return None,
+        }
+    }
+    if digits.is_empty() || digits.len() > 40 {
+        return None;
+    }
+    let base: u128 = digits.parse().ok()?;
+    if base == 0 {
+        return None;
+    }
+    let scale = exponent.checked_sub(fractional_digits)?;
+    let (mut numerator, mut denominator) = if scale >= 0 {
+        (base.checked_mul(pow10(scale as u32)?)?, 1u128)
+    } else {
+        (base, pow10(scale.unsigned_abs())?)
+    };
+    let mut a = numerator;
+    let mut b = denominator;
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    if a == 0 {
+        return None;
+    }
+    numerator /= a;
+    denominator /= a;
+    Some((numerator, denominator))
+}
+
+fn pow10(exponent: u32) -> Option<u128> {
+    let mut value = 1u128;
+    for _ in 0..exponent {
+        value = value.checked_mul(10)?;
+    }
+    Some(value)
+}
+
 /// Separate timing record for one animation (`timings.json` / sheet `events`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct AnimationTiming {
     pub frames_per_direction: u32,
     pub fps: f64,
+    /// Exact reduced source fps provenance. Display-only clip math may keep
+    /// reading `fps`; source-timed frames must use this rational.
+    pub fps_exact: ExactSourceFps,
     pub events: FrameEvents,
 }
 
@@ -95,6 +242,13 @@ impl AnimationTiming {
             return Err(GeometryError::ZeroFramesPerDirection);
         }
         if !self.fps.is_finite() || self.fps <= 0.0 {
+            return Err(GeometryError::InvalidFps { fps: self.fps });
+        }
+        if !self.fps_exact.is_valid() {
+            return Err(GeometryError::InvalidFps { fps: self.fps });
+        }
+        let exact_display = self.fps_exact.to_f64();
+        if !exact_display.is_finite() || exact_display <= 0.0 {
             return Err(GeometryError::InvalidFps { fps: self.fps });
         }
         if self.events.len() > self.frames_per_direction as usize {
@@ -444,11 +598,29 @@ fn parse_animation_timing(
 ) -> Result<AnimationTiming, ManifestError> {
     let obj = as_object(value, subject)?;
     let frames_per_direction = field_u32(obj, subject, "framesPerDirection")?;
+    let fps_value = obj.get("fps").ok_or_else(|| ManifestError::MissingField {
+        subject,
+        field: "fps".to_string(),
+    })?;
     let fps = field_f64(obj, subject, "fps")?;
+    if !fps.is_finite() || fps <= 0.0 {
+        return Err(GeometryError::InvalidFps { fps }.into());
+    }
+    let fps_exact = if let Some(integer) = fps_value.as_u64() {
+        ExactSourceFps::new(integer, 1)
+    } else {
+        ExactSourceFps::from_f64(fps)
+    }
+    .ok_or_else(|| ManifestError::InvalidField {
+        subject,
+        field: "fps".to_string(),
+        reason: format!("fps {fps} cannot be preserved as an exact bounded positive rational"),
+    })?;
     let events = optional_events(obj, subject)?;
     Ok(AnimationTiming {
         frames_per_direction,
         fps,
+        fps_exact,
         events,
     })
 }
@@ -941,6 +1113,61 @@ mod tests {
                 GeometryError::InvalidEventFrame { .. }
             ))
         ));
+    }
+    #[test]
+    fn timings_preserve_exact_reduced_source_fps_rationals() {
+        for (fps_json, expected_num, expected_den) in [
+            (json!(25), 25u64, 1u64),
+            (json!(25.0), 25, 1),
+            (json!(12.5), 25, 2),
+            (json!(20.3125), 325, 16),
+            (json!(7.8125), 125, 16),
+            (json!(14.84375), 475, 32),
+        ] {
+            let timings = TimingsDocument::from_value(&json!({
+                "version": 1,
+                "looks": {"fallen1": {"A1": {
+                    "framesPerDirection": 10,
+                    "fps": fps_json,
+                    "events": {"7": 1}
+                }}}
+            }))
+            .unwrap();
+            let timing = timings.timing("fallen1", "A1").unwrap();
+            assert_eq!(timing.fps_exact.numerator(), expected_num);
+            assert_eq!(timing.fps_exact.denominator(), expected_den);
+            assert_eq!(
+                timing.fps_exact,
+                ExactSourceFps::new(expected_num, expected_den).unwrap()
+            );
+            assert!(timing.fps_exact.is_valid());
+        }
+        // Non-positive / non-finite rates remain typed invalid fps errors.
+        assert!(matches!(
+            TimingsDocument::from_value(&json!({
+                "version": 1,
+                "looks": {"fallen1": {"A1": {
+                    "framesPerDirection": 10, "fps": 0
+                }}}
+            })),
+            Err(ManifestError::Geometry(GeometryError::InvalidFps { .. }))
+        ));
+        assert!(matches!(
+            TimingsDocument::from_value(&json!({
+                "version": 1,
+                "looks": {"fallen1": {"A1": {
+                    "framesPerDirection": 10, "fps": -25
+                }}}
+            })),
+            Err(ManifestError::Geometry(GeometryError::InvalidFps { .. }))
+        ));
+        // Exact rationals are reduced and can reject unrepresentable input.
+        assert_eq!(ExactSourceFps::new(50, 2).unwrap().numerator(), 25);
+        assert_eq!(ExactSourceFps::new(50, 2).unwrap().denominator(), 1);
+        assert_eq!(ExactSourceFps::new(0, 1), None);
+        assert_eq!(ExactSourceFps::new(1, 0), None);
+        assert_eq!(ExactSourceFps::from_f64(f64::NAN), None);
+        assert_eq!(ExactSourceFps::from_f64(0.0), None);
     }
     #[test]
     fn nested_and_flat_grid_documents_reject_each_others_shape() {

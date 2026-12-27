@@ -612,7 +612,8 @@ impl<P: ClassicPackReader> ClassicFrameResolver<P> {
             sheet.frames_per_direction(),
             timing.fps,
             timing.events.clone(),
-        )?;
+        )?
+        .with_exact_source_fps(timing.fps_exact)?;
         self.fallen.insert(
             mode,
             FallenState {
@@ -1894,7 +1895,8 @@ impl ClassicBrowserPackPlan {
                 sheet.frames_per_direction(),
                 timing.fps,
                 timing.events.clone(),
-            )?;
+            )?
+            .with_exact_source_fps(timing.fps_exact)?;
             for page in sheet.pages() {
                 paths.insert(page.clone());
             }

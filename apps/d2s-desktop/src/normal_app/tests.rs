@@ -23,14 +23,15 @@ use d2s_bevy::{
     UiScreenSemanticView, actor_depth_z, classic_facing, gear_frame_center,
     logical_to_bevy_translation, packed_frame_center, sprite_bevy_translation, tile_center_logical,
 };
+use d2s_classic_assets::manifest::ExactSourceFps;
 use d2s_classic_assets::{
     AssetRelPath, DirectionLut, FrameBox, FrameEvents, GearBounds, TILE_CELL_HEIGHT,
     TILE_CELL_WIDTH, URect,
 };
 use d2s_host::{
     FALLEN1_ACTOR_VISUAL_ID, HERO_VARIANT, HERO_VISUAL_ID, NORMAL_ACTOR_VARIANT,
-    NormalCommandAction, NormalCommandInput, NormalHostError, NormalInputError, NormalMoveInput,
-    NormalProjectionError, NormalSessionError, opening_skill_title_text_id,
+    NormalCommandAction, NormalCommandInput, NormalInputError, NormalMoveInput, NormalSessionError,
+    opening_skill_title_text_id,
 };
 use d2s_sim::game::{LevelUpOffer, NormalFixtureOpening, NormalStagedFixture, PlayState};
 use d2s_sim::host::TICK_SECONDS;
@@ -150,18 +151,23 @@ fn live_metadata() -> BTreeMap<ClassicLiveProfile, ClassicLiveAnimationMetadata>
             FrameEvents::from([(8, 1)]),
         ),
     ] {
-        map.insert(
+        let metadata = ClassicLiveAnimationMetadata::new(
             profile,
-            ClassicLiveAnimationMetadata::new(
-                profile,
-                key.to_string(),
-                directions,
-                frames,
-                fps,
-                events,
-            )
-            .expect("stub metadata validates"),
-        );
+            key.to_string(),
+            directions,
+            frames,
+            fps,
+            events,
+        )
+        .expect("stub metadata validates");
+        let metadata = if matches!(profile, ClassicLiveProfile::Fallen1 { .. }) {
+            metadata
+                .with_exact_source_fps(ExactSourceFps::from_f64(fps).expect("exact stub fps"))
+                .expect("stub exact metadata validates")
+        } else {
+            metadata
+        };
+        map.insert(profile, metadata);
     }
     map
 }
@@ -1832,12 +1838,18 @@ fn startup_rejects_missing_bad_and_hash_mismatch_pack_before_any_app() {
 }
 
 #[test]
-fn unsupported_attack_state_fails_typed_without_advancing_or_claiming_ready() {
-    // Test-only fixture: the host-proven melee-contact Zombie at (0,25) NORTH
-    // with the canonical first hand. Zombie melee chance is 100% so Attack
-    // begins on tick 1 before any frame can be published; publication fails
-    // typed with the exact unsupported actor Attack timing error. The default
-    // product fixture remains one Fallen at (140,40).
+fn unsupported_zombie_attack_fails_typed_at_renderer_without_advancing_or_claiming_ready() {
+    // Genuine negative for an unsupported attack animation. The host-proven
+    // melee-contact Zombie at (0,25) NORTH with the canonical first hand has
+    // 100% melee chance so Attack begins on tick 1. Its host projection and
+    // frame publication now succeed losslessly as protocol v4 `TimedAttack`
+    // (Zombie timing: 16 frames per direction, event frame 9); the bounded
+    // Classic renderer maps only real Fallen1 `A1`/`A2` (10/15 frames, events
+    // 7/8), so the unsupported Zombie attack is rejected typed at the live
+    // renderer, clears actors, never becomes ready and halts authority. This
+    // does not demote a proper Fallen1 attack to the old failure. The Zombie
+    // visual is deliberately mapped to the bounded fallen1 role so its tick-0
+    // Normal state renders as bounded NU and only the Attack is unsupported.
     let spawn = StagedSpawnRequest::new(
         MonsterId::new(1),
         MonsterKind::Zombie1,
@@ -1845,51 +1857,203 @@ fn unsupported_attack_state_fails_typed_without_advancing_or_claiming_ready() {
         WorldFacing::NORTH,
     );
     let fixture = NormalStagedFixture::canonical_first_hand(vec![spawn]);
-    let mut runtime =
+    let runtime =
         NormalRuntime::new_with_fixture_for_test(DEFAULT_PROTOTYPE_SEED, fixture).expect("runtime");
-    let live = ClassicLiveRuntimeStatus::default();
-    let fatal = runtime
-        .advance_frame(TICK_SECONDS, &live)
-        .expect_err("Attack state fails typed before any frame is published");
-    match &fatal {
-        NormalRuntimeError::Session(NormalSessionError::Presentation(
-            NormalHostError::Projection(NormalProjectionError::UnsupportedActorAttackAnimation {
-                ..
-            }),
-        )) => {}
-        other => panic!("expected exact typed unsupported Attack error, got {other:?}"),
-    }
-    let tick_at_error = runtime.session_tick();
+    let zombie_profile = ClassicLiveSceneProfile {
+        hero: prototype_scene_profile().hero,
+        fallen1: d2s_bevy::ClassicLiveActorVisual {
+            visual: d2s_host::ZOMBIE1_ACTOR_VISUAL_ID.get(),
+            variant: NORMAL_ACTOR_VARIANT,
+        },
+    };
+    let mut h = HeadlessHarness::with_profile(runtime, zombie_profile);
+    h.update(Duration::ZERO);
+    assert_eq!(h.runtime().session_tick(), 0);
+    let tick0 = h
+        .live_active()
+        .expect("tick-0 Normal actor renders bounded NU");
+    assert_eq!(tick0.actor_count, 2);
     assert_eq!(
-        tick_at_error, 1,
-        "authority advanced to the attacking tick before publication failed"
+        tick0.fallen1_profile,
+        Some(ClassicLiveProfile::fallen1(ClassicFallen1Mode::Nu))
     );
+
+    // Tick 1: authoritative Attack starts, the host publishes exact TimedAttack
+    // metadata, and the live renderer rejects the unsupported Zombie layout.
+    h.update(tick_duration());
     assert_eq!(
-        runtime.adapter_status().accepted_snapshot,
-        None,
-        "no frame published or accepted"
+        h.runtime().session_tick(),
+        1,
+        "authority advanced to the attacking tick"
     );
-    assert_eq!(runtime.frames_queued_total(), 0);
-    assert_eq!(runtime.queue_lengths_for_test().unwrap(), (0, 0));
     assert!(
-        live.active().is_none(),
-        "no active renderer state for the unsupported attack"
+        h.live_is_error(),
+        "unsupported Zombie attack latches a typed renderer error"
     );
-    let model = runtime.ui_model(&live);
-    assert!(!model.ready, "unsupported Attack state is never ready");
+    let live_error = h.live_error_text().expect("live error text");
+    assert!(
+        live_error.contains("timed attack profile fallen1-a")
+            && live_error.contains("frames_per_direction"),
+        "expected typed unsupported timed attack error, got: {live_error}"
+    );
+    assert!(h.live_active().is_none(), "no active renderer state");
+    assert!(h.actor_snaps().is_empty(), "no stale or fake attack sprite");
+    {
+        let bridge = h.bridge();
+        let zombie = bridge
+            .entities()
+            .find(|entity| {
+                entity.appearance().visual.0 == d2s_host::ZOMBIE1_ACTOR_VISUAL_ID.get()
+                    && entity.appearance().variant == NORMAL_ACTOR_VARIANT
+            })
+            .expect("published Zombie entity");
+        let timed = zombie
+            .animation()
+            .timed_attack_state()
+            .expect("host published exact TimedAttack metadata");
+        assert_eq!(timed.frames_per_direction, 16);
+        assert_eq!(timed.event_frame, 9);
+        assert_eq!(timed.fps_numerator, 25);
+        assert_eq!(timed.fps_denominator, 1);
+        assert!(timed.frame < 16);
+    }
+    let model = h.ui_model().expect("error model");
+    assert!(!model.ready, "unsupported attack state is never ready");
     assert!(model.title.contains("ERROR"));
-    assert!(model.title.contains("NORMAL_SESSION_ERROR"));
-    assert!(model.title.contains("attack") || model.title.contains("Attack"));
-    // Authority is frozen after the presentation failure and no stale frame is
-    // returned as updated.
-    let repeat = runtime
-        .advance_frame(TICK_SECONDS, &live)
-        .expect_err("halting error persists");
-    assert_eq!(repeat, fatal);
-    assert_eq!(runtime.session_tick(), tick_at_error);
-    assert_eq!(runtime.adapter_status().accepted_snapshot, None);
-    assert_eq!(runtime.frames_queued_total(), 0);
-    assert!(!runtime.ui_model(&live).ready);
+    assert!(model.title.contains("NORMAL_RENDERER_ERROR"));
+    let error_description = model.error_description.expect("error description");
+    assert!(error_description.contains("timed attack profile fallen1-a"));
+    assert!(
+        !error_description.contains("UnsupportedActorAttackAnimation"),
+        "obsolete host negative must not be used for a supported Fallen attack"
+    );
+
+    // Authority and queues are frozen after the fatal renderer failure; no
+    // stale frame is returned as updated and no presentation-only keyframe
+    // hint is serviced afterwards.
+    let tick_at_error = h.runtime().session_tick();
+    let queued_at_error = h.runtime().frames_queued_total();
+    let accepted_at_error = h.accepted_snapshot();
+    assert!(
+        queued_at_error >= 2,
+        "tick-0 and tick-1 frames were published"
+    );
+    for _ in 0..4 {
+        h.update(Duration::ZERO);
+        assert_eq!(h.runtime().session_tick(), tick_at_error);
+        assert_eq!(h.runtime().frames_queued_total(), queued_at_error);
+        assert_eq!(h.accepted_snapshot(), accepted_at_error);
+        assert_eq!(h.runtime().keyframe_hints_serviced(), 0);
+        assert!(!h.ui_model().expect("still error").ready);
+        assert!(h.actor_snaps().is_empty());
+    }
+}
+
+#[test]
+fn fallen_authoritative_attack_renders_exact_timed_frames_without_authority_change() {
+    // Positive bounded Fallen1 integration: a melee-contact Fallen at (0,25)
+    // NORTH with the canonical first hand deterministically starts an
+    // authoritative A1/A2 attack (50% swing odds on fixed seed). The host
+    // publishes protocol v4 TimedAttack metadata; the live renderer maps only
+    // the exact real Fallen1 A1/A2 profile/frame and never uses renderer time
+    // or the bounded Nu sidecar to choose/advance it.
+    let spawn = StagedSpawnRequest::new(
+        MonsterId::new(1),
+        MonsterKind::Fallen1,
+        WorldPosition::from_units(0, 25).expect("bounded melee contact"),
+        WorldFacing::NORTH,
+    );
+    let fixture = NormalStagedFixture::canonical_first_hand(vec![spawn]);
+    let runtime =
+        NormalRuntime::new_with_fixture_for_test(DEFAULT_PROTOTYPE_SEED, fixture).expect("runtime");
+    let mut h = HeadlessHarness::with_runtime(runtime);
+    h.update(Duration::ZERO);
+    let mut picked = false;
+    let mut attack_ticks = 0usize;
+    let mut saw_attack = false;
+    for _ in 0..120 {
+        h.update(tick_duration());
+        if !picked && matches!(h.runtime().session_view().state(), PlayState::LevelUp(_)) {
+            h.key(PrototypeKey::Digit1, true)
+                .expect("pick opening card");
+            h.update(Duration::ZERO);
+            picked = true;
+        }
+        let Some(active) = h.live_active() else {
+            break;
+        };
+        let Some(profile) = active.fallen1_profile else {
+            break;
+        };
+        let mode = profile.fallen1_mode().expect("fallen profile");
+        if !matches!(
+            mode,
+            ClassicFallen1Mode::Attack1 | ClassicFallen1Mode::Attack2
+        ) {
+            if saw_attack {
+                break;
+            }
+            continue;
+        }
+        saw_attack = true;
+        attack_ticks += 1;
+        let (timed_animation, timed) = {
+            let bridge = h.bridge();
+            let fallen = bridge
+                .entities()
+                .find(|entity| {
+                    entity.appearance().visual.0 == FALLEN1_ACTOR_VISUAL_ID.get()
+                        && entity.appearance().variant == NORMAL_ACTOR_VARIANT
+                })
+                .expect("published Fallen entity");
+            let animation = fallen.animation();
+            (
+                animation,
+                animation
+                    .timed_attack_state()
+                    .expect("host published exact TimedAttack"),
+            )
+        };
+        let (expected_frames, expected_event) = match mode {
+            ClassicFallen1Mode::Attack1 => (10, 7),
+            ClassicFallen1Mode::Attack2 => (15, 8),
+            ClassicFallen1Mode::Nu => unreachable!(),
+        };
+        assert_eq!(timed.frames_per_direction, expected_frames);
+        assert_eq!(timed.event_frame, expected_event);
+        assert_eq!(timed.fps_numerator, 25);
+        assert_eq!(timed.fps_denominator, 1);
+        assert_eq!(active.fallen1_frame, Some(timed.frame));
+        let (actor_info, _, _) = h
+            .actor(ClassicLiveActorRole::Fallen1)
+            .expect("fallen actor");
+        assert_eq!(actor_info.profile, profile);
+        assert_eq!(actor_info.frame, timed.frame);
+        assert_eq!(actor_info.animation, timed_animation);
+        assert_eq!(actor_info.animation.timed_attack_state(), Some(timed));
+
+        // One zero-time render update with unchanged content neither changes
+        // authority/RNG/save state nor restarts/moves the attack frame.
+        let before = h.fingerprint();
+        let before_active = h.live_active().expect("active attack");
+        h.update(Duration::ZERO);
+        assert_eq!(h.fingerprint(), before);
+        let after = h.live_active().expect("still active");
+        assert_eq!(after.snapshot, before_active.snapshot);
+        assert_eq!(after.fallen1_frame, Some(timed.frame));
+        if attack_ticks >= 4 {
+            break;
+        }
+    }
+    assert!(
+        saw_attack,
+        "deterministic melee-contact Fallen must start a timed attack within 120 ticks"
+    );
+    assert!(attack_ticks >= 1);
+    assert!(
+        !h.live_is_error(),
+        "proper Fallen attack must not be rejected"
+    );
 }
 
 #[test]

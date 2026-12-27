@@ -37,7 +37,10 @@
 //! mode-specific metadata/frame failures are typed and never fall back to `NU`.
 //! [`ClassicLiveClipClock`] and [`classic_live_clip_frame_index`] are pure
 //! presentation-only frame-selection math over source fps; they never read a
-//! clock, RNG or simulation state.
+//! clock, RNG or simulation state. Source-timed attack presentation never
+//! uses that display-only `f64` clock: [`ClassicLiveAnimationMetadata`]
+//! preserves the exact reduced rational source fps provenance from the
+//! verified manifest for authoritative frame/rate validation.
 //!
 //! Explicitly unsupported live poses (typed failure, never a fabricated stand
 //! or `NU` fallback): Sorceress `SC`/attack/death/cast/idle-world modes, other
@@ -61,6 +64,7 @@ use std::sync::Arc;
 
 use d2s_classic_assets::FrameEvents;
 use d2s_classic_assets::geometry::{FrameBox, URect};
+use d2s_classic_assets::manifest::ExactSourceFps;
 use d2s_classic_assets::path::AssetRelPath;
 use d2s_classic_assets::{
     AssetPathError, ClassicAssetError, GearBounds, GearMetadataError, GeometryError, ManifestError,
@@ -466,7 +470,14 @@ pub struct ClassicLiveAnimationMetadata {
     pub mode_code: &'static str,
     pub directions: u32,
     pub frames_per_direction: u32,
+    /// Display-only source fps retained for existing clip/display math. Never
+    /// authoritative for source-timed attack frame selection; use
+    /// [`Self::fps_exact`] there.
     pub fps: f64,
+    /// Exact reduced rational source fps provenance from a verified source
+    /// manifest (`timings.json`). `None` means the value was built from a
+    /// display-only float and cannot authoritatively time attack frames.
+    pub fps_exact: Option<ExactSourceFps>,
     pub events: FrameEvents,
 }
 
@@ -487,10 +498,23 @@ impl ClassicLiveAnimationMetadata {
             directions,
             frames_per_direction,
             fps,
+            fps_exact: None,
             events,
         };
         metadata.validate()?;
         Ok(metadata)
+    }
+
+    /// Attach verified exact rational source fps provenance and re-validate.
+    /// Source-timed attack rendering requires this exact rational; the
+    /// display-only `f64` is never promoted or rounded into it.
+    pub fn with_exact_source_fps(
+        mut self,
+        fps_exact: ExactSourceFps,
+    ) -> Result<Self, ClassicSceneError> {
+        self.fps_exact = Some(fps_exact);
+        self.validate()?;
+        Ok(self)
     }
 
     /// Validate identity, geometry, fps and grounded event facts.
@@ -530,6 +554,29 @@ impl ClassicLiveAnimationMetadata {
                 reason: error.to_string(),
             }
         })?;
+        if let Some(exact) = self.fps_exact {
+            if !exact.is_valid()
+                || u32::try_from(exact.numerator()).is_err()
+                || u32::try_from(exact.denominator()).is_err()
+            {
+                return Err(ClassicSceneError::InvalidLiveAnimation {
+                    subject: self.profile.profile_name().to_string(),
+                    reason: format!(
+                        "exact source fps rational {}/{} is invalid or outside bounded u32 components",
+                        exact.numerator(),
+                        exact.denominator()
+                    ),
+                });
+            }
+            let display = exact.to_f64();
+            if !display.is_finite() || display <= 0.0 {
+                return Err(ClassicSceneError::InvalidLiveAnimation {
+                    subject: self.profile.profile_name().to_string(),
+                    reason: "exact source fps rational has no finite positive display value"
+                        .to_string(),
+                });
+            }
+        }
         if self.events.len() > self.frames_per_direction as usize {
             return Err(ClassicSceneError::InvalidLiveAnimation {
                 subject: self.profile.profile_name().to_string(),
@@ -583,6 +630,12 @@ impl ClassicLiveAnimationMetadata {
     /// Validated source playback rate (finite, positive and bounded).
     pub fn frame_rate(&self) -> f64 {
         self.fps
+    }
+
+    /// Exact reduced rational source fps provenance, when preserved from the
+    /// verified source manifest.
+    pub fn exact_frame_rate(&self) -> Option<ExactSourceFps> {
+        self.fps_exact
     }
 
     /// Grounded event frames parsed from the source manifest/timing record.
