@@ -25,8 +25,9 @@ gate for the D2Rust Classic WASM shell:
   checks, and restores the previous pages and report on any failure before
   commit.
 - `check-size.mjs` — fail-closed static-file budget and entry-point checker
-  for that directory (Node built-ins plus the Python stdlib dir_fd broker), with
-  bounded executable HTML/JS tokenizers and real wasm header checks.
+  for that directory (Node built-ins plus the Python stdlib dir_fd broker and
+  pinned parse5/acorn parsers), with a bounded AST static-entry policy and real
+  wasm header checks.
 - `check-size.test.mjs`, `build.test.mjs` — `node:test` suites covering the
   budget gate, entry-reference validation, traversal/root-swap regressions,
   publication/report rollback and negative safety controls.
@@ -391,10 +392,46 @@ node tools/cloudflare-pages/check-size.mjs \
     stdout, stderr or the JSON report (relative filenames and exact byte counts
     are retained for budget/IO errors).
   - A directory with a required entry's name is rejected as missing.
+- **Bounded AST static-entry policy (narrow pinned bundle, not a general
+  substitution detector):**
+  - Binding analysis is a syntactically bounded abstract interpretation, never
+    execution: possible string values are propagated across declarations and
+    plain assignments (unions over shadowed/redeclared scopes, bounded to 64
+    values per name and 512 fixpoint iterations); names with compound/update/
+    parameter/destructuring writes are treated as unknown. Global-object
+    aliases (`globalThis`/`window`/`self`/`global`/`top`/`parent`/`frames`) and
+    `Reflect` aliases are closed transitively with bounded queues (100-level
+    alias chains are tested without stack overflow). This deliberately
+    over-approximates shadowing/mutation rather than assuming a variable safe.
+  - Computed member access is allowed only for: a statically numeric index
+    (numeric literal, bitwise/arithmetic numeric expression, or a function-
+    scoped identifier proven numeric across all its declarations/writes, with
+    `.length`/`.written`/`.byteLength` treated as numeric fields), a numeric
+    static property string, `delete` of a dynamic key, or the pinned glue's
+    `__wbindgen_enum_*` string-array index. Any computed property resolving to
+    a non-numeric static name or an unverifiable dynamic string is rejected;
+    computed access on global-object aliases or `Reflect` is rejected.
+  - `Reflect` use is limited to direct `Reflect.get`/`Reflect.has`/`Reflect.set`
+    calls matching the pinned glue; `Reflect.construct`, `Reflect.apply`,
+    computed/aliased Reflect calls and property access on a global object are
+    rejected. `new` expressions remain limited to the pinned constructor
+    allowlist, so dynamic constructor recovery cannot be instantiated.
+  - Dynamic template literals are accepted only when statically folded or when
+    their quasi pattern is one of the bounded pinned generated formats (or all
+    substitutions are numeric); other dynamic templates are rejected.
+    Non-numeric dynamic string concatenations with unknown parts are accepted
+    only for the bounded static-piece allowlist observed in the pinned
+    generated page/glue (HTML: `[]`, `["="]`, `["<redacted-path>"]`,
+    `["=","<redacted-path>"]`, `["..."]`, `[" ... "]`; glue: `[]`, `["["]`,
+    `["[","]"]`, `["Object("]`, `["Object(",")"]`); all literal/concatenated
+    wasm fragments or `URL` static assemblies are rejected. This is a bounded
+    pinned-shape policy, not a general JavaScript substitution detector.
+  - 100-level global alias and string constant chains were added to verify
+    bounded behaviour; diagnostic messages remain structural/generic.
 - **No code execution:** the checker never executes, imports or
   JavaScript-evaluates downloaded/scanned HTML, JS or wasm. It only reads
-  bytes, hashes them and statically tokenizes the entry HTML/JS references
-  described below with its bounded lexer.
+  bytes, hashes them and statically parses the entry HTML/JS references
+  described below with the pinned maintained parsers and a bounded AST policy.
 - **Exit codes:** `0` all checks passed; `1` scan/budget/entry violation
   (report may still be written with `withinLimit: false`); `2` invalid
   arguments, missing/unsafe root or invalid/unwritable `--json` destination.
@@ -532,7 +569,7 @@ node --test tools/cloudflare-pages/check-size.test.mjs \
 ```
 
 The `node:test` suites cover the original 23 tests (17 checker, 6 build
-script) plus all correction/re-review regressions (42 checker, 31 build = 73
+script) plus all correction/re-review regressions (44 checker, 31 build = 75
 tests in this worktree; optional generated-glue test runs when ignored
 generated output is present).
 
@@ -625,6 +662,18 @@ generated output is present).
   malformed JSON protocol typed errors; external staged-bundle path refusal;
   repository ancestor redirect; and missing/mismatched pinned parser
   dependency preflight failure.
+
+- DeepSeek finding-3 regressions: two-level/three-level/100-level global
+  aliases with computed identifier/concat/template property keys; possible
+  string sets across declarations and plain assignments (including mutation
+  `let y=".wa"; y="x"`); split wasm string/template/nested-template forms;
+  `Reflect.construct`/`Reflect.apply` recovered-URL and direct-URL calls,
+  aliased/computed Reflect, Reflect.get on a global object, direct
+  Reflect.get/has/set positive control; `const e=({})["eval"]`,
+  `f=({})["Function"]`, `"con"+"structor"`, template constructor, free/aliased
+  constructor property keys; unknown dynamic template/multi-literal concat
+  rejection; all mirrored for inline HTML module scripts; and behavior checks
+  that actual pinned HTML/generated glue remain within the allowlist.
 
 ## Observed evidence (this worktree, local only)
 

@@ -366,6 +366,8 @@ const GLOBAL_OBJECT_NAMES = new Set([
 const DANGEROUS_IDENTIFIERS = new Set([
   'eval', 'Function', 'constructor', 'AsyncFunction', 'GeneratorFunction', 'Proxy', 'require',
 ]);
+const MAX_BINDING_NODES = 500_000;
+const MAX_BINDING_FIXPOINT_ITERATIONS = 512;
 const ALLOWED_URL_PROPERTIES = new Set(['createObjectURL', 'revokeObjectURL']);
 const GLUE_ALLOWED_CONSTRUCTORS = new Set([
   'Error', 'Uint8Array', 'Array', 'MessageChannel', 'AbortController',
@@ -522,52 +524,633 @@ function validateModuleAst(moduleAst, mode, outViolations) {
   const shapeCode = isGlue ? 'ERR_JS_MODULE_SHAPE' : 'ERR_HTML_JS_REF';
   const add = (code, message) => outViolations.push({ code, message });
 
-  const globalAliases = new Set();
-  const staticStringBindings = new Map();
+  // ---------------------------------------------------------------------
+  // Bounded static binding analysis (syntactic fold only, no evaluation).
+  // This is deliberately conservative over-approximation for the narrow
+  // pinned bundle shape: a name is treated as a constant string only when it
+  // has exactly one declarator, no writes/updates, is not a function parameter
+  // and its initializer folds to a string. Global-object aliases are closed
+  // transitively to a bounded fixpoint (no recursion depth dependency).
+  // Names with shadowing/redeclaration/mutation are never assumed safe.
+  // ---------------------------------------------------------------------
   const acceptedUrlCallees = new Set();
   const state = { entryReferences: 0, validModuleUrls: 0 };
 
-  // Collect simple local aliases of global objects and statically known string
-  // bindings for computed-member property checks. This is deliberately a
-  // conservative syntactic fold (literals/templates/concats), not an
-  // interpreter: any name bound to a dangerous static property name is treated
-  // as dangerous wherever it is used as a computed property.
-  (function collectAliases(node) {
+  const declarators = new Map(); // name -> array of init nodes
+  const nonConstantNames = new Set();
+  const stringWriteExprs = new Map(); // name -> array of value expressions
+  const nonSimpleStringNames = new Set();
+  const addStringWrite = (name, expr) => {
+    if (!stringWriteExprs.has(name)) stringWriteExprs.set(name, []);
+    stringWriteExprs.get(name).push(expr ?? null);
+  };
+  const writeConstraints = new Map(); // name -> array of numeric write constraints
+  const addWriteConstraint = (name, constraint) => {
+    if (!writeConstraints.has(name)) writeConstraints.set(name, []);
+    writeConstraints.get(name).push(constraint);
+  };
+  const markPatternNonConstant = (node) => {
     if (!node || typeof node !== 'object') return;
-    if (Array.isArray(node)) {
-      for (const item of node) collectAliases(item);
+    if (node.type === 'Identifier') {
+      nonConstantNames.add(node.name);
+      nonSimpleStringNames.add(node.name);
       return;
     }
-    if (
-      node.type === 'VariableDeclarator' &&
-      node.id?.type === 'Identifier'
-    ) {
-      if (node.init?.type === 'Identifier' && GLOBAL_OBJECT_NAMES.has(node.init.name)) {
-        globalAliases.add(node.id.name);
+    if (node.type === 'ObjectPattern') {
+      for (const property of node.properties ?? []) {
+        markPatternNonConstant(property.type === 'RestElement' ? property.argument : property.value);
       }
-      const staticValue = astStaticString(node.init);
-      if (staticValue !== null) {
-        if (!staticStringBindings.has(node.id.name)) staticStringBindings.set(node.id.name, new Set());
-        staticStringBindings.get(node.id.name).add(staticValue);
-      }
+      return;
     }
-    for (const key of Object.keys(node)) {
-      if (key === 'type' || key === 'start' || key === 'end') continue;
-      const value = node[key];
-      if (value && typeof value === 'object') collectAliases(value);
+    if (node.type === 'ArrayPattern') {
+      for (const element of node.elements ?? []) markPatternNonConstant(element);
+      return;
+    }
+    if (node.type === 'AssignmentPattern') {
+      markPatternNonConstant(node.left);
+      return;
+    }
+    if (node.type === 'RestElement') {
+      markPatternNonConstant(node.argument);
+      return;
+    }
+  };
+
+  (function collectBindings(root) {
+    const stack = [root];
+    let visited = 0;
+    while (stack.length > 0) {
+      const node = stack.pop();
+      if (!node || typeof node !== 'object') continue;
+      if (Array.isArray(node)) {
+        for (const item of node) stack.push(item);
+        continue;
+      }
+      if (typeof node.type !== 'string') continue;
+      visited += 1;
+      if (visited > MAX_BINDING_NODES) {
+        throw new Error('AST node bound exceeded');
+      }
+      switch (node.type) {
+        case 'VariableDeclarator': {
+          if (node.id?.type === 'Identifier') {
+            const name = node.id.name;
+            if (!declarators.has(name)) declarators.set(name, []);
+            declarators.get(name).push(node.init ?? null);
+            addStringWrite(name, node.init ?? null);
+            addWriteConstraint(name, { kind: 'expr', expr: node.init ?? null });
+          } else {
+            markPatternNonConstant(node.id);
+          }
+          break;
+        }
+        case 'AssignmentExpression': {
+          if (node.left?.type === 'Identifier') {
+            const name = node.left.name;
+            if (node.operator === '=') {
+              addStringWrite(name, node.right);
+              addWriteConstraint(name, { kind: 'expr', expr: node.right });
+            } else {
+              nonSimpleStringNames.add(name);
+              if (node.operator === '+=') {
+                addWriteConstraint(name, { kind: 'addAssign', expr: node.right });
+              } else {
+                addWriteConstraint(name, { kind: 'numericAssign', expr: node.right });
+              }
+            }
+          } else {
+            markPatternNonConstant(node.left);
+          }
+          break;
+        }
+        case 'UpdateExpression': {
+          if (node.argument?.type === 'Identifier') {
+            nonSimpleStringNames.add(node.argument.name);
+            addWriteConstraint(node.argument.name, { kind: 'update' });
+          } else {
+            markPatternNonConstant(node.argument);
+          }
+          break;
+        }
+        case 'ForInStatement':
+        case 'ForOfStatement': {
+          if (node.left?.type === 'VariableDeclaration') {
+            for (const decl of node.left.declarations ?? []) {
+              markPatternNonConstant(decl.id);
+              if (decl.id?.type === 'Identifier') {
+                nonConstantNames.add(decl.id.name);
+                nonSimpleStringNames.add(decl.id.name);
+                addWriteConstraint(decl.id.name, { kind: 'never' });
+              }
+            }
+          } else {
+            markPatternNonConstant(node.left);
+          }
+          break;
+        }
+        case 'FunctionDeclaration':
+        case 'FunctionExpression':
+        case 'ArrowFunctionExpression': {
+          for (const param of node.params ?? []) {
+            if (param?.type === 'Identifier') {
+              nonConstantNames.add(param.name);
+              nonSimpleStringNames.add(param.name);
+              addWriteConstraint(param.name, { kind: 'never' });
+            } else {
+              markPatternNonConstant(param);
+            }
+          }
+          break;
+        }
+        case 'CatchClause': {
+          if (node.param) {
+            if (node.param.type === 'Identifier') {
+              nonConstantNames.add(node.param.name);
+              nonSimpleStringNames.add(node.param.name);
+              addWriteConstraint(node.param.name, { kind: 'never' });
+            } else {
+              markPatternNonConstant(node.param);
+            }
+          }
+          break;
+        }
+        case 'ClassDeclaration':
+        case 'ClassExpression': {
+          if (node.id?.type === 'Identifier') {
+            nonConstantNames.add(node.id.name);
+            nonSimpleStringNames.add(node.id.name);
+          }
+          break;
+        }
+        default:
+          break;
+      }
+      for (const key of Object.keys(node)) {
+        if (key === 'type' || key === 'start' || key === 'end') continue;
+        const value = node[key];
+        if (Array.isArray(value)) {
+          for (const item of value) {
+            if (item && typeof item === 'object' && typeof item.type === 'string') stack.push(item);
+          }
+        } else if (value && typeof value === 'object' && typeof value.type === 'string') {
+          stack.push(value);
+        }
+      }
     }
   })(moduleAst);
 
-  const memberPropertyCouldBeDangerous = (memberNode) => {
-    const propName = memberStaticPropertyName(memberNode);
-    if (propName !== null) return DANGEROUS_IDENTIFIERS.has(propName);
-    if (memberNode.computed) {
-      const property = memberNode.property;
-      if (property?.type === 'Identifier' && staticStringBindings.has(property.name)) {
-        for (const value of staticStringBindings.get(property.name)) {
-          if (DANGEROUS_IDENTIFIERS.has(value)) return true;
+  const HTML_DYNAMIC_TEMPLATE_QUASIS = [
+    ['', ''],
+    ['', ' failed: '],
+    ['', ': '],
+    ['D2Rust failed to select a page mode: ', ''],
+    ['', ': loading Classic pack provenance...'],
+    ['', ' failed: ', ''],
+    ['', '', ''],
+    ['', ': ', ''],
+  ];
+  const HTML_DYNAMIC_CONCAT_STATIC_PIECES = [
+    [],
+    ['='],
+    ['<redacted-path>'],
+    ['=', '<redacted-path>'],
+    ['...'],
+    [' ... '],
+  ];
+  const GLUE_DYNAMIC_CONCAT_STATIC_PIECES = [
+    [],
+    ['['],
+    ['[', ']'],
+    ['Object('],
+    ['Object(', ')'],
+  ];
+  const GLUE_DYNAMIC_TEMPLATE_QUASIS = [
+    ['', ''],
+    ['', 'n'],
+    ['Symbol(', ')'],
+    ['Function(', ')'],
+    ['', ': ', '\n', ''],
+    ['failed to fetch Wasm: ', ' ', " fetching '", "'"],
+  ];
+  const quasisAllowed = (quasis, allowed) =>
+    allowed.some((pattern) => pattern.length === quasis.length && pattern.every((value, index) => value === quasis[index]));
+  const MAX_STATIC_STRING_VALUES = 64;
+  const staticStringBindings = new Map(); // name -> Set of possible static strings
+
+  const evaluateStaticStringValuesExpr = (node, env) => {
+    if (!node || typeof node !== 'object') return null;
+    if (node.type === 'Literal' && typeof node.value === 'string') return new Set([node.value]);
+    if (node.type === 'TemplateLiteral') {
+      let results = new Set(['']);
+      for (let index = 0; index < node.quasis.length; index += 1) {
+        const quasi = templateQuasiValue(node.quasis[index]);
+        if (quasi === null) return null;
+        results = new Set([...results].map((prefix) => prefix + quasi));
+        if (index < node.expressions.length) {
+          const exprValues = evaluateStaticStringValuesExpr(node.expressions[index], env);
+          if (exprValues === null) return null;
+          const next = new Set();
+          for (const prefix of results) {
+            for (const value of exprValues) {
+              next.add(prefix + value);
+              if (next.size > MAX_STATIC_STRING_VALUES) return null;
+            }
+          }
+          results = next;
         }
       }
+      return results;
+    }
+    if (node.type === 'BinaryExpression' && node.operator === '+') {
+      const left = evaluateStaticStringValuesExpr(node.left, env);
+      if (left === null) return null;
+      const right = evaluateStaticStringValuesExpr(node.right, env);
+      if (right === null) return null;
+      const combined = new Set();
+      for (const l of left) {
+        for (const r of right) {
+          combined.add(l + r);
+          if (combined.size > MAX_STATIC_STRING_VALUES) return null;
+        }
+      }
+      return combined;
+    }
+    if (node.type === 'Identifier') {
+      const values = env.get(node.name);
+      return values === undefined ? null : values;
+    }
+    return null;
+  };
+  const evaluateStaticStringValues = (node) =>
+    evaluateStaticStringValuesExpr(node, staticStringBindings);
+  const evaluateStaticString = (node) => {
+    const values = evaluateStaticStringValues(node);
+    return values !== null && values.size === 1 ? [...values][0] : null;
+  };
+
+  // Fixed-point possible-string propagation over all simple writes
+  // (declarations and plain assignments). A name is eligible only when every
+  // write is a string expression that folds under the current environment, it
+  // has no compound/update/parameter/destructuring write, and the set of
+  // possible values stays bounded. Shadowing across scopes unions possible
+  // values conservatively (never assumes a value safe because another scope
+  // assigned something else).
+  for (let iteration = 0; iteration < MAX_BINDING_FIXPOINT_ITERATIONS; iteration += 1) {
+    let changed = false;
+    for (const [name, exprs] of stringWriteExprs) {
+      if (staticStringBindings.has(name)) continue;
+      if (nonConstantNames.has(name) || nonSimpleStringNames.has(name)) continue;
+      if (exprs.length === 0) continue;
+      const combined = new Set();
+      let staticAll = true;
+      for (const expr of exprs) {
+        const values = evaluateStaticStringValues(expr);
+        if (values === null) {
+          staticAll = false;
+          break;
+        }
+        for (const value of values) {
+          combined.add(value);
+          if (combined.size > MAX_STATIC_STRING_VALUES) {
+            staticAll = false;
+            break;
+          }
+        }
+        if (!staticAll) break;
+      }
+      if (staticAll) {
+        staticStringBindings.set(name, combined);
+        changed = true;
+      }
+    }
+    if (!changed) break;
+    if (iteration === MAX_BINDING_FIXPOINT_ITERATIONS - 1) {
+      throw new Error('string binding fixpoint bound exceeded');
+    }
+  }
+
+  // Transitive global-object and Reflect alias closure via bounded queue.
+  const buildAliasClosure = (seedNames) => {
+    const aliases = new Set(seedNames);
+    const dependents = new Map();
+    for (const [name, inits] of declarators) {
+      for (const init of inits) {
+        if (init?.type === 'Identifier') {
+          if (!dependents.has(init.name)) dependents.set(init.name, []);
+          dependents.get(init.name).push(name);
+        }
+      }
+    }
+    const queue = [...aliases];
+    let processed = 0;
+    while (queue.length > 0) {
+      const name = queue.shift();
+      processed += 1;
+      if (processed > MAX_BINDING_NODES || aliases.size > 10_000) {
+        throw new Error('alias closure bound exceeded');
+      }
+      for (const target of dependents.get(name) ?? []) {
+        if (!aliases.has(target)) {
+          aliases.add(target);
+          queue.push(target);
+        }
+      }
+    }
+    return aliases;
+  };
+  const globalAliases = buildAliasClosure(GLOBAL_OBJECT_NAMES);
+  const reflectAliases = buildAliasClosure(new Set(['Reflect']));
+
+  const isGlobalObjectAliasName = (name) =>
+    typeof name === 'string' && globalAliases.has(name) && !GLOBAL_OBJECT_NAMES.has(name);
+
+  const isNumericExpr = (node, env) => {
+    if (!node || typeof node !== 'object') return false;
+    if (node.type === 'Literal') return typeof node.value === 'number';
+    if (node.type === 'Identifier') return env.has(node.name);
+    if (node.type === 'UnaryExpression' && ['+', '-', '~'].includes(node.operator)) {
+      return isNumericExpr(node.argument, env);
+    }
+    if (node.type === 'BinaryExpression') {
+      if (['>>>', '>>', '<<', '&', '|', '^'].includes(node.operator)) return true;
+      if (['*', '/', '%', '**'].includes(node.operator)) return true;
+      if (node.operator === '-') {
+        // Subtraction always produces a numeric result (ToNumeric); it cannot
+        // yield a string property name.
+        return true;
+      }
+      if (node.operator === '+') {
+        return isNumericExpr(node.left, env) && isNumericExpr(node.right, env);
+      }
+      return false;
+    }
+    if (node.type === 'ConditionalExpression') {
+      return isNumericExpr(node.consequent, env) && isNumericExpr(node.alternate, env);
+    }
+    if (
+      node.type === 'MemberExpression' &&
+      !node.computed &&
+      node.property?.type === 'Identifier' &&
+      ['length', 'written', 'byteLength'].includes(node.property.name)
+    ) {
+      // Pinned generated code reads numeric length/written/byteLength fields
+      // for address/index arithmetic.
+      return true;
+    }
+    // Parenthesized expressions are transparent in acorn unless preserveParens.
+    return false;
+  };
+
+  // Greatest fixed point: start with every declared/written non-parameter
+  // name as a candidate, then eliminate names whose any declaration or
+  // assignment expression is not provably numeric (literals, numeric
+  // operators, candidate identifiers, bitwise coercions). This handles
+  // cyclic numeric index variables in real generated loops without ever
+  // assuming a string-valued identifier is numeric.
+  const numericSafeNames = new Set();
+  for (const [name, constraints] of writeConstraints) {
+    if (!declarators.has(name) || declarators.get(name).length === 0) continue;
+    if (constraints.some((constraint) => constraint.kind === 'never')) continue;
+    numericSafeNames.add(name);
+  }
+  for (let iteration = 0; iteration < MAX_BINDING_FIXPOINT_ITERATIONS; iteration += 1) {
+    const toRemove = [];
+    for (const name of numericSafeNames) {
+      const constraints = writeConstraints.get(name) ?? [];
+      let allNumeric = true;
+      for (const constraint of constraints) {
+        switch (constraint.kind) {
+          case 'expr':
+            if (!isNumericExpr(constraint.expr, numericSafeNames)) allNumeric = false;
+            break;
+          case 'update':
+            break;
+          case 'addAssign':
+            if (!isNumericExpr(constraint.expr, numericSafeNames)) allNumeric = false;
+            break;
+          case 'numericAssign':
+            if (!isNumericExpr(constraint.expr, numericSafeNames)) allNumeric = false;
+            break;
+          default:
+            allNumeric = false;
+            break;
+        }
+        if (!allNumeric) break;
+      }
+      if (!allNumeric) toRemove.push(name);
+    }
+    if (toRemove.length === 0) break;
+    for (const name of toRemove) numericSafeNames.delete(name);
+    if (iteration === MAX_BINDING_FIXPOINT_ITERATIONS - 1) {
+      throw new Error('numeric binding fixpoint bound exceeded');
+    }
+  }
+
+  const isFunctionNode = (node) =>
+    node?.type === 'FunctionDeclaration' ||
+    node?.type === 'FunctionExpression' ||
+    node?.type === 'ArrowFunctionExpression';
+  const localNumericCache = new Map();
+  const localNumericAnalysis = (fnNode) => {
+    if (localNumericCache.has(fnNode)) return localNumericCache.get(fnNode);
+    const localDeclarators = new Map();
+    const localWrites = new Map();
+    const localDeclared = new Set();
+    const addLocalConstraint = (name, constraint) => {
+      if (!localWrites.has(name)) localWrites.set(name, []);
+      localWrites.get(name).push(constraint);
+    };
+    const markLocalNever = (name) => {
+      addLocalConstraint(name, { kind: 'never' });
+    };
+    const stack = [fnNode];
+    let visited = 0;
+    while (stack.length > 0) {
+      const node = stack.pop();
+      if (!node || typeof node !== 'object') continue;
+      if (Array.isArray(node)) {
+        for (const item of node) stack.push(item);
+        continue;
+      }
+      if (typeof node.type !== 'string') continue;
+      visited += 1;
+      if (visited > MAX_BINDING_NODES) throw new Error('local AST node bound exceeded');
+      if (node !== fnNode && isFunctionNode(node)) {
+        // Nested function scopes are analyzed by their own nearest-function
+        // lookup; names declared/used there must not bless this scope.
+        continue;
+      }
+      switch (node.type) {
+        case 'VariableDeclarator': {
+          if (node.id?.type === 'Identifier') {
+            localDeclared.add(node.id.name);
+            if (!localDeclarators.has(node.id.name)) localDeclarators.set(node.id.name, []);
+            localDeclarators.get(node.id.name).push(node.init ?? null);
+            addLocalConstraint(node.id.name, { kind: 'expr', expr: node.init ?? null });
+          } else {
+            markPatternNonConstant(node.id);
+          }
+          break;
+        }
+        case 'AssignmentExpression': {
+          if (node.left?.type === 'Identifier') {
+            localDeclared.add(node.left.name);
+            if (node.operator === '=') addLocalConstraint(node.left.name, { kind: 'expr', expr: node.right });
+            else if (node.operator === '+=') addLocalConstraint(node.left.name, { kind: 'addAssign', expr: node.right });
+            else addLocalConstraint(node.left.name, { kind: 'numericAssign', expr: node.right });
+          }
+          break;
+        }
+        case 'UpdateExpression': {
+          if (node.argument?.type === 'Identifier') {
+            localDeclared.add(node.argument.name);
+            addLocalConstraint(node.argument.name, { kind: 'update' });
+          }
+          break;
+        }
+        case 'FunctionDeclaration':
+        case 'FunctionExpression':
+        case 'ArrowFunctionExpression': {
+          for (const param of node.params ?? []) {
+            if (param?.type === 'Identifier') {
+              localDeclared.add(param.name);
+              markLocalNever(param.name);
+            }
+          }
+          break;
+        }
+        case 'ForInStatement':
+        case 'ForOfStatement': {
+          if (node.left?.type === 'VariableDeclaration') {
+            for (const decl of node.left.declarations ?? []) {
+              if (decl.id?.type === 'Identifier') {
+                localDeclared.add(decl.id.name);
+                markLocalNever(decl.id.name);
+              }
+            }
+          }
+          break;
+        }
+        default:
+          break;
+      }
+      for (const key of Object.keys(node)) {
+        if (key === 'type' || key === 'start' || key === 'end') continue;
+        const value = node[key];
+        if (Array.isArray(value)) {
+          for (const item of value) {
+            if (item && typeof item === 'object' && typeof item.type === 'string') stack.push(item);
+          }
+        } else if (value && typeof value === 'object' && typeof value.type === 'string') {
+          stack.push(value);
+        }
+      }
+    }
+    const localNumeric = new Set();
+    for (const [name, constraints] of localWrites) {
+      if (!localDeclarators.has(name) || localDeclarators.get(name).length === 0) continue;
+      if (constraints.some((constraint) => constraint.kind === 'never')) continue;
+      localNumeric.add(name);
+    }
+    for (let iteration = 0; iteration < MAX_BINDING_FIXPOINT_ITERATIONS; iteration += 1) {
+      const toRemove = [];
+      for (const name of localNumeric) {
+        let allNumeric = true;
+        for (const constraint of localWrites.get(name) ?? []) {
+          if (constraint.kind === 'expr') {
+            if (!isNumericExpr(constraint.expr, localNumeric)) allNumeric = false;
+          } else if (constraint.kind === 'addAssign' || constraint.kind === 'numericAssign') {
+            if (!isNumericExpr(constraint.expr, localNumeric)) allNumeric = false;
+          } else if (constraint.kind === 'update') {
+            // numeric update
+          } else {
+            allNumeric = false;
+          }
+          if (!allNumeric) break;
+        }
+        if (!allNumeric) toRemove.push(name);
+      }
+      if (toRemove.length === 0) break;
+      for (const name of toRemove) localNumeric.delete(name);
+      if (iteration === MAX_BINDING_FIXPOINT_ITERATIONS - 1) {
+        throw new Error('local numeric binding fixpoint bound exceeded');
+      }
+    }
+    // Also mark names declared by patterns/params-only as declared so they do
+    // not fall back to unrelated outer numeric analysis.
+    for (const name of nonConstantNames) localDeclared.add(name);
+    const result = { numeric: localNumeric, declared: localDeclared };
+    localNumericCache.set(fnNode, result);
+    return result;
+  };
+  const numericEnvForAncestors = (ancestors) => {
+    let fn = null;
+    for (let index = ancestors.length - 1; index >= 0; index -= 1) {
+      if (isFunctionNode(ancestors[index])) {
+        fn = ancestors[index];
+        break;
+      }
+    }
+    if (fn === null) return numericSafeNames;
+    const local = localNumericAnalysis(fn);
+    const env = new Set(local.numeric);
+    for (const name of numericSafeNames) {
+      if (!local.declared.has(name)) env.add(name);
+    }
+    return env;
+  };
+
+  const isGlobalObjectRooted = (node) => {
+    let current = node;
+    for (let depth = 0; depth < 256 && current; depth += 1) {
+      if (current.type === 'ThisExpression') return true;
+      if (current.type === 'Identifier') return globalAliases.has(current.name);
+      if (current.type === 'MemberExpression') {
+        current = current.object;
+        continue;
+      }
+      if (current.type === 'ChainExpression') {
+        current = current.expression;
+        continue;
+      }
+      return false;
+    }
+    return false;
+  };
+
+  const enumArrayDeclarators = new Set();
+  for (const [name, inits] of declarators) {
+    if (!name.startsWith('__wbindgen_enum_')) continue;
+    if (inits.length !== 1 || !inits[0]) continue;
+    if (
+      inits[0].type === 'ArrayExpression' &&
+      inits[0].elements.every(
+        (element) => element && element.type === 'Literal' && typeof element.value === 'string',
+      )
+    ) {
+      enumArrayDeclarators.add(name);
+    }
+  }
+
+  const memberStaticPropValues = (memberNode) => {
+    if (!memberNode.computed) return null;
+    return evaluateStaticStringValues(memberNode.property);
+  };
+  const memberStaticPropName = (memberNode) => {
+    if (memberNode.computed) {
+      const values = memberStaticPropValues(memberNode);
+      return values !== null && values.size === 1 ? [...values][0] : null;
+    }
+    if (memberNode.property?.type === 'Identifier') return memberNode.property.name;
+    if (memberNode.property?.type === 'PrivateIdentifier') return `#${memberNode.property.name}`;
+    return null;
+  };
+
+  const memberPropertyCouldBeDangerous = (memberNode, staticPropName) => {
+    if (staticPropName !== null) return DANGEROUS_IDENTIFIERS.has(staticPropName);
+    if (memberNode.computed) {
+      const values = memberStaticPropValues(memberNode);
+      if (values !== null && [...values].some((value) => DANGEROUS_IDENTIFIERS.has(value))) return true;
     }
     return false;
   };
@@ -617,6 +1200,7 @@ function validateModuleAst(moduleAst, mode, outViolations) {
     }
   };
 
+  const ancestors = [];
   const visit = (node, parent, key) => {
     if (!node || typeof node !== 'object') return;
     if (Array.isArray(node)) {
@@ -658,9 +1242,9 @@ function validateModuleAst(moduleAst, mode, outViolations) {
         if (typeof node.value === 'string') checkStaticString(node.value);
         break;
       case 'TemplateLiteral': {
-        if (node.expressions.length === 0) {
-          const value = astStaticString(node);
-          if (value !== null) checkStaticString(value);
+        const staticValues = evaluateStaticStringValues(node);
+        if (staticValues !== null) {
+          for (const staticValue of staticValues) checkStaticString(staticValue);
         } else {
           const quasis = node.quasis.map(templateQuasiValue);
           if (quasis.some((value) => isWasmLikeLiteral(value) || looksLikeWasmFragment(value))) {
@@ -669,18 +1253,49 @@ function validateModuleAst(moduleAst, mode, outViolations) {
               'dynamic template literal contains wasm specifier text and cannot be uniquely verified',
             );
           }
+          if (quasis.some((value) => value === 'URL')) {
+            add(
+              shapeCode,
+              'a dynamic template literal contains the URL global name',
+            );
+          }
+          const allowedShapes = isGlue ? GLUE_DYNAMIC_TEMPLATE_QUASIS : HTML_DYNAMIC_TEMPLATE_QUASIS;
+          const numericExpressions = node.expressions.every((expression) =>
+            isNumericExpr(expression, numericEnvForAncestors(ancestors)),
+          );
+          if (!quasisAllowed(quasis, allowedShapes) && !numericExpressions) {
+            add(
+              shapeCode,
+              'dynamic template literal is not an allowlisted pinned generated format and its parts are not provably numeric',
+            );
+          }
         }
         break;
       }
       case 'BinaryExpression': {
         if (node.operator === '+') {
-          const combined = astStaticString(node);
-          if (combined !== null) {
-            checkStaticString(combined);
+          const combinedValues = evaluateStaticStringValues(node);
+          if (combinedValues !== null) {
+            for (const combined of combinedValues) checkStaticString(combined);
           } else {
+            const numericConcat = isNumericExpr(node, numericEnvForAncestors(ancestors));
             const pieces = [];
-            const allStaticRef = { value: true };
-            collectConcatLeaves(node, pieces, allStaticRef);
+            let unknownLeaves = 0;
+            let staticLeafCount = 0;
+            (function collectLeaves(current) {
+              if (current && current.type === 'BinaryExpression' && current.operator === '+') {
+                collectLeaves(current.left);
+                collectLeaves(current.right);
+                return;
+              }
+              const values = evaluateStaticStringValues(current);
+              if (values !== null) {
+                staticLeafCount += 1;
+                for (const value of values) pieces.push(value);
+              } else {
+                unknownLeaves += 1;
+              }
+            })(node);
             const staticJoined = pieces.join('');
             if (
               isWasmLikeLiteral(staticJoined) ||
@@ -696,6 +1311,27 @@ function validateModuleAst(moduleAst, mode, outViolations) {
                 shapeCode,
                 'a dynamic string concatenation resolving to the URL global name is not allowed',
               );
+            }
+            const allowedPieces = isGlue
+              ? GLUE_DYNAMIC_CONCAT_STATIC_PIECES
+              : HTML_DYNAMIC_CONCAT_STATIC_PIECES;
+            const allowedConcat = allowedPieces.some(
+              (pattern) =>
+                pattern.length === pieces.length &&
+                pattern.every((value, index) => value === pieces[index]),
+            );
+            if (!numericConcat && unknownLeaves > 0 && !allowedConcat) {
+              if (staticLeafCount >= 2) {
+                add(
+                  shapeCode,
+                  'dynamic string concatenation has multiple static literal pieces and unknown parts; it is not an allowlisted pinned generated format',
+                );
+              } else {
+                add(
+                  shapeCode,
+                  'dynamic string concatenation is not an allowlisted pinned generated format',
+                );
+              }
             }
           }
         }
@@ -739,7 +1375,7 @@ function validateModuleAst(moduleAst, mode, outViolations) {
           }
           if (valid) state.validModuleUrls += 1;
         } else {
-          const propName = callee?.type === 'MemberExpression' ? memberStaticPropertyName(callee) : null;
+          const propName = callee?.type === 'MemberExpression' ? memberStaticPropName(callee) : null;
           if (callee?.type === 'MemberExpression' && propName === 'URL') {
             add(
               shapeCode,
@@ -770,8 +1406,8 @@ function validateModuleAst(moduleAst, mode, outViolations) {
         break;
       }
       case 'MemberExpression': {
-        const propName = memberStaticPropertyName(node);
-        if (memberPropertyCouldBeDangerous(node)) {
+        const propName = memberStaticPropName(node);
+        if (memberPropertyCouldBeDangerous(node, propName)) {
           add(
             shapeCode,
             'dynamic-evaluation or reflection-named member property access is not allowed in the pinned static bundle shape',
@@ -783,16 +1419,108 @@ function validateModuleAst(moduleAst, mode, outViolations) {
             'URL-named member access is not allowed in executable code outside the pinned module reference shape',
           );
         }
+        const reflectObjectName =
+          node.object?.type === 'Identifier' &&
+          (node.object.name === 'Reflect' || reflectAliases.has(node.object.name))
+            ? node.object.name
+            : null;
+        if (reflectObjectName !== null) {
+          const directReflectCall =
+            reflectObjectName === 'Reflect' &&
+            parent?.type === 'CallExpression' &&
+            key === 'callee' &&
+            propName !== null &&
+            ['get', 'has', 'set'].includes(propName);
+          if (!directReflectCall) {
+            add(
+              shapeCode,
+              'Reflect access is allowed only as direct Reflect.get/has/set calls in the pinned static bundle shape',
+            );
+          }
+        }
         if (node.computed) {
-          const objectIsGlobal =
-            (node.object?.type === 'Identifier' &&
-              (GLOBAL_OBJECT_NAMES.has(node.object.name) || globalAliases.has(node.object.name))) ||
-            node.object?.type === 'ThisExpression';
+          const objectIsGlobal = isGlobalObjectRooted(node.object);
           if (objectIsGlobal) {
             add(
               shapeCode,
               'computed member access on a global object is not allowed in the pinned static bundle shape',
             );
+          }
+          if (reflectObjectName !== null) {
+            add(
+              shapeCode,
+              'computed member access on Reflect is not allowed in the pinned static bundle shape',
+            );
+          }
+          const deleteContext =
+            parent?.type === 'UnaryExpression' && parent.operator === 'delete' && key === 'argument';
+          const propValues = memberStaticPropValues(node);
+          let computedAllowed = false;
+          if (propValues !== null) {
+            if ([...propValues].every((value) => /^[0-9]+$/.test(value))) {
+              computedAllowed = true;
+            } else if (!deleteContext) {
+              add(
+                shapeCode,
+                'computed member property resolves to a non-numeric property name outside the pinned static bundle shape',
+              );
+            }
+          } else if (isNumericExpr(node.property, numericEnvForAncestors(ancestors))) {
+            computedAllowed = true;
+          } else if (deleteContext) {
+            computedAllowed = true;
+          } else if (
+            isGlue &&
+            node.object?.type === 'Identifier' &&
+            enumArrayDeclarators.has(node.object.name)
+          ) {
+            computedAllowed = true;
+          } else {
+            add(
+              shapeCode,
+              'computed member property is not a verifiably numeric index or allowed pinned delete/enum access',
+            );
+          }
+          void computedAllowed;
+        }
+        break;
+      }
+      case 'CallExpression': {
+        const callee = node.callee;
+        if (callee?.type === 'MemberExpression') {
+          const objectName =
+            callee.object?.type === 'Identifier' ? callee.object.name : null;
+          if (objectName !== null && (objectName === 'Reflect' || reflectAliases.has(objectName))) {
+            const method = memberStaticPropName(callee);
+            if (
+              objectName !== 'Reflect' ||
+              method === null ||
+              !['get', 'has', 'set'].includes(method)
+            ) {
+              add(
+                shapeCode,
+                'Reflect method is not allowed in the pinned static bundle shape (only direct Reflect.get/has/set)',
+              );
+            } else if (node.arguments.length > 0 && isGlobalObjectRooted(node.arguments[0])) {
+              add(
+                shapeCode,
+                'Reflect property access on a global object is not allowed in the pinned static bundle shape',
+              );
+            } else {
+              const maybePropertyArg = method === 'get' || method === 'has' ? node.arguments[1] : null;
+              if (maybePropertyArg) {
+                const staticProps = evaluateStaticStringValues(maybePropertyArg);
+                if (
+                  staticProps !== null &&
+                  [...staticProps].some((value) => value === 'URL' || DANGEROUS_IDENTIFIERS.has(value))
+                ) {
+                  add(
+                    shapeCode,
+                    'Reflect property access resolves to a dangerous or URL property name',
+                  );
+                }
+              }
+            }
           }
         }
         break;
@@ -820,22 +1548,31 @@ function validateModuleAst(moduleAst, mode, outViolations) {
         break;
     }
 
-    for (const childKey of Object.keys(node)) {
-      if (childKey === 'type' || childKey === 'start' || childKey === 'end') continue;
-      const child = node[childKey];
-      if (Array.isArray(child)) {
-        for (const item of child) {
-          if (item && typeof item === 'object' && typeof item.type === 'string') {
-            visit(item, node, childKey);
+    ancestors.push(node);
+    try {
+      for (const childKey of Object.keys(node)) {
+        if (childKey === 'type' || childKey === 'start' || childKey === 'end') continue;
+        const child = node[childKey];
+        if (Array.isArray(child)) {
+          for (const item of child) {
+            if (item && typeof item === 'object' && typeof item.type === 'string') {
+              visit(item, node, childKey);
+            }
           }
+        } else if (child && typeof child === 'object' && typeof child.type === 'string') {
+          visit(child, node, childKey);
         }
-      } else if (child && typeof child === 'object' && typeof child.type === 'string') {
-        visit(child, node, childKey);
       }
+    } finally {
+      ancestors.pop();
     }
   };
 
-  visit(moduleAst, null, null);
+  try {
+    visit(moduleAst, null, null);
+  } catch (error) {
+    add(shapeCode, 'JavaScript AST exceeds the bounded static validation limits or is malformed');
+  }
   return state;
 }
 
