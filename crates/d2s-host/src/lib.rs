@@ -32,6 +32,14 @@
 //!   direct save/export success is not a staged-resume claim. Supported resumed
 //!   same-session streams continue at the saved sequence plus one with a required
 //!   fresh keyframe instead of resetting to a generic sequence-1 publisher.
+//! - live logical input is bridged by a bounded, ordered
+//!   [`NormalLiveInputReceiver`]. It translates typed movement/actual offered
+//!   opening-card choices into canonical command envelopes admitted atomically
+//!   by the controller, deriving stream identity, target tick, first sequence
+//!   and the checked UI-revision guard at admission rather than mirroring state.
+//!   Unsupported casts/offers fail explicitly; pause/resume requires an empty
+//!   pending queue. OS/DOM event collection and Bevy scheduling remain host-app
+//!   work, not guessed gameplay in this bridge.
 //!
 //! `d2s-sim` never imports `d2s-client-api` or Bevy; `d2s-host` imports both
 //! `d2s-sim` and `d2s-client-api` (and `d2s-content` for the manifests the sim
@@ -40,9 +48,16 @@
 #![forbid(unsafe_code)]
 
 mod host;
+mod normal_input;
 mod normal_projection;
 
 pub use crate::host::{NormalController, NormalHostError, NormalSaveBundle};
+pub use crate::normal_input::{
+    MAX_PENDING_NORMAL_INPUT_EVENTS, NormalCommandAction, NormalCommandInput, NormalHostTransition,
+    NormalInputDrainFn, NormalInputError, NormalInputOutcome, NormalInputRejectReason,
+    NormalInputTransitionFn, NormalLiveInputReceiver, NormalMoveInput, drain_pending_commands,
+    pause_host_controller, resume_host_controller,
+};
 pub use crate::normal_projection::{
     FALLEN1_ACTOR_VISUAL_ID, HERO_VARIANT, HERO_VISUAL_ID, NORMAL_ACTOR_VARIANT,
     NORMAL_ACTOR_VISUAL_BASE, NORMAL_ACTOR_VISUAL_MAPPING_VERSION, NORMAL_SLICE_SCOPE,

@@ -14,23 +14,32 @@
 //!
 //! # Lazy, bounded loading
 //!
-//! * Gear metadata/class manifest/layer `.bin` sheets are loaded once on the
-//!   first Sorceress frame request and retained in one `GearState`.
-//! * Fallen1 `monsters.json`/`timings.json` cross-indexes and the packed sheet
-//!   metadata are loaded once on the first Fallen1 frame request.
+//! * Static probe map version 1 resolves the empty Sorceress `STF-NU` idle and
+//!   Fallen1 `NU` look exactly as before.
+//! * Bounded live pose resolution (`resolve_live_frame`,
+//!   `resolve_live_hero_frame`, `resolve_live_fallen1_frame`,
+//!   `live_animation_metadata`) accepts only the closed profiles in
+//!   [`super::visual`]: empty Sorceress STF `NU`/`RN` and Fallen1 `NU`/`A1`/
+//!   `A2`. Gear metadata/class manifest/layer `.bin` sheets are retained at
+//!   most once per accepted hero mode (2-state cap); Fallen1
+//!   `monsters.json`/`timings.json`/raw mode sheet metadata are validated and
+//!   retained at most once per accepted Fallen1 mode (3-state cap). Source
+//!   manifest/timing validation failures fail typed before mode state is
+//!   inserted and never fall back to `NU`.
 //! * `tiles.json` is verified/parsed once on the first floor build.
-//! * Resolved frames are cached per [`ClassicFrameKey`] in a bounded LRU
-//!   (`MAX_CACHED_FRAMES`); decoded pages are cached per asset path in a
-//!   separate bounded LRU (`MAX_CACHED_PAGES`). Full atlases are never
-//!   duplicated per frame.
+//! * Resolved frames are cached per probe [`ClassicFrameKey`] or live
+//!   [`ClassicLiveFrameKey`] (closed profile incl. mode + direction + frame)
+//!   in one bounded LRU (`MAX_CACHED_FRAMES`); decoded pages are cached per
+//!   asset path in a separate bounded LRU (`MAX_CACHED_PAGES`). Full atlases
+//!   are never duplicated per frame.
 //! * Every decoded/prepared asset is bounded by
 //!   `SLICE_MAX_FILE_BYTES`/`PngDecodeLimits::default()` and the prepared-scene
 //!   caps in `prepared.rs`.
 //!
 //! The Sorceress golden frame is produced by the validated gear functions
-//! (`resolve_idle_gear_animation` + `load_resolved_gear_sheets_with_stats` +
-//! `compose_resolved_gear_frame`), never from the raw class PNG and never from
-//! a procedural placeholder.
+//! (`resolve_gear_animation` with the evidenced profile and empty equipment +
+//! `load_resolved_gear_sheets_with_stats` + `compose_resolved_gear_frame`),
+//! never from the raw class PNG and never from a procedural placeholder.
 
 use std::collections::{BTreeMap, BTreeSet};
 #[cfg(not(target_arch = "wasm32"))]
@@ -42,13 +51,14 @@ use d2s_classic_assets::LocalClassicPack;
 use d2s_classic_assets::direction::DirectionLut;
 use d2s_classic_assets::geometry::PixelSize;
 use d2s_classic_assets::{
-    AssetRelPath, ClassicAssetError, ClassicPackReader, GearBinLimits, GearClassManifest,
-    GearClassProfile, GearComposeLimits, GearCompositionPass, GearEquipment, GearFacing,
-    GearMetadata, MemoryClassicPack, MemoryPackLimits, MonsterByteTotals, PackProvenance,
-    PackRequest, PackedSheet, PngDecodeLimits, SLICE_MAX_FILE_BYTES, SheetFrame, TerrainManifest,
-    TimingsDocument, compose_resolved_gear_frame, decode_png_rgba8, gear_bin_asset_path,
-    load_resolved_gear_sheets_with_stats, read_png_dimensions, resolve_idle_gear_animation,
-    sha256_bytes, to_hex, validate_packed_sheet_totals,
+    AssetRelPath, ClassicAssetError, ClassicPackReader, GearBinLimits, GearBounds,
+    GearClassManifest, GearClassProfile, GearComposeLimits, GearCompositionPass, GearEquipment,
+    GearFacing, GearMetadata, MemoryClassicPack, MemoryPackLimits, MonsterByteTotals,
+    PackProvenance, PackRequest, PackedSheet, PngDecodeLimits, SLICE_MAX_FILE_BYTES, SheetFrame,
+    TerrainManifest, TimingsDocument, compose_resolved_gear_frame, decode_png_rgba8,
+    gear_bin_asset_path, load_resolved_gear_sheets_with_stats, read_png_dimensions,
+    resolve_gear_animation, resolve_idle_gear_animation, sha256_bytes, to_hex,
+    validate_packed_sheet_totals,
 };
 
 use super::placement::{
@@ -62,11 +72,13 @@ use super::prepared::{
 use super::visual::{
     BoundedLruCache, CLASSIC_PROBE_DOWN_DIRECTION, CLASSIC_PROBE_FALLEN1_FOOT, CLASSIC_PROBE_FRAME,
     CLASSIC_PROBE_SORCERESS_FOOT, CLASSIC_PROBE_VARIANT, CLASSIC_PROBE_VISUAL_FALLEN1,
-    CLASSIC_PROBE_VISUAL_MAP_VERSION, CLASSIC_PROBE_VISUAL_SORCERESS, ClassicFrameDiagnostics,
-    ClassicFrameKey, ClassicPageImage, ClassicResolvedFrame, ClassicResolvedSurface,
-    ClassicSceneError, ClassicVisualProfile, FALLEN1_MANIFEST_PATH, GEAR_METADATA_PATH,
-    MAX_CACHED_FRAMES, MAX_CACHED_PAGES, PROBE_FLOOR_GRID_RADIUS, PROBE_TERRAIN_AREA,
-    SORCERESS_GEAR_MANIFEST_PATH, TERRAIN_MANIFEST_PATH,
+    CLASSIC_PROBE_VISUAL_MAP_VERSION, CLASSIC_PROBE_VISUAL_SORCERESS, ClassicFallen1Mode,
+    ClassicFrameDiagnostics, ClassicFrameKey, ClassicHeroMode, ClassicLiveAnimationMetadata,
+    ClassicLiveFrameKey, ClassicLiveProfile, ClassicLiveResolvedFrame, ClassicPageImage,
+    ClassicResolvedFrame, ClassicResolvedSurface, ClassicSceneError, ClassicVisualProfile,
+    FALLEN1_MANIFEST_PATH, GEAR_METADATA_PATH, MAX_CACHED_FRAMES, MAX_CACHED_PAGES,
+    PROBE_FLOOR_GRID_RADIUS, PROBE_TERRAIN_AREA, SORCERESS_GEAR_MANIFEST_PATH,
+    TERRAIN_MANIFEST_PATH,
 };
 
 /// Stats snapshot of the lazily bounded resolver caches.
@@ -86,16 +98,44 @@ struct GearState {
     metadata: GearMetadata,
     resolved: d2s_classic_assets::ResolvedGearAnimation,
     sheets: Vec<Option<d2s_classic_assets::GearBinSheet>>,
+    live: ClassicLiveAnimationMetadata,
 }
 
 struct FallenState {
     sheet: PackedSheet,
     page_sizes: Vec<PixelSize>,
     timing_fps: f64,
+    live: ClassicLiveAnimationMetadata,
 }
 
 const MONSTERS_MANIFEST_PATH: &str = "monsters.json";
 const TIMINGS_MANIFEST_PATH: &str = "timings.json";
+const FALLEN1_LIVE_DIRECTIONS: u32 = 8;
+const MAX_LIVE_GEAR_MODE_STATES: usize = 2;
+const MAX_LIVE_FALLEN1_MODE_STATES: usize = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum ResolvedFrameCacheKey {
+    Probe(ClassicFrameKey),
+    Live(ClassicLiveFrameKey),
+}
+
+#[derive(Clone)]
+enum CachedResolvedFrame {
+    Probe(Arc<ClassicResolvedFrame>),
+    Live(Arc<ClassicLiveResolvedFrame>),
+}
+
+struct ComposedGearState {
+    width: u32,
+    height: u32,
+    center_offset: LogicalPoint,
+    direction_order_index: u8,
+    bounds: GearBounds,
+    opaque_pixels: usize,
+    rgba8: Vec<u8>,
+    fps: f64,
+}
 
 /// Target-default pack reader for a bare `ClassicFrameResolver`.
 ///
@@ -123,10 +163,10 @@ pub type ClassicDefaultPackReader = MemoryClassicPack;
 /// simulation state is touched here.
 pub struct ClassicFrameResolver<P: ClassicPackReader = ClassicDefaultPackReader> {
     pack: P,
-    gear: Option<GearState>,
-    fallen: Option<FallenState>,
+    gear: BTreeMap<ClassicHeroMode, GearState>,
+    fallen: BTreeMap<ClassicFallen1Mode, FallenState>,
     terrain: Option<TerrainManifest>,
-    frame_cache: BoundedLruCache<ClassicFrameKey, Arc<ClassicResolvedFrame>>,
+    frame_cache: BoundedLruCache<ResolvedFrameCacheKey, CachedResolvedFrame>,
     page_cache: BoundedLruCache<AssetRelPath, Arc<ClassicPageImage>>,
     stats: ClassicResolverStats,
 }
@@ -146,8 +186,8 @@ impl<P: ClassicPackReader> ClassicFrameResolver<P> {
     pub fn from_pack(pack: P) -> Self {
         Self {
             pack,
-            gear: None,
-            fallen: None,
+            gear: BTreeMap::new(),
+            fallen: BTreeMap::new(),
             terrain: None,
             frame_cache: BoundedLruCache::new(MAX_CACHED_FRAMES),
             page_cache: BoundedLruCache::new(MAX_CACHED_PAGES),
@@ -183,7 +223,8 @@ impl<P: ClassicPackReader> ClassicFrameResolver<P> {
         Ok(self.pack.read_retained_file(rel, SLICE_MAX_FILE_BYTES)?)
     }
 
-    /// Lazily resolve one classic frame, caching it by [`ClassicFrameKey`].
+    /// Lazily resolve one classic probe frame, caching it by [`ClassicFrameKey`]
+    /// under the separate static-probe cache namespace (unchanged v1 map).
     pub fn resolve_frame(
         &mut self,
         visual: u32,
@@ -193,9 +234,15 @@ impl<P: ClassicPackReader> ClassicFrameResolver<P> {
     ) -> Result<Arc<ClassicResolvedFrame>, ClassicSceneError> {
         let profile = ClassicVisualProfile::resolve_probe_visual(visual, variant)?;
         let key = ClassicFrameKey::new(visual, variant, direction, frame);
-        if let Some(cached) = self.frame_cache.get(&key) {
+        let cache_key = ResolvedFrameCacheKey::Probe(key);
+        if let Some(cached) = self.frame_cache.get(&cache_key) {
             self.stats.frame_hits = self.stats.frame_hits.saturating_add(1);
-            return Ok(cached.clone());
+            return match cached {
+                CachedResolvedFrame::Probe(frame) => Ok(frame.clone()),
+                CachedResolvedFrame::Live(_) => Err(ClassicSceneError::InvalidPreparedScene {
+                    reason: "probe frame cache key collided with live frame".to_string(),
+                }),
+            };
         }
         self.stats.frame_misses = self.stats.frame_misses.saturating_add(1);
         let resolved = match profile {
@@ -207,13 +254,109 @@ impl<P: ClassicPackReader> ClassicFrameResolver<P> {
             }
         };
         let resolved = Arc::new(resolved);
-        self.frame_cache.insert(key, resolved.clone());
+        self.frame_cache
+            .insert(cache_key, CachedResolvedFrame::Probe(resolved.clone()));
         Ok(resolved)
     }
 
-    fn load_gear_state(&mut self) -> Result<(), ClassicSceneError> {
-        if self.gear.is_some() {
+    /// Lazily resolve one live classic frame. The cache key includes the full
+    /// closed profile (class + mode) plus direction/frame, so `NU`/`RN` and
+    /// `NU`/`A1`/`A2` frames can never alias. Failures never populate the frame
+    /// cache and never fall back to another mode.
+    pub fn resolve_live_frame(
+        &mut self,
+        profile: ClassicLiveProfile,
+        direction: u8,
+        frame: u32,
+    ) -> Result<Arc<ClassicLiveResolvedFrame>, ClassicSceneError> {
+        let key = ClassicLiveFrameKey::new(profile, direction, frame);
+        let cache_key = ResolvedFrameCacheKey::Live(key);
+        if let Some(cached) = self.frame_cache.get(&cache_key) {
+            self.stats.frame_hits = self.stats.frame_hits.saturating_add(1);
+            return match cached {
+                CachedResolvedFrame::Live(frame) => Ok(frame.clone()),
+                CachedResolvedFrame::Probe(_) => Err(ClassicSceneError::InvalidPreparedScene {
+                    reason: "live frame cache key collided with probe frame".to_string(),
+                }),
+            };
+        }
+        self.stats.frame_misses = self.stats.frame_misses.saturating_add(1);
+        let resolved = match profile {
+            ClassicLiveProfile::SorceressEmpty { mode } => {
+                self.resolve_live_gear_frame(key, mode, direction, frame)?
+            }
+            ClassicLiveProfile::Fallen1 { mode } => {
+                self.resolve_live_fallen_frame(key, mode, direction, frame)?
+            }
+        };
+        let resolved = Arc::new(resolved);
+        self.frame_cache
+            .insert(cache_key, CachedResolvedFrame::Live(resolved.clone()));
+        Ok(resolved)
+    }
+
+    /// Typed live hero pose frame (empty Sorceress STF `NU`/`RN` only).
+    pub fn resolve_live_hero_frame(
+        &mut self,
+        mode: ClassicHeroMode,
+        direction: u8,
+        frame: u32,
+    ) -> Result<Arc<ClassicLiveResolvedFrame>, ClassicSceneError> {
+        self.resolve_live_frame(
+            ClassicLiveProfile::SorceressEmpty { mode },
+            direction,
+            frame,
+        )
+    }
+
+    /// Typed live Fallen1 packed-look frame (`NU`/`A1`/`A2` only).
+    pub fn resolve_live_fallen1_frame(
+        &mut self,
+        mode: ClassicFallen1Mode,
+        direction: u8,
+        frame: u32,
+    ) -> Result<Arc<ClassicLiveResolvedFrame>, ClassicSceneError> {
+        self.resolve_live_frame(ClassicLiveProfile::Fallen1 { mode }, direction, frame)
+    }
+
+    /// Load/validate one accepted live profile and return its grounded source
+    /// metadata (fps, directions, framesPerDirection, event map) without
+    /// resolving a frame. Unknown/corrupt source metadata fails typed.
+    pub fn live_animation_metadata(
+        &mut self,
+        profile: ClassicLiveProfile,
+    ) -> Result<ClassicLiveAnimationMetadata, ClassicSceneError> {
+        match profile {
+            ClassicLiveProfile::SorceressEmpty { mode } => {
+                self.load_gear_state(mode)?;
+                self.gear
+                    .get(&mode)
+                    .map(|state| state.live.clone())
+                    .ok_or_else(|| ClassicSceneError::InvalidPreparedScene {
+                        reason: "gear state was not loaded".to_string(),
+                    })
+            }
+            ClassicLiveProfile::Fallen1 { mode } => {
+                self.load_fallen_state(mode)?;
+                self.fallen
+                    .get(&mode)
+                    .map(|state| state.live.clone())
+                    .ok_or_else(|| ClassicSceneError::InvalidPreparedScene {
+                        reason: "fallen state was not loaded".to_string(),
+                    })
+            }
+        }
+    }
+
+    fn load_gear_state(&mut self, mode: ClassicHeroMode) -> Result<(), ClassicSceneError> {
+        if self.gear.contains_key(&mode) {
             return Ok(());
+        }
+        if self.gear.len() >= MAX_LIVE_GEAR_MODE_STATES {
+            return Err(ClassicSceneError::InvalidLiveAnimation {
+                subject: "sorceress empty STF".to_string(),
+                reason: "live gear mode state bound was exceeded".to_string(),
+            });
         }
         let gear_bytes = self.read_verified_manifest(GEAR_METADATA_PATH)?;
         let metadata = GearMetadata::from_json_bytes(&gear_bytes)?;
@@ -221,18 +364,31 @@ impl<P: ClassicPackReader> ClassicFrameResolver<P> {
         let sorceress_bytes = self.read_retained(&sorceress_rel)?;
         let manifest = GearClassManifest::from_json_bytes(&sorceress_bytes)?;
         let profile = GearClassProfile::sorceress_evidenced();
-        let resolved =
-            resolve_idle_gear_animation(&metadata, &manifest, &profile, &GearEquipment::new())?;
-        if resolved.animation_key() != "STF-NU" || resolved.mode() != "NU" {
+        let mode_code = mode.mode_code();
+        let expected_key = format!("STF-{mode_code}");
+        let resolved = resolve_gear_animation(
+            &metadata,
+            &manifest,
+            &profile,
+            &GearEquipment::new(),
+            mode_code,
+        )?;
+        if resolved.animation_key() != expected_key || resolved.mode() != mode_code {
+            let requirement = if mode == ClassicHeroMode::Neutral {
+                "probe profile requires empty STF-NU idle".to_string()
+            } else {
+                format!("live profile requires empty {expected_key}")
+            };
             return Err(ClassicSceneError::UnsupportedAsset {
                 subject: profile.class_id().to_string(),
                 reason: format!(
-                    "probe profile requires empty STF-NU idle, resolved {} / {}",
+                    "{requirement}, resolved {} / {}",
                     resolved.animation_key(),
                     resolved.mode()
                 ),
             });
         }
+        let live = live_gear_metadata(mode, &resolved, &manifest)?;
         let loaded = load_resolved_gear_sheets_with_stats(
             &self.pack,
             profile.class_id(),
@@ -243,27 +399,23 @@ impl<P: ClassicPackReader> ClassicFrameResolver<P> {
             .into_iter()
             .map(|slot| slot.map(|page| page.sheet().clone()))
             .collect();
-        self.gear = Some(GearState {
-            metadata,
-            resolved,
-            sheets,
-        });
+        self.gear.insert(
+            mode,
+            GearState {
+                metadata,
+                resolved,
+                sheets,
+                live,
+            },
+        );
         Ok(())
     }
 
-    fn resolve_gear_frame(
-        &mut self,
-        key: ClassicFrameKey,
+    fn compose_gear_state(
+        gear: &GearState,
         direction: u8,
         frame: u32,
-    ) -> Result<ClassicResolvedFrame, ClassicSceneError> {
-        self.load_gear_state()?;
-        let gear = self
-            .gear
-            .as_ref()
-            .ok_or_else(|| ClassicSceneError::InvalidPreparedScene {
-                reason: "gear state was not loaded".to_string(),
-            })?;
+    ) -> Result<ComposedGearState, ClassicSceneError> {
         let facing =
             GearFacing::from_sprite_direction(gear.resolved.directions(), u32::from(direction))
                 .map_err(ClassicAssetError::GearCompose)?;
@@ -280,7 +432,10 @@ impl<P: ClassicPackReader> ClassicFrameResolver<P> {
         let opaque_pixels = composed.opaque_pixels();
         if opaque_pixels == 0 {
             return Err(ClassicSceneError::UnsupportedAsset {
-                subject: format!("sorceress STF-NU direction {direction} frame {frame}"),
+                subject: format!(
+                    "sorceress {} direction {direction} frame {frame}",
+                    gear.live.animation_key
+                ),
                 reason: "composed gear frame has no opaque pixels".to_string(),
             });
         }
@@ -289,31 +444,103 @@ impl<P: ClassicPackReader> ClassicFrameResolver<P> {
         let width = image.width();
         let height = image.height();
         let rgba8 = image.pixels().to_vec();
-        let fps = gear.resolved.fps();
-        Ok(ClassicResolvedFrame {
-            key,
-            profile: ClassicVisualProfile::SorceressEmptyIdle,
+        Ok(ComposedGearState {
             width,
             height,
             center_offset,
-            fps: Some(fps),
             direction_order_index: facing.order_index,
+            bounds,
+            opaque_pixels,
+            rgba8,
+            fps: gear.live.fps,
+        })
+    }
+
+    fn resolve_gear_frame(
+        &mut self,
+        key: ClassicFrameKey,
+        direction: u8,
+        frame: u32,
+    ) -> Result<ClassicResolvedFrame, ClassicSceneError> {
+        self.load_gear_state(ClassicHeroMode::Neutral)?;
+        let gear = self.gear.get(&ClassicHeroMode::Neutral).ok_or_else(|| {
+            ClassicSceneError::InvalidPreparedScene {
+                reason: "gear state was not loaded".to_string(),
+            }
+        })?;
+        let composed = Self::compose_gear_state(gear, direction, frame)?;
+        Ok(ClassicResolvedFrame {
+            key,
+            profile: ClassicVisualProfile::SorceressEmptyIdle,
+            width: composed.width,
+            height: composed.height,
+            center_offset: composed.center_offset,
+            fps: Some(composed.fps),
+            direction_order_index: composed.direction_order_index,
             surface: ClassicResolvedSurface::TightImage {
-                width,
-                height,
-                rgba8,
+                width: composed.width,
+                height: composed.height,
+                rgba8: composed.rgba8,
             },
             diagnostics: ClassicFrameDiagnostics::Gear {
-                bounds,
-                opaque_pixels,
+                bounds: composed.bounds,
+                opaque_pixels: composed.opaque_pixels,
             },
         })
     }
 
-    fn load_fallen_state(&mut self) -> Result<(), ClassicSceneError> {
-        if self.fallen.is_some() {
+    fn resolve_live_gear_frame(
+        &mut self,
+        key: ClassicLiveFrameKey,
+        mode: ClassicHeroMode,
+        direction: u8,
+        frame: u32,
+    ) -> Result<ClassicLiveResolvedFrame, ClassicSceneError> {
+        self.load_gear_state(mode)?;
+        let (composed, animation) = {
+            let gear =
+                self.gear
+                    .get(&mode)
+                    .ok_or_else(|| ClassicSceneError::InvalidPreparedScene {
+                        reason: "gear state was not loaded".to_string(),
+                    })?;
+            (
+                Self::compose_gear_state(gear, direction, frame)?,
+                gear.live.clone(),
+            )
+        };
+        Ok(ClassicLiveResolvedFrame {
+            key,
+            profile: ClassicLiveProfile::SorceressEmpty { mode },
+            width: composed.width,
+            height: composed.height,
+            center_offset: composed.center_offset,
+            fps: animation.fps,
+            direction_order_index: composed.direction_order_index,
+            surface: ClassicResolvedSurface::TightImage {
+                width: composed.width,
+                height: composed.height,
+                rgba8: composed.rgba8,
+            },
+            diagnostics: ClassicFrameDiagnostics::Gear {
+                bounds: composed.bounds,
+                opaque_pixels: composed.opaque_pixels,
+            },
+            animation,
+        })
+    }
+
+    fn load_fallen_state(&mut self, mode: ClassicFallen1Mode) -> Result<(), ClassicSceneError> {
+        if self.fallen.contains_key(&mode) {
             return Ok(());
         }
+        if self.fallen.len() >= MAX_LIVE_FALLEN1_MODE_STATES {
+            return Err(ClassicSceneError::InvalidLiveAnimation {
+                subject: "fallen1".to_string(),
+                reason: "live fallen1 mode state bound was exceeded".to_string(),
+            });
+        }
+        let mode_code = mode.mode_code();
         let monsters_bytes = self.read_verified_manifest(MONSTERS_MANIFEST_PATH)?;
         let totals = MonsterByteTotals::from_json_bytes(&monsters_bytes)?;
         let timings_bytes = self.read_verified_manifest(TIMINGS_MANIFEST_PATH)?;
@@ -334,15 +561,16 @@ impl<P: ClassicPackReader> ClassicFrameResolver<P> {
                     subject: FALLEN1_MANIFEST_PATH.to_string(),
                     reason: "monster look manifest is not a mode map object".to_string(),
                 })?;
-        let nu = modes
-            .get("NU")
-            .ok_or_else(|| ClassicSceneError::MissingRequiredContent {
-                subject: format!("{FALLEN1_MANIFEST_PATH} mode NU"),
-            })?;
-        let sheet = PackedSheet::from_manifest_value(nu)?;
-        let declared = totals.declared("fallen1", "NU").ok_or_else(|| {
+        let mode_value =
+            modes
+                .get(mode_code)
+                .ok_or_else(|| ClassicSceneError::MissingRequiredContent {
+                    subject: format!("{FALLEN1_MANIFEST_PATH} mode {mode_code}"),
+                })?;
+        let sheet = PackedSheet::from_manifest_value(mode_value)?;
+        let declared = totals.declared("fallen1", mode_code).ok_or_else(|| {
             ClassicSceneError::MissingRequiredContent {
-                subject: "monsters.json fallen1.NU".to_string(),
+                subject: format!("monsters.json fallen1.{mode_code}"),
             }
         })?;
         let mut page_sizes = Vec::with_capacity(sheet.pages().len());
@@ -351,20 +579,99 @@ impl<P: ClassicPackReader> ClassicFrameResolver<P> {
             let size = read_png_dimensions(&bytes, PngDecodeLimits::default().max_internal_bytes)?;
             page_sizes.push(size);
         }
-        validate_packed_sheet_totals(&sheet, &page_sizes, "monsters.json fallen1.NU", declared)?;
-        timings.validate_sheet("fallen1", "NU", &sheet)?;
-        sheet.validate_with_page_sizes(&page_sizes)?;
-        let timing = timings.timing("fallen1", "NU").ok_or_else(|| {
+        validate_packed_sheet_totals(
+            &sheet,
+            &page_sizes,
+            &format!("monsters.json fallen1.{mode_code}"),
+            declared,
+        )?;
+        if sheet.directions() != FALLEN1_LIVE_DIRECTIONS {
+            return Err(ClassicSceneError::UnsupportedAsset {
+                subject: format!("{FALLEN1_MANIFEST_PATH} mode {mode_code}"),
+                reason: format!(
+                    "live fallen1 mode requires {FALLEN1_LIVE_DIRECTIONS} directions, got {}",
+                    sheet.directions()
+                ),
+            });
+        }
+        let timing = timings.timing("fallen1", mode_code).ok_or_else(|| {
             ClassicSceneError::MissingRequiredContent {
-                subject: "timings.json fallen1.NU".to_string(),
+                subject: format!("timings.json fallen1.{mode_code}"),
             }
         })?;
-        self.fallen = Some(FallenState {
-            sheet,
-            page_sizes,
-            timing_fps: timing.fps,
-        });
+        timings.validate_sheet("fallen1", mode_code, &sheet)?;
+        sheet.validate_with_page_sizes(&page_sizes)?;
+        let live = ClassicLiveAnimationMetadata::new(
+            ClassicLiveProfile::Fallen1 { mode },
+            format!("fallen1-{mode_code}"),
+            sheet.directions(),
+            sheet.frames_per_direction(),
+            timing.fps,
+            timing.events.clone(),
+        )?;
+        self.fallen.insert(
+            mode,
+            FallenState {
+                sheet,
+                page_sizes,
+                timing_fps: timing.fps,
+                live,
+            },
+        );
         Ok(())
+    }
+
+    fn fallen_frame_lookup(
+        sheet: &PackedSheet,
+        page_sizes: &[PixelSize],
+        mode: ClassicFallen1Mode,
+        direction: u8,
+        frame: u32,
+    ) -> Result<(d2s_classic_assets::SourceRef, u8, AssetRelPath, PixelSize), ClassicSceneError>
+    {
+        let mode_code = mode.mode_code();
+        let frame_entry = sheet.index_of(u32::from(direction), frame)?;
+        let source = match frame_entry {
+            SheetFrame::Empty => {
+                return Err(ClassicSceneError::EmptyFrame {
+                    subject: format!("fallen1 {mode_code}"),
+                    direction: u32::from(direction),
+                    frame,
+                });
+            }
+            SheetFrame::Drawable(source) => source,
+        };
+        let lut = DirectionLut::from_directions(sheet.directions()).ok_or_else(|| {
+            ClassicSceneError::UnsupportedAsset {
+                subject: "sprites/monsters/fallen1.json".to_string(),
+                reason: format!(
+                    "directions {} have no classic direction LUT",
+                    sheet.directions()
+                ),
+            }
+        })?;
+        let order_index =
+            lut.order_index(u32::from(direction))
+                .ok_or(ClassicSceneError::UnsupportedAsset {
+                    subject: format!("fallen1 {mode_code} direction"),
+                    reason: format!("direction {direction} has no order index"),
+                })?;
+        let page_path = sheet
+            .pages()
+            .get(source.page as usize)
+            .ok_or_else(|| ClassicSceneError::UnsupportedAsset {
+                subject: format!("fallen1 {mode_code} page"),
+                reason: format!("frame references page {} out of bounds", source.page),
+            })?
+            .clone();
+        let page_size = page_sizes
+            .get(source.page as usize)
+            .copied()
+            .ok_or_else(|| ClassicSceneError::UnsupportedAsset {
+                subject: format!("fallen1 {mode_code} page"),
+                reason: "page size is missing for packed frame".to_string(),
+            })?;
+        Ok((source, order_index, page_path, page_size))
     }
 
     fn resolve_fallen_frame(
@@ -373,55 +680,21 @@ impl<P: ClassicPackReader> ClassicFrameResolver<P> {
         direction: u8,
         frame: u32,
     ) -> Result<ClassicResolvedFrame, ClassicSceneError> {
-        self.load_fallen_state()?;
+        let mode = ClassicFallen1Mode::Nu;
+        self.load_fallen_state(mode)?;
         let (source, order_index, page_path, page_size, fps) = {
             let fallen =
                 self.fallen
-                    .as_ref()
+                    .get(&mode)
                     .ok_or_else(|| ClassicSceneError::InvalidPreparedScene {
                         reason: "fallen state was not loaded".to_string(),
                     })?;
-            let frame_entry = fallen.sheet.index_of(u32::from(direction), frame)?;
-            let source = match frame_entry {
-                SheetFrame::Empty => {
-                    return Err(ClassicSceneError::EmptyFrame {
-                        subject: "fallen1 NU".to_string(),
-                        direction: u32::from(direction),
-                        frame,
-                    });
-                }
-                SheetFrame::Drawable(source) => source,
-            };
-            let lut =
-                DirectionLut::from_directions(fallen.sheet.directions()).ok_or_else(|| {
-                    ClassicSceneError::UnsupportedAsset {
-                        subject: "sprites/monsters/fallen1.json".to_string(),
-                        reason: format!(
-                            "directions {} have no classic direction LUT",
-                            fallen.sheet.directions()
-                        ),
-                    }
-                })?;
-            let order_index = lut.order_index(u32::from(direction)).ok_or(
-                ClassicSceneError::UnsupportedAsset {
-                    subject: "fallen1 NU direction".to_string(),
-                    reason: format!("direction {direction} has no order index"),
-                },
-            )?;
-            let page_path = fallen
-                .sheet
-                .pages()
-                .get(source.page as usize)
-                .ok_or_else(|| ClassicSceneError::UnsupportedAsset {
-                    subject: "fallen1 NU page".to_string(),
-                    reason: format!("frame references page {} out of bounds", source.page),
-                })?
-                .clone();
-            let page_size = fallen.page_sizes.get(source.page as usize).copied().ok_or(
-                ClassicSceneError::UnsupportedAsset {
-                    subject: "fallen1 NU page".to_string(),
-                    reason: "page size is missing for packed frame".to_string(),
-                },
+            let (source, order_index, page_path, page_size) = Self::fallen_frame_lookup(
+                &fallen.sheet,
+                &fallen.page_sizes,
+                mode,
+                direction,
+                frame,
             )?;
             let fps = fallen.sheet.fps().unwrap_or(fallen.timing_fps);
             (source, order_index, page_path, page_size, fps)
@@ -460,6 +733,74 @@ impl<P: ClassicPackReader> ClassicFrameResolver<P> {
                 frame_box: source.frame_box,
                 page_size: (page_size.width, page_size.height),
             },
+        })
+    }
+
+    fn resolve_live_fallen_frame(
+        &mut self,
+        key: ClassicLiveFrameKey,
+        mode: ClassicFallen1Mode,
+        direction: u8,
+        frame: u32,
+    ) -> Result<ClassicLiveResolvedFrame, ClassicSceneError> {
+        self.load_fallen_state(mode)?;
+        let (source, order_index, page_path, page_size, animation) = {
+            let fallen =
+                self.fallen
+                    .get(&mode)
+                    .ok_or_else(|| ClassicSceneError::InvalidPreparedScene {
+                        reason: "fallen state was not loaded".to_string(),
+                    })?;
+            let (source, order_index, page_path, page_size) = Self::fallen_frame_lookup(
+                &fallen.sheet,
+                &fallen.page_sizes,
+                mode,
+                direction,
+                frame,
+            )?;
+            (
+                source,
+                order_index,
+                page_path,
+                page_size,
+                fallen.live.clone(),
+            )
+        };
+        let page = self.decode_page_cached(&page_path, Some(page_size))?;
+        // Re-validate the source rect against the decoded page (defence in depth).
+        if !source
+            .source
+            .is_within(PixelSize::new(page.width, page.height))
+        {
+            return Err(ClassicSceneError::Geometry(
+                d2s_classic_assets::GeometryError::SourceOutOfBounds {
+                    frame_index: 0,
+                    page: source.page,
+                    source: source.source,
+                    page_size: PixelSize::new(page.width, page.height),
+                },
+            ));
+        }
+        let center_offset = packed_frame_center(source.trim, source.frame_box)?;
+        Ok(ClassicLiveResolvedFrame {
+            key,
+            profile: ClassicLiveProfile::Fallen1 { mode },
+            width: source.source.width,
+            height: source.source.height,
+            center_offset,
+            fps: animation.fps,
+            direction_order_index: order_index,
+            surface: ClassicResolvedSurface::PageRegion {
+                page: page.clone(),
+                source: source.source,
+            },
+            diagnostics: ClassicFrameDiagnostics::Packed {
+                source_rect: source.source,
+                trim: source.trim,
+                frame_box: source.frame_box,
+                page_size: (page_size.width, page_size.height),
+            },
+            animation,
         })
     }
 
@@ -794,6 +1135,75 @@ impl<P: ClassicPackReader> ClassicFrameResolver<P> {
         scene.validate()?;
         Ok(scene)
     }
+}
+
+fn live_gear_metadata(
+    mode: ClassicHeroMode,
+    resolved: &d2s_classic_assets::ResolvedGearAnimation,
+    manifest: &GearClassManifest,
+) -> Result<ClassicLiveAnimationMetadata, ClassicSceneError> {
+    let mode_code = mode.mode_code();
+    let expected_key = format!("STF-{mode_code}");
+    let profile = GearClassProfile::sorceress_evidenced();
+    if resolved.animation_key() != expected_key || resolved.mode() != mode_code {
+        return Err(ClassicSceneError::InvalidLiveAnimation {
+            subject: format!("{SORCERESS_GEAR_MANIFEST_PATH} {expected_key}"),
+            reason: format!(
+                "resolved {} / {} instead of the closed mode",
+                resolved.animation_key(),
+                resolved.mode()
+            ),
+        });
+    }
+    if resolved.weapon_class() != profile.default_weapon_class() {
+        return Err(ClassicSceneError::InvalidLiveAnimation {
+            subject: format!("{SORCERESS_GEAR_MANIFEST_PATH} {expected_key}"),
+            reason: format!(
+                "expected empty {} weapon class, resolved {}",
+                profile.default_weapon_class(),
+                resolved.weapon_class()
+            ),
+        });
+    }
+    let animation = manifest.anims().get(&expected_key).ok_or_else(|| {
+        ClassicSceneError::MissingRequiredContent {
+            subject: format!("{SORCERESS_GEAR_MANIFEST_PATH} anims.{expected_key}"),
+        }
+    })?;
+    if resolved.directions() != animation.directions()
+        || resolved.frames() != animation.frames()
+        || resolved.fps() != animation.fps()
+    {
+        return Err(ClassicSceneError::InvalidLiveAnimation {
+            subject: format!("{SORCERESS_GEAR_MANIFEST_PATH} {expected_key}"),
+            reason: format!(
+                "resolved directions/frames/fps ({}/{}/{}) disagree with manifest ({}/{}/{})",
+                resolved.directions(),
+                resolved.frames(),
+                resolved.fps(),
+                animation.directions(),
+                animation.frames(),
+                animation.fps()
+            ),
+        });
+    }
+    if DirectionLut::from_directions(resolved.directions()).is_none() {
+        return Err(ClassicSceneError::InvalidLiveAnimation {
+            subject: format!("{SORCERESS_GEAR_MANIFEST_PATH} {expected_key}"),
+            reason: format!(
+                "directions {} have no classic direction LUT",
+                resolved.directions()
+            ),
+        });
+    }
+    ClassicLiveAnimationMetadata::new(
+        ClassicLiveProfile::SorceressEmpty { mode },
+        expected_key,
+        resolved.directions(),
+        resolved.frames(),
+        resolved.fps(),
+        animation.events().clone(),
+    )
 }
 
 /// Explicit phase of a [`ClassicBrowserPackPlan`].
