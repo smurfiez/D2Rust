@@ -46,6 +46,7 @@
 
 pub mod capture;
 pub mod live_scene;
+pub mod missiles;
 pub mod placement;
 pub mod prepared;
 pub mod scene;

@@ -4,9 +4,11 @@
 //! host-side `ReadOnlyProjectionView` implementation needs to map authoritative state into
 //! presentation projections:
 //!
-//! - stable domain entity keys carrying the authoritative `GenerationId` (hero and foes);
+//! - stable domain entity keys carrying the authoritative `GenerationId` (hero, foes and
+//!   appended Normal-world projectile keys whose numeric ids never alias foe ids);
 //! - a typed controller UI revision ([`UiRevision`]);
-//! - hero/foe stats and action state;
+//! - hero/foe stats and action state, plus a deterministic read-only visitor of
+//!   `NormalWorldProjectileView` data kept separate from the entity/frame collections;
 //! - typed availability for presentation inputs the currently evidenced model does NOT define.
 //!
 //! Important honesty boundaries:
@@ -27,19 +29,22 @@
 //!   amounts, not claimed D2 mana/experience rules; Normal mode stores those values at 0 and
 //!   projects real Normal HUD fields instead.
 
+use std::collections::BTreeSet;
 use std::fmt;
 
-use d2s_model::geometry::{UnitVector, WorldPoint};
+use d2s_model::geometry::{Turn, UnitVector, WorldCoord, WorldPoint};
 use d2s_model::{GenerationId, MAX_SAFE_INTEGER, NumericError, SupportedAct, SupportedClass, Tick};
 use serde::Serialize;
 
-use crate::game::{ActionState, LevelUpOffer, NormalModeState, PlayState};
+use crate::game::{ActionState, GameView, LevelUpOffer, NormalModeState, PlayState};
 use crate::ids::FoeId;
 use crate::monster::{MonsterId, MonsterKind, MonsterMode};
 use crate::normal_world::{
-    NormalCombatWorld, NormalWorldActorAnimation, NormalWorldScenarioKind, NormalWorldView,
+    NormalCombatWorld, NormalWorldActorAnimation, NormalWorldProjectileView,
+    NormalWorldScenarioKind, NormalWorldView,
 };
 use crate::opening::{Card, OpeningSkill};
+use crate::projectiles::ProjectileId;
 use crate::synthetic::Health;
 
 /// Controller-owned model-level UI revision, bounded to the canonical JSON-safe integer range.
@@ -120,6 +125,113 @@ impl DomainEntityKey {
 pub enum DomainEntityId {
     Hero,
     Foe(FoeId),
+    /// Authoritative Normal-world projectile identity. Appended after the existing `Hero` and
+    /// `Foe` variants so all existing key ordering is unchanged; a projectile id at the same
+    /// raw numeric value as a `FoeId` is a distinct domain entity and never aliases it.
+    Projectile(ProjectileId),
+}
+
+/// Typed validation failure for a projectile domain entity key or view visitor.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ProjectileIdentityError {
+    /// Projectile ids are one-based; zero is never a valid identity.
+    ZeroProjectileId,
+    /// Raw projectile id is above the canonical JSON-safe integer bound.
+    AboveSafeInteger { raw: u64 },
+    /// Two projectile views carried one id, which would alias a single domain key.
+    DuplicateProjectileId { id: ProjectileId },
+}
+
+impl fmt::Display for ProjectileIdentityError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ZeroProjectileId => f.write_str("projectile id must be non-zero"),
+            Self::AboveSafeInteger { raw } => write!(
+                f,
+                "projectile id {raw} exceeds the canonical safe-integer bound {MAX_SAFE_INTEGER}"
+            ),
+            Self::DuplicateProjectileId { id } => {
+                write!(
+                    f,
+                    "duplicate projectile id {} in projectile view set",
+                    id.get()
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for ProjectileIdentityError {}
+
+fn validate_projectile_domain(id: ProjectileId) -> Result<DomainEntityId, ProjectileIdentityError> {
+    if id.get() == 0 {
+        return Err(ProjectileIdentityError::ZeroProjectileId);
+    }
+    if id.get() > MAX_SAFE_INTEGER {
+        return Err(ProjectileIdentityError::AboveSafeInteger { raw: id.get() });
+    }
+    Ok(DomainEntityId::Projectile(id))
+}
+
+/// Deterministic read-only visitor over Normal-world projectile views.
+///
+/// Every projectile id is validated first (non-zero and within the canonical safe-integer
+/// bound) and duplicate ids are rejected before any visit, so an invalid set never partially
+/// aliases or emits keys. Visits happen in strictly ascending [`ProjectileId`] order with keys
+/// carrying `generation` and [`DomainEntityId::Projectile`]. The input slice is only read.
+pub fn visit_normal_world_projectile_views(
+    generation: GenerationId,
+    projectiles: &[NormalWorldProjectileView],
+    visit: &mut dyn FnMut(DomainEntityKey, NormalWorldProjectileView),
+) -> Result<(), ProjectileIdentityError> {
+    let mut seen = BTreeSet::new();
+    let mut ordered: Vec<(DomainEntityKey, &NormalWorldProjectileView)> =
+        Vec::with_capacity(projectiles.len());
+    for projectile in projectiles {
+        let domain = validate_projectile_domain(projectile.id)?;
+        if !seen.insert(projectile.id) {
+            return Err(ProjectileIdentityError::DuplicateProjectileId { id: projectile.id });
+        }
+        ordered.push((DomainEntityKey::new(generation, domain), projectile));
+    }
+    ordered.sort_by_key(|(key, _)| *key);
+    for (key, projectile) in ordered {
+        visit(key, projectile.clone());
+    }
+    Ok(())
+}
+
+impl GameView<'_> {
+    /// Stable generation-scoped domain key for a projectile id.
+    ///
+    /// The generation is the actual authoritative controller generation
+    /// ([`GameView::generation_id`]) shared with the live Normal world; zero and
+    /// above-safe-integer ids fail typed instead of aliasing or wrapping.
+    pub fn projectile_key(
+        &self,
+        id: ProjectileId,
+    ) -> Result<DomainEntityKey, ProjectileIdentityError> {
+        let domain = validate_projectile_domain(id)?;
+        Ok(DomainEntityKey::new(self.generation_id(), domain))
+    }
+
+    /// Visit live authoritative Normal-world projectiles in strictly ascending
+    /// [`ProjectileId`] order with generation-scoped [`DomainEntityId::Projectile`] keys.
+    ///
+    /// Empty when no bounded Normal combat world is active (synthetic or movement-only Normal).
+    /// This read-only visitor is separate from [`GameView::visit_entity_projections`] so no
+    /// projectile is silently injected into the hero/foe presentation collection or client-api
+    /// frame entities; it performs no time interpolation or trajectory reconstruction.
+    pub fn visit_normal_world_projectile_projections(
+        &self,
+        visit: &mut dyn FnMut(DomainEntityKey, NormalWorldProjectileView),
+    ) -> Result<(), ProjectileIdentityError> {
+        let Some(world) = self.normal_world() else {
+            return Ok(());
+        };
+        let view = world.view();
+        visit_normal_world_projectile_views(self.generation_id(), &view.projectiles, visit)
+    }
 }
 
 /// Why a projection input is not available from the current authoritative model/content.
@@ -230,6 +342,16 @@ pub type WorldPosition = WorldPoint;
 /// to `d2s-client-api` `Facing::from_fixed`. Synthetic mode stays typed
 /// unavailable.
 pub type WorldFacing = UnitVector;
+
+/// Authoritative quantized world/projectile direction in full-turn positions
+/// (`0 = +x/east`, advancing clockwise; see `d2s_model::geometry::Turn`).
+///
+/// Preserved as the exact raw turn for projectile projection and future
+/// direction-table lookup; never replaced by a cardinal or animation frame.
+pub type WorldDirection = Turn;
+
+/// Authoritative bounded Q16.16 world radius (raw integer magnitude).
+pub type WorldRadius = WorldCoord;
 
 /// Authoritative animation projection input.
 ///
@@ -1150,5 +1272,294 @@ mod tests {
             }
         }
         assert_eq!(views.len(), 1 + 1 + 1 + 5 + 1 + 1 + 1);
+    }
+}
+
+#[cfg(test)]
+mod projectile_projection_tests {
+    use std::sync::OnceLock;
+
+    use d2s_content::normal_runtime::{ValidatedNormalContentBundle, normal_static_content};
+    use d2s_model::geometry::UnitVector;
+
+    use super::*;
+    use crate::game::{
+        Game, GameInit, NormalGameInit, NormalStagedFixture, StepReport, TickOutcome,
+    };
+    use crate::ids::{FoeId, GenerationId, RunSeed, SessionId};
+    use crate::monster::{MonsterId, MonsterKind};
+    use crate::normal_world::StagedSpawnRequest;
+    use crate::opening::OpeningSkill;
+    use crate::projectiles::ProjectileId;
+
+    fn content() -> &'static ValidatedNormalContentBundle {
+        static CONTENT: OnceLock<ValidatedNormalContentBundle> = OnceLock::new();
+        CONTENT.get_or_init(|| {
+            normal_static_content().expect("compiled-in verified normal-runtime bundle")
+        })
+    }
+
+    fn session() -> SessionId {
+        SessionId::new(42).unwrap()
+    }
+
+    fn spawn(id: u32, kind: MonsterKind, x: i32, y: i32) -> StagedSpawnRequest {
+        StagedSpawnRequest::new(
+            MonsterId::new(id),
+            kind,
+            WorldPoint::from_units(x, y).unwrap(),
+            UnitVector::WEST,
+        )
+    }
+
+    fn staged_game(generation: u32, seed: u32, fixture: NormalStagedFixture) -> Game {
+        let content = content();
+        Game::new_normal_staged(
+            NormalGameInit::new(session(), GenerationId::new(generation), RunSeed::new(seed)),
+            content.base_manifest(),
+            content.opening_manifest(),
+            content.encounter_manifest(),
+            fixture,
+        )
+        .expect("staged Normal game constructs from verified manifests")
+    }
+
+    fn step(game: &mut Game) -> StepReport {
+        match game.step_tick().unwrap() {
+            TickOutcome::Stepped(report) => report,
+            TickOutcome::NoAdvance(no) => panic!("expected Stepped, got {no:?}"),
+        }
+    }
+
+    #[test]
+    fn projectile_keys_are_generation_scoped_ordered_and_never_alias_foe_ids() {
+        let synthetic = Game::new(GameInit::synthetic(0x1234_5678, session())).unwrap();
+        let generation = synthetic.view().generation_id();
+        let hero_key = synthetic.view().hero_key();
+        let foe_key = synthetic.view().foe_key(FoeId::new(1));
+        let projectile_key = synthetic
+            .view()
+            .projectile_key(ProjectileId::new(1))
+            .unwrap();
+        assert_eq!(projectile_key.generation(), generation);
+        assert_eq!(
+            projectile_key.domain(),
+            DomainEntityId::Projectile(ProjectileId::new(1))
+        );
+        assert_ne!(projectile_key, foe_key);
+        // Existing Hero/Foe ordering is preserved; Projectile is appended after them.
+        assert!(hero_key < foe_key);
+        assert!(foe_key < projectile_key);
+        assert_eq!(
+            synthetic.view().projectile_key(ProjectileId::new(0)),
+            Err(ProjectileIdentityError::ZeroProjectileId)
+        );
+        assert_eq!(
+            synthetic
+                .view()
+                .projectile_key(ProjectileId::new(MAX_SAFE_INTEGER + 1)),
+            Err(ProjectileIdentityError::AboveSafeInteger {
+                raw: MAX_SAFE_INTEGER + 1
+            })
+        );
+        assert_eq!(
+            synthetic
+                .view()
+                .projectile_key(ProjectileId::new(MAX_SAFE_INTEGER))
+                .unwrap()
+                .domain(),
+            DomainEntityId::Projectile(ProjectileId::new(MAX_SAFE_INTEGER))
+        );
+        // No active world: the projectile visitor is empty and does not inject into entity keys.
+        let mut visited = Vec::new();
+        synthetic
+            .view()
+            .visit_normal_world_projectile_projections(&mut |key, view| {
+                visited.push((key, view));
+            })
+            .unwrap();
+        assert!(visited.is_empty());
+
+        // Actual staged Normal world with a non-initial generation: Charged Bolt casts 5 sparks.
+        let mut game = staged_game(
+            7,
+            0x1234_5678,
+            NormalStagedFixture::pinned_opening(
+                OpeningSkill::ChargedBolt,
+                vec![spawn(1, MonsterKind::Fallen1, 300, 0)],
+            ),
+        );
+        assert_eq!(game.view().generation_id(), GenerationId::new(7));
+        let _ = step(&mut game);
+        let mut visited = Vec::new();
+        game.view()
+            .visit_normal_world_projectile_projections(&mut |key, view| {
+                visited.push((key, view));
+            })
+            .unwrap();
+        let world_view = game.view().normal_world_view().unwrap();
+        assert_eq!(visited.len(), 5);
+        assert_eq!(visited.len(), world_view.projectiles.len());
+        for (index, ((key, view), authoritative)) in visited
+            .iter()
+            .zip(world_view.projectiles.iter())
+            .enumerate()
+        {
+            assert_eq!(view, authoritative);
+            assert_eq!(key.generation(), GenerationId::new(7));
+            assert_eq!(key.domain(), DomainEntityId::Projectile(view.id));
+            assert_eq!(*key, game.view().projectile_key(view.id).unwrap());
+            assert_eq!(view.id.get(), index as u64 + 1);
+            assert_ne!(
+                *key,
+                game.view().foe_key(FoeId::new(view.id.get() as u32)),
+                "projectile id must never alias a same-numeric FoeId"
+            );
+        }
+        // Projectiles stay outside the existing entity projection collection.
+        let mut entity_keys = Vec::new();
+        game.view()
+            .visit_entity_projections(&mut |key, _| entity_keys.push(key));
+        assert_eq!(
+            entity_keys,
+            vec![
+                game.view().hero_key(),
+                game.view().monster_key(MonsterId::new(1))
+            ]
+        );
+        assert!(
+            !entity_keys
+                .iter()
+                .any(|key| matches!(key.domain(), DomainEntityId::Projectile(_)))
+        );
+    }
+
+    #[test]
+    fn projectile_view_visitor_rejects_invalid_or_duplicate_ids_without_partial_visits() {
+        let mut game = staged_game(
+            3,
+            0x1234_5678,
+            NormalStagedFixture::pinned_opening(
+                OpeningSkill::ChargedBolt,
+                vec![spawn(1, MonsterKind::Fallen1, 300, 0)],
+            ),
+        );
+        let _ = step(&mut game);
+        let views = game.view().normal_world_view().unwrap().projectiles;
+        assert_eq!(views.len(), 5);
+
+        // Reversed input still visits in strictly ascending id/key order.
+        let mut reversed = views.clone();
+        reversed.reverse();
+        let mut visited = Vec::new();
+        visit_normal_world_projectile_views(GenerationId::new(3), &reversed, &mut |key, view| {
+            visited.push((key, view))
+        })
+        .unwrap();
+        let ids: Vec<u64> = visited.iter().map(|(_, view)| view.id.get()).collect();
+        assert_eq!(ids, vec![1, 2, 3, 4, 5]);
+        assert!(
+            visited
+                .windows(2)
+                .all(|pair| pair[0].0 < pair[1].0 && pair[0].1.id < pair[1].1.id)
+        );
+
+        // Zero id: fails before any partial visit even after a valid entry.
+        let mut zero = views[0].clone();
+        zero.id = ProjectileId::new(0);
+        let mut calls = 0;
+        assert_eq!(
+            visit_normal_world_projectile_views(
+                GenerationId::new(3),
+                &[views[1].clone(), zero],
+                &mut |_, _| calls += 1,
+            ),
+            Err(ProjectileIdentityError::ZeroProjectileId)
+        );
+        assert_eq!(calls, 0);
+
+        // Above safe-integer bound.
+        let mut above = views[0].clone();
+        above.id = ProjectileId::new(MAX_SAFE_INTEGER + 1);
+        assert_eq!(
+            visit_normal_world_projectile_views(GenerationId::new(3), &[above], &mut |_, _| {
+                calls += 1
+            },),
+            Err(ProjectileIdentityError::AboveSafeInteger {
+                raw: MAX_SAFE_INTEGER + 1
+            })
+        );
+        assert_eq!(calls, 0);
+
+        // Duplicate id would alias one key; rejected before any visit.
+        let duplicate = vec![views[0].clone(), views[0].clone()];
+        assert_eq!(
+            visit_normal_world_projectile_views(GenerationId::new(3), &duplicate, &mut |_, _| {
+                calls += 1
+            },),
+            Err(ProjectileIdentityError::DuplicateProjectileId { id: views[0].id })
+        );
+        assert_eq!(calls, 0);
+    }
+
+    #[test]
+    fn projectile_view_identity_is_stable_across_save_load_resume() {
+        let content = content();
+        let mut game = staged_game(
+            5,
+            0x1234_5678,
+            NormalStagedFixture::pinned_opening(
+                OpeningSkill::ChargedBolt,
+                vec![spawn(1, MonsterKind::Fallen1, 300, 0)],
+            ),
+        );
+        let _ = step(&mut game);
+        let generation = game.view().generation_id();
+        let collect = |game: &Game| {
+            let mut entries = Vec::new();
+            game.view()
+                .visit_normal_world_projectile_projections(&mut |key, view| {
+                    entries.push((key, view));
+                })
+                .unwrap();
+            entries
+        };
+        let before = collect(&game);
+        assert_eq!(before.len(), 5);
+        let save = game.export_save().unwrap();
+        let mut loaded = Game::load_normal_staged_save(
+            save,
+            content.base_manifest(),
+            content.opening_manifest(),
+            content.encounter_manifest(),
+        )
+        .expect("staged save resumes");
+        assert_eq!(loaded.view().generation_id(), generation);
+        assert_eq!(loaded.view().generation_id(), GenerationId::new(5));
+        assert_eq!(collect(&loaded), before);
+        assert_eq!(
+            loaded.view().normal_world_view().unwrap().projectiles,
+            game.view().normal_world_view().unwrap().projectiles
+        );
+
+        // Continuation preserves stored ids/positions/timers identically after resume.
+        let _ = step(&mut game);
+        let _ = step(&mut loaded);
+        assert_eq!(collect(&loaded), collect(&game));
+        assert_eq!(
+            loaded.view().normal_world_view().unwrap().projectiles,
+            game.view().normal_world_view().unwrap().projectiles
+        );
+        let next_key = loaded.view().projectile_key(ProjectileId::new(6)).unwrap();
+        assert_eq!(next_key.generation(), generation);
+        assert_eq!(
+            loaded
+                .view()
+                .normal_world()
+                .unwrap()
+                .projectiles()
+                .next_id(),
+            6
+        );
     }
 }

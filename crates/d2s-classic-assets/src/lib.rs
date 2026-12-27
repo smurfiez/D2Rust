@@ -85,6 +85,7 @@ pub mod gear_compose;
 pub mod gear_metadata;
 pub mod geometry;
 pub mod manifest;
+pub mod missiles;
 pub mod path;
 pub mod png_decode;
 pub mod provenance;

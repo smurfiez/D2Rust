@@ -87,6 +87,8 @@ mod normal_input;
 mod normal_presentation;
 mod normal_projection;
 mod normal_session;
+mod normal_status;
+mod projectile_projection;
 
 pub use crate::host::{NormalController, NormalHostError, NormalSaveBundle};
 pub use crate::normal_input::{
@@ -112,6 +114,21 @@ pub use crate::normal_projection::{
 pub use crate::normal_session::{
     NormalSession, NormalSessionAction, NormalSessionActionOutcome, NormalSessionAdvance,
     NormalSessionError,
+};
+pub use crate::normal_status::{
+    NORMAL_MANA_GLOBE_INFO_LABEL, NORMAL_STATUS_TIME_UNITS_PER_SECOND, NormalCombatStatus,
+    NormalCooldownStatus, NormalKnownSkillStatus, NormalLifeStatus, NormalManaGlobeMeaning,
+    NormalManaStatus, NormalProgressStatus, NormalSkillStatus, NormalStatusError,
+    normal_combat_status,
+};
+pub use crate::projectile_projection::{
+    CHARGED_BOLT_PROJECTILE_VISUAL_ID, FIRE_BOLT_PROJECTILE_VISUAL_ID,
+    ICE_BOLT_PROJECTILE_VISUAL_ID, NORMAL_PROJECTILE_VARIANT, NORMAL_PROJECTILE_VISUAL_BASE,
+    NORMAL_PROJECTILE_VISUAL_MAPPING_VERSION, NormalActiveProjectileBoundary,
+    NormalProjectileAnimation, NormalProjectileAnimationUnavailable, NormalProjectileAppearance,
+    NormalProjectileBoundary, NormalProjectileBoundaryItem, NormalProjectileJitterBoundary,
+    NormalProjectileProjectionError, project_normal_combat_world, project_normal_game_view,
+    project_normal_world_projectiles, project_normal_world_view,
 };
 
 /// Crate schema version for the host projection contract.

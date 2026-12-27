@@ -41,7 +41,7 @@ Run `node tools/asset-check/check-assets.mjs` after changes to policy tooling or
 
 Use workspace unit tests and portable semantic fixtures. Run debug and release checks when behavior may differ. Test deterministic results on native and WASM where relevant. Long jobs use River Pilot asynchronous completion; never use a `pgrep -f` polling expression that matches the current polling shell.
 
-Every integrated delivery must receive independent reviews from both `river/moonshotai/Kimi-K3.1-Pro` and `river/deepseek-ai/DeepSeek-V4.1-Flash-1214`, each with 1,000,000-token context and max effort. Kimi is the decision-making/integration model. Reviewers stay read-only.
+Every integrated delivery receives an independent, read-only Kimi review at max effort with 1,000,000 tokens. At an explicitly marked major checkpoint (authoritative command/save/checkpoint/RNG/replay or schema semantics, a complete playable-slice acceptance, or platform/release acceptance), DeepSeek additionally reviews with 1,000,000 tokens and max effort. Kimi is the decision-making/integration model and may escalate an authority-risk finding to a major checkpoint with a concrete reason. Ordinary deliveries are not exempt from Kimi review; large file counts alone do not make a change major.
 
 ## Repository boundaries
 
@@ -52,4 +52,4 @@ Every integrated delivery must receive independent reviews from both `river/moon
 
 ## Review
 
-Every implementation delivery needs both independent reviews before integration. Keep findings in the assigned child thread until requested by the parent; do not create competing integration branches or merge others' work. Report exact changed files, tests, remaining unsupported behavior and known deviations.
+Before integration, each ordinary delivery receives Kimi's independent read-only review; an explicitly marked major checkpoint also receives DeepSeek's independent read-only review. Both use 1,000,000-token context and max effort. Keep findings in the assigned child thread until requested by the parent; do not create competing integration branches or merge others' work. Report exact changed files, tests, remaining unsupported behavior and known deviations.
