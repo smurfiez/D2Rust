@@ -12,6 +12,8 @@
 //! There is no command, authoritative input or simulation reference in this
 //! module. Renderer state is presentation-only and never written back.
 
+use d2s_client_api::{ClientTimedAttackState, TimedAttackFrameRate, TimedAttackMode};
+
 /// Version checked by [`super::PresentationBridge`] for this stable view.
 ///
 /// This is intentionally local to `d2s-bevy`; it is not the `d2s-client-api`
@@ -349,28 +351,34 @@ pub struct TimedAttackView {
 }
 
 impl TimedAttackView {
-    pub(crate) fn is_valid(self) -> bool {
-        if self.fps_numerator == 0
-            || self.fps_denominator == 0
-            || gcd_u32(self.fps_numerator, self.fps_denominator) != 1
-            || self.action_clock_units < 0
-            || self.frames_per_direction == 0
-            || self.event_frame >= self.frames_per_direction
-            || self.frame >= self.frames_per_direction
-        {
-            return false;
-        }
-        self.event_fired == (self.action_clock_units > 0 && self.frame >= self.event_frame)
+    /// Convert back to the canonical client-api state so the bridge validates
+    /// the exact same strict rules (reduced non-zero fps, bounded non-negative
+    /// 30,000-units/second clock, active-before-completion, exact widened
+    /// frame derivation/clamp, event-bound and event-flag coherence) instead of
+    /// duplicating or weakening that policy locally.
+    pub(crate) fn to_client_state(self) -> Option<ClientTimedAttackState> {
+        let state = ClientTimedAttackState {
+            mode: match self.mode {
+                TimedAttackModeView::A1 => TimedAttackMode::A1,
+                TimedAttackModeView::A2 => TimedAttackMode::A2,
+            },
+            frame_rate: TimedAttackFrameRate {
+                numerator: self.fps_numerator,
+                denominator: self.fps_denominator,
+            },
+            action_clock_units: self.action_clock_units,
+            frame: self.frame,
+            frames_per_direction: self.frames_per_direction,
+            event_frame: self.event_frame,
+            event_fired: self.event_fired,
+        };
+        state.validate().ok()?;
+        Some(state)
     }
-}
 
-fn gcd_u32(mut left: u32, mut right: u32) -> u32 {
-    while right != 0 {
-        let remainder = left % right;
-        left = right;
-        right = remainder;
+    pub(crate) fn is_valid(self) -> bool {
+        self.to_client_state().is_some()
     }
-    left
 }
 
 /// Typed semantic animation availability carried by the presentation view.
@@ -1113,5 +1121,163 @@ impl PresentationFrameView {
             payload: PresentationPayloadView::Delta(delta),
             payload_digest,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use d2s_client_api::{MAX_TIMED_ATTACK_CLOCK_UNITS, TimedAttackError};
+
+    fn a1(clock: i64, frame: u32, event_fired: bool) -> TimedAttackView {
+        TimedAttackView {
+            mode: TimedAttackModeView::A1,
+            fps_numerator: 25,
+            fps_denominator: 1,
+            action_clock_units: clock,
+            frame,
+            frames_per_direction: 10,
+            event_frame: 7,
+            event_fired,
+        }
+    }
+
+    fn a2(clock: i64, frame: u32, event_fired: bool) -> TimedAttackView {
+        TimedAttackView {
+            mode: TimedAttackModeView::A2,
+            fps_numerator: 25,
+            fps_denominator: 1,
+            action_clock_units: clock,
+            frame,
+            frames_per_direction: 15,
+            event_frame: 8,
+            event_fired,
+        }
+    }
+
+    fn canonical(view: TimedAttackView) -> ClientTimedAttackState {
+        ClientTimedAttackState {
+            mode: match view.mode {
+                TimedAttackModeView::A1 => TimedAttackMode::A1,
+                TimedAttackModeView::A2 => TimedAttackMode::A2,
+            },
+            frame_rate: TimedAttackFrameRate {
+                numerator: view.fps_numerator,
+                denominator: view.fps_denominator,
+            },
+            action_clock_units: view.action_clock_units,
+            frame: view.frame,
+            frames_per_direction: view.frames_per_direction,
+            event_frame: view.event_frame,
+            event_fired: view.event_fired,
+        }
+    }
+
+    fn assert_matches_canonical(view: TimedAttackView, expected_valid: bool) {
+        let state = canonical(view);
+        let canonical_valid = state.validate().is_ok();
+        assert_eq!(
+            canonical_valid,
+            expected_valid,
+            "canonical expectation mismatch for {view:?}: {:?}",
+            state.validate()
+        );
+        assert_eq!(view.is_valid(), canonical_valid, "view validity diverged");
+        assert_eq!(
+            view.to_client_state(),
+            if canonical_valid { Some(state) } else { None },
+            "converted canonical state must match exact validated values"
+        );
+    }
+
+    #[test]
+    fn timed_attack_view_validation_matches_canonical_protocol_exactly() {
+        // Valid active source states, including thresholds and the chilled
+        // sub-tick clock case.
+        for view in [
+            a1(0, 0, false),
+            a1(1, 0, false),
+            a1(8_399, 6, false),
+            a1(8_400, 7, true),
+            a1(9_000, 7, true),
+            a1(9_500, 7, true),
+            a1(10_000, 8, true),
+            a1(11_000, 9, true),
+            a1(11_999, 9, true),
+            a2(0, 0, false),
+            a2(9_599, 7, false),
+            a2(9_600, 8, true),
+            a2(10_000, 8, true),
+            a2(17_000, 14, true),
+        ] {
+            assert_matches_canonical(view, true);
+            let animation = ClientAnimationView::timed_attack(view);
+            assert!(animation.is_valid());
+            assert_eq!(animation.timed_attack_state(), Some(view));
+            assert_eq!(animation.known_state(), None);
+            assert_eq!(animation.unavailable_reason(), None);
+            assert_eq!(animation.sequence(), None);
+        }
+
+        // Inconsistent states reproduced by both reviewers: frame mismatch at
+        // A1 clock 9000 (frame 7 is canonical), event-flag mismatch and clocks
+        // at/after completion or outside the safe domain.
+        for view in [
+            a1(9_000, 6, false),
+            a1(9_000, 6, true),
+            a1(9_000, 7, false),
+            a1(9_000, 8, true),
+            a1(12_000, 9, true),
+            a1(MAX_TIMED_ATTACK_CLOCK_UNITS + 1, 0, false),
+            a1(i64::MAX, 9, true),
+            a1(-1, 0, false),
+            a1(10, 10, true),
+            a2(10_000, 7, false),
+            a2(18_000, 14, true),
+            a2(i64::MAX, 14, true),
+        ] {
+            assert_matches_canonical(view, false);
+            assert!(!ClientAnimationView::timed_attack(view).is_valid());
+        }
+
+        // Non-reduced, zero and out-of-range fps rationals.
+        let mut zero_numerator = a1(9_000, 7, true);
+        zero_numerator.fps_numerator = 0;
+        assert_matches_canonical(zero_numerator, false);
+        assert_eq!(
+            canonical(zero_numerator).validate().unwrap_err(),
+            TimedAttackError::ZeroFpsNumerator
+        );
+        let mut zero_denominator = a1(9_000, 7, true);
+        zero_denominator.fps_denominator = 0;
+        assert_matches_canonical(zero_denominator, false);
+        assert_eq!(
+            canonical(zero_denominator).validate().unwrap_err(),
+            TimedAttackError::ZeroFpsDenominator
+        );
+        for (numerator, denominator) in [(50, 2), (25, 5)] {
+            let mut non_reduced = a1(9_000, 7, true);
+            non_reduced.fps_numerator = numerator;
+            non_reduced.fps_denominator = denominator;
+            assert_matches_canonical(non_reduced, false);
+            assert_eq!(
+                canonical(non_reduced).validate().unwrap_err(),
+                TimedAttackError::NonReducedFrameRate {
+                    numerator,
+                    denominator
+                }
+            );
+        }
+
+        // Frame/event-count bounds are enforced identically.
+        let mut zero_frames = a1(0, 0, false);
+        zero_frames.frames_per_direction = 0;
+        assert_matches_canonical(zero_frames, false);
+        let mut event_out_of_range = a1(9_000, 7, true);
+        event_out_of_range.event_frame = 10;
+        assert_matches_canonical(event_out_of_range, false);
+        let mut frame_out_of_range = a1(0, 10, false);
+        frame_out_of_range.frames_per_direction = 10;
+        assert_matches_canonical(frame_out_of_range, false);
     }
 }

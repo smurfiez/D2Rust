@@ -2063,6 +2063,10 @@ fn ensure_live_visual_asset(
 ///   `MonsterMode::Normal` with the bounded `NU` policy); any known actor
 ///   animation is rejected typed (attacks remain unsupported without an exact
 ///   source attack profile/FPS).
+/// * Frame protocol v4 `TimedAttack` is protocol/host presentation metadata,
+///   not live Classic attack rendering acceptance: it is explicitly rejected
+///   typed under this bounded fixture policy (never mapped to NU/idle or
+///   rendered as an invented attack).
 fn bounded_fixture_animation_compatible(
     role: ClassicLiveActorRole,
     animation: ClientAnimationView,
@@ -2078,6 +2082,7 @@ fn bounded_fixture_animation_compatible(
                 AnimationUnavailableView::ActorModeDoesNotDistinguishIdleWalkOrStand,
             ) => false,
             ClientAnimationView::Known(state) => hero_known_state_compatible(state, hero_mode),
+            ClientAnimationView::TimedAttack(_) => false,
         },
         ClassicLiveActorRole::Fallen1 => {
             matches!(

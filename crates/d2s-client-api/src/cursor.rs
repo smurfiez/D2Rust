@@ -6,11 +6,12 @@
 //! idempotent (and a replay of an accepted keyframe also clears a latch set
 //! after that keyframe).
 //!
-//! Frame schema v3 is validated before any state change: v2 frames and other
-//! unsupported schemas are rejected explicitly as `UnsupportedFrameSchema` (no
-//! implicit migration into known/idle animation). Accepted entity animation is
-//! the typed [`crate::ClientAnimation`] availability contract; a missing update
-//! facet preserves the previous exact `Known` or `Unavailable` state.
+//! Frame schema v4 is validated before any state change: v3 and earlier frames
+//! and other unsupported schemas are rejected explicitly as
+//! `UnsupportedFrameSchema` (no implicit migration into known/idle or timed
+//! attack animation). Accepted entity animation is the typed
+//! [`crate::ClientAnimation`] availability contract; a missing update facet
+//! preserves the previous exact `Known`, `Unavailable` or `TimedAttack` state.
 //!
 //! Session switching is host-driven. A cursor is locked to the first session
 //! it binds (explicitly through [`FrameCursor::bind_session`] or by accepting

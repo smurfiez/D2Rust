@@ -15,13 +15,16 @@
 //!   [`d2s_client_api::ClientAnimation::Unavailable`] with
 //!   [`d2s_client_api::AnimationUnavailable::HeroAnimationNotModelled`] unless
 //!   the caller supplies validated typed semantic clip facts (which become
-//!   explicit `ClientAnimation::Known`); publication is honest with typed
+//!   explicit `ClientAnimation::Known`); hero publication is honest with typed
 //!   unavailability and never forges `Idle`/`Move`/`Attack`/fps/frame values;
 //! - bounded Normal staged fixtures expose genuine authoritative actor positions,
 //!   identities and half-health through [`NormalActorBoundary::StagedFixture`];
 //!   hero-only movement/opening-hand flow reports
-//!   [`NormalActorBoundary::NoActiveWorld`]. Attack timing, projectiles and gems
-//!   remain explicit projection boundaries rather than inferred visuals;
+//!   [`NormalActorBoundary::NoActiveWorld`]. Verified actor `Attack` timing is
+//!   carried as exact frame protocol v4 `ClientAnimation::TimedAttack` source
+//!   metadata (presentation protocol/host availability only, not live Classic
+//!   attack rendering acceptance); projectiles and gems remain explicit
+//!   projection boundaries rather than inferred visuals;
 //! - a synthetic-mode controller is rejected with a typed wrong-mode error and
 //!   is never silently converted through the Normal flow;
 //! - resumable host saves are exported/loaded as a [`NormalSaveBundle`] pairing the
@@ -40,9 +43,11 @@
 //!   a fresh authoritative keyframe is accepted, and dead actors do not resurrect.
 //!   Missing currently-live, unknown, wrong-kind and wrong-generation identities
 //!   fail typed. A reinserted dead-actor mapping is indistinguishable from history.
-//!   Attack-frame presentation remains explicit unsupported work. Resumed streams
-//!   continue at saved sequence plus one with a required fresh keyframe, not a
-//!   generic sequence-1 publisher.
+//!   Attack-frame protocol/host metadata (including exact timed-attack state) is
+//!   preserved across save/checkpoint resume; live Classic attack rendering
+//!   remains separate unsupported work. Resumed streams continue at saved
+//!   sequence plus one with a required fresh keyframe, not a generic sequence-1
+//!   publisher.
 //! - live logical input is bridged by a bounded, ordered
 //!   [`NormalLiveInputReceiver`]. It translates typed movement/actual offered
 //!   opening-card choices into canonical command envelopes admitted atomically
@@ -62,9 +67,9 @@
 //!   from the same authoritative view in one factory call. Callers never poll a
 //!   separate read-only view for these facts; the factory mutates no
 //!   authoritative state/RNG and propagates publication failures (including
-//!   unsupported Normal attack timing) unchanged and atomically. Its
-//!   post-publish metadata checks are defensive only and do not claim to undo an
-//!   already-published frame.
+//!   genuine typed actor-attack timing incompatibilities) unchanged and
+//!   atomically. Its post-publish metadata checks are defensive only and do not
+//!   claim to undo an already-published frame.
 //! - a Bevy-free bounded [`NormalSession`] application facade drives one
 //!   coherent window chain (typed input admission -> between-tick opening pick
 //!   -> canonical `advance_host_frame` accumulator -> paired publication when

@@ -910,8 +910,8 @@ pub struct PresentationEntity {
     pub id: PresentationEntityId,
     pub position: Position,
     pub facing: Facing,
-    /// Known semantic animation or explicit typed unavailability; never an
-    /// implicit default pose.
+    /// Known semantic animation, explicit typed unavailability or exact
+    /// source-timed attack metadata; never an implicit default pose.
     pub animation: ClientAnimation,
     pub appearance: Appearance,
 }
@@ -926,9 +926,10 @@ impl PresentationEntity {
 ///
 /// Each optional facet is changed state for that facet; `None` means the facet
 /// is unchanged. An update with no facets is invalid. `animation: None`
-/// preserves the entity's previous exact `Known` or `Unavailable` state; an
-/// explicit `Some(ClientAnimation::Unavailable(..))` is a real change, not an
-/// error or missing value.
+/// preserves the entity's previous exact `Known`, `Unavailable` or
+/// `TimedAttack` state; an explicit `Some(ClientAnimation::Unavailable(..))`
+/// or `Some(ClientAnimation::TimedAttack(..))` is a real change, not an error
+/// or missing value.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct EntityUpdate {
     pub id: PresentationEntityId,

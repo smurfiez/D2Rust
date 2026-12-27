@@ -752,9 +752,9 @@ impl NormalController {
     /// [`NormalHostError::PresentationNotPublished`] instead of inventing a
     /// checkpoint. Metadata compatibility (session/generation/tick/UI) and the
     /// full authoritative live binding are validated against the decoded view
-    /// before returning. Unsupported projections (for example an attacking
-    /// actor with no supported typed frame timing) fail typed and produce no
-    /// bundle or checkpoint.
+    /// before returning. Genuine projection incompatibilities (for example a
+    /// source attack timing state that fails strict timed-attack validation)
+    /// fail typed and produce no bundle or checkpoint.
     pub fn export_save_bundle(&self) -> Result<NormalSaveBundle, NormalHostError> {
         let (presentation, inspection) = self.export_checkpoint_with_inspection()?;
         let save = self.game.export_save().map_err(NormalHostError::Save)?;
