@@ -1,0 +1,2005 @@
+#!/usr/bin/env node
+// Fail-closed static-asset budget checker for the Cloudflare Pages output
+// directory produced by `tools/cloudflare-pages/build.sh`.
+//
+// Node CLI (built-ins plus the pinned parser packages). It never executes,
+// imports or JavaScript-evaluates anything inside the scanned root. Every filesystem
+// read/stat is performed through `tools/cloudflare-pages/fsbroker.py` using
+// Python stdlib `dir_fd=` operations pinned to already-open directory file
+// descriptors (O_DIRECTORY|O_NOFOLLOW on open; O_NOFOLLOW on every child).
+// Path name swaps, planted symlinks or replaced real directories therefore
+// cannot redirect reads/hashes to an unrelated tree; the pathname identity is
+// also revalidated at checkpoints to fail closed on persistent replacement.
+// Unsupported Python/platform primitives fail with a typed ERR_PLATFORM error;
+// there is no fallback to path-based traversal.
+//
+// It reads every regular file under the pinned root recursively, fails on
+// symlinks, non-regular entries and unreadable files, enforces an immutable
+// hard per-file cap of 25 MiB (26,214,400 uncompressed on-disk bytes) and a
+// 20,000-file deployment count gate, and validates the pinned static entry
+// through exact toolchain/source equivalence (no JavaScript semantic/dataflow
+// allow-list):
+//   - index.html: parse5 HTML5 structural checks plus byte-for-byte equality
+//     with the tracked pinned bootstrap apps/d2s-web/web/index.html (inline
+//     module reference extraction is syntax-only via acorn);
+//   - d2s_web.js (and optional d2s_web.d.ts / d2s_web_bg.wasm.d.ts): byte-for-
+//     byte equality with fresh output from pinned wasm-bindgen 0.2.130 run on
+//     the raw cargo release wasm;
+//   - wasm: every `.wasm` file must start with the real WebAssembly magic and
+//     version header (the optimizer output itself is produced by build.sh and
+//     is not independently re-encoded by this checker).
+//
+// There is deliberately no environment override, no ignore list, no
+// compression-ratio accounting and no "best effort" mode. `--warn-bytes` can
+// only lower an advisory warning threshold below the hard cap. A failure exits
+// non-zero with a typed error code naming the relative file and exact bytes
+// where one exists.
+//
+// Usage:
+//   node tools/cloudflare-pages/check-size.mjs --root <dir>
+//        [--json <report.json>] [--warn-bytes <n>]
+//        [--wasm-opt-version <diagnostic version string>]
+//        [--raw-wasm <raw cargo d2s_web.wasm>] [--bindgen <pinned CLI>]
+//
+// Exit codes: 0 = every check passed; 1 = scan/budget/entry violation;
+// 2 = invalid arguments, unsafe/missing root, unwritable report path or
+// unavailable/mismatched pinned toolchain/provenance inputs.
+
+import { spawnSync } from 'node:child_process';
+import { createHash, randomBytes } from 'node:crypto';
+import {
+  closeSync,
+  constants as fsConstants,
+  fstatSync,
+  lstatSync,
+  mkdtempSync,
+  openSync,
+  readFileSync,
+  readSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import { DirFdBroker, FsOpError, preflightDirFd } from './fsdirfd.mjs';
+import { loadParsers, parsersSync } from './parsers.mjs';
+
+/** Hard uncompressed per-file limit: 25 MiB. Never configurable by env or CLI. */
+export const HARD_CAP_BYTES = 25 * 1024 * 1024; // 26_214_400
+/** Cloudflare Pages per-deployment file-count limit. Never configurable. */
+export const MAX_FILE_COUNT = 20_000;
+/** Report schema identifier. */
+export const REPORT_SCHEMA = 'd2s-cloudflare-pages-size-report-v1';
+/** Fixed static entry points required in the output directory. */
+export const REQUIRED_ENTRIES = Object.freeze({
+  html: 'index.html',
+  js: 'd2s_web.js',
+  wasm: 'd2s_web_bg.wasm',
+});
+/** Exact executable HTML module reference accepted for the glue entry. */
+export const REQUIRED_GLUE_SPECIFIER = './d2s_web.js';
+
+const MAX_DEPTH = 64;
+const WASM_HEADER = Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+const SLASH = Buffer.from('/');
+const DOT = Buffer.from('.');
+const DOTDOT = Buffer.from('..');
+const WASM_OPT_VERSION_PATTERN = /^[A-Za-z0-9 .()_+:-]{1,96}$/;
+const utf8Fatal = new TextDecoder('utf-8', { fatal: true });
+const DIR_OPEN_FLAGS =
+  fsConstants.O_RDONLY | (fsConstants.O_DIRECTORY ?? 0) | (fsConstants.O_NOFOLLOW ?? 0);
+let parserLoadFailure = null;
+try {
+  await loadParsers();
+} catch (error) {
+  parserLoadFailure = error;
+}
+
+
+/** Typed failure for argument/path problems (exit code 2). */
+export class CheckError extends Error {
+  constructor(code, message) {
+    super(message);
+    this.name = 'CheckError';
+    this.code = code;
+  }
+}
+
+/** Makes a relative filename safe for one-line human output (no raw controls). */
+export function safeDisplay(value) {
+  const quoted = JSON.stringify(value);
+  return quoted.replace(/[^\x20-\x7e]/g, (ch) => {
+    const cp = ch.codePointAt(0);
+    return `\\u${cp.toString(16).padStart(4, '0')}`;
+  });
+}
+
+function fsFailureCode(error) {
+  return error && typeof error === 'object' && typeof error.code === 'string'
+    ? error.code
+    : 'IO error';
+}
+
+function statIdentity(info) {
+  return `${info.dev}:${info.ino}`;
+}
+
+function parseNonNegativeInteger(text, flag) {
+  if (!/^\d+$/.test(text)) {
+    throw new CheckError('ERR_ARGS', `${flag} requires a non-negative base-10 integer`);
+  }
+  const value = Number(text);
+  if (!Number.isSafeInteger(value)) {
+    throw new CheckError('ERR_ARGS', `${flag} is out of range`);
+  }
+  return value;
+}
+
+/**
+ * Parses CLI arguments. Unknown flags, duplicate flags, missing values and
+ * positional arguments are rejected; there is no `=` form and no `--root`
+ * default so an invocation cannot silently scan an unintended directory.
+ */
+export function parseCliArgs(argv) {
+  const values = {
+    root: null,
+    json: null,
+    warnBytes: null,
+    wasmOptVersion: null,
+    rawWasm: null,
+    bindgen: null,
+  };
+  const seen = new Set();
+  const flags = new Map([
+    ['--root', 'root'],
+    ['--json', 'json'],
+    ['--warn-bytes', 'warnBytes'],
+    ['--wasm-opt-version', 'wasmOptVersion'],
+    ['--raw-wasm', 'rawWasm'],
+    ['--bindgen', 'bindgen'],
+  ]);
+  for (let index = 0; index < argv.length; index += 1) {
+    const arg = argv[index];
+    const key = flags.get(arg);
+    if (key === undefined) {
+      throw new CheckError(
+        'ERR_ARGS',
+        `unknown or positional argument ${safeDisplay(String(arg))}; usage: --root <dir> [--json <report.json>] [--warn-bytes <n>] [--wasm-opt-version <text>] [--raw-wasm <path>] [--bindgen <path>]`,
+      );
+    }
+    if (seen.has(key)) {
+      throw new CheckError('ERR_ARGS', `duplicate argument ${arg}`);
+    }
+    seen.add(key);
+    const next = argv[index + 1];
+    if (next === undefined || next === '' || next.startsWith('--')) {
+      throw new CheckError('ERR_ARGS', `${arg} requires a value`);
+    }
+    index += 1;
+    if (key === 'warnBytes') {
+      const value = parseNonNegativeInteger(next, arg);
+      if (value > HARD_CAP_BYTES) {
+        throw new CheckError(
+          'ERR_ARGS',
+          `${arg} must not exceed the immutable hard cap of ${HARD_CAP_BYTES} bytes`,
+        );
+      }
+      values.warnBytes = value;
+    } else if (key === 'wasmOptVersion') {
+      if (!WASM_OPT_VERSION_PATTERN.test(next)) {
+        throw new CheckError(
+          'ERR_ARGS',
+          `${arg} must be a short printable diagnostic version string without paths`,
+        );
+      }
+      values.wasmOptVersion = next;
+    } else {
+      if (key === 'rawWasm' || key === 'bindgen') {
+        if (next.includes('\0')) {
+          throw new CheckError('ERR_ARGS', `${arg} must not contain NUL bytes`);
+        }
+      }
+      values[key] = next;
+    }
+  }
+  if (values.root === null) {
+    throw new CheckError('ERR_ARGS', '--root <dir> is required');
+  }
+  return values;
+}
+
+/**
+ * Validates the scanned root: it must exist, be a real directory (not a
+ * symlink itself), must not resolve to a filesystem root, and records its
+ * device:inode identity. The identity of the initial lstat, the resolved
+ * realpath lstat and the O_DIRECTORY|O_NOFOLLOW-opened descriptor are all
+ * compared; any difference throws ERR_ROOT_CHANGED instead of trusting a
+ * pathname that changed between those observations.
+ *
+ * The optional third parameter is an internal test seam only (never read from
+ * CLI arguments or the environment): it allows deterministic regression tests
+ * to swap the pathname between lstat and realpath resolution.
+ */
+export function validateRoot(rootArg, cwd, testHooks = {}) {
+  if (typeof rootArg !== 'string' || rootArg.length === 0 || rootArg.includes('\0')) {
+    throw new CheckError('ERR_ROOT_MISSING', '--root requires a non-empty directory path');
+  }
+  const resolved = resolve(cwd, rootArg);
+  let initial;
+  try {
+    initial = lstatSync(resolved, { bigint: true });
+  } catch {
+    throw new CheckError('ERR_ROOT_MISSING', '--root directory does not exist or cannot be inspected');
+  }
+  if (initial.isSymbolicLink()) {
+    throw new CheckError('ERR_ROOT_SYMLINK', '--root must not be a symbolic link');
+  }
+  if (!initial.isDirectory()) {
+    throw new CheckError('ERR_ROOT_NOT_DIR', '--root must be a regular directory');
+  }
+  if (typeof testHooks.afterInitialLstat === 'function') {
+    testHooks.afterInitialLstat();
+  }
+  let real;
+  try {
+    real = realpathSync(resolved);
+  } catch {
+    throw new CheckError('ERR_ROOT_MISSING', '--root directory could not be resolved');
+  }
+  let realInfo;
+  try {
+    realInfo = lstatSync(real, { bigint: true });
+  } catch {
+    throw new CheckError('ERR_ROOT_MISSING', '--root directory could not be inspected');
+  }
+  if (realInfo.isSymbolicLink() || !realInfo.isDirectory()) {
+    throw new CheckError('ERR_ROOT_CHANGED', 'resolved root changed type during root validation');
+  }
+  if (statIdentity(realInfo) !== statIdentity(initial)) {
+    throw new CheckError(
+      'ERR_ROOT_CHANGED',
+      'root identity changed between initial inspection and realpath resolution',
+    );
+  }
+  if (typeof testHooks.afterRealpath === 'function') {
+    testHooks.afterRealpath();
+  }
+  const rootOfFs = resolve(real, sep);
+  if (real === rootOfFs || resolve(real, '..') === real) {
+    throw new CheckError('ERR_ROOT_UNSAFE', '--root must not be a filesystem root');
+  }
+  let fd = null;
+  try {
+    fd = openSync(real, DIR_OPEN_FLAGS);
+  } catch (error) {
+    throw new CheckError(
+      'ERR_ROOT_CHANGED',
+      `root directory could not be opened without following links (${fsFailureCode(error)})`,
+    );
+  }
+  try {
+    let fdInfo;
+    try {
+      fdInfo = fstatSync(fd, { bigint: true });
+    } catch {
+      throw new CheckError('ERR_ROOT_CHANGED', 'opened root descriptor could not be inspected');
+    }
+    if (!fdInfo.isDirectory() || statIdentity(fdInfo) !== statIdentity(initial)) {
+      throw new CheckError(
+        'ERR_ROOT_CHANGED',
+        'opened root identity does not match the validated root identity',
+      );
+    }
+    if (typeof testHooks.afterOpen === 'function') {
+      testHooks.afterOpen();
+    }
+  } finally {
+    try {
+      closeSync(fd);
+    } catch {
+      // A close error on an already-invalid descriptor does not change the validation result.
+    }
+  }
+  return { resolved, real, identity: statIdentity(initial) };
+}
+
+/**
+ * Encodes a relative path built from raw directory-entry bytes into a safe
+ * JSON/human record string. Valid UTF-8 segments are kept; segments that are
+ * not valid UTF-8 are rendered byte-wise as `\xNN` escapes and flagged.
+ */
+function formatRelativePath(relBuf) {
+  let out = '';
+  let nonUtf8 = false;
+  let start = 0;
+  for (let index = 0; index <= relBuf.length; index += 1) {
+    if (index === relBuf.length || relBuf[index] === 0x2f) {
+      const segment = relBuf.subarray(start, index);
+      try {
+        out += utf8Fatal.decode(segment);
+      } catch {
+        nonUtf8 = true;
+        for (const byte of segment) {
+          if (byte >= 0x20 && byte <= 0x7e && byte !== 0x5c) {
+            out += String.fromCharCode(byte);
+          } else {
+            out += `\\x${byte.toString(16).padStart(2, '0')}`;
+          }
+        }
+      }
+      if (index < relBuf.length) out += '/';
+      start = index + 1;
+    }
+  }
+  return { relativePath: out, nonUtf8 };
+}
+
+function isWasmRelativePath(relBuf) {
+  if (relBuf.length < 5) return false;
+  const tail = relBuf.subarray(relBuf.length - 5);
+  return tail.equals(Buffer.from('.wasm'));
+}
+
+function violationSort(left, right) {
+  const a = left.relativePath ?? '';
+  const b = right.relativePath ?? '';
+  if (a !== b) return a < b ? -1 : 1;
+  if (left.code !== right.code) return left.code < right.code ? -1 : 1;
+  return 0;
+}
+
+function dedupeViolations(violations) {
+  const seen = new Set();
+  return violations.filter((violation) => {
+    const key = `${violation.code}|${violation.relativePath ?? ''}|${violation.message}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+// Maintained-parser static validation of the pinned HTML/JS entry shape.
+//
+// HTML is parsed with parse5 (HTML5 tree construction/tokenizer, pinned
+// version) and executable `<script type="module">` elements are extracted from
+// the real DOM tree: comments, attribute values, rawtext/RCDATA elements,
+// inert template contents and foreign content are handled by the HTML5 parser
+// rather than substring heuristics. JavaScript (inline module scripts and the
+// generated glue) is parsed with acorn (ECMAScript parser, pinned version);
+// every syntax node including template substitutions is walked statically.
+// Nothing is executed or evaluated. This is a fail-closed structural audit for
+// the pinned generated static entry shape (module script type, exact
+// ./d2s_web.js import, exact root d2s_web_bg.wasm module URL, bounded
+// constructor/identifier shape) — not a general JavaScript sandbox or replay
+// proof. Diagnostics never echo scanned literals/specifiers, only relative
+// filenames, byte counts and structural codes/messages.
+
+const HTML_NAMESPACE = 'http://www.w3.org/1999/xhtml';
+const PINNED_BINDGEN_VERSION = 'wasm-bindgen 0.2.130';
+const PINNED_HTML_REL = ['apps', 'd2s-web', 'web', 'index.html'];
+const DEFAULT_RAW_WASM_REL = ['target', 'wasm32-unknown-unknown', 'release', 'd2s_web.wasm'];
+const PINNED_OUTPUT_NAMES = Object.freeze({
+  js: 'd2s_web.js',
+  dts: 'd2s_web.d.ts',
+  wasmDts: 'd2s_web_bg.wasm.d.ts',
+  wasm: 'd2s_web_bg.wasm',
+});
+const MAX_PINNED_SOURCE_BYTES = 4 * 1024 * 1024;
+const MAX_GENERATED_TEXT_BYTES = 16 * 1024 * 1024;
+const MAX_MODULE_SCAN_NODES = 500_000;
+const BINDGEN_VERSION_TIMEOUT_MS = 30_000;
+const BINDGEN_GENERATE_TIMEOUT_MS = 120_000;
+
+function defaultRepoRoot() {
+  return resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
+}
+
+function pinnedToolchainError(message) {
+  return new CheckError('ERR_PINNED_TOOLCHAIN', message);
+}
+function parserDependencyCheck() {
+  try {
+    return parsersSync();
+  } catch (error) {
+    throw new CheckError('ERR_PARSER_DEP', error?.message ?? 'pinned parser dependency unavailable');
+  }
+}
+
+function openRegularNoFollow(path, label) {
+  let fd;
+  try {
+    fd = openSync(path, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+  } catch {
+    throw pinnedToolchainError(`${label} could not be opened safely as a regular non-symlink file`);
+  }
+  try {
+    const st = fstatSync(fd, { bigint: true });
+    if (!st.isFile()) {
+      throw pinnedToolchainError(`${label} is not a regular file`);
+    }
+    return { fd, size: Number(st.size) };
+  } catch (error) {
+    try {
+      closeSync(fd);
+    } catch {
+      // ignore close error
+    }
+    if (error instanceof CheckError) throw error;
+    throw pinnedToolchainError(`${label} could not be inspected`);
+  }
+}
+
+function readBoundedRegularFile(path, label, maxBytes) {
+  const { fd, size } = openRegularNoFollow(path, label);
+  try {
+    if (size > maxBytes) {
+      throw pinnedToolchainError(`${label} exceeds the bounded provenance read limit`);
+    }
+    return readFileSync(fd);
+  } catch (error) {
+    if (error instanceof CheckError) throw error;
+    throw pinnedToolchainError(`${label} could not be read`);
+  } finally {
+    try {
+      closeSync(fd);
+    } catch {
+      // ignore close error
+    }
+  }
+}
+
+function readWasmHeaderRegularFile(path, label) {
+  const { fd, size } = openRegularNoFollow(path, label);
+  try {
+    if (size < WASM_HEADER.length) {
+      throw pinnedToolchainError(`${label} is empty or lacks a WebAssembly header`);
+    }
+    const header = Buffer.alloc(WASM_HEADER.length);
+    const read = readSync(fd, header, 0, header.length, 0);
+    if (read !== header.length || !header.equals(WASM_HEADER)) {
+      throw pinnedToolchainError(`${label} does not start with WebAssembly magic and version`);
+    }
+  } catch (error) {
+    if (error instanceof CheckError) throw error;
+    throw pinnedToolchainError(`${label} could not be read`);
+  } finally {
+    try {
+      closeSync(fd);
+    } catch {
+      // ignore close error
+    }
+  }
+}
+
+function verifyPinnedBindgen(bindgenCommand) {
+  if (
+    typeof bindgenCommand !== 'string' ||
+    bindgenCommand.length === 0 ||
+    bindgenCommand.includes('\0')
+  ) {
+    throw pinnedToolchainError('pinned wasm-bindgen CLI is not configured');
+  }
+  const result = spawnSync(bindgenCommand, ['--version'], {
+    encoding: 'utf8',
+    timeout: BINDGEN_VERSION_TIMEOUT_MS,
+    maxBuffer: 1024 * 1024,
+  });
+  if (result.error || result.status !== 0) {
+    throw pinnedToolchainError(
+      'pinned wasm-bindgen 0.2.130 could not be executed; ensure the pinned CLI is on PATH or pass --bindgen <path>',
+    );
+  }
+  const firstLine = String(result.stdout ?? '').split(/\r?\n/, 1)[0].trim();
+  if (firstLine !== PINNED_BINDGEN_VERSION) {
+    throw pinnedToolchainError(
+      'wasm-bindgen version does not match the pinned 0.2.130 toolchain; use the pinned CLI (build.sh checks the same version)',
+    );
+  }
+  return firstLine;
+}
+
+/**
+ * Builds the exact pinned reference for entry validation:
+ * - tracked bootstrap HTML bytes from the repository source;
+ * - fresh `wasm-bindgen 0.2.130 --target web --out-name d2s_web` outputs
+ *   generated into a private temporary directory from the raw cargo wasm
+ *   (`target/wasm32-unknown-unknown/release/d2s_web.wasm` by default).
+ *
+ * Returns Buffers plus fixed provenance labels; no host path is retained in
+ * the returned object/report. Throws CheckError('ERR_PINNED_TOOLCHAIN') when
+ * the pinned source/toolchain cannot be verified. This is a deliberate exact
+ * toolchain-output invariant, not a JavaScript semantic permit-list or sandbox.
+ */
+export function resolvePinnedReference(options = {}) {
+  const repoRootArg = options.repoRoot ?? defaultRepoRoot();
+  if (typeof repoRootArg !== 'string' || repoRootArg.length === 0 || repoRootArg.includes('\0')) {
+    throw new CheckError('ERR_ARGS', 'repoRoot must be a non-empty path');
+  }
+  const repoRoot = resolve(repoRootArg);
+  const htmlPath = join(repoRoot, ...PINNED_HTML_REL);
+  const html = readBoundedRegularFile(htmlPath, 'tracked pinned bootstrap HTML', MAX_PINNED_SOURCE_BYTES);
+
+  const rawWasmArg =
+    options.rawWasm ??
+    process.env.D2S_RAW_WASM ??
+    join(repoRoot, ...DEFAULT_RAW_WASM_REL);
+  if (typeof rawWasmArg !== 'string' || rawWasmArg.length === 0 || rawWasmArg.includes('\0')) {
+    throw new CheckError('ERR_ARGS', 'raw cargo wasm path must be a non-empty path');
+  }
+  const rawWasmPath = isAbsolute(rawWasmArg) ? rawWasmArg : resolve(repoRoot, rawWasmArg);
+  readWasmHeaderRegularFile(rawWasmPath, 'raw cargo wasm');
+
+  const bindgenCommand =
+    options.bindgen ??
+    process.env.D2S_BINDGEN ??
+    'wasm-bindgen';
+  const bindgenVersion = verifyPinnedBindgen(bindgenCommand);
+
+  const outDir = mkdtempSync(join(tmpdir(), 'd2s-cf-pages-pinned-'));
+  try {
+    const result = spawnSync(
+      bindgenCommand,
+      ['--target', 'web', '--out-dir', outDir, '--out-name', 'd2s_web', rawWasmPath],
+      {
+        encoding: 'utf8',
+        timeout: BINDGEN_GENERATE_TIMEOUT_MS,
+        maxBuffer: 4 * 1024 * 1024,
+      },
+    );
+    if (result.error || result.status !== 0) {
+      throw pinnedToolchainError(
+        'pinned wasm-bindgen 0.2.130 failed to regenerate reference glue from the raw cargo wasm',
+      );
+    }
+    readWasmHeaderRegularFile(
+      join(outDir, PINNED_OUTPUT_NAMES.wasm),
+      'wasm-bindgen reference wasm',
+    );
+    const js = readBoundedRegularFile(
+      join(outDir, PINNED_OUTPUT_NAMES.js),
+      'wasm-bindgen reference JavaScript',
+      MAX_GENERATED_TEXT_BYTES,
+    );
+    const dts = readBoundedRegularFile(
+      join(outDir, PINNED_OUTPUT_NAMES.dts),
+      'wasm-bindgen reference declarations',
+      MAX_GENERATED_TEXT_BYTES,
+    );
+    const wasmDts = readBoundedRegularFile(
+      join(outDir, PINNED_OUTPUT_NAMES.wasmDts),
+      'wasm-bindgen reference wasm declarations',
+      MAX_GENERATED_TEXT_BYTES,
+    );
+    return {
+      bindgenVersion,
+      html,
+      js,
+      dts,
+      wasmDts,
+      policy: Object.freeze({
+        html: 'tracked-source-exact-bytes',
+        js: 'fresh-pinned-bindgen-output-exact-bytes',
+        declarations: 'fresh-pinned-bindgen-output-exact-bytes-if-present',
+        wasm: 'webassembly-header-nonempty-under-25MiB-cap',
+      }),
+    };
+  } finally {
+    try {
+      rmSync(outDir, { recursive: true, force: true });
+    } catch {
+      // best-effort cleanup of our private temp directory
+    }
+  }
+}
+
+function pinnedToolchainSummary(pinnedRef) {
+  return {
+    bindgenVersion: pinnedRef?.bindgenVersion ?? null,
+    htmlPolicy: pinnedRef?.policy?.html ?? 'tracked-source-exact-bytes',
+    jsPolicy: pinnedRef?.policy?.js ?? 'fresh-pinned-bindgen-output-exact-bytes',
+    declarationsPolicy:
+      pinnedRef?.policy?.declarations ?? 'fresh-pinned-bindgen-output-exact-bytes-if-present',
+    wasmPolicy: pinnedRef?.policy?.wasm ?? 'webassembly-header-nonempty-under-25MiB-cap',
+  };
+}
+
+function parseModuleWithAcorn(text, parsers) {
+  try {
+    const ast = parsers.acorn.parse(text, {
+      sourceType: 'module',
+      ecmaVersion: 'latest',
+      allowHashBang: true,
+    });
+    return { ast, error: null };
+  } catch {
+    return { ast: null, error: true };
+  }
+}
+
+/**
+ * Syntax-only module reference extraction for an inline page module: collects
+ * static import/export-from/import() specifier literals to ensure the page
+ * actually references the pinned glue path ./d2s_web.js and nothing else.
+ * It does not classify or permit arbitrary JavaScript expressions; glue code
+ * itself is verified by exact pinned toolchain output comparison instead.
+ */
+function scanInlineModuleReferences(text, parsers) {
+  const violations = [];
+  const add = (message) => violations.push({ code: 'ERR_HTML_JS_REF', message });
+  const parsed = parseModuleWithAcorn(text, parsers);
+  if (parsed.error) {
+    add('HTML inline module script is not valid ECMAScript module syntax under the pinned parser');
+    return { violations: dedupeViolations(violations), entryReferences: 0 };
+  }
+  let entryReferences = 0;
+  const stack = [parsed.ast];
+  let visited = 0;
+  while (stack.length > 0) {
+    const node = stack.pop();
+    if (!node || typeof node !== 'object') continue;
+    if (typeof node.type !== 'string') continue;
+    visited += 1;
+    if (visited > MAX_MODULE_SCAN_NODES) {
+      add('HTML inline module script exceeds the bounded static reference scan limit');
+      break;
+    }
+    if (
+      node.type === 'ImportDeclaration' ||
+      (node.type === 'ExportNamedDeclaration' && node.source) ||
+      node.type === 'ExportAllDeclaration'
+    ) {
+      const source = node.source;
+      const kind = node.type === 'ImportDeclaration' ? 'import' : 'export-from';
+      if (source?.type === 'Literal' && typeof source.value === 'string') {
+        if (source.value === REQUIRED_GLUE_SPECIFIER) {
+          entryReferences += 1;
+        } else {
+          add(`module script ${kind} specifier is not the required static glue path ./d2s_web.js`);
+        }
+      } else {
+        add(`module script ${kind} specifier is not a static string literal; entry reference cannot be verified`);
+      }
+    } else if (node.type === 'ImportExpression') {
+      const source = node.source;
+      if (source?.type === 'Literal' && typeof source.value === 'string') {
+        if (source.value === REQUIRED_GLUE_SPECIFIER) {
+          entryReferences += 1;
+        } else {
+          add('dynamic import() specifier is not the required static glue path ./d2s_web.js');
+        }
+      } else {
+        add('dynamic import() argument is not a static string literal; entry reference cannot be verified');
+      }
+    }
+    for (const key of Object.keys(node)) {
+      if (key === 'type' || key === 'start' || key === 'end') continue;
+      const value = node[key];
+      if (Array.isArray(value)) {
+        for (const item of value) {
+          if (item && typeof item === 'object' && typeof item.type === 'string') stack.push(item);
+        }
+      } else if (value && typeof value === 'object' && typeof value.type === 'string') {
+        stack.push(value);
+      }
+    }
+  }
+  return { violations: dedupeViolations(violations), entryReferences };
+}
+
+function parse5TextContent(node) {
+  let out = '';
+  for (const child of node?.childNodes ?? []) {
+    if (child.nodeName === '#text' && typeof child.value === 'string') out += child.value;
+  }
+  return out;
+}
+
+function htmlAttrMap(node) {
+  const map = new Map();
+  let duplicates = false;
+  for (const attr of node.attrs ?? []) {
+    if (map.has(attr.name)) duplicates = true;
+    map.set(attr.name, attr.value);
+  }
+  return { map, duplicates };
+}
+
+/**
+ * Validates the tracked page HTML using the pinned HTML5 parser (parse5):
+ * parse errors fail closed, foreign content is rejected, only executable
+ * `<script type="module">` elements (outside inert template contents) are
+ * considered, external script src must be exactly ./d2s_web.js, and inline
+ * modules are syntax-checked with acorn solely to extract static module
+ * references to ./d2s_web.js (no JavaScript semantic permit-list).
+ */
+export function validateHtmlEntry(text, parsers) {
+  const violations = [];
+  const add = (message) => violations.push({ code: 'ERR_HTML_JS_REF', message });
+
+  const parseErrors = [];
+  let doc;
+  try {
+    doc = parsers.parse5.parse(text, {
+      sourceCodeLocationInfo: false,
+      scriptingEnabled: true,
+      onParseError: (error) => {
+        parseErrors.push(error);
+      },
+    });
+  } catch {
+    add('HTML could not be parsed with the HTML5 parser (malformed or unsupported input)');
+    return { violations: dedupeViolations(violations) };
+  }
+  const realParseErrors = parseErrors.filter(
+    (error) => error?.code !== 'missing-doctype' && error?.code !== 'incorrectly-closed-comment',
+  );
+  if (realParseErrors.length > 0) {
+    add('HTML did not parse cleanly with the HTML5 parser (malformed or unclosed markup)');
+  }
+
+  let entryReferences = 0;
+  const seenForeign = new Set();
+
+  const visit = (node, insideTemplate) => {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) {
+      for (const item of node) visit(item, insideTemplate);
+      return;
+    }
+    const tagName = typeof node.tagName === 'string' ? node.tagName.toLowerCase() : null;
+    const isElement = tagName !== null;
+    const inTemplate = insideTemplate || tagName === 'template';
+    if (isElement && node.namespaceURI && node.namespaceURI !== HTML_NAMESPACE) {
+      if (!seenForeign.has(node.namespaceURI)) {
+        seenForeign.add(node.namespaceURI);
+        add('HTML foreign content (non-HTML namespace) is not supported in this static entry');
+      }
+    }
+    if (isElement && tagName === 'base' && !insideTemplate && node.namespaceURI === HTML_NAMESPACE) {
+      add('HTML base element is not allowed in this static entry');
+    }
+    if (isElement && tagName === 'script' && !insideTemplate && node.namespaceURI === HTML_NAMESPACE) {
+      const { map: attrs, duplicates } = htmlAttrMap(node);
+      if (duplicates) {
+        add('HTML module script has duplicate attributes');
+      }
+      if (attrs.has('nomodule')) {
+        add('HTML script with nomodule is not allowed in this static entry');
+      }
+      const rawType = attrs.get('type') ?? '';
+      const typeValue = rawType.replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, '').toLowerCase();
+      if (typeValue !== 'module') {
+        add('HTML script is not an ECMAScript module script; only type=module is allowed');
+      } else {
+        const src = attrs.has('src') ? attrs.get('src') : null;
+        if (src !== null) {
+          const inlineText = parse5TextContent(node);
+          if (src !== REQUIRED_GLUE_SPECIFIER) {
+            add('HTML module script src is not the required static glue path ./d2s_web.js');
+          } else if (inlineText.trim() !== '') {
+            add('HTML module script with src must not contain inline script content');
+          } else {
+            entryReferences += 1;
+          }
+        } else {
+          const inlineText = parse5TextContent(node);
+          if (inlineText.trim() !== '') {
+            const scan = scanInlineModuleReferences(inlineText, parsers);
+            for (const violation of scan.violations) violations.push(violation);
+            entryReferences += scan.entryReferences;
+          }
+        }
+      }
+    }
+    if (node.tagName === 'template' && node.content) {
+      visit(node.content.childNodes ?? [], true);
+    }
+    for (const child of node.childNodes ?? []) visit(child, inTemplate);
+    if (node.content) {
+      // parse5 templates expose children only through node.content; do not double-walk.
+      if (node.tagName !== 'template') visit(node.content.childNodes ?? [], inTemplate);
+    }
+  };
+  visit(doc, false);
+
+  if (entryReferences === 0) {
+    add('HTML entry has no executable module import of the normal static glue path ./d2s_web.js');
+  }
+  return { violations: dedupeViolations(violations) };
+}
+
+// ---------------------------------------------------------------------------
+// dir_fd-pinned directory walker.
+// ---------------------------------------------------------------------------
+
+function brokerStatToNode(stat) {
+  // Broker stats use decimal strings for exact integers; convert sizes for
+  // report arithmetic (values <= 2^53 for any realistic file, and cap logic
+  // uses BigInt comparisons where needed).
+  if (stat === null || typeof stat !== 'object') return stat;
+  return {
+    ...stat,
+    sizeNumber: stat.size === undefined ? 0 : Number(stat.size),
+  };
+}
+
+function violationFromStat(stat, relativePath, fallbackCode, messagePrefix) {
+  if (stat.type === 'symlink') {
+    return {
+      code: 'ERR_SYMLINK',
+      relativePath,
+      bytes: null,
+      message: 'symbolic links are not followed and are not allowed in the static output',
+    };
+  }
+  if (stat.type === 'missing') {
+    return {
+      code: fallbackCode,
+      relativePath,
+      bytes: null,
+      message: `${messagePrefix} (entry is missing)`,
+    };
+  }
+  return {
+    code: fallbackCode,
+    relativePath,
+    bytes: stat.size !== undefined ? Number(stat.size) : null,
+    message: `${messagePrefix} (${stat.error_code ?? stat.type ?? 'unreadable'})`,
+  };
+}
+
+/**
+ * Scans an already-open root directory handle through `broker`. The root
+ * handle is not closed here (caller owns it). `revalidateRoot` returns
+ * `{ok, message?}` and is called at root checkpoints; it should verify the
+ * intended root identity (and for publisher, parent/artifacts path identity).
+ * Every directory is opened relative to its parent fd with O_NOFOLLOW and an
+ * identity check against the early snapshot; every file is opened relative to
+ * its directory fd with O_NOFOLLOW and snapshot identity/metadata checks.
+ * Exported for publish.mjs and tests.
+ */
+export function checkOpenedRoot(options) {
+  const {
+    broker,
+    rootHandle,
+    rootIdentity,
+    rootPath = null,
+    revalidateRoot,
+    hooks = {},
+    warnBytes = null,
+    wasmOptVersion = null,
+    pinnedRef = null,
+  } = options;
+  if (
+    pinnedRef === null ||
+    typeof pinnedRef !== 'object' ||
+    !Buffer.isBuffer(pinnedRef.html) ||
+    !Buffer.isBuffer(pinnedRef.js) ||
+    !Buffer.isBuffer(pinnedRef.dts) ||
+    !Buffer.isBuffer(pinnedRef.wasmDts)
+  ) {
+    throw new CheckError(
+      'ERR_PINNED_TOOLCHAIN',
+      'pinned toolchain reference is required for exact entry validation (resolvePinnedReference)',
+    );
+  }
+  const filesInternal = [];
+  const violations = [];
+  const warnings = [];
+  const seenDirectoryKeys = new Set([rootIdentity]);
+  let aborted = false;
+  let nonUtf8FileNameCount = 0;
+  let rootIdentityRevalidated = false;
+
+  const addViolation = (violation) => {
+    violations.push(violation);
+  };
+  const hook = (name, payload) => {
+    if (typeof hooks[name] === 'function') hooks[name](payload);
+  };
+
+  const rootDisplay = { relativePath: '.', nonUtf8: false };
+  const verifyRoot = (phase) => {
+    if (typeof revalidateRoot !== 'function') return true;
+    const result = revalidateRoot(phase);
+    if (result && result.ok === false) {
+      addViolation({
+        code: result.code ?? 'ERR_ROOT_CHANGED',
+        relativePath: rootDisplay.relativePath,
+        bytes: null,
+        message: result.message ?? `root directory identity or path changed during scan (${phase})`,
+      });
+      return false;
+    }
+    return true;
+  };
+
+  const verifyChildDir = (dir, phase) => {
+    if (dir.isRoot) return verifyRoot(phase);
+    if (dir.pathBuf === null) return true;
+    let st;
+    try {
+      st = broker.statPathBuf(dir.pathBuf);
+    } catch {
+      st = { type: 'error' };
+    }
+    if (st.type !== 'dir' || st.identity !== dir.identity) {
+      addViolation({
+        code: 'ERR_DIR_CHANGED',
+        relativePath: formatRelativePath(dir.relBuf).relativePath,
+        bytes: null,
+        message: `directory identity or path changed during scan (${phase})`,
+      });
+      return false;
+    }
+    return true;
+  };
+
+  const verifyDir = (dir, phase) => (dir.isRoot ? verifyRoot(phase) : verifyChildDir(dir, phase));
+
+  const closeDirHandle = (dir) => {
+    // The root handle is owned by the caller.
+    if (dir.isRoot) return;
+    if (dir.handle !== null && dir.handle !== undefined) {
+      const handle = dir.handle;
+      dir.handle = null;
+      try {
+        broker.closeHandle(handle);
+      } catch {
+        // ignore close failures during cleanup/abort
+      }
+    }
+  };
+
+  const failScanRoot = (message) => {
+    addViolation({
+      code: 'ERR_ROOT_CHANGED',
+      relativePath: rootDisplay.relativePath,
+      bytes: null,
+      message,
+    });
+    const report = buildReport({
+      filesInternal,
+      violations,
+      warnings,
+      nonUtf8FileNameCount,
+      wasmOptVersion,
+      withinLimit: false,
+      rootIdentityRevalidated: false,
+    });
+    return { report, violations: report.violations, warnings, withinLimit: false };
+  };
+
+  if (!verifyRoot('start')) {
+    return failScanRoot('root directory could not be revalidated before scanning');
+  }
+  hook('onRootOpened', { mode: 'dirfd' });
+
+  const stack = [
+    {
+      handle: rootHandle,
+      identity: rootIdentity,
+      relBuf: Buffer.alloc(0),
+      pathBuf: rootPath === null ? null : Buffer.from(rootPath, 'utf8'),
+      depth: 0,
+      isRoot: true,
+    },
+  ];
+
+  try {
+    while (stack.length > 0 && !aborted) {
+      const dir = stack.pop();
+      const dirDisplay =
+        dir.relBuf.length === 0 ? rootDisplay : formatRelativePath(dir.relBuf);
+      let dirTrusted = true;
+
+      const trustDir = (phase) => {
+        const ok = verifyDir(dir, phase);
+        if (!ok) dirTrusted = false;
+        return ok;
+      };
+
+      if (!trustDir('before-hook')) {
+        closeDirHandle(dir);
+        if (dir.isRoot) aborted = true;
+        continue;
+      }
+      hook('onBeforeReadDirectory', { relativePath: dirDisplay.relativePath, mode: 'dirfd' });
+      if (!trustDir('after-before-read-hook')) {
+        closeDirHandle(dir);
+        if (dir.isRoot) aborted = true;
+        continue;
+      }
+      let rawEntries;
+      try {
+        rawEntries = broker.snapshotDir(dir.handle);
+      } catch (error) {
+        addViolation({
+          code: 'ERR_UNREADABLE_DIR',
+          relativePath: dirDisplay.relativePath,
+          bytes: null,
+          message: `directory could not be read (${error?.code ?? 'IO error'})`,
+        });
+        closeDirHandle(dir);
+        continue;
+      }
+      // Deterministic order independent of filesystem enumeration order.
+      rawEntries.sort((left, right) => Buffer.compare(left.nameBuf, right.nameBuf));
+
+      // Early snapshot: every child's identity/type is recorded BEFORE the
+      // post-readdir hook runs. That snapshot is the only expected identity
+      // for live checks, child directory opens and file opens/reads.
+      const earlyEntries = [];
+      for (const raw of rawEntries) {
+        if (aborted) break;
+        const nameBuf = raw.nameBuf;
+        const relBuf = dir.relBuf.length === 0
+          ? nameBuf
+          : Buffer.concat([dir.relBuf, SLASH, nameBuf]);
+        const formatted = formatRelativePath(relBuf);
+        if (formatted.nonUtf8) nonUtf8FileNameCount += 1;
+        earlyEntries.push({ raw, nameBuf, relBuf, formatted });
+      }
+      hook('onAfterReadDirectory', { relativePath: dirDisplay.relativePath, mode: 'dirfd' });
+      if (!trustDir('after-read-hook')) {
+        closeDirHandle(dir);
+        if (dir.isRoot) aborted = true;
+        continue;
+      }
+      // Re-read live child metadata after the hook, relative to the pinned
+      // directory fd, and compare against the early snapshot.
+      const liveStats = earlyEntries.length === 0
+        ? []
+        : broker.lstatMany(dir.handle, earlyEntries.map((item) => item.nameBuf));
+
+      const candidates = [];
+      const childDirItems = [];
+      for (let index = 0; index < earlyEntries.length; index += 1) {
+        if (aborted) break;
+        const { raw, nameBuf, relBuf, formatted } = earlyEntries[index];
+        const nameIsUnsafe =
+          nameBuf.length === 0 ||
+          nameBuf.includes(0x00) ||
+          nameBuf.includes(0x2f) ||
+          nameBuf.includes(0x5c) ||
+          nameBuf.equals(DOT) ||
+          nameBuf.equals(DOTDOT);
+        if (nameIsUnsafe) {
+          addViolation({
+            code: 'ERR_UNSAFE_NAME',
+            relativePath: formatted.relativePath,
+            bytes: null,
+            message: 'directory-entry name contains a path separator, NUL or dot-segment',
+          });
+          continue;
+        }
+        if (raw.type === 'symlink') {
+          addViolation({
+            code: 'ERR_SYMLINK',
+            relativePath: formatted.relativePath,
+            bytes: null,
+            message: 'symbolic links are not followed and are not allowed in the static output',
+          });
+          continue;
+        }
+        if (raw.type === 'error') {
+          addViolation({
+            code: 'ERR_UNREADABLE_ENTRY',
+            relativePath: formatted.relativePath,
+            bytes: null,
+            message: `entry metadata could not be read (${raw.error_code ?? 'IO error'})`,
+          });
+          continue;
+        }
+        const live = liveStats[index] ?? { type: 'missing' };
+        if (live.type === 'symlink') {
+          addViolation({
+            code: 'ERR_SYMLINK',
+            relativePath: formatted.relativePath,
+            bytes: null,
+            message: 'entry was replaced by a symbolic link after directory enumeration',
+          });
+          continue;
+        }
+        if (live.type !== raw.type || live.identity === undefined || live.identity !== raw.identity) {
+          addViolation({
+            code: raw.type === 'dir' || live.type === 'dir' ? 'ERR_DIR_CHANGED' : 'ERR_ENTRY_CHANGED',
+            relativePath: formatted.relativePath,
+            bytes: live.size !== undefined ? Number(live.size) : null,
+            message: 'entry identity or type changed after directory enumeration; refusing to use the replacement',
+          });
+          continue;
+        }
+        if (raw.type === 'dir') {
+          if (dir.depth + 1 > MAX_DEPTH) {
+            addViolation({
+              code: 'ERR_DIR_DEPTH',
+              relativePath: formatted.relativePath,
+              bytes: null,
+              message: `directory nesting exceeds the ${MAX_DEPTH}-level limit`,
+            });
+            continue;
+          }
+          if (seenDirectoryKeys.has(raw.identity)) {
+            addViolation({
+              code: 'ERR_DIR_CYCLE',
+              relativePath: formatted.relativePath,
+              bytes: null,
+              message: 'directory cycle detected',
+            });
+            continue;
+          }
+          seenDirectoryKeys.add(raw.identity);
+          let opened;
+          try {
+            opened = broker.openDirAt(dir.handle, nameBuf, raw);
+          } catch (error) {
+            addViolation({
+              code: 'ERR_DIR_CHANGED',
+              relativePath: formatted.relativePath,
+              bytes: null,
+              message: error?.message ?? 'child directory could not be opened relative to its parent descriptor',
+            });
+            continue;
+          }
+          const childPathBuf = dir.pathBuf === null
+            ? null
+            : Buffer.concat([dir.pathBuf, Buffer.from(sep, 'utf8'), nameBuf]);
+          childDirItems.push({
+            handle: opened.handle,
+            identity: raw.identity,
+            relBuf,
+            pathBuf: childPathBuf,
+            depth: dir.depth + 1,
+            isRoot: false,
+          });
+          continue;
+        }
+        if (raw.type !== 'file') {
+          addViolation({
+            code: 'ERR_NON_REGULAR',
+            relativePath: formatted.relativePath,
+            bytes: raw.size !== undefined ? Number(raw.size) : null,
+            message: 'entry is not a regular file or directory (FIFO, socket or device)',
+          });
+          continue;
+        }
+        if (filesInternal.length + candidates.length >= MAX_FILE_COUNT) {
+          addViolation({
+            code: 'ERR_TOO_MANY_FILES',
+            relativePath: formatted.relativePath,
+            bytes: raw.size !== undefined ? Number(raw.size) : null,
+            message: `more than ${MAX_FILE_COUNT} regular files found; enumeration stopped`,
+          });
+          aborted = true;
+          break;
+        }
+        const isTopLevel = dir.relBuf.length === 0;
+        const wantText =
+          isTopLevel &&
+          (nameBuf.equals(Buffer.from(REQUIRED_ENTRIES.html)) ||
+            nameBuf.equals(Buffer.from(REQUIRED_ENTRIES.js)) ||
+            nameBuf.equals(Buffer.from(PINNED_OUTPUT_NAMES.dts)) ||
+            nameBuf.equals(Buffer.from(PINNED_OUTPUT_NAMES.wasmDts)));
+        const isWasm = isWasmRelativePath(relBuf);
+        candidates.push({
+          early: raw,
+          nameBuf,
+          relBuf,
+          formatted,
+          wantText,
+          wantHead: isWasm,
+          isWasm,
+        });
+      }
+
+      if (aborted) {
+        for (const child of childDirItems) closeDirHandle(child);
+        closeDirHandle(dir);
+        break;
+      }
+      if (!trustDir('before-file-operations')) {
+        for (const child of childDirItems) closeDirHandle(child);
+        closeDirHandle(dir);
+        continue;
+      }
+
+      const siblingHooks =
+        typeof hooks.onBeforeFileRead === 'function' || typeof hooks.onAfterFileRead === 'function';
+
+      const recordResult = (candidate, result) => {
+        const entry = {
+          relativePath: candidate.formatted.relativePath,
+          bytes: result.bytes !== undefined && result.bytes !== null
+            ? Number(result.bytes)
+            : candidate.early.size !== undefined
+              ? Number(candidate.early.size)
+              : 0,
+          sha256: null,
+          nonUtf8: candidate.formatted.nonUtf8,
+          isWasm: candidate.isWasm,
+          textContent: null,
+          wasmHead: null,
+        };
+        if (result.ok === true) {
+          entry.bytes = Number(result.bytes);
+          entry.sha256 = result.sha256;
+          if (result.text_b64 !== null && result.text_b64 !== undefined) {
+            entry.textContent = Buffer.from(result.text_b64, 'base64');
+          }
+          if (result.head_b64 !== null && result.head_b64 !== undefined) {
+            entry.wasmHead = Buffer.from(result.head_b64, 'base64');
+          }
+        } else {
+          addViolation({
+            code: result.code ?? 'ERR_UNREADABLE_FILE',
+            relativePath: candidate.formatted.relativePath,
+            bytes: result.bytes !== undefined ? Number(result.bytes) : entry.bytes,
+            message: result.message ?? 'file could not be read safely',
+          });
+        }
+        return entry;
+      };
+
+      const toBrokerEntry = (candidate) => ({
+        nameBuf: candidate.nameBuf,
+        dev: candidate.early.dev,
+        ino: candidate.early.ino,
+        size: candidate.early.size,
+        mtime_ns: candidate.early.mtime_ns,
+        ctime_ns: candidate.early.ctime_ns,
+        type: candidate.early.type,
+        wantText: candidate.wantText,
+        wantHead: candidate.wantHead,
+      });
+
+      if (candidates.length > 0) {
+        if (siblingHooks) {
+          for (const candidate of candidates) {
+            if (aborted) break;
+            if (!trustDir('before-file')) {
+              aborted = true;
+              break;
+            }
+            hook('onBeforeFileRead', {
+              relativePath: candidate.formatted.relativePath,
+                          });
+            if (!trustDir('after-before-file-hook')) {
+              aborted = true;
+              break;
+            }
+            let results;
+            try {
+              results = broker.hashFiles(dir.handle, [toBrokerEntry(candidate)], HARD_CAP_BYTES);
+            } catch (error) {
+              results = [{ ok: false, code: error?.code ?? 'ERR_UNREADABLE_FILE', message: error?.message ?? 'file read failed', bytes: Number(candidate.early.size ?? 0) }];
+            }
+            const entry = recordResult(candidate, results[0]);
+            filesInternal.push(entry);
+            hook('onAfterFileRead', { relativePath: candidate.formatted.relativePath });
+            if (!trustDir('after-file-read-hook')) {
+              // Discard the hash for the file whose read was followed by a
+              // path change, and abort scanning so no further entries can be
+              // read after the detected replacement.
+              entry.sha256 = null;
+              entry.textContent = null;
+              entry.wasmHead = null;
+              aborted = true;
+              break;
+            }
+          }
+        } else {
+          let results;
+          try {
+            results = broker.hashFiles(
+              dir.handle,
+              candidates.map(toBrokerEntry),
+              HARD_CAP_BYTES,
+            );
+          } catch (error) {
+            results = candidates.map((candidate) => ({
+              ok: false,
+              code: error?.code ?? 'ERR_UNREADABLE_FILE',
+              message: error?.message ?? 'file read failed',
+              bytes: Number(candidate.early.size ?? 0),
+            }));
+          }
+          const addedEntries = [];
+          for (let index = 0; index < candidates.length; index += 1) {
+            const entry = recordResult(
+              candidates[index],
+              results[index] ?? {
+                ok: false,
+                code: 'ERR_UNREADABLE_FILE',
+                message: 'broker returned no result for file',
+                bytes: Number(candidates[index].early.size ?? 0),
+              },
+            );
+            filesInternal.push(entry);
+            addedEntries.push(entry);
+          }
+          if (!trustDir('after-file-operations')) {
+            for (const entry of addedEntries) {
+              entry.sha256 = null;
+              entry.textContent = null;
+              entry.wasmHead = null;
+            }
+            aborted = true;
+          }
+        }
+      }
+
+      if (!trustDir('after-entries')) {
+        aborted = true;
+      }
+      closeDirHandle(dir);
+      if (!aborted) {
+        for (let index = childDirItems.length - 1; index >= 0; index -= 1) {
+          stack.push(childDirItems[index]);
+        }
+      } else {
+        for (const child of childDirItems) closeDirHandle(child);
+      }
+    }
+  } finally {
+    for (const leftover of stack) {
+      if (leftover !== undefined && !leftover.isRoot) closeDirHandle(leftover);
+    }
+  }
+
+  hook('onBeforeRootFinalRevalidation', { mode: 'dirfd' });
+  if (verifyRoot('final')) {
+    rootIdentityRevalidated = !aborted;
+  } else {
+    rootIdentityRevalidated = false;
+  }
+  hook('onAfterRootFinalRevalidation', { mode: 'dirfd', rootIdentityRevalidated });
+  if (rootIdentityRevalidated) {
+    if (!verifyRoot('final-after-hook')) {
+      rootIdentityRevalidated = false;
+    }
+  }
+
+  if (warnBytes !== null) {
+    for (const entry of filesInternal) {
+      if (entry.bytes > warnBytes) {
+        warnings.push({
+          code: 'WARN_FILE_OVER_WARN_THRESHOLD',
+          relativePath: entry.relativePath,
+          bytes: entry.bytes,
+          message: `file is ${entry.bytes} bytes, above the advisory ${warnBytes}-byte warning threshold (hard cap ${HARD_CAP_BYTES} is unchanged)`,
+        });
+      }
+    }
+  }
+  filesInternal.sort((left, right) => {
+    if (left.relativePath !== right.relativePath) {
+      return left.relativePath < right.relativePath ? -1 : 1;
+    }
+    return left.nonUtf8 === right.nonUtf8 ? 0 : left.nonUtf8 ? 1 : -1;
+  });
+  const byPath = new Map();
+  for (const file of filesInternal) {
+    if (!byPath.has(file.relativePath)) byPath.set(file.relativePath, file);
+  }
+
+  // Validate real WebAssembly headers on every `.wasm` file.
+  for (const file of filesInternal) {
+    if (!file.isWasm) continue;
+    if (file.sha256 === null) continue;
+    if (file.bytes === 0) {
+      if (file.relativePath !== REQUIRED_ENTRIES.wasm) {
+        addViolation({
+          code: 'ERR_INVALID_WASM',
+          relativePath: file.relativePath,
+          bytes: 0,
+          message: 'wasm file is empty and lacks a WebAssembly header',
+        });
+      }
+      continue;
+    }
+    const head = file.wasmHead;
+    if (head === null || head.length < WASM_HEADER.length || !head.equals(WASM_HEADER)) {
+      addViolation({
+        code: 'ERR_INVALID_WASM',
+        relativePath: file.relativePath,
+        bytes: file.bytes,
+        message: 'wasm file does not start with WebAssembly magic and version (00 61 73 6d 01 00 00 00)',
+      });
+    }
+  }
+
+  const requireEntry = (name, role) => {
+    const file = byPath.get(name);
+    if (file === undefined) {
+      addViolation({
+        code: 'ERR_MISSING_ENTRY',
+        relativePath: name,
+        bytes: null,
+        message: `required ${role} entry point is missing`,
+      });
+      return null;
+    }
+    if (file.sha256 === null) return null;
+    if (file.bytes === 0) {
+      addViolation({
+        code: 'ERR_EMPTY_ENTRY',
+        relativePath: name,
+        bytes: 0,
+        message: `required ${role} entry point is empty`,
+      });
+      return null;
+    }
+    return file;
+  };
+
+  const html = requireEntry(REQUIRED_ENTRIES.html, 'HTML');
+  if (html !== null && html.bytes > 0 && html.textContent !== null) {
+    const text = html.textContent.toString('utf8');
+    const parsers = parserDependencyCheck();
+    for (const violation of validateHtmlEntry(text, parsers).violations) {
+      addViolation({
+        code: violation.code,
+        relativePath: html.relativePath,
+        bytes: html.bytes,
+        message: violation.message,
+      });
+    }
+    if (!pinnedRef.html.equals(html.textContent)) {
+      addViolation({
+        code: 'ERR_HTML_NOT_PINNED_SOURCE',
+        relativePath: html.relativePath,
+        bytes: html.bytes,
+        message:
+          'HTML does not byte-match the tracked pinned bootstrap source; change the tracked source and rebuild for review instead of editing the artifact',
+      });
+    }
+  }
+
+  const js = requireEntry(REQUIRED_ENTRIES.js, 'JavaScript');
+  if (js !== null && js.bytes > 0) {
+    const content = js.textContent ?? Buffer.alloc(0);
+    if (!pinnedRef.js.equals(content)) {
+      addViolation({
+        code: 'ERR_JS_NOT_PINNED_OUTPUT',
+        relativePath: js.relativePath,
+        bytes: js.bytes,
+        message:
+          'JavaScript glue does not byte-match fresh pinned wasm-bindgen 0.2.130 output from the raw cargo wasm; regenerate with the pinned toolchain instead of editing artifacts',
+      });
+    }
+  }
+
+  const checkGeneratedDeclarations = (name, expected, label) => {
+    const file = byPath.get(name);
+    if (file === undefined || file.sha256 === null) return;
+    const content = file.textContent ?? Buffer.alloc(0);
+    if (file.bytes === 0 || !expected.equals(content)) {
+      addViolation({
+        code: 'ERR_TYPES_NOT_PINNED_OUTPUT',
+        relativePath: name,
+        bytes: file.bytes,
+        message: `${label} does not byte-match fresh pinned wasm-bindgen 0.2.130 output from the raw cargo wasm; regenerate with the pinned toolchain instead of editing artifacts`,
+      });
+    }
+  };
+  checkGeneratedDeclarations(
+    PINNED_OUTPUT_NAMES.dts,
+    pinnedRef.dts,
+    'generated declaration file',
+  );
+  checkGeneratedDeclarations(
+    PINNED_OUTPUT_NAMES.wasmDts,
+    pinnedRef.wasmDts,
+    'generated wasm declaration file',
+  );
+
+  requireEntry(REQUIRED_ENTRIES.wasm, 'WASM');
+
+  const sortedViolations = dedupeViolations(violations).sort(violationSort);
+  const sortedWarnings = dedupeViolations(warnings).sort(violationSort);
+  const withinLimit = sortedViolations.length === 0 && !aborted && rootIdentityRevalidated;
+  const report = buildReport({
+    filesInternal,
+    violations: sortedViolations,
+    warnings: sortedWarnings,
+    nonUtf8FileNameCount,
+    wasmOptVersion,
+    withinLimit,
+    rootIdentityRevalidated,
+    pinnedRef,
+  });
+  return {
+    report,
+    violations: sortedViolations,
+    warnings: sortedWarnings,
+    withinLimit,
+  };
+}
+
+function buildReport({
+  filesInternal,
+  violations,
+  warnings,
+  nonUtf8FileNameCount,
+  wasmOptVersion,
+  withinLimit,
+  rootIdentityRevalidated,
+  pinnedRef = null,
+}) {
+  const files = filesInternal.map((file, index) => ({
+    relativePath: file.relativePath,
+    bytes: file.bytes,
+    sha256: file.sha256,
+    _index: index,
+  }));
+  files.sort((a, b) => {
+    if (a.relativePath !== b.relativePath) return a.relativePath < b.relativePath ? -1 : 1;
+    return 0;
+  });
+  const cleanFiles = files.map(({ relativePath, bytes, sha256 }) => ({
+    relativePath,
+    bytes,
+    sha256,
+  }));
+  const totalBytes = cleanFiles.reduce((sum, file) => sum + file.bytes, 0);
+  let largestFile = null;
+  for (const file of cleanFiles) {
+    if (largestFile === null || file.bytes > largestFile.bytes) {
+      largestFile = { relativePath: file.relativePath, bytes: file.bytes };
+    }
+  }
+  return {
+    schema: REPORT_SCHEMA,
+    limitBytes: HARD_CAP_BYTES,
+    maxFileCount: MAX_FILE_COUNT,
+    budgetBasis: 'uncompressed_file_bytes',
+    withinLimit,
+    traversalMode: 'dirfd',
+    rootIdentityRevalidated,
+    fileCount: cleanFiles.length,
+    nonUtf8FileNameCount,
+    totalBytes,
+    largestFile,
+    files: cleanFiles,
+    entryPoints: { ...REQUIRED_ENTRIES },
+    wasmOptVersion: wasmOptVersion ?? null,
+    pinnedToolchain: pinnedToolchainSummary(pinnedRef),
+    violations: violations.map((violation) => ({ ...violation })),
+    warnings: warnings.map((warning) => ({ ...warning })),
+  };
+}
+
+/**
+ * Scans a root directory fail-closed using the dir_fd broker and returns the
+ * report object plus violations. `rootInfo` must come from `validateRoot` and
+ * carries the expected dev:ino identity; the broker re-opens the root with
+ * O_DIRECTORY|O_NOFOLLOW and compares identities, and the pathname identity is
+ * revalidated before/after scanning. Exported for tests and the CLI.
+ */
+export function checkStaticDirectory(rootInfo, options = {}) {
+  if (
+    rootInfo === null ||
+    typeof rootInfo !== 'object' ||
+    typeof rootInfo.real !== 'string' ||
+    typeof rootInfo.identity !== 'string'
+  ) {
+    throw new CheckError('ERR_ROOT', 'rootInfo must be produced by validateRoot()');
+  }
+  try {
+    preflightDirFd();
+  } catch (error) {
+    throw new CheckError(error.code ?? 'ERR_PLATFORM', error.message);
+  }
+  const pinnedRef =
+    options.pinnedRef ??
+    resolvePinnedReference({
+      repoRoot: options.repoRoot,
+      rawWasm: options.rawWasm,
+      bindgen: options.bindgen,
+    });
+  const broker = new DirFdBroker();
+  let rootHandle = null;
+  try {
+    let opened;
+    try {
+      opened = broker.openRoot(rootInfo.real);
+    } catch (error) {
+      const code = error instanceof FsOpError ? error.code : 'ERR_ROOT_CHANGED';
+      const violations = [{
+        code: 'ERR_ROOT_CHANGED',
+        relativePath: '.',
+        bytes: null,
+        message: `root directory could not be opened for scanning (${code}: ${error?.message ?? 'error'})`,
+      }];
+      const report = buildReport({
+        filesInternal: [],
+        violations,
+        warnings: [],
+        nonUtf8FileNameCount: 0,
+        wasmOptVersion: options.wasmOptVersion ?? null,
+        withinLimit: false,
+        rootIdentityRevalidated: false,
+        pinnedRef,
+      });
+      return { report, violations: report.violations, warnings: [], withinLimit: false };
+    }
+    rootHandle = opened.handle;
+    if (opened.identity !== rootInfo.identity || opened.real !== rootInfo.real) {
+      broker.closeHandle(rootHandle);
+      rootHandle = null;
+      const violations = [{
+        code: 'ERR_ROOT_CHANGED',
+        relativePath: '.',
+        bytes: null,
+        message: 'root directory identity no longer matches the validated root identity',
+      }];
+      const report = buildReport({
+        filesInternal: [],
+        violations,
+        warnings: [],
+        nonUtf8FileNameCount: 0,
+        wasmOptVersion: options.wasmOptVersion ?? null,
+        withinLimit: false,
+        rootIdentityRevalidated: false,
+        pinnedRef,
+      });
+      return { report, violations: report.violations, warnings: [], withinLimit: false };
+    }
+    const rootRealBuf = Buffer.from(rootInfo.real, 'utf8');
+    const ancestors = Array.isArray(opened.ancestors) ? opened.ancestors : [];
+    const revalidateRoot = () => {
+      const st = broker.statPath(rootInfo.real);
+      if (st.type !== 'dir' || st.identity !== rootInfo.identity) {
+        return {
+          ok: false,
+          message: 'root directory pathname identity changed or was replaced during scan',
+        };
+      }
+      for (const ancestor of ancestors) {
+        const pathBuf = Buffer.from(ancestor.path_b64, 'base64');
+        const ancSt = broker.statPathBuf(pathBuf);
+        if (ancSt.type !== 'dir' || ancSt.identity !== ancestor.identity) {
+          return {
+            ok: false,
+            message: 'an ancestor directory of the root changed identity or type during scan',
+          };
+        }
+      }
+      return { ok: true };
+    };
+    return checkOpenedRoot({
+      broker,
+      rootHandle,
+      rootIdentity: rootInfo.identity,
+      rootPath: rootInfo.real,
+      revalidateRoot,
+      hooks: options.hooks ?? {},
+      warnBytes: options.warnBytes ?? null,
+      wasmOptVersion: options.wasmOptVersion ?? null,
+      pinnedRef,
+    });
+  } finally {
+    if (rootHandle !== null) {
+      try {
+        broker.closeHandle(rootHandle);
+      } catch {
+        // ignore close failure during cleanup
+      }
+    }
+    broker.close();
+  }
+}
+
+/**
+ * Atomically writes the JSON report outside the scanned root. Rejects paths
+ * inside the root, existing symlinks/directories and missing parent
+ * directories; never creates parent directories and never writes anywhere
+ * but the explicit `--json` destination.
+ */
+export function writeJsonReport(jsonArg, cwd, rootReal, report, options = {}) {
+  const hook = (name, payload) => {
+    if (typeof options?.hooks?.[name] === 'function') options.hooks[name](payload);
+  };
+  if (
+    typeof jsonArg !== 'string' ||
+    jsonArg.length === 0 ||
+    jsonArg.includes('\0') ||
+    jsonArg.endsWith('/') ||
+    jsonArg.endsWith('\\')
+  ) {
+    throw new CheckError('ERR_JSON_PATH', '--json requires a file path outside the scanned root');
+  }
+  const targetRaw = resolve(cwd, jsonArg);
+  const base = basename(targetRaw);
+  if (base === '' || base === '.' || base === '..' || base.includes('\0') || base.includes('/') || base.includes('\\')) {
+    throw new CheckError('ERR_JSON_PATH', '--json requires a concrete report filename');
+  }
+  const parentRaw = dirname(targetRaw);
+  let parentInfo;
+  try {
+    parentInfo = statSync(parentRaw);
+  } catch {
+    throw new CheckError('ERR_JSON_PATH', '--json parent directory does not exist');
+  }
+  if (!parentInfo.isDirectory()) {
+    throw new CheckError('ERR_JSON_PATH', '--json parent is not a directory');
+  }
+  let parentReal;
+  try {
+    parentReal = realpathSync(parentRaw);
+  } catch {
+    throw new CheckError('ERR_JSON_PATH', '--json parent directory could not be resolved');
+  }
+  const realTarget = join(parentReal, base);
+  const relToRoot = relative(rootReal, realTarget);
+  const insideRoot =
+    relToRoot === '' ||
+    (!isAbsolute(relToRoot) && relToRoot !== '..' && !relToRoot.startsWith(`..${sep}`));
+  if (insideRoot) {
+    throw new CheckError(
+      'ERR_JSON_PATH',
+      '--json report path must be outside the scanned root (a report inside the root would alter the inventory)',
+    );
+  }
+  const targetBuf = Buffer.from(base, 'utf8');
+  const tempName = `.d2s-size-report.tmp-${process.pid}-${randomBytes(8).toString('hex')}`;
+  const tempBuf = Buffer.from(tempName, 'utf8');
+  const content = Buffer.from(`${JSON.stringify(report, null, 2)}\n`, 'utf8');
+  let broker = null;
+  let parentHandle = null;
+  let tempWritten = false;
+  try {
+    broker = new DirFdBroker();
+    let opened;
+    try {
+      opened = broker.openDir(parentReal);
+    } catch (error) {
+      throw new CheckError('ERR_JSON_PATH', `--json parent directory could not be pinned safely (${error?.code ?? 'error'})`);
+    }
+    parentHandle = opened.handle;
+    if (opened.real !== parentReal) {
+      throw new CheckError('ERR_JSON_PATH', '--json parent directory changed identity or resolution during write');
+    }
+    hook('afterParentOpened', {});
+    if (broker.statPath(parentReal).type !== 'dir' || broker.statPath(parentReal).identity !== opened.identity) {
+      // Pathname identity is rechecked before continuing; all writes still use
+      // the pinned descriptor so a swapped parent path cannot redirect them.
+      throw new CheckError('ERR_JSON_PATH', '--json parent directory path identity changed before write');
+    }
+    let existing;
+    try {
+      existing = broker.statAt(parentHandle, targetBuf);
+    } catch {
+      throw new CheckError('ERR_JSON_PATH', '--json target could not be inspected');
+    }
+    if (existing.type !== 'missing') {
+      if (existing.type !== 'file') {
+        throw new CheckError('ERR_JSON_PATH', '--json target must not be a symlink or non-regular entry');
+      }
+    }
+    let tempStat;
+    try {
+      const written = broker.writeNewAt(parentHandle, tempBuf, content, 0o644);
+      tempWritten = true;
+      tempStat = written.stat;
+    } catch {
+      throw new CheckError('ERR_JSON_PATH', '--json report could not be written atomically');
+    }
+    const expectDst =
+      existing.type === 'missing'
+        ? { mode: 'missing' }
+        : { mode: 'identity', type: 'file', dev: existing.dev, ino: existing.ino };
+    try {
+      broker.renameAtChecked(
+        parentHandle,
+        tempBuf,
+        parentHandle,
+        targetBuf,
+        { dev: tempStat.dev, ino: tempStat.ino },
+        expectDst,
+      );
+      tempWritten = false;
+    } catch {
+      throw new CheckError('ERR_JSON_PATH', '--json report could not be written atomically');
+    }
+    const installed = broker.statAt(parentHandle, targetBuf);
+    if (installed.type !== 'file' || installed.identity !== tempStat.identity) {
+      throw new CheckError('ERR_JSON_PATH', '--json report identity verification failed after write');
+    }
+  } finally {
+    if (broker !== null && parentHandle !== null && tempWritten) {
+      try {
+        broker.unlinkAt(parentHandle, tempBuf);
+      } catch {
+        // best effort cleanup of our own temp file
+      }
+    }
+    if (broker !== null) {
+      if (parentHandle !== null) {
+        try {
+          broker.closeHandle(parentHandle);
+        } catch {
+          // ignore close failure
+        }
+      }
+      broker.close();
+    }
+  }
+}
+
+function printHumanListing(report) {
+  const lines = [];
+  lines.push('cloudflare-pages static asset size check');
+  lines.push(
+    `limit: ${report.limitBytes} bytes per file (uncompressed on-disk bytes); max files: ${report.maxFileCount}`,
+  );
+  lines.push(`fileCount: ${report.fileCount} totalBytes: ${report.totalBytes}`);
+  for (const file of report.files) {
+    const hash = file.sha256 === null ? 'unavailable' : file.sha256;
+    lines.push(`  ${safeDisplay(file.relativePath)} ${file.bytes} bytes sha256=${hash}`);
+  }
+  if (report.largestFile === null) {
+    lines.push('largest: none');
+  } else {
+    const headroom = report.limitBytes - report.largestFile.bytes;
+    lines.push(
+      `largest: ${safeDisplay(report.largestFile.relativePath)} ${report.largestFile.bytes} bytes (headroom ${headroom} bytes)`,
+    );
+  }
+  if (report.wasmOptVersion !== null) {
+    lines.push(`wasmOptVersion: ${report.wasmOptVersion}`);
+  }
+  lines.push(`traversalMode: ${report.traversalMode}`);
+  lines.push(`rootIdentityRevalidated: ${report.rootIdentityRevalidated}`);
+  lines.push(`withinLimit: ${report.withinLimit}`);
+  process.stdout.write(`${lines.join('\n')}\n`);
+}
+
+function printViolations(stream, label, items) {
+  for (const item of items) {
+    const location = item.relativePath === null ? '- ' : safeDisplay(item.relativePath);
+    const bytes = item.bytes === null || item.bytes === undefined ? 'n/a' : String(item.bytes);
+    stream.write(`check-size: ${label} [${item.code}] ${location} bytes=${bytes}: ${item.message}\n`);
+  }
+}
+
+/** CLI entrypoint. Returns the process exit code. */
+export function main(argv, options = {}) {
+  const cwd = options.cwd ?? process.cwd();
+  let args;
+  try {
+    args = parseCliArgs(argv);
+  } catch (error) {
+    process.stderr.write(`check-size: [${error.code ?? 'ERR_ARGS'}] ${error.message}\n`);
+    return 2;
+  }
+  let rootInfo;
+  try {
+    rootInfo = validateRoot(args.root, cwd);
+  } catch (error) {
+    process.stderr.write(`check-size: [${error.code ?? 'ERR_ROOT'}] ${error.message}\n`);
+    return 2;
+  }
+  if (args.json !== null) {
+    try {
+      checkJsonDestination(args.json, cwd, rootInfo.real);
+    } catch (error) {
+      process.stderr.write(`check-size: [${error.code ?? 'ERR_JSON_PATH'}] ${error.message}\n`);
+      return 2;
+    }
+  }
+  let result;
+  try {
+    result = checkStaticDirectory(rootInfo, {
+      warnBytes: args.warnBytes,
+      wasmOptVersion: args.wasmOptVersion,
+      rawWasm: args.rawWasm ?? options.rawWasm,
+      bindgen: args.bindgen ?? options.bindgen,
+      repoRoot: options.repoRoot,
+      pinnedRef: options.pinnedRef,
+    });
+  } catch (error) {
+    if (error instanceof CheckError) {
+      process.stderr.write(`check-size: [${error.code ?? 'ERR_PLATFORM'}] ${error.message}\n`);
+      return 2;
+    }
+    process.stderr.write(`check-size: [ERR_SCAN] ${error?.message ?? 'scan failed'}\n`);
+    return 1;
+  }
+  printHumanListing(result.report);
+  if (result.warnings.length > 0) {
+    printViolations(process.stderr, 'warning', result.warnings);
+  }
+  if (result.violations.length > 0) {
+    printViolations(process.stderr, 'violation', result.violations);
+  }
+  if (args.json !== null) {
+    try {
+      writeJsonReport(args.json, cwd, rootInfo.real, result.report);
+    } catch (error) {
+      process.stderr.write(`check-size: [${error.code ?? 'ERR_JSON_PATH'}] ${error.message}\n`);
+      return 2;
+    }
+  }
+  return result.withinLimit ? 0 : 1;
+}
+
+/** Read-only validation of a prospective JSON destination; writes nothing. */
+function checkJsonDestination(jsonArg, cwd, rootReal) {
+  if (
+    typeof jsonArg !== 'string' ||
+    jsonArg.length === 0 ||
+    jsonArg.includes('\0') ||
+    jsonArg.endsWith('/') ||
+    jsonArg.endsWith('\\')
+  ) {
+    throw new CheckError('ERR_JSON_PATH', '--json requires a file path outside the scanned root');
+  }
+  const targetRaw = resolve(cwd, jsonArg);
+  const base = basename(targetRaw);
+  if (base === '' || base === '.' || base === '..') {
+    throw new CheckError('ERR_JSON_PATH', '--json requires a concrete report filename');
+  }
+  const parentRaw = dirname(targetRaw);
+  let parentInfo;
+  try {
+    parentInfo = statSync(parentRaw);
+  } catch {
+    throw new CheckError('ERR_JSON_PATH', '--json parent directory does not exist');
+  }
+  if (!parentInfo.isDirectory()) {
+    throw new CheckError('ERR_JSON_PATH', '--json parent is not a directory');
+  }
+  let parentReal;
+  try {
+    parentReal = realpathSync(parentRaw);
+  } catch {
+    throw new CheckError('ERR_JSON_PATH', '--json parent directory could not be resolved');
+  }
+  const realTarget = join(parentReal, base);
+  const relToRoot = relative(rootReal, realTarget);
+  const insideRoot =
+    relToRoot === '' ||
+    (!isAbsolute(relToRoot) && relToRoot !== '..' && !relToRoot.startsWith(`..${sep}`));
+  if (insideRoot) {
+    throw new CheckError(
+      'ERR_JSON_PATH',
+      '--json report path must be outside the scanned root (a report inside the root would alter the inventory)',
+    );
+  }
+  try {
+    const existing = lstatSync(realTarget);
+    if (existing.isSymbolicLink() || !existing.isFile()) {
+      throw new CheckError('ERR_JSON_PATH', '--json target must not be a symlink or non-regular entry');
+    }
+  } catch (error) {
+    if (error instanceof CheckError) throw error;
+    if (!(error && typeof error === 'object' && error.code === 'ENOENT')) {
+      throw new CheckError('ERR_JSON_PATH', '--json target could not be inspected');
+    }
+  }
+  return realTarget;
+}
+
+function invokedDirectly() {
+  try {
+    const entry = process.argv[1];
+    if (!entry) return false;
+    const self = realpathSync(fileURLToPath(import.meta.url));
+    const invoked = realpathSync(resolve(entry));
+    return self === invoked;
+  } catch {
+    return false;
+  }
+}
+
+if (invokedDirectly()) {
+  process.exitCode = main(process.argv.slice(2));
+}
