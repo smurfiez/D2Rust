@@ -42,6 +42,9 @@ pub const PACK_URL_PREFIX: &str = "/pack/";
 pub const PACK_PROVENANCE_URL_PATH: &str = "/pack-provenance.json";
 /// Status label used for the Classic presentation probe; it is not gameplay.
 pub const CLASSIC_STATUS_LABEL: &str = "Classic presentation probe (not gameplay)";
+/// Status label used for the bounded Normal browser runtime; it is an
+/// explicit bounded prototype, not a full Act I or complete HUD claim.
+pub const NORMAL_STATUS_LABEL: &str = "Normal bounded staged browser runtime (not full Act I)";
 /// Per-request timeout for one bounded same-origin read.
 pub const REQUEST_TIMEOUT_MS: u32 = 30_000;
 /// Overall bootstrap deadline covering provenance, all pack reads and staging.
@@ -79,6 +82,12 @@ mod protocol;
 
 #[cfg(target_arch = "wasm32")]
 mod browser;
+#[cfg(target_arch = "wasm32")]
+mod browser_normal;
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+mod normal_app;
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+mod normal_runtime;
 
 #[cfg(test)]
 mod tests {
@@ -111,6 +120,8 @@ mod tests {
         assert!(CLASSIC_STATUS_LABEL.contains("not gameplay"));
         assert_eq!(PACK_URL_PREFIX, "/pack/");
         assert_eq!(PACK_PROVENANCE_URL_PATH, "/pack-provenance.json");
+        assert!(NORMAL_STATUS_LABEL.contains("Normal"));
+        assert!(NORMAL_STATUS_LABEL.contains("not full Act I"));
         assert_eq!(REQUEST_TIMEOUT_MS, 30_000);
         assert_eq!(OVERALL_BOOTSTRAP_TIMEOUT_MS, 120_000);
         const { assert!(MAX_STREAM_READS_PER_FILE >= 1024) };
@@ -1438,6 +1449,94 @@ mod tests {
                 WEB_HOST_README.contains(command),
                 "web-host/README.md is missing the documented command/contract: {command}"
             );
+        }
+    }
+    #[test]
+    fn web_index_html_normal_route_and_dataset_contract_are_strict() {
+        assert!(INDEX_HTML.contains(
+            "const NORMAL_LABEL = \"Normal bounded staged browser runtime (not full Act I)\";"
+        ));
+        assert!(INDEX_HTML.contains("?mode=normal"));
+        assert!(INDEX_HTML.contains(
+            "if (mode === \"normal\" && modes.length === 1 && keys.length === 1) return \"normal\";"
+        ));
+        assert!(INDEX_HTML.contains("if (mode === \"classic\" && modes.length === 1 && keys.length === 1) return \"classic\";"));
+        assert!(INDEX_HTML.contains(
+            "if (mode === \"demo\" && modes.length === 1 && keys.length === 1) return \"demo\";"
+        ));
+        assert!(INDEX_HTML.contains("await withHostFailure(wasm.runNormal());"));
+        assert!(INDEX_HTML.contains("id=\"normal-hud\""));
+        assert!(INDEX_HTML.contains("role=\"status\""));
+        assert!(INDEX_HTML.contains("const NORMAL_DATASET_KEYS = ["));
+        assert!(
+            INDEX_HTML
+                .contains("for (const key of NORMAL_DATASET_KEYS) delete canvas.dataset[key];")
+        );
+        for key in crate::protocol::NORMAL_DATASET_KEYS {
+            assert!(
+                INDEX_HTML.contains(&format!("\"{key}\"")),
+                "index.html clear list is missing Normal dataset key {key}"
+            );
+        }
+        for attr in crate::protocol::NORMAL_DATASET_ATTRIBUTES {
+            assert!(
+                attr.starts_with("data-normal-"),
+                "Normal dataset attribute stays in the data-normal-* namespace: {attr}"
+            );
+        }
+        // Exact route: normal is only selected with a single mode key/value;
+        // the error message names all three explicit modes and never accepts
+        // extra or duplicate parameters.
+        assert!(INDEX_HTML.contains("Unknown or ambiguous page mode; use the default page, ?mode=demo, ?mode=classic or ?mode=normal"));
+        let parse_at = INDEX_HTML
+            .find("function parseRoute()")
+            .expect("parseRoute");
+        let parse_end = INDEX_HTML[parse_at..]
+            .find("async function main()")
+            .expect("main");
+        let parse_body = &INDEX_HTML[parse_at..parse_at + parse_end];
+        assert!(parse_body.contains("params.getAll(\"mode\")"));
+        assert!(parse_body.contains("keys.length === 1"));
+        assert!(!parse_body.contains("params.get(\"pack\""));
+        // Normal status is hidden only after the awaited runNormal resolves
+        // (which itself waits for real host readiness), never before.
+        let normal_await = INDEX_HTML
+            .find("await withHostFailure(wasm.runNormal());")
+            .expect("normal bootstrap await");
+        let hide_after_normal = INDEX_HTML[normal_await..]
+            .find("status.hidden = true")
+            .expect("normal status hide after await");
+        assert!(hide_after_normal > 0);
+        // HUD textContent only; no innerHTML assignment anywhere in the page.
+        assert!(!INDEX_HTML.contains("innerHTML"));
+        assert!(!INDEX_HTML.contains("Date.now"));
+        assert!(!INDEX_HTML.contains("performance.now"));
+        assert!(!INDEX_HTML.contains("console.error"));
+    }
+
+    #[test]
+    fn normal_dataset_attributes_and_keys_match_the_page_clear_list() {
+        assert_eq!(
+            crate::protocol::NORMAL_DATASET_ATTRIBUTES.len(),
+            crate::protocol::NORMAL_DATASET_KEYS.len()
+        );
+        let expected_pairs = [
+            ("data-normal-ready", "normalReady"),
+            ("data-normal-screen", "normalScreen"),
+            ("data-normal-tick", "normalTick"),
+            ("data-normal-ui-revision", "normalUiRevision"),
+            ("data-normal-snapshot-seq", "normalSnapshotSeq"),
+            ("data-normal-session", "normalSession"),
+            ("data-normal-context-lost", "normalContextLost"),
+            ("data-normal-started", "normalStarted"),
+            ("data-normal-pack-files", "normalPackFiles"),
+            ("data-normal-pack-bytes", "normalPackBytes"),
+            ("data-normal-provenance-bytes", "normalProvenanceBytes"),
+        ];
+        for (attr, key) in expected_pairs {
+            assert!(crate::protocol::NORMAL_DATASET_ATTRIBUTES.contains(&attr));
+            assert!(crate::protocol::NORMAL_DATASET_KEYS.contains(&key));
+            assert!(INDEX_HTML.contains(&format!("\"{key}\"")));
         }
     }
 }

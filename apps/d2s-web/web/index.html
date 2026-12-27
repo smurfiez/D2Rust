@@ -14,6 +14,7 @@
       Routes:
         /                 or ?mode=demo  -> original procedural demo shell
         ?mode=classic                    -> bounded Classic asset bootstrap
+        ?mode=normal                     -> bounded Normal browser runtime
       Any other/duplicate mode or extra query parameter is a visible error.
     -->
     <style>
@@ -57,6 +58,24 @@
       #shell-status[hidden] {
         display: none;
       }
+
+      #normal-hud {
+        position: fixed;
+        left: 0;
+        right: 0;
+        bottom: 0;
+        margin: 0;
+        padding: 0.6rem 0.9rem;
+        color: #d6dbe6;
+        background: rgba(5, 7, 11, 0.82);
+        font: 13px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        white-space: pre-wrap;
+        pointer-events: none;
+      }
+
+      #normal-hud[hidden] {
+        display: none;
+      }
     </style>
   </head>
   <body>
@@ -64,9 +83,11 @@
       <canvas id="bevy" aria-label="D2Rust Gate 1 Bevy presentation canvas"></canvas>
     </main>
     <p id="shell-status" role="status">Starting D2Rust Gate 1 demonstration shell...</p>
+    <p id="normal-hud" role="status" hidden></p>
     <script type="module">
       const status = document.getElementById("shell-status");
       const CLASSIC_LABEL = "Classic presentation probe (not gameplay)";
+      const NORMAL_LABEL = "Normal bounded staged browser runtime (not full Act I)";
       const DEMO_LABEL = "D2Rust Gate 1 demonstration shell failed to start";
       const MAX_ERROR_TEXT = 512;
       const JS_BOOTSTRAP_FALLBACK_MS = 150000;
@@ -481,7 +502,9 @@
       let hostFailureReject = null;
 
       function failurePrefix(route) {
-        return route === "classic" ? `${CLASSIC_LABEL} failed: ` : `${DEMO_LABEL}: `;
+        if (route === "classic") return `${CLASSIC_LABEL} failed: `;
+        if (route === "normal") return `${NORMAL_LABEL} failed: `;
+        return `${DEMO_LABEL}: `;
       }
 
       function showError(message) {
@@ -508,10 +531,29 @@
         "classicElapsedMs",
         "classicStarted",
       ];
+      const NORMAL_DATASET_KEYS = [
+        "normalReady",
+        "normalScreen",
+        "normalTick",
+        "normalUiRevision",
+        "normalSnapshotSeq",
+        "normalSession",
+        "normalContextLost",
+        "normalStarted",
+        "normalPackFiles",
+        "normalPackBytes",
+        "normalProvenanceBytes",
+      ];
       function clearSceneDataset() {
         const canvas = document.getElementById("bevy");
         if (!canvas || !canvas.dataset) return;
         for (const key of CLASSIC_DATASET_KEYS) delete canvas.dataset[key];
+        for (const key of NORMAL_DATASET_KEYS) delete canvas.dataset[key];
+        const hud = document.getElementById("normal-hud");
+        if (hud) {
+          hud.hidden = true;
+          hud.textContent = "";
+        }
       }
 
       globalThis.__d2sReportFailure = (message) => {
@@ -549,9 +591,10 @@
         const keys = Array.from(params.keys());
         if (mode === null && keys.length === 0) return "demo";
         if (mode === "classic" && modes.length === 1 && keys.length === 1) return "classic";
+        if (mode === "normal" && modes.length === 1 && keys.length === 1) return "normal";
         if (mode === "demo" && modes.length === 1 && keys.length === 1) return "demo";
         throw new Error(
-          "Unknown or ambiguous page mode; use the default page, ?mode=demo or ?mode=classic",
+          "Unknown or ambiguous page mode; use the default page, ?mode=demo, ?mode=classic or ?mode=normal",
         );
       }
 
@@ -568,6 +611,10 @@
         if (route === "classic" && status) {
           status.hidden = false;
           status.textContent = `${CLASSIC_LABEL}: loading Classic pack provenance...`;
+        }
+        if (route === "normal" && status) {
+          status.hidden = false;
+          status.textContent = `${NORMAL_LABEL}: loading Normal pack provenance...`;
         }
 
         let wasm;
@@ -589,6 +636,17 @@
             const detail = describeError(error);
             const prefix = "D2Rust Gate 1 demonstration shell failed";
             showError(detail.startsWith(prefix) ? detail : `${DEMO_LABEL}: ${detail}`);
+          }
+          return;
+        }
+
+        if (route === "normal") {
+          try {
+            await withHostFailure(wasm.runNormal());
+            if (status) status.hidden = true;
+          } catch (error) {
+            const detail = describeError(error);
+            showError(detail.includes(NORMAL_LABEL) ? detail : `${NORMAL_LABEL} failed: ${detail}`);
           }
           return;
         }

@@ -18,6 +18,23 @@ workspace = true
 # and the bounded same-origin Classic pack transport.
 [dependencies]
 d2s-bevy = { path = "../../crates/d2s-bevy" }
+d2s-host = { path = "../../crates/d2s-host" }
+d2s-sim = { path = "../../crates/d2s-sim" }
+d2s-content = { path = "../../crates/d2s-content" }
+d2s-client-api = { path = "../../crates/d2s-client-api" }
+# The Normal browser app assembles its own ordered systems around the shared
+# Classic live scene plugin, so it needs the same restricted Bevy 0.20.1
+# feature selection as `d2s-bevy` (additive, no new workspace features).
+bevy = { version = "=0.20.1", default-features = false, features = [
+    "2d_bevy_render",
+    "default_app",
+    "bevy_winit",
+    "mouse",
+    "keyboard",
+] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+bevy = { version = "=0.20.1", default-features = false, features = ["x11", "wayland"] }
 
 # Browser target: pinned wasm-bindgen toolchain (0.2.130, matching the local
 # wasm-bindgen CLI), console panic reporting, and the minimal fetch/stream/DOM
@@ -38,6 +55,7 @@ web-sys = { workspace = true, features = [
     "Headers",
     "HtmlCanvasElement",
     "HtmlElement",
+    "KeyboardEvent",
     "Node",
     "Performance",
     "ReadableStream",
