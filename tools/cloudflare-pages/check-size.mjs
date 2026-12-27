@@ -246,6 +246,42 @@ export function validateRoot(rootArg, cwd) {
 }
 
 /**
+ * Validates a single relative root name against the CURRENT process working
+ * directory (used by publish.mjs after it pins cwd to the opened artifacts
+ * directory). The path must be one safe segment (no separators, NUL, dot
+ * segments), exist as a real directory (not a symlink) and carry its
+ * device:inode identity. All later traversal uses this relative name so Node
+ * resolves it against the pinned kernel cwd rather than a swappable parent
+ * pathname.
+ */
+export function validateRelativeRoot(relativePath) {
+  if (
+    typeof relativePath !== 'string' ||
+    relativePath.length === 0 ||
+    relativePath.includes('\0') ||
+    relativePath.includes('/') ||
+    relativePath.includes('\\') ||
+    relativePath === '.' ||
+    relativePath === '..'
+  ) {
+    throw new CheckError('ERR_ROOT', 'relative root must be a single safe directory name');
+  }
+  let info;
+  try {
+    info = lstatSync(relativePath, { bigint: true });
+  } catch {
+    throw new CheckError('ERR_ROOT_MISSING', 'relative root directory does not exist or cannot be inspected');
+  }
+  if (info.isSymbolicLink()) {
+    throw new CheckError('ERR_ROOT_SYMLINK', 'relative root must not be a symbolic link');
+  }
+  if (!info.isDirectory()) {
+    throw new CheckError('ERR_ROOT_NOT_DIR', 'relative root must be a regular directory');
+  }
+  return { resolved: relativePath, real: relativePath, identity: statIdentity(info) };
+}
+
+/**
  * Encodes a relative path built from raw directory-entry bytes into a safe
  * JSON/human record string. Valid UTF-8 segments are kept; segments that are
  * not valid UTF-8 are rendered byte-wise as `\xNN` escapes and flagged.
@@ -511,9 +547,10 @@ function tokenizeJs(source) {
   let prev = null;
   let malformed = false;
   let tokenDepth = 0;
+  let suppressEmit = 0;
 
   const emit = (token) => {
-    tokens.push(token);
+    if (suppressEmit === 0) tokens.push(token);
     prev = token;
     return token;
   };
@@ -614,6 +651,7 @@ function tokenizeJs(source) {
       return false;
     }
     tokenDepth += 1;
+    suppressEmit += 1;
     let depth = 1;
     try {
       while (i < source.length) {
@@ -638,6 +676,7 @@ function tokenizeJs(source) {
       }
       return false;
     } finally {
+      suppressEmit -= 1;
       tokenDepth -= 1;
     }
   };
@@ -1038,7 +1077,14 @@ function validateJsEntry(text) {
       (token.type === 'string' || token.type === 'template' || token.type === 'template-dynamic') &&
       isWasmLikeLiteral(token.value)
     ) {
-      wasmLiterals.push(token.value);
+      if (token.type === 'template-dynamic') {
+        violations.push({
+          code: 'ERR_JS_WASM_REF',
+          message: 'JavaScript glue has a dynamic template literal containing .wasm; it cannot be uniquely verified as the required static module',
+        });
+        continue;
+      }
+      wasmLiterals.push(token);
     }
   }
   const urlCalls = [];
@@ -1059,49 +1105,62 @@ function validateJsEntry(text) {
     }
     const arg = tokens[index + 3];
     if (!arg) continue;
-    if (
-      (arg.type === 'string' || arg.type === 'template') &&
-      isWasmLikeLiteral(arg.value)
-    ) {
-      const second = tokens[index + 4];
-      const importToken = tokens[index + 5];
-      const dotMeta = tokens[index + 6];
-      const metaToken = tokens[index + 7];
-      const dotUrl = tokens[index + 8];
-      const urlName = tokens[index + 9];
-      const close = tokens[index + 10];
-      const hasImportMetaUrl =
-        second &&
-        second.type === 'punct' &&
-        second.value === ',' &&
-        importToken &&
-        importToken.type === 'ident' &&
-        importToken.value === 'import' &&
-        dotMeta &&
-        dotMeta.type === 'punct' &&
-        dotMeta.value === '.' &&
-        metaToken &&
-        metaToken.type === 'ident' &&
-        metaToken.value === 'meta' &&
-        dotUrl &&
-        dotUrl.type === 'punct' &&
-        dotUrl.value === '.' &&
-        urlName &&
-        urlName.type === 'ident' &&
-        urlName.value === 'url' &&
-        close &&
-        close.type === 'punct' &&
-        close.value === ')';
-      urlCalls.push({ specifier: arg.value, hasImportMetaUrl });
+    if (arg.type === 'template-dynamic') {
+      // Any dynamic template in a new URL(...) module position could resolve
+      // to an arbitrary wasm module at runtime. It is not uniquely verifiable
+      // even when another good static reference exists.
+      violations.push({
+        code: 'ERR_JS_WASM_REF',
+        message: 'JavaScript glue has a dynamic template literal in a new URL(...) module position; it cannot be uniquely verified as the required root module',
+      });
+      continue;
     }
+    if (arg.type !== 'string' && arg.type !== 'template') {
+      violations.push({
+        code: 'ERR_JS_WASM_REF',
+        message: 'JavaScript glue has a non-literal new URL(...) argument; module reference cannot be uniquely verified',
+      });
+      continue;
+    }
+    if (!isWasmLikeLiteral(arg.value)) continue;
+    const second = tokens[index + 4];
+    const importToken = tokens[index + 5];
+    const dotMeta = tokens[index + 6];
+    const metaToken = tokens[index + 7];
+    const dotUrl = tokens[index + 8];
+    const urlName = tokens[index + 9];
+    const close = tokens[index + 10];
+    const hasImportMetaUrl =
+      second &&
+      second.type === 'punct' &&
+      second.value === ',' &&
+      importToken &&
+      importToken.type === 'ident' &&
+      importToken.value === 'import' &&
+      dotMeta &&
+      dotMeta.type === 'punct' &&
+      dotMeta.value === '.' &&
+      metaToken &&
+      metaToken.type === 'ident' &&
+      metaToken.value === 'meta' &&
+      dotUrl &&
+      dotUrl.type === 'punct' &&
+      dotUrl.value === '.' &&
+      urlName &&
+      urlName.type === 'ident' &&
+      urlName.value === 'url' &&
+      close &&
+      close.type === 'punct' &&
+      close.value === ')';
+    urlCalls.push({ specifier: arg.value, hasImportMetaUrl });
   }
   let validModuleUrlReferences = 0;
-  for (const literal of wasmLiterals) {
-    const resolved = resolveRootAssetSpecifier(literal);
+  for (const literalToken of wasmLiterals) {
+    const resolved = resolveRootAssetSpecifier(literalToken.value);
     if (resolved !== REQUIRED_ENTRIES.wasm) {
       violations.push({
         code: 'ERR_JS_WASM_REF',
-        message: `JavaScript glue references wasm specifier ${safeDisplay(literal)} that does not resolve to the required root module ${REQUIRED_ENTRIES.wasm}`,
+        message: `JavaScript glue references wasm specifier ${safeDisplay(literalToken.value)} that does not resolve to the required root module ${REQUIRED_ENTRIES.wasm}`,
       });
     }
   }
@@ -1322,40 +1381,7 @@ export function checkStaticDirectory(rootInfo, options = {}) {
           let dirTrusted = true;
           let dirInfo = null;
 
-          if (traversalMode === 'revalidated-path') {
-            const check = revalidateDirectoryPath(dir.absBuf, dir.identity, {
-              root: dir.isRoot,
-              relativePath: dirDisplay.relativePath,
-            });
-            if (!check.ok) {
-              addViolation(check);
-              dirTrusted = false;
-            } else {
-              dirInfo = check.info;
-            }
-          } else {
-            try {
-              dirInfo = fstatSync(dir.fd, { bigint: true });
-            } catch (error) {
-              addViolation({
-                code: dir.isRoot ? 'ERR_ROOT_CHANGED' : 'ERR_DIR_CHANGED',
-                relativePath: dirDisplay.relativePath,
-                bytes: null,
-                message: `directory descriptor could not be inspected (${fsFailureCode(error)})`,
-              });
-              dirTrusted = false;
-            }
-            if (dirTrusted && (!dirInfo.isDirectory() || statIdentity(dirInfo) !== dir.identity)) {
-              addViolation({
-                code: dir.isRoot ? 'ERR_ROOT_CHANGED' : 'ERR_DIR_CHANGED',
-                relativePath: dirDisplay.relativePath,
-                bytes: null,
-                message: 'directory descriptor identity changed during the scan',
-              });
-              dirTrusted = false;
-            }
-          }
-          if (!dirTrusted) {
+          const closeDirFd = () => {
             if (dir.fd !== null) {
               try {
                 closeSync(dir.fd);
@@ -1365,11 +1391,56 @@ export function checkStaticDirectory(rootInfo, options = {}) {
               dir.fd = null;
               if (dir.isRoot) rootFd = null;
             }
+          };
+          const trustDirectory = () => {
+            if (traversalMode === 'revalidated-path') {
+              const check = revalidateDirectoryPath(dir.absBuf, dir.identity, {
+                root: dir.isRoot,
+                relativePath: dirDisplay.relativePath,
+              });
+              if (!check.ok) {
+                addViolation(check);
+                return false;
+              }
+              dirInfo = check.info;
+              return true;
+            }
+            try {
+              dirInfo = fstatSync(dir.fd, { bigint: true });
+            } catch (error) {
+              addViolation({
+                code: dir.isRoot ? 'ERR_ROOT_CHANGED' : 'ERR_DIR_CHANGED',
+                relativePath: dirDisplay.relativePath,
+                bytes: null,
+                message: `directory descriptor could not be inspected (${fsFailureCode(error)})`,
+              });
+              return false;
+            }
+            if (!dirInfo.isDirectory() || statIdentity(dirInfo) !== dir.identity) {
+              addViolation({
+                code: dir.isRoot ? 'ERR_ROOT_CHANGED' : 'ERR_DIR_CHANGED',
+                relativePath: dirDisplay.relativePath,
+                bytes: null,
+                message: 'directory descriptor identity changed during the scan',
+              });
+              return false;
+            }
+            return true;
+          };
+
+          if (!trustDirectory()) {
+            closeDirFd();
             continue;
           }
 
           const readBaseBuf = traversalMode === 'descriptor-relative' ? dir.baseBuf : dir.absBuf;
           hook('onBeforeReadDirectory', { relativePath: dirDisplay.relativePath, mode: traversalMode });
+          // Revalidate the directory after the pre-read hook so a hook that
+          // replaces the directory pathname persistently is not followed.
+          if (!trustDirectory()) {
+            closeDirFd();
+            continue;
+          }
           let dirents;
           try {
             dirents = readdirSync(readBaseBuf, { withFileTypes: true, encoding: 'buffer' });
@@ -1380,54 +1451,34 @@ export function checkStaticDirectory(rootInfo, options = {}) {
               bytes: null,
               message: `directory could not be read (${fsFailureCode(error)})`,
             });
-            if (dir.fd !== null) {
-              try {
-                closeSync(dir.fd);
-              } catch {
-                // ignore
-              }
-              dir.fd = null;
-              if (dir.isRoot) rootFd = null;
-            }
-            continue;
-          }
-          hook('onAfterReadDirectory', { relativePath: dirDisplay.relativePath, mode: traversalMode });
-
-          if (traversalMode === 'revalidated-path') {
-            const afterReaddir = revalidateDirectoryPath(dir.absBuf, dir.identity, {
-              root: dir.isRoot,
-              relativePath: dirDisplay.relativePath,
-            });
-            if (!afterReaddir.ok) {
-              addViolation(afterReaddir);
-              dirTrusted = false;
-            }
-          }
-          if (!dirTrusted) {
-            if (dir.fd !== null) {
-              try {
-                closeSync(dir.fd);
-              } catch {
-                // ignore
-              }
-              dir.fd = null;
-              if (dir.isRoot) rootFd = null;
-            }
+            closeDirFd();
             continue;
           }
 
           // Deterministic order independent of filesystem enumeration order.
           dirents.sort((left, right) => Buffer.compare(left.name, right.name));
-          const childDirs = [];
+
+          // Revalidate the parent after readdir, then snapshot every child entry
+          // identity BEFORE any post-readdir hook runs. The recorded child
+          // identities are the only expected identities for descent/opening;
+          // a hook or concurrent actor that swaps a real child directory/file
+          // after this snapshot cannot bless the replacement at first lstat.
+          if (!trustDirectory()) {
+            closeDirFd();
+            continue;
+          }
+          const snapshots = [];
           for (const dirent of dirents) {
             if (aborted) break;
             const nameBuf = dirent.name;
             if (!Buffer.isBuffer(nameBuf)) {
-              addViolation({
-                code: 'ERR_UNSAFE_NAME',
-                relativePath: null,
-                bytes: null,
-                message: 'filesystem returned a non-binary directory-entry name',
+              snapshots.push({
+                violation: {
+                  code: 'ERR_UNSAFE_NAME',
+                  relativePath: null,
+                  bytes: null,
+                  message: 'filesystem returned a non-binary directory-entry name',
+                },
               });
               continue;
             }
@@ -1441,38 +1492,65 @@ export function checkStaticDirectory(rootInfo, options = {}) {
               nameBuf.includes(0x5c) ||
               nameBuf.equals(DOT) ||
               nameBuf.equals(DOTDOT);
+            const formatted = formatRelativePath(relBuf);
+            if (formatted.nonUtf8) nonUtf8FileNameCount += 1;
             if (nameIsUnsafe) {
-              const formatted = formatRelativePath(relBuf);
-              addViolation({
-                code: 'ERR_UNSAFE_NAME',
-                relativePath: formatted.relativePath,
-                bytes: null,
-                message: 'directory-entry name contains a path separator, NUL or dot-segment',
+              snapshots.push({
+                violation: {
+                  code: 'ERR_UNSAFE_NAME',
+                  relativePath: formatted.relativePath,
+                  bytes: null,
+                  message: 'directory-entry name contains a path separator, NUL or dot-segment',
+                },
               });
               continue;
             }
-            // In descriptor mode the parent component of every child path is
-            // the open descriptor path; in fallback mode it is the revalidated
-            // canonical path.
             const opBaseBuf = traversalMode === 'descriptor-relative' ? dir.baseBuf : dir.absBuf;
             const childOpBuf = Buffer.concat([
               opBaseBuf,
               traversalMode === 'descriptor-relative' ? SLASH : Buffer.from(sep, 'utf8'),
               nameBuf,
             ]);
-            const formatted = formatRelativePath(relBuf);
-            if (formatted.nonUtf8) nonUtf8FileNameCount += 1;
-
-            let info;
+            let info = null;
+            let earlyViolation = null;
             try {
               info = lstatSync(childOpBuf, { bigint: true });
             } catch (error) {
-              addViolation({
+              earlyViolation = {
                 code: 'ERR_UNREADABLE_ENTRY',
                 relativePath: formatted.relativePath,
                 bytes: null,
                 message: `entry metadata could not be read (${fsFailureCode(error)})`,
-              });
+              };
+            }
+            snapshots.push({
+              dirent,
+              nameBuf,
+              relBuf,
+              childOpBuf,
+              formatted,
+              info,
+              earlyViolation,
+            });
+          }
+
+          hook('onAfterReadDirectory', { relativePath: dirDisplay.relativePath, mode: traversalMode });
+
+          if (!trustDirectory()) {
+            closeDirFd();
+            continue;
+          }
+
+          const childDirs = [];
+          for (const snapshot of snapshots) {
+            if (aborted) break;
+            if (snapshot.violation !== undefined) {
+              addViolation(snapshot.violation);
+              continue;
+            }
+            const { dirent, nameBuf, relBuf, childOpBuf, formatted, info, earlyViolation } = snapshot;
+            if (earlyViolation !== null) {
+              addViolation(earlyViolation);
               continue;
             }
             if (dirent.isSymbolicLink() || info.isSymbolicLink()) {
@@ -1484,7 +1562,48 @@ export function checkStaticDirectory(rootInfo, options = {}) {
               });
               continue;
             }
+            // Compare the live entry with the early snapshot identity taken
+            // immediately after readdir and before the post-readdir hook.
+            let liveInfo;
+            try {
+              liveInfo = lstatSync(childOpBuf, { bigint: true });
+            } catch (error) {
+              addViolation({
+                code: 'ERR_ENTRY_CHANGED',
+                relativePath: formatted.relativePath,
+                bytes: sizeToNumber(info.size),
+                message: `entry could not be revalidated after directory enumeration (${fsFailureCode(error)})`,
+              });
+              continue;
+            }
+            if (liveInfo.isSymbolicLink()) {
+              addViolation({
+                code: 'ERR_SYMLINK',
+                relativePath: formatted.relativePath,
+                bytes: null,
+                message: 'entry was replaced by a symbolic link after directory enumeration',
+              });
+              continue;
+            }
+            if (statIdentity(liveInfo) !== statIdentity(info)) {
+              addViolation({
+                code: liveInfo.isDirectory() || info.isDirectory() ? 'ERR_DIR_CHANGED' : 'ERR_ENTRY_CHANGED',
+                relativePath: formatted.relativePath,
+                bytes: sizeToNumber(liveInfo.size),
+                message: 'entry identity changed after directory enumeration; refusing to use the replacement',
+              });
+              continue;
+            }
             if (info.isDirectory()) {
+              if (!liveInfo.isDirectory()) {
+                addViolation({
+                  code: 'ERR_ENTRY_CHANGED',
+                  relativePath: formatted.relativePath,
+                  bytes: sizeToNumber(liveInfo.size),
+                  message: 'directory entry type changed after directory enumeration',
+                });
+                continue;
+              }
               if (dir.depth + 1 > MAX_DEPTH) {
                 addViolation({
                   code: 'ERR_DIR_DEPTH',
@@ -1538,11 +1657,11 @@ export function checkStaticDirectory(rootInfo, options = {}) {
                     code: 'ERR_DIR_CHANGED',
                     relativePath: formatted.relativePath,
                     bytes: null,
-                    message: 'child directory identity changed between listing and descriptor-relative open',
+                    message: 'child directory identity changed between enumeration snapshot and descriptor-relative open',
                   });
                   continue;
                 }
-                let childBaseBuf = Buffer.from(`/proc/self/fd/${childFd}`, 'utf8');
+                const childBaseBuf = Buffer.from(`/proc/self/fd/${childFd}`, 'utf8');
                 let childBaseStat = null;
                 try {
                   childBaseStat = statSync(childBaseBuf, { bigint: true });
@@ -1587,7 +1706,7 @@ export function checkStaticDirectory(rootInfo, options = {}) {
               }
               continue;
             }
-            if (!info.isFile()) {
+            if (!info.isFile() || !liveInfo.isFile()) {
               addViolation({
                 code: 'ERR_NON_REGULAR',
                 relativePath: formatted.relativePath,
@@ -1633,22 +1752,11 @@ export function checkStaticDirectory(rootInfo, options = {}) {
             }
           }
 
-          if (traversalMode === 'revalidated-path') {
-            const afterEntries = revalidateDirectoryPath(dir.absBuf, dir.identity, {
-              root: dir.isRoot,
-              relativePath: dirDisplay.relativePath,
-            });
-            if (!afterEntries.ok) addViolation(afterEntries);
+          if (!trustDirectory()) {
+            closeDirFd();
+            continue;
           }
-          if (dir.fd !== null) {
-            try {
-              closeSync(dir.fd);
-            } catch {
-              // ignore
-            }
-            dir.fd = null;
-            if (dir.isRoot) rootFd = null;
-          }
+          closeDirFd();
           // Push child directories in reverse sorted order so the LIFO stack
           // visits them in ascending name order.
           if (!aborted) {

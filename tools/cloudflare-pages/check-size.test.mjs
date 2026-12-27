@@ -908,6 +908,26 @@ test('JS wasm reference must resolve to the required root module, not a subdir o
       js: 'const u = new URL("d2s_web_bg.wasm", import.meta.url); const extra = "decoy_bg.wasm";\n',
       expect: /decoy_bg\.wasm/,
     },
+    {
+      name: 'dynamic-template-with-good-url',
+      js: 'const good = new URL("d2s_web_bg.wasm", import.meta.url);\nconst bad = new URL(`d2s_web_bg.wasm${suffix}`, import.meta.url);\n',
+      expect: /dynamic template literal in a new URL/,
+    },
+    {
+      name: 'dynamic-template-only',
+      js: 'const bad = new URL(`d2s_web_bg.wasm${suffix}`, import.meta.url);\n',
+      expect: /dynamic template literal/,
+    },
+    {
+      name: 'dynamic-template-prefix',
+      js: 'const bad = new URL(`${prefix}.wasm`, import.meta.url);\n',
+      expect: /dynamic template literal/,
+    },
+    {
+      name: 'nonliteral-url-arg-with-good',
+      js: 'const good = new URL("d2s_web_bg.wasm", import.meta.url);\nconst bad = new URL(wasmName, import.meta.url);\n',
+      expect: /non-literal new URL/,
+    },
   ];
   for (const testCase of cases) {
     const pages = join(rootDir, testCase.name);
@@ -950,4 +970,69 @@ test('generated real d2s_web.js from a valid build passes the JS entry control',
   writeValidPages(pages, { 'd2s_web.js': readFileSync(realJs) });
   const result = runCli(['--root', pages]);
   assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+});
+
+
+test('nested real-directory replacement during onAfterReadDirectory is rejected without scanning outside', (t) => {
+  const rootDir = tempDir(t, 'nested-real-swap');
+  const pages = join(rootDir, 'pages');
+  const outside = join(rootDir, 'outside');
+  writeValidPages(pages, { 'sub/keep.bin': Buffer.from('keep') });
+  mkdirSync(outside);
+  writeFileSync(join(outside, 'outside-only.txt'), Buffer.from('outside-only-content'));
+  const rootInfo = validateRoot(pages, rootDir);
+  let swapped = false;
+  const result = checkStaticDirectory(rootInfo, {
+    hooks: {
+      onAfterReadDirectory: ({ relativePath }) => {
+        if (relativePath === '.' && !swapped) {
+          swapped = true;
+          renameSync(join(pages, 'sub'), join(rootDir, 'original-sub'));
+          renameSync(outside, join(pages, 'sub'));
+        }
+      },
+    },
+  });
+  assert.equal(swapped, true);
+  assert.equal(result.withinLimit, false);
+  assert.equal(result.report.withinLimit, false);
+  assert.ok(
+    result.violations.some(
+      (violation) => violation.code === 'ERR_DIR_CHANGED' && violation.relativePath === 'sub',
+    ),
+    JSON.stringify(result.violations),
+  );
+  assert.ok(!result.report.files.some((file) => file.relativePath.includes('outside-only')));
+  assert.ok(!result.report.files.some((file) => file.relativePath.startsWith('sub/')));
+});
+
+test('nested directory content swap before its own readdir hook is rejected', (t) => {
+  const rootDir = tempDir(t, 'nested-before-readdir-swap');
+  const pages = join(rootDir, 'pages');
+  const outside = join(rootDir, 'outside');
+  writeValidPages(pages, { 'sub/keep.bin': Buffer.from('keep') });
+  mkdirSync(outside);
+  writeFileSync(join(outside, 'outside-only.txt'), Buffer.from('outside-only-content'));
+  const rootInfo = validateRoot(pages, rootDir);
+  let swapped = false;
+  const result = checkStaticDirectory(rootInfo, {
+    hooks: {
+      onBeforeReadDirectory: ({ relativePath }) => {
+        if (relativePath === 'sub' && !swapped) {
+          swapped = true;
+          renameSync(join(pages, 'sub'), join(rootDir, 'original-sub'));
+          renameSync(outside, join(pages, 'sub'));
+        }
+      },
+    },
+  });
+  assert.equal(swapped, true);
+  assert.equal(result.withinLimit, false);
+  assert.ok(
+    result.violations.some(
+      (violation) => violation.code === 'ERR_DIR_CHANGED' && violation.relativePath === 'sub',
+    ),
+    JSON.stringify(result.violations),
+  );
+  assert.ok(!result.report.files.some((file) => file.relativePath.includes('outside-only')));
 });

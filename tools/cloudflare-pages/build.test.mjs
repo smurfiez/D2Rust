@@ -690,10 +690,11 @@ test('publishBundle restores old report and pages when a hook makes the report t
   writeFileSync(outsideTarget, '{"outside":"untouched"}\n');
   const stage = makeManualStage(ctx, { size: 48, name: '.pages-stage.late-report' });
   let oldReportText = null;
+  const oldReportIno = lstatSync(ctx.report, { bigint: true }).ino;
   const originalBeforeReportRename = () => {
-    // The hook replaces the report with a symlink after the early prechecks;
-    // publishBundle must reject before installing and roll back pages. The
-    // old report file was displaced by this adversarial hook itself.
+    // The hook replaces the report path with a symlink after the early
+    // prechecks; publishBundle must reject before installing, roll back pages
+    // and restore the guarded original report inode at the report path.
     oldReportText = readFileSync(ctx.report, 'utf8');
     rmSync(ctx.report);
     symlinkSync(outsideTarget, ctx.report);
@@ -711,7 +712,11 @@ test('publishBundle restores old report and pages when a hook makes the report t
   assert.ok(oldReportText !== null);
   assert.deepEqual(snapshotPages(ctx.pages), oldPages);
   assert.equal(readFileSync(outsideTarget, 'utf8'), '{"outside":"untouched"}\n');
-  assert.equal(lstatSync(ctx.report).isSymbolicLink(), true);
+  const restored = lstatSync(ctx.report, { bigint: true });
+  assert.equal(restored.isSymbolicLink(), false);
+  assert.equal(restored.isFile(), true);
+  assert.equal(restored.ino, oldReportIno, 'guarded previous report inode must be restored');
+  assert.equal(readFileSync(ctx.report, 'utf8'), oldReportText);
   assert.deepEqual(ownedLeftovers(ctx), []);
   rmSync(stage, { recursive: true, force: true });
 });
@@ -810,4 +815,209 @@ test('publishBundle refuses a symlinked stage path without touching the prior pu
   assert.equal(readFileSync(ctx.report, 'utf8'), oldReport);
   assert.deepEqual(ownedLeftovers(ctx), []);
   assert.equal(lstatSync(linkStage).isSymbolicLink(), true);
+});
+
+
+test('symlink planted at artifacts/pages after backup is moved is unlinked and old pages restored', { skip: SKIP }, (t) => {
+  const ctx = makePriorPublication(t, 'pages-leaf-symlink');
+  const oldPages = snapshotPages(ctx.pages);
+  const oldReportText = readFileSync(ctx.report, 'utf8');
+  const oldReportIno = lstatSync(ctx.report, { bigint: true }).ino;
+  const outsideDir = join(ctx.root, 'outside-pages-target');
+  mkdirSync(outsideDir);
+  writeFileSync(join(outsideDir, 'outside-only.txt'), 'outside-untouched');
+  const stage = makeManualStage(ctx, { size: 48, name: '.pages-stage.leaf-swap' });
+  let planted = false;
+  assert.throws(
+    () =>
+      publishBundle({
+        repoRoot: ctx.repo,
+        stageDir: stage,
+        wasmOptVersion: 'wasm-opt version 133 (version_133)',
+        hooks: {
+          beforeNewPagesRename: () => {
+            planted = true;
+            symlinkSync(outsideDir, ctx.pages);
+          },
+        },
+      }),
+    /unexpectedly occupied|ERR_PUBLISH_TARGET/,
+  );
+  assert.equal(planted, true);
+  assert.deepEqual(snapshotPages(ctx.pages), oldPages);
+  assert.equal(readFileSync(ctx.report, 'utf8'), oldReportText);
+  assert.equal(lstatSync(ctx.report, { bigint: true }).ino, oldReportIno);
+  assert.deepEqual(readdirSync(outsideDir), ['outside-only.txt']);
+  assert.equal(readFileSync(join(outsideDir, 'outside-only.txt'), 'utf8'), 'outside-untouched');
+  assert.deepEqual(ownedLeftovers(ctx), [], 'no stranded pages backup or temp files');
+  assert.equal(existsSync(stage), true);
+  assert.equal(readFileSync(join(stage, 'd2s_web_bg.wasm')).length, 48);
+  rmSync(stage, { recursive: true, force: true });
+});
+
+test('real directory planted at artifacts/pages after backup is quarantined and old pages restored', { skip: SKIP }, (t) => {
+  const ctx = makePriorPublication(t, 'pages-leaf-dir');
+  const oldPages = snapshotPages(ctx.pages);
+  const oldReportText = readFileSync(ctx.report, 'utf8');
+  const stage = makeManualStage(ctx, { size: 48, name: '.pages-stage.dir-swap' });
+  assert.throws(
+    () =>
+      publishBundle({
+        repoRoot: ctx.repo,
+        stageDir: stage,
+        wasmOptVersion: 'wasm-opt version 133 (version_133)',
+        hooks: {
+          beforeNewPagesRename: () => {
+            mkdirSync(ctx.pages);
+            writeFileSync(join(ctx.pages, 'unrelated.txt'), 'unrelated');
+          },
+        },
+      }),
+    /ERR_PUBLISH_TARGET|unexpectedly occupied/,
+  );
+  assert.deepEqual(snapshotPages(ctx.pages), oldPages);
+  assert.equal(readFileSync(ctx.report, 'utf8'), oldReportText);
+  const quarantined = readdirSync(ctx.artifacts).filter((name) => name.startsWith('.pages-quarantine.'));
+  assert.equal(quarantined.length, 1);
+  assert.equal(readFileSync(join(ctx.artifacts, quarantined[0], 'unrelated.txt'), 'utf8'), 'unrelated');
+  assert.ok(!readdirSync(ctx.artifacts).some((name) => name.startsWith('.pages-prev.')));
+  assert.ok(!readdirSync(ctx.artifacts).some((name) => name.startsWith('.pages-report')));
+  rmSync(join(ctx.artifacts, quarantined[0]), { recursive: true, force: true });
+  rmSync(stage, { recursive: true, force: true });
+});
+
+test('redirecting artifacts parent path to an outside symlink before pages swap fails with no outside writes', { skip: SKIP }, (t) => {
+  const ctx = makePriorPublication(t, 'parent-redirect');
+  const oldPages = snapshotPages(ctx.pages);
+  const oldReportText = readFileSync(ctx.report, 'utf8');
+  const away = join(ctx.root, 'artifacts-moved-away');
+  const outsideDir = join(ctx.root, 'outside-artifacts-target');
+  mkdirSync(outsideDir);
+  writeFileSync(join(outsideDir, 'outside-only.txt'), 'outside-untouched');
+  const stage = makeManualStage(ctx, { size: 48, name: '.pages-stage.parent-swap' });
+  const origCwd = process.cwd();
+  assert.throws(
+    () =>
+      publishBundle({
+        repoRoot: ctx.repo,
+        stageDir: stage,
+        wasmOptVersion: 'wasm-opt version 133 (version_133)',
+        hooks: {
+          beforePagesSwap: () => {
+            renameSync(ctx.artifacts, away);
+            symlinkSync(outsideDir, ctx.artifacts);
+          },
+        },
+      }),
+    /ERR_PUBLISH_PATH|redirected|replaced/,
+  );
+  assert.equal(process.cwd(), origCwd, 'publishBundle must restore the process cwd');
+  // Outside tree must contain no writes, temp files, backups, reports or pages.
+  assert.deepEqual(readdirSync(outsideDir), ['outside-only.txt']);
+  assert.equal(readFileSync(join(outsideDir, 'outside-only.txt'), 'utf8'), 'outside-untouched');
+  // The pinned original artifacts directory (now at the hook's renamed path)
+  // still holds the untouched prior publication and report, with no leftovers.
+  assert.deepEqual(snapshotPages(join(away, 'pages')), oldPages);
+  assert.equal(readFileSync(join(away, 'cloudflare-pages-size-report.json'), 'utf8'), oldReportText);
+  const awayEntries = readdirSync(away).sort();
+  // Only the test-owned staged bundle plus the untouched prior publication and
+  // report remain; publishBundle wrote no backups/temps into either tree.
+  assert.deepEqual(awayEntries, ['.pages-stage.parent-swap', 'cloudflare-pages-size-report.json', 'pages']);
+  assert.equal(existsSync(join(ctx.artifacts, 'pages')), false);
+});
+
+test('replacing the previous report with a different regular file before report rename is rejected and restores the guarded original', { skip: SKIP }, (t) => {
+  const ctx = makePriorPublication(t, 'report-hijack-regular');
+  const oldPages = snapshotPages(ctx.pages);
+  const oldReportText = readFileSync(ctx.report, 'utf8');
+  const oldReportInfo = lstatSync(ctx.report, { bigint: true });
+  const stage = makeManualStage(ctx, { size: 48, name: '.pages-stage.report-hijack' });
+  assert.throws(
+    () =>
+      publishBundle({
+        repoRoot: ctx.repo,
+        stageDir: stage,
+        wasmOptVersion: 'wasm-opt version 133 (version_133)',
+        hooks: {
+          beforeReportRename: () => {
+            rmSync(ctx.report);
+            writeFileSync(ctx.report, '{"hijacked":true}\n');
+          },
+        },
+      }),
+    /ERR_JSON_PATH|identity changed/,
+  );
+  assert.deepEqual(snapshotPages(ctx.pages), oldPages);
+  const restored = lstatSync(ctx.report, { bigint: true });
+  assert.equal(restored.isFile(), true);
+  assert.equal(restored.isSymbolicLink(), false);
+  assert.equal(restored.ino, oldReportInfo.ino, 'original previous-report inode must be restored');
+  assert.equal(readFileSync(ctx.report, 'utf8'), oldReportText);
+  const quarantined = readdirSync(ctx.artifacts).filter((name) => name.startsWith('.pages-quarantine.'));
+  assert.equal(quarantined.length, 1);
+  assert.equal(readFileSync(join(ctx.artifacts, quarantined[0]), 'utf8'), '{"hijacked":true}\n');
+  assert.ok(!readdirSync(ctx.artifacts).some((name) => name.startsWith('.pages-report')));
+  assert.ok(!readdirSync(ctx.artifacts).some((name) => name.startsWith('.pages-prev.')));
+  rmSync(join(ctx.artifacts, quarantined[0]), { force: true });
+  rmSync(stage, { recursive: true, force: true });
+});
+
+
+test('missing prior bundle with a symlink planted at pages rolls back to absence without touching outside target', { skip: SKIP }, (t) => {
+  const ctx = makeFakeRepo(t, 'missing-prior-leaf');
+  mkdirSync(ctx.artifacts);
+  const outsideDir = join(ctx.root, 'outside-pages-target');
+  mkdirSync(outsideDir);
+  writeFileSync(join(outsideDir, 'outside-only.txt'), 'outside-untouched');
+  const stage = makeManualStage(ctx, { size: 32, name: '.pages-stage.first-leaf' });
+  assert.throws(
+    () =>
+      publishBundle({
+        repoRoot: ctx.repo,
+        stageDir: stage,
+        wasmOptVersion: 'wasm-opt version 133 (version_133)',
+        hooks: { beforeNewPagesRename: () => { symlinkSync(outsideDir, ctx.pages); } },
+      }),
+    /ERR_PUBLISH_TARGET|unexpectedly occupied/,
+  );
+  assert.equal(existsSync(ctx.pages), false);
+  assert.equal(existsSync(ctx.report), false);
+  assert.deepEqual(readdirSync(outsideDir), ['outside-only.txt']);
+  assert.equal(readFileSync(join(outsideDir, 'outside-only.txt'), 'utf8'), 'outside-untouched');
+  assert.deepEqual(readdirSync(ctx.artifacts), ['.pages-stage.first-leaf']);
+  rmSync(stage, { recursive: true, force: true });
+});
+
+test('redirecting artifacts parent path after pages swap fails and rolls back under pinned cwd with no outside writes', { skip: SKIP }, (t) => {
+  const ctx = makePriorPublication(t, 'parent-redirect-late');
+  const oldPages = snapshotPages(ctx.pages);
+  const oldReportText = readFileSync(ctx.report, 'utf8');
+  const away = join(ctx.root, 'artifacts-moved-after-swap');
+  const outsideDir = join(ctx.root, 'outside-artifacts-late');
+  mkdirSync(outsideDir);
+  writeFileSync(join(outsideDir, 'outside-only.txt'), 'outside-untouched');
+  const stage = makeManualStage(ctx, { size: 48, name: '.pages-stage.parent-late' });
+  assert.throws(
+    () =>
+      publishBundle({
+        repoRoot: ctx.repo,
+        stageDir: stage,
+        wasmOptVersion: 'wasm-opt version 133 (version_133)',
+        hooks: {
+          afterPagesSwap: () => {
+            renameSync(ctx.artifacts, away);
+            symlinkSync(outsideDir, ctx.artifacts);
+          },
+        },
+      }),
+    /ERR_PUBLISH_PATH|redirected|replaced/,
+  );
+  assert.deepEqual(readdirSync(outsideDir), ['outside-only.txt']);
+  assert.equal(readFileSync(join(outsideDir, 'outside-only.txt'), 'utf8'), 'outside-untouched');
+  // Rollback ran relative to the pinned artifacts cwd (now at `away`):
+  // previous pages/report restored and the failed stage restored for cleanup.
+  assert.deepEqual(snapshotPages(join(away, 'pages')), oldPages);
+  assert.equal(readFileSync(join(away, 'cloudflare-pages-size-report.json'), 'utf8'), oldReportText);
+  assert.deepEqual(readdirSync(away).sort(), ['.pages-stage.parent-late', 'cloudflare-pages-size-report.json', 'pages']);
+  assert.equal(readFileSync(join(away, '.pages-stage.parent-late', 'd2s_web_bg.wasm')).length, 48);
 });
