@@ -11,34 +11,47 @@
 //!
 //! Resumable saves use [`NormalSaveBundle`]: the unchanged direct `Game` save
 //! paired with the validated [`PresentationResumeCheckpoint`] exported from
-//! the publisher and adapter. [`NormalController::load_normal_save`] requires
-//! that bundle, restores the publication boundary (saved sequence + 1 with a
-//! required fresh keyframe, preserved tick/UI/live entities/tombstones/
-//! high-water/cadence) and never resets a resumed stream to a generic
-//! sequence-1 publisher. [`NormalController::from_game`] is only explicit
-//! fresh-stream adoption for a brand-new controller.
+//! the publisher and adapter. [`NormalController::load_normal_save`] resumes
+//! movement-only Normal saves; [`NormalController::load_normal_staged_save`]
+//! resumes staged-combat saves with the third verified encounter manifest and
+//! rejects foreign content through `Game::load_normal_staged_save`. Both
+//! restore the publication boundary (saved sequence + 1 with a required fresh
+//! keyframe, preserved tick/UI/live entities/tombstones/high-water/cadence) and
+//! never reset a resumed stream to a generic sequence-1 publisher.
+//! [`NormalController::from_game`] is only explicit fresh-stream adoption for a
+//! brand-new controller.
+//!
+//! The live presentation binding is derived from the actual decoded read-only
+//! `Game` view and its [`NormalInspection`]: the authoritative hero plus every
+//! authoritative LIVE bounded Normal actor (generation-scoped `Foe(FoeId)` key,
+//! exact `MonsterKind` semantic appearance). A dead boundary actor may remain in
+//! an earlier checkpoint's live map (historical death) without being resurrected
+//! at resume; retired slots stay in the generic tombstone/high-water ledger.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 
 use d2s_client_api::{
-    FrameCursor, FramePublisher, MAX_RETAINED_FRAMES, PresentationResumeCheckpoint,
+    Appearance, FrameCursor, FramePublisher, MAX_RETAINED_FRAMES, PresentationResumeCheckpoint,
     PresentationResumeError, ProjectionAdapter, ProjectionCheckpoint, ProjectionPublishError,
     PublishedFrame, PublisherCheckpoint,
 };
 use d2s_content::ContentManifest;
+use d2s_content::encounter::EncounterSliceManifest;
 use d2s_sim::game::{GameModeKind, NormalGameInit};
 use d2s_sim::movement::MovementModifier;
 use d2s_sim::{
     BetweenTickOutcome, ClientCommand, CommandEnvelope, CommandId, CommandReceipt,
-    CommandRejection, DomainEntityId, DomainEntityKey, Game, GameInitError, GameView,
+    CommandRejection, DomainEntityId, DomainEntityKey, FoeId, Game, GameInitError, GameView,
     HostFrameAccumulator, HostFrameOutcome, NumericError, SaveError, SaveState, SimError,
     SimSavePayload, StateTransition, TickOutcome,
 };
 
 use crate::normal_projection::{
     NormalActorBoundary, NormalAnimationFacts, NormalFrameMeta, NormalInspection,
-    NormalProjectionError, NormalProjectionView, frame_meta as capture_frame_meta, inspect_view,
+    NormalProjectionError, NormalProjectionView, frame_meta as capture_frame_meta, hero_appearance,
+    inspect_view, normal_actor_appearance,
 };
 
 /// Typed host errors. No variant silently substitutes presentation defaults or
@@ -60,10 +73,9 @@ pub enum NormalHostError {
     IncompatibleCheckpoint {
         reason: &'static str,
     },
-    /// The bounded Normal slice exposes exactly one authoritative entity (the
-    /// hero). The projection live map contains a single mapping that is not
-    /// that authoritative hero key (wrong domain entity, e.g. a foe, or a
-    /// different hero generation).
+    /// The projection live map has no mapping for the authoritative hero key
+    /// and contains at least one other live key (wrong domain entity, e.g. a
+    /// foe or a staged actor, or a different hero generation).
     LiveHeroKeyMismatch {
         expected: DomainEntityKey,
         found: DomainEntityKey,
@@ -73,16 +85,31 @@ pub enum NormalHostError {
     LiveHeroDuplicate {
         expected: DomainEntityKey,
     },
-    /// The projection live map contains no mapping for the authoritative hero.
+    /// The projection live map contains no mapping at all for the authoritative
+    /// hero.
     LiveHeroMissing {
         expected: DomainEntityKey,
     },
-    /// The projection live map contains the authoritative hero mapping plus an
-    /// additional non-hero live key. Future Normal world actors require an
-    /// explicit authoritative key list; the bounded slice allows only the hero.
+    /// The projection live map contains a non-hero key that is not an
+    /// authoritative Normal actor key for the decoded game view (unknown Foe
+    /// id, wrong generation, or any non-hero key in the hero-only flow).
     AdditionalLiveKey {
         expected: DomainEntityKey,
         found: DomainEntityKey,
+    },
+    /// An authoritative LIVE bounded Normal actor at the decoded game view has
+    /// no live presentation mapping in the presentation checkpoint. Missing a
+    /// currently-live actor is never treated as an earlier checkpoint.
+    LiveActorMissing {
+        expected: DomainEntityKey,
+    },
+    /// A live presentation entity's semantic appearance does not match the
+    /// exact authoritative identity (hero appearance or bounded actor
+    /// `MonsterKind` appearance) of its generation-scoped domain key.
+    LiveEntityIdentityMismatch {
+        key: DomainEntityKey,
+        expected: Appearance,
+        found: Appearance,
     },
     /// No publication checkpoint exists yet; a resumable save bundle cannot be
     /// produced from a brand-new presentation stream before its first frame.
@@ -131,7 +158,19 @@ impl fmt::Display for NormalHostError {
             ),
             Self::AdditionalLiveKey { expected, found } => write!(
                 f,
-                "projection live map contains additional non-hero key {found:?} beside authoritative hero key {expected:?}"
+                "projection live map contains additional non-hero key {found:?} beside authoritative hero key {expected:?} that is not an authoritative Normal actor key"
+            ),
+            Self::LiveActorMissing { expected } => write!(
+                f,
+                "projection live map is missing the authoritative live Normal actor key {expected:?}"
+            ),
+            Self::LiveEntityIdentityMismatch {
+                key,
+                expected,
+                found,
+            } => write!(
+                f,
+                "live presentation entity for {key:?} has appearance {found:?}, expected authoritative Normal identity {expected:?}"
             ),
             Self::PresentationNotPublished => f.write_str(
                 "no presentation publication checkpoint exists yet; publish a frame before exporting a resumable save bundle",
@@ -186,13 +225,15 @@ pub struct NormalSaveBundle {
 impl NormalSaveBundle {
     /// Pair an authoritative save with its publication/projection checkpoint.
     ///
-    /// Construction validates the structural pairing: generic paired
+    /// Construction validates the early structural pairing: generic paired
     /// checkpoint validation (which cross-checks publisher and projection
     /// identities/entities/tombstones/UI) and save-header metadata
-    /// compatibility (session, generation, tick, UI revision). The bounded
-    /// Normal live hero domain-key binding is enforced by [`Self::validate`]
-    /// and by every host load entry point before loading `Game` or mutating a
-    /// consumer cursor; exact UI-screen compatibility at an equal revision is
+    /// compatibility (session, generation, tick, UI revision). It does not
+    /// decode the authoritative save payload or authenticate actor identities;
+    /// [`Self::validate`] adds structural hero/shape checks and every host load
+    /// entry point enforces the full authoritative identity binding after
+    /// decoding `Game` and before returning a host or mutating a consumer
+    /// cursor. Exact UI-screen compatibility at an equal/later revision is
     /// enforced when the bundle is loaded against the restored controller.
     pub fn new(
         save: SaveState<SimSavePayload>,
@@ -204,26 +245,36 @@ impl NormalSaveBundle {
     }
 
     /// Re-run paired checkpoint validation, save-header compatibility and the
-    /// bounded Normal live hero key binding without mutating anything.
+    /// early structural live-shape check without decoding the save payload or
+    /// mutating anything.
     ///
     /// The generic client checkpoint pair validator proves structural slot,
     /// entity, UI and high-water consistency, but it cannot prove the domain
-    /// entity identity of a sibling simulator. This bounded host therefore
-    /// requires the projection live map to contain exactly one mapping, and
-    /// that its key is the authoritative Normal hero key for the saved
-    /// generation. Wrong domain keys (for example a foe), wrong hero
-    /// generations, duplicate/missing hero mappings and additional live keys
-    /// are rejected typed before any controller is loaded or cursor mutated.
+    /// entity identity of a sibling simulator.
     ///
-    /// This method reads only the saved header/checkpoint data; both host load
-    /// entry points additionally re-validate the binding against the decoded
-    /// authoritative `Game::view()` hero key before returning a host.
+    /// - For a world-less Normal save (`normal_world`/`normal_payload_kind`
+    ///   absent), this requires the projection live map to contain exactly one
+    ///   mapping with the authoritative hero key for the saved generation;
+    ///   wrong keys, duplicate/missing hero mappings and additional live keys
+    ///   are rejected typed before any controller is loaded or cursor mutated.
+    /// - For a save that declares an embedded staged world, this is explicitly
+    ///   **structural-only**: hero presence/generation and the shape of
+    ///   additional live keys (`Foe` keys of the saved generation) are checked,
+    ///   but actor existence/`MonsterKind` identity is NOT authenticated here
+    ///   because that requires decoding the authoritative `Game` view with the
+    ///   verified encounter manifest. Every host load entry point performs the
+    ///   full hero + authoritative live-actor binding after decode and before
+    ///   adopting a host or touching a consumer cursor.
+    ///
+    /// This method never reads the presentation payload as authority beyond the
+    /// structural payload discriminant and the saved header/checkpoint data.
     pub fn validate(&self) -> Result<(), NormalHostError> {
         validate_checkpoint_metadata(&self.save, &self.presentation.publisher)?;
-        validate_live_hero_binding(
+        validate_live_binding_structural(
             &self.presentation.projection,
             &self.presentation.publisher,
             DomainEntityKey::new(self.save.generation(), DomainEntityId::Hero),
+            save_declares_staged_world(&self.save),
         )?;
         self.presentation
             .validate()
@@ -290,7 +341,8 @@ impl NormalController {
     /// initial UI revision is accepted, and any progressed controller fails
     /// with [`NormalHostError::NotFreshController`]. A saved stream must be
     /// resumed through [`Self::load_normal_save`] with its paired publication
-    /// checkpoint. Synthetic-mode controllers fail with
+    /// checkpoint, or [`Self::load_normal_staged_save`] with the verified
+    /// encounter manifest for staged-combat saves. Synthetic-mode controllers fail with
     /// [`NormalHostError::WrongMode`] rather than being converted through the
     /// Normal flow.
     pub fn from_game(game: Game) -> Result<Self, NormalHostError> {
@@ -329,6 +381,10 @@ impl NormalController {
     /// adapter preserves live key-to-slot mappings and the slot allocator
     /// high-water mark, so retired slots cannot be reused. Authoritative
     /// generation, seed and the direct `Game` save are never modified.
+    ///
+    /// Staged-combat saves (embedded `normal_world` payload) are rejected typed
+    /// by `Game::load_normal_save`; resume them with
+    /// [`Self::load_normal_staged_save`] and the verified encounter manifest.
     pub fn load_normal_save(
         bundle: NormalSaveBundle,
         base_manifest: &ContentManifest,
@@ -343,61 +399,76 @@ impl NormalController {
         let save_ui_revision = bundle.save.ui_revision();
         let (save, presentation) = bundle.into_parts();
         // Restore the paired publication stream only after both checkpoint
-        // halves and their bounded Normal hero key binding validate; this
-        // cannot succeed with a missing/partial/forged live mapping.
+        // halves and their structural binding validate; this cannot succeed
+        // with a missing/partial/forged live mapping.
         let (publisher, adapter) = presentation
             .restore(MAX_RETAINED_FRAMES)
             .map_err(NormalHostError::Resume)?;
         let game = Game::load_normal_save(save, base_manifest, opening_manifest)
             .map_err(NormalHostError::Save)?;
-        let view = game.view();
-        let actual_hero_key = authoritative_hero_key(&view);
-        let inspection = inspect_view(&view).map_err(|error| match error {
-            NormalProjectionError::WrongMode { found } => NormalHostError::WrongMode { found },
-            other => NormalHostError::Projection(other),
-        })?;
-        if inspection.meta.session != checkpoint_publisher.session
-            || inspection.meta.generation != checkpoint_publisher.generation
-            || inspection.meta.tick.get() != save_tick.get()
-            || inspection.ui.revision != save_ui_revision
-            || inspection.meta.session.get() != save_session.get()
-            || inspection.meta.generation.get() != save_generation.get()
-        {
-            return Err(NormalHostError::IncompatibleCheckpoint {
-                reason: "loaded controller metadata does not match the saved header and presentation checkpoint",
-            });
-        }
-        // Validate the binding again against the decoded authoritative Normal
-        // view's actual hero DomainEntityKey and generation, using the restored
-        // publisher/adapter state (never resetting or renumbering live ids).
-        let restored_projection = adapter.checkpoint();
-        let restored_publisher =
-            publisher
-                .checkpoint()
-                .ok_or(NormalHostError::IncompatibleCheckpoint {
-                    reason: "restored publisher has no saved publication baseline",
-                })?;
-        if restored_projection != checkpoint_projection
-            || restored_publisher != checkpoint_publisher
-        {
-            return Err(NormalHostError::IncompatibleCheckpoint {
-                reason: "restored presentation checkpoint changed the saved live mapping",
-            });
-        }
-        if inspection.hero.key != actual_hero_key {
-            return Err(NormalHostError::IncompatibleCheckpoint {
-                reason: "decoded authoritative Normal hero key does not match its generation/hero identity",
-            });
-        }
-        validate_live_hero_binding(&restored_projection, &restored_publisher, actual_hero_key)?;
-        validate_checkpoint_inspection(&inspection, &restored_publisher)?;
-        Ok(Self {
+        Self::adopt_loaded_game(
             game,
             publisher,
             adapter,
-            keyframe_requested: false,
-            presentation_epoch: 0,
-        })
+            &checkpoint_publisher,
+            &checkpoint_projection,
+            save_session,
+            save_generation,
+            save_tick,
+            save_ui_revision,
+        )
+    }
+
+    /// Resume a verified staged-combat (or genuine legacy movement-only) Normal
+    /// save with the third verified encounter manifest.
+    ///
+    /// Content binding and validation remain owned by
+    /// `Game::load_normal_staged_save` (foreign encounter/base/opening content,
+    /// wrong embedded schema/shape, stripped world markers and corrupt payloads
+    /// propagate as typed [`NormalHostError::Save`] before any cursor is
+    /// touched). After the single authoritative decode, the presentation
+    /// binding is verified against the actual decoded view and
+    /// [`NormalInspection`]: the hero plus every authoritative LIVE bounded
+    /// actor (generation-scoped `Foe(FoeId)` key and exact `MonsterKind`
+    /// appearance) must have matching publisher/projection live identities; a
+    /// dead boundary actor may remain as a historical earlier-checkpoint live
+    /// mapping. All validation and paired restore run before a host is returned
+    /// or a consumer cursor is mutated.
+    pub fn load_normal_staged_save(
+        bundle: NormalSaveBundle,
+        base_manifest: &ContentManifest,
+        opening_manifest: &ContentManifest,
+        encounter_manifest: &EncounterSliceManifest,
+    ) -> Result<Self, NormalHostError> {
+        bundle.validate()?;
+        let checkpoint_publisher = bundle.presentation.publisher.clone();
+        let checkpoint_projection = bundle.presentation.projection.clone();
+        let save_session = bundle.save.session();
+        let save_generation = bundle.save.generation();
+        let save_tick = bundle.save.tick();
+        let save_ui_revision = bundle.save.ui_revision();
+        let (save, presentation) = bundle.into_parts();
+        let (publisher, adapter) = presentation
+            .restore(MAX_RETAINED_FRAMES)
+            .map_err(NormalHostError::Resume)?;
+        let game = Game::load_normal_staged_save(
+            save,
+            base_manifest,
+            opening_manifest,
+            encounter_manifest,
+        )
+        .map_err(NormalHostError::Save)?;
+        Self::adopt_loaded_game(
+            game,
+            publisher,
+            adapter,
+            &checkpoint_publisher,
+            &checkpoint_projection,
+            save_session,
+            save_generation,
+            save_tick,
+            save_ui_revision,
+        )
     }
 
     /// Atomically resume a saved Normal stream into a host and resume `cursor`
@@ -426,6 +497,94 @@ impl NormalController {
         Ok(host)
     }
 
+    /// Atomically resume a saved staged-combat (or genuine legacy
+    /// movement-only) Normal stream into a host with the verified encounter
+    /// manifest and resume `cursor` at the same saved publication boundary.
+    ///
+    /// Foreign encounter content, mismatched save shape, checkpoint/binding
+    /// failures and decoded-view incompatibilities are typed errors that return
+    /// no host and leave the cursor untouched; the cursor resume path only runs
+    /// after the complete staged host has been constructed and validated.
+    pub fn load_normal_staged_save_resuming_cursor(
+        bundle: NormalSaveBundle,
+        cursor: &mut FrameCursor,
+        base_manifest: &ContentManifest,
+        opening_manifest: &ContentManifest,
+        encounter_manifest: &EncounterSliceManifest,
+    ) -> Result<Self, NormalHostError> {
+        bundle.validate()?;
+        let presentation = bundle.presentation.clone();
+        let host = Self::load_normal_staged_save(
+            bundle,
+            base_manifest,
+            opening_manifest,
+            encounter_manifest,
+        )?;
+        presentation
+            .resume_cursor(cursor)
+            .map_err(NormalHostError::Resume)?;
+        Ok(host)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn adopt_loaded_game(
+        game: Game,
+        publisher: FramePublisher,
+        adapter: ProjectionAdapter<DomainEntityKey>,
+        checkpoint_publisher: &PublisherCheckpoint,
+        checkpoint_projection: &ProjectionCheckpoint<DomainEntityKey>,
+        save_session: d2s_sim::SessionId,
+        save_generation: d2s_sim::GenerationId,
+        save_tick: d2s_sim::Tick,
+        save_ui_revision: u64,
+    ) -> Result<Self, NormalHostError> {
+        let view = game.view();
+        let inspection = inspect_view(&view).map_err(map_projection_error)?;
+        if inspection.meta.session != checkpoint_publisher.session
+            || inspection.meta.generation != checkpoint_publisher.generation
+            || inspection.meta.tick.get() != save_tick.get()
+            || inspection.ui.revision != save_ui_revision
+            || inspection.meta.session.get() != save_session.get()
+            || inspection.meta.generation.get() != save_generation.get()
+        {
+            return Err(NormalHostError::IncompatibleCheckpoint {
+                reason: "loaded controller metadata does not match the saved header and presentation checkpoint",
+            });
+        }
+        // Validate the binding against the decoded authoritative Normal view's
+        // actual hero and live actor DomainEntityKeys and generation, using the
+        // restored publisher/adapter state (never resetting or renumbering live
+        // ids).
+        let restored_projection = adapter.checkpoint();
+        let restored_publisher =
+            publisher
+                .checkpoint()
+                .ok_or(NormalHostError::IncompatibleCheckpoint {
+                    reason: "restored publisher has no saved publication baseline",
+                })?;
+        if restored_projection != *checkpoint_projection
+            || restored_publisher != *checkpoint_publisher
+        {
+            return Err(NormalHostError::IncompatibleCheckpoint {
+                reason: "restored presentation checkpoint changed the saved live mapping",
+            });
+        }
+        validate_live_binding(
+            &view,
+            &inspection,
+            &restored_projection,
+            &restored_publisher,
+        )?;
+        validate_checkpoint_inspection(&inspection, &restored_publisher)?;
+        Ok(Self {
+            game,
+            publisher,
+            adapter,
+            keyframe_requested: false,
+            presentation_epoch: 0,
+        })
+    }
+
     /// Read-only borrowed authoritative view. Never exposes mutable `Game`.
     pub fn view(&self) -> GameView<'_> {
         self.game.view()
@@ -450,7 +609,9 @@ impl NormalController {
     /// Hero-only flow returns `NoActiveWorld`; a bounded staged fixture returns
     /// its authoritative actor/timing data with `StagedFixture`. Projectile and
     /// gem counts are exposed without claiming corresponding visual entities.
-    /// No synthetic foe identity, animation or save/resume support is inferred.
+    /// No synthetic foe identity or animation is inferred; staged save/resume is
+    /// explicit through [`Self::load_normal_staged_save`] with the verified
+    /// encounter manifest and never adds a default fixture.
     pub fn actor_boundary(&self) -> Result<NormalActorBoundary, NormalHostError> {
         Ok(self.inspect()?.actors)
     }
@@ -572,24 +733,15 @@ impl NormalController {
     /// Export the paired publication/projection checkpoint for the current
     /// stream boundary. Fails typed with
     /// [`NormalHostError::PresentationNotPublished`] before the first frame is
-    /// published (no valid publication checkpoint exists yet).
+    /// published (no valid publication checkpoint exists yet). The live
+    /// binding is validated against the actual decoded view/inspection: hero
+    /// plus every authoritative LIVE bounded actor (dead boundary actors may
+    /// appear as historical mappings from an earlier checkpoint).
     pub fn export_presentation_checkpoint(
         &self,
     ) -> Result<PresentationResumeCheckpoint<DomainEntityKey>, NormalHostError> {
-        let publisher = self
-            .publisher
-            .checkpoint()
-            .ok_or(NormalHostError::PresentationNotPublished)?;
-        let projection = self.adapter.checkpoint();
-        let pair = PresentationResumeCheckpoint::new(publisher, projection)
-            .map_err(NormalHostError::Resume)?;
-        let view = self.game.view();
-        validate_live_hero_binding(
-            &pair.projection,
-            &pair.publisher,
-            authoritative_hero_key(&view),
-        )?;
-        Ok(pair)
+        self.export_checkpoint_with_inspection()
+            .map(|(pair, _)| pair)
     }
 
     /// Export a resumable save bundle: the unchanged direct `Game` save paired
@@ -598,25 +750,39 @@ impl NormalController {
     /// Requires a published presentation boundary; a brand-new host with no
     /// published frame fails typed with
     /// [`NormalHostError::PresentationNotPublished`] instead of inventing a
-    /// checkpoint. Metadata compatibility (session/generation/tick/UI) is
-    /// validated against the current authoritative view before returning.
+    /// checkpoint. Metadata compatibility (session/generation/tick/UI) and the
+    /// full authoritative live binding are validated against the decoded view
+    /// before returning. Unsupported projections (for example an attacking
+    /// actor with no supported typed frame timing) fail typed and produce no
+    /// bundle or checkpoint.
     pub fn export_save_bundle(&self) -> Result<NormalSaveBundle, NormalHostError> {
-        let view = self.game.view();
-        let actual_hero_key = authoritative_hero_key(&view);
-        let inspection = inspect_view(&view).map_err(|error| match error {
-            NormalProjectionError::WrongMode { found } => NormalHostError::WrongMode { found },
-            other => NormalHostError::Projection(other),
-        })?;
+        let (presentation, inspection) = self.export_checkpoint_with_inspection()?;
         let save = self.game.export_save().map_err(NormalHostError::Save)?;
-        let presentation = self.export_presentation_checkpoint()?;
         validate_checkpoint_metadata(&save, &presentation.publisher)?;
-        validate_live_hero_binding(
-            &presentation.projection,
-            &presentation.publisher,
-            actual_hero_key,
-        )?;
         validate_checkpoint_inspection(&inspection, &presentation.publisher)?;
         NormalSaveBundle::new(save, presentation)
+    }
+
+    fn export_checkpoint_with_inspection(
+        &self,
+    ) -> Result<
+        (
+            PresentationResumeCheckpoint<DomainEntityKey>,
+            NormalInspection,
+        ),
+        NormalHostError,
+    > {
+        let publisher = self
+            .publisher
+            .checkpoint()
+            .ok_or(NormalHostError::PresentationNotPublished)?;
+        let projection = self.adapter.checkpoint();
+        let pair = PresentationResumeCheckpoint::new(publisher, projection)
+            .map_err(NormalHostError::Resume)?;
+        let view = self.game.view();
+        let inspection = inspect_view(&view).map_err(map_projection_error)?;
+        validate_live_binding(&view, &inspection, &pair.projection, &pair.publisher)?;
+        Ok((pair, inspection))
     }
 
     /// Transactionally publish the current authoritative view as the next
@@ -758,19 +924,239 @@ fn authoritative_hero_key(view: &GameView<'_>) -> DomainEntityKey {
     DomainEntityKey::new(view.generation_id(), DomainEntityId::Hero)
 }
 
-/// Require the bounded Normal live projection map to contain exactly one
-/// mapping with the authoritative hero key, and require the publisher's live
-/// presentation entity identity to match that mapping.
-fn validate_live_hero_binding(
+fn map_projection_error(error: NormalProjectionError) -> NormalHostError {
+    match error {
+        NormalProjectionError::WrongMode { found } => NormalHostError::WrongMode { found },
+        other => NormalHostError::Projection(other),
+    }
+}
+
+/// Whether the saved payload declares an embedded Normal world (structural
+/// payload discriminant only; never used as actor identity authority).
+fn save_declares_staged_world(save: &SaveState<SimSavePayload>) -> bool {
+    save.state().normal_world.is_some() || save.state().normal_payload_kind.is_some()
+}
+
+/// Structural live-binding check that does not decode the authoritative save.
+///
+/// For a world-less Normal save (`allow_authoritative_actor_keys == false`),
+/// the projection live map must contain exactly the authoritative hero mapping
+/// with one matching publisher/projection presentation entity. For a payload
+/// that declares an embedded staged world, the hero is still required and
+/// checked, while additional live keys are only shape-checked as `Foe` keys of
+/// the saved generation; actor existence and `MonsterKind` identity are
+/// authenticated later against the decoded `Game` view by
+/// [`validate_live_binding`].
+fn validate_live_binding_structural(
     projection: &ProjectionCheckpoint<DomainEntityKey>,
     publisher: &PublisherCheckpoint,
     expected_hero_key: DomainEntityKey,
+    allow_authoritative_actor_keys: bool,
 ) -> Result<(), NormalHostError> {
     if projection.generation != publisher.generation {
         return Err(NormalHostError::IncompatibleCheckpoint {
             reason: "presentation checkpoint projection generation does not match publisher generation",
         });
     }
+    let mut hero_id = None;
+    let mut other_key = None;
+    let mut other_keys = Vec::new();
+    for (key, id) in &projection.live {
+        if *key == expected_hero_key {
+            if hero_id.is_some() {
+                return Err(NormalHostError::LiveHeroDuplicate {
+                    expected: expected_hero_key,
+                });
+            }
+            hero_id = Some(*id);
+        } else {
+            if other_key.is_none() {
+                other_key = Some(*key);
+            }
+            other_keys.push(*key);
+        }
+    }
+    let Some(hero_id) = hero_id else {
+        if let Some(found) = other_key {
+            return Err(NormalHostError::LiveHeroKeyMismatch {
+                expected: expected_hero_key,
+                found,
+            });
+        }
+        return Err(NormalHostError::LiveHeroMissing {
+            expected: expected_hero_key,
+        });
+    };
+    if !allow_authoritative_actor_keys && let Some(found) = other_key {
+        return Err(NormalHostError::AdditionalLiveKey {
+            expected: expected_hero_key,
+            found,
+        });
+    }
+    if !projection.initialized {
+        return Err(NormalHostError::IncompatibleCheckpoint {
+            reason: "presentation checkpoint projection is not initialized",
+        });
+    }
+    if hero_id.generation.get() != expected_hero_key.generation().get() {
+        return Err(NormalHostError::IncompatibleCheckpoint {
+            reason: "live hero presentation identity generation does not match authoritative hero generation",
+        });
+    }
+    if publisher.generation.get() != expected_hero_key.generation().get() {
+        return Err(NormalHostError::IncompatibleCheckpoint {
+            reason: "publisher live identity generation does not match authoritative hero generation",
+        });
+    }
+    if allow_authoritative_actor_keys {
+        // Structural shape only: actor existence/kind needs the decoded view.
+        for key in &other_keys {
+            let same_generation_foe = matches!(key.domain(), DomainEntityId::Foe(_))
+                && key.generation().get() == expected_hero_key.generation().get();
+            if !same_generation_foe {
+                return Err(NormalHostError::AdditionalLiveKey {
+                    expected: expected_hero_key,
+                    found: *key,
+                });
+            }
+        }
+        if !projection
+            .presentation
+            .iter()
+            .any(|entity| entity.id == hero_id)
+        {
+            return Err(NormalHostError::IncompatibleCheckpoint {
+                reason: "projection presentation has no entity for the authoritative hero key mapping",
+            });
+        }
+        if !publisher.entities.iter().any(|entity| entity.id == hero_id) {
+            return Err(NormalHostError::IncompatibleCheckpoint {
+                reason: "publisher entities do not match the authoritative hero key mapping",
+            });
+        }
+    } else {
+        if publisher.entities.len() != 1 || projection.presentation.len() != 1 {
+            return Err(NormalHostError::IncompatibleCheckpoint {
+                reason: "bounded Normal presentation must contain exactly one live hero presentation entity",
+            });
+        }
+        if publisher.entities[0].id != hero_id || projection.presentation[0].id != hero_id {
+            return Err(NormalHostError::IncompatibleCheckpoint {
+                reason: "publisher/projection live entity identity does not match the authoritative hero key mapping",
+            });
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct AuthoritativeActorBinding {
+    appearance: Appearance,
+    alive: bool,
+}
+
+/// Validate the complete presentation live binding against the actual decoded
+/// read-only `Game` view and its [`NormalInspection`].
+///
+/// Expected identities are derived only from authoritative state:
+/// - the hero key is `DomainEntityKey::new(view.generation_id(), Hero)` with
+///   the bounded semantic hero appearance;
+/// - each authoritative bounded Normal actor contributes its generation-scoped
+///   `Foe(FoeId(raw MonsterId))` key, exact `MonsterKind` semantic appearance
+///   and liveness from the decoded boundary.
+///
+/// Every authoritative LIVE actor (and the hero) must have a live mapping in
+/// the checkpoint. A dead boundary actor is allowed to be absent (retired) or
+/// to remain as a historical mapping from an earlier checkpoint tick, but if it
+/// is present its key, generation and monster-type appearance must still match
+/// exactly. Any other live key (unknown Foe id, wrong generation, non-Foe) is a
+/// typed rejection. Publisher and projection live identities must agree, and
+/// presentation slots/ids must be unique (never reused/aliased).
+fn validate_live_binding(
+    view: &GameView<'_>,
+    inspection: &NormalInspection,
+    projection: &ProjectionCheckpoint<DomainEntityKey>,
+    publisher: &PublisherCheckpoint,
+) -> Result<(), NormalHostError> {
+    let view_generation = view.generation_id();
+    if inspection.meta.session.get() != view.session_id().get() {
+        return Err(NormalHostError::IncompatibleCheckpoint {
+            reason: "decoded authoritative Normal session does not match the inspection session",
+        });
+    }
+    if inspection.meta.generation.get() != view_generation.get() {
+        return Err(NormalHostError::IncompatibleCheckpoint {
+            reason: "decoded authoritative Normal generation does not match the inspection generation",
+        });
+    }
+    let expected_hero_key = authoritative_hero_key(view);
+    if inspection.hero.key != expected_hero_key {
+        return Err(NormalHostError::IncompatibleCheckpoint {
+            reason: "decoded authoritative Normal hero key does not match its generation/hero identity",
+        });
+    }
+
+    // Derive the authoritative actor identity table from the decoded view.
+    let mut actors: BTreeMap<DomainEntityKey, AuthoritativeActorBinding> = BTreeMap::new();
+    if let NormalActorBoundary::StagedFixture(staged) = &inspection.actors {
+        for actor in &staged.actors {
+            let expected_key = view.monster_key(actor.id);
+            if actor.key != expected_key
+                || actor.key.generation() != view_generation
+                || actor.key.domain() != DomainEntityId::Foe(FoeId::new(actor.id.get()))
+            {
+                return Err(NormalHostError::IncompatibleCheckpoint {
+                    reason: "decoded authoritative Normal actor key does not match its MonsterId mapping",
+                });
+            }
+            let Some(expected_appearance) = normal_actor_appearance(actor.kind) else {
+                return Err(NormalHostError::IncompatibleCheckpoint {
+                    reason: "decoded authoritative Normal actor MonsterKind has no bounded identity",
+                });
+            };
+            if actor.appearance != expected_appearance {
+                return Err(NormalHostError::IncompatibleCheckpoint {
+                    reason: "decoded authoritative Normal actor appearance does not match its MonsterKind identity",
+                });
+            }
+            if actors
+                .insert(
+                    actor.key,
+                    AuthoritativeActorBinding {
+                        appearance: expected_appearance,
+                        alive: actor.alive,
+                    },
+                )
+                .is_some()
+            {
+                return Err(NormalHostError::IncompatibleCheckpoint {
+                    reason: "decoded authoritative Normal actor keys are not unique",
+                });
+            }
+        }
+    }
+
+    if projection.generation != publisher.generation {
+        return Err(NormalHostError::IncompatibleCheckpoint {
+            reason: "presentation checkpoint projection generation does not match publisher generation",
+        });
+    }
+    if projection.generation.get() != view_generation.get() {
+        return Err(NormalHostError::IncompatibleCheckpoint {
+            reason: "presentation checkpoint projection generation does not match authoritative game generation",
+        });
+    }
+    if publisher.generation.get() != view_generation.get() {
+        return Err(NormalHostError::IncompatibleCheckpoint {
+            reason: "publisher live identity generation does not match authoritative game generation",
+        });
+    }
+    if !projection.initialized {
+        return Err(NormalHostError::IncompatibleCheckpoint {
+            reason: "presentation checkpoint projection is not initialized",
+        });
+    }
+
     let mut hero_id = None;
     let mut other_key = None;
     for (key, id) in &projection.live {
@@ -796,35 +1182,80 @@ fn validate_live_hero_binding(
             expected: expected_hero_key,
         });
     };
-    if let Some(found) = other_key {
-        return Err(NormalHostError::AdditionalLiveKey {
-            expected: expected_hero_key,
-            found,
-        });
-    }
-    if !projection.initialized {
-        return Err(NormalHostError::IncompatibleCheckpoint {
-            reason: "presentation checkpoint projection is not initialized",
-        });
-    }
-    if hero_id.generation.get() != expected_hero_key.generation().get() {
+    if hero_id.generation.get() != view_generation.get() {
         return Err(NormalHostError::IncompatibleCheckpoint {
             reason: "live hero presentation identity generation does not match authoritative hero generation",
         });
     }
-    if publisher.generation.get() != expected_hero_key.generation().get() {
-        return Err(NormalHostError::IncompatibleCheckpoint {
-            reason: "publisher live identity generation does not match authoritative hero generation",
-        });
+
+    let mut live_keys: BTreeSet<DomainEntityKey> = BTreeSet::new();
+    let mut live_slots: BTreeSet<u32> = BTreeSet::new();
+    let mut live_ids: BTreeSet<d2s_client_api::PresentationEntityId> = BTreeSet::new();
+    for (key, id) in &projection.live {
+        if !live_keys.insert(*key) {
+            return Err(NormalHostError::IncompatibleCheckpoint {
+                reason: "duplicate live authoritative key in presentation checkpoint",
+            });
+        }
+        if !live_slots.insert(id.slot) || !live_ids.insert(*id) {
+            return Err(NormalHostError::IncompatibleCheckpoint {
+                reason: "two presentation checkpoint live mappings alias one presentation identity",
+            });
+        }
+        if id.generation.get() != view_generation.get() {
+            return Err(NormalHostError::IncompatibleCheckpoint {
+                reason: "live presentation identity generation does not match authoritative game generation",
+            });
+        }
+        let expected_appearance = if *key == expected_hero_key {
+            hero_appearance()
+        } else if let Some(actor) = actors.get(key) {
+            actor.appearance
+        } else {
+            return Err(NormalHostError::AdditionalLiveKey {
+                expected: expected_hero_key,
+                found: *key,
+            });
+        };
+        let projection_entity = projection
+            .presentation
+            .iter()
+            .find(|entity| entity.id == *id)
+            .ok_or(NormalHostError::IncompatibleCheckpoint {
+                reason: "projection presentation has no entity for the checkpoint live mapping",
+            })?;
+        let publisher_entity = publisher
+            .entities
+            .iter()
+            .find(|entity| entity.id == *id)
+            .ok_or(NormalHostError::IncompatibleCheckpoint {
+                reason: "publisher entities do not match the checkpoint live mapping",
+            })?;
+        if projection_entity.appearance != expected_appearance {
+            return Err(NormalHostError::LiveEntityIdentityMismatch {
+                key: *key,
+                expected: expected_appearance,
+                found: projection_entity.appearance,
+            });
+        }
+        if publisher_entity.appearance != expected_appearance {
+            return Err(NormalHostError::LiveEntityIdentityMismatch {
+                key: *key,
+                expected: expected_appearance,
+                found: publisher_entity.appearance,
+            });
+        }
     }
-    if publisher.entities.len() != 1 || projection.presentation.len() != 1 {
-        return Err(NormalHostError::IncompatibleCheckpoint {
-            reason: "bounded Normal presentation must contain exactly one live hero presentation entity",
-        });
+    for (key, actor) in &actors {
+        if actor.alive && !live_keys.contains(key) {
+            return Err(NormalHostError::LiveActorMissing { expected: *key });
+        }
     }
-    if publisher.entities[0].id != hero_id || projection.presentation[0].id != hero_id {
+    if projection.presentation.len() != projection.live.len()
+        || publisher.entities.len() != projection.live.len()
+    {
         return Err(NormalHostError::IncompatibleCheckpoint {
-            reason: "publisher/projection live entity identity does not match the authoritative hero key mapping",
+            reason: "presentation checkpoint has presentation entities without live authoritative keys",
         });
     }
     Ok(())
