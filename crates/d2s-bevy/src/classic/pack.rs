@@ -61,6 +61,10 @@ use d2s_classic_assets::{
     validate_packed_sheet_totals,
 };
 
+use super::live_scene::{
+    CLASSIC_LIVE_PREPARED_PROFILES, ClassicLiveFloor, ClassicLiveFrameProvider,
+    ClassicLiveSceneError, PreparedClassicLiveScene,
+};
 use super::placement::{
     ClassicDepthKey, FLOOR_Z, LogicalPoint, actor_depth_z, gear_frame_center, packed_frame_center,
     tile_center_logical,
@@ -1135,6 +1139,87 @@ impl<P: ClassicPackReader> ClassicFrameResolver<P> {
         scene.validate()?;
         Ok(scene)
     }
+
+    /// Build the bounded radius-8 live floor by reusing the existing probe
+    /// floor helper (`build_floor`). The result is the same 289-cell Blood
+    /// Moor grid; the live scene never fabricates additional terrain.
+    pub fn build_live_floor(&mut self) -> Result<ClassicLiveFloor, ClassicSceneError> {
+        let (image, atlas, sprites, report) = self.build_floor()?;
+        Ok(ClassicLiveFloor {
+            image,
+            atlas,
+            sprites,
+            report,
+        })
+    }
+
+    /// Eagerly validate and precompile every bounded live profile before the
+    /// memory pack is sealed.
+    ///
+    /// This loads/parses `gear.json`, the class manifest, the STF `NU`/`RN`
+    /// source gear layers, `monsters.json`, `timings.json`, the Fallen1
+    /// `NU`/`A1`/`A2` manifests and timings, decodes every source page for
+    /// those accepted modes and resolves one representative live frame per
+    /// profile. Any missing/corrupt source asset fails typed before boot; no
+    /// fallback or guessed profile is substituted.
+    pub fn preflight_live_scene(
+        &mut self,
+    ) -> Result<BTreeMap<ClassicLiveProfile, ClassicLiveAnimationMetadata>, ClassicSceneError> {
+        let mut metadata = BTreeMap::new();
+        for profile in CLASSIC_LIVE_PREPARED_PROFILES {
+            let entry = self.live_animation_metadata(profile)?;
+            metadata.insert(profile, entry);
+        }
+        for mode in [
+            ClassicFallen1Mode::Nu,
+            ClassicFallen1Mode::Attack1,
+            ClassicFallen1Mode::Attack2,
+        ] {
+            let pages: Vec<(AssetRelPath, PixelSize)> = {
+                let fallen = self.fallen.get(&mode).ok_or_else(|| {
+                    ClassicSceneError::InvalidPreparedScene {
+                        reason: "fallen state was not loaded during live preflight".to_string(),
+                    }
+                })?;
+                fallen
+                    .sheet
+                    .pages()
+                    .iter()
+                    .cloned()
+                    .zip(fallen.page_sizes.iter().copied())
+                    .collect()
+            };
+            for (path, size) in pages {
+                let _ = self.decode_page_cached(&path, Some(size))?;
+            }
+        }
+        for profile in CLASSIC_LIVE_PREPARED_PROFILES {
+            let _ = self.resolve_live_frame(
+                profile,
+                CLASSIC_PROBE_DOWN_DIRECTION,
+                CLASSIC_PROBE_FRAME,
+            )?;
+        }
+        Ok(metadata)
+    }
+}
+
+impl<P: ClassicPackReader + Send + Sync> ClassicLiveFrameProvider for ClassicFrameResolver<P> {
+    fn live_animation_metadata(
+        &mut self,
+        profile: ClassicLiveProfile,
+    ) -> Result<ClassicLiveAnimationMetadata, ClassicSceneError> {
+        ClassicFrameResolver::<P>::live_animation_metadata(self, profile)
+    }
+
+    fn resolve_live_frame(
+        &mut self,
+        profile: ClassicLiveProfile,
+        direction: u8,
+        frame: u32,
+    ) -> Result<Arc<ClassicLiveResolvedFrame>, ClassicSceneError> {
+        ClassicFrameResolver::<P>::resolve_live_frame(self, profile, direction, frame)
+    }
 }
 
 fn live_gear_metadata(
@@ -1265,9 +1350,25 @@ pub enum ClassicBrowserPackPhase {
 /// deliberately not a whole-game pack budget. The driver performs no network,
 /// filesystem, clock or simulation access; it holds only the immutable
 /// `MemoryClassicPack` plus resolved metadata.
+/// Scope of a [`ClassicBrowserPackPlan`].
+///
+/// The probe scope preserves the reviewed static-probe request derivation
+/// (`STF-NU` + Fallen1 `NU` only). The live scope derives all live-scene source
+/// layers (`STF-NU`/`STF-RN` and Fallen1 `NU`/`A1`/`A2`) so
+/// [`ClassicBrowserPackPlan::finish_live`] can preflight and construct the
+/// bounded live scene without a deep pack clone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClassicBrowserPackScope {
+    /// Original static probe request derivation.
+    Probe,
+    /// Bounded live-scene request derivation.
+    Live,
+}
+
 pub struct ClassicBrowserPackPlan {
     pack: MemoryClassicPack,
     phase: ClassicBrowserPackPhase,
+    scope: ClassicBrowserPackScope,
     gear_metadata: Option<GearMetadata>,
     monster_totals: Option<MonsterByteTotals>,
     timings: Option<TimingsDocument>,
@@ -1292,6 +1393,42 @@ impl ClassicBrowserPackPlan {
         provenance_bytes: &[u8],
         limits: MemoryPackLimits,
     ) -> Result<Self, ClassicSceneError> {
+        Self::from_provenance_bytes_with_scope(
+            provenance_bytes,
+            limits,
+            ClassicBrowserPackScope::Probe,
+        )
+    }
+
+    /// Initialize a **live-scene scoped** plan from provenance bytes with the
+    /// bounded default budgets.
+    ///
+    /// Request derivation matches the probe top-level/root manifests, then
+    /// derives STF `NU`/`RN` class gear layers and Fallen1 `NU`/`A1`/`A2`
+    /// packed pages from the verified manifests. Use
+    /// [`Self::finish_live`] to preflight all accepted live profiles/pages,
+    /// seal and consume the plan into a [`PreparedClassicLiveScene`].
+    pub fn from_live_provenance_bytes(provenance_bytes: &[u8]) -> Result<Self, ClassicSceneError> {
+        Self::from_live_provenance_bytes_with_limits(provenance_bytes, MemoryPackLimits::default())
+    }
+
+    /// Initialize a live-scene scoped plan with explicit staging budgets.
+    pub fn from_live_provenance_bytes_with_limits(
+        provenance_bytes: &[u8],
+        limits: MemoryPackLimits,
+    ) -> Result<Self, ClassicSceneError> {
+        Self::from_provenance_bytes_with_scope(
+            provenance_bytes,
+            limits,
+            ClassicBrowserPackScope::Live,
+        )
+    }
+
+    fn from_provenance_bytes_with_scope(
+        provenance_bytes: &[u8],
+        limits: MemoryPackLimits,
+        scope: ClassicBrowserPackScope,
+    ) -> Result<Self, ClassicSceneError> {
         let mut pack =
             MemoryClassicPack::from_provenance_bytes_with_limits(provenance_bytes, limits)?;
         for path in [
@@ -1306,10 +1443,16 @@ impl ClassicBrowserPackPlan {
         Ok(Self {
             pack,
             phase: ClassicBrowserPackPhase::TopLevelManifests,
+            scope,
             gear_metadata: None,
             monster_totals: None,
             timings: None,
         })
+    }
+
+    /// Plan scope (static probe or bounded live scene).
+    pub fn scope(&self) -> ClassicBrowserPackScope {
+        self.scope
     }
 
     /// Current explicit driver phase.
@@ -1440,6 +1583,56 @@ impl ClassicBrowserPackPlan {
         Ok(scene)
     }
 
+    /// Preflight, seal and consume a **live-scoped** plan into a
+    /// [`PreparedClassicLiveScene`] (owned sealed-memory provider plus
+    /// validated bounded floor and precompiled metadata).
+    ///
+    /// Refuses typed when the plan was created with the probe scope, when any
+    /// request is still pending, or when any accepted live profile/page/frame
+    /// fails validation before sealing. Every accepted source page for the
+    /// closed hero `NU`/`RN` + Fallen1 `NU`/`A1`/`A2` profiles is eagerly
+    /// decoded and the closed metadata set is precompiled while the pack is
+    /// still unsealed so corrupt retained media cannot produce a sealed
+    /// partial scene. The consuming signature moves the existing
+    /// `MemoryClassicPack` into the provider without cloning staged media.
+    /// The original static-probe [`Self::finish`] is unchanged.
+    pub fn finish_live(mut self) -> Result<PreparedClassicLiveScene, ClassicLiveSceneError> {
+        if self.scope != ClassicBrowserPackScope::Live {
+            return Err(ClassicLiveSceneError::Classic(
+                ClassicSceneError::InvalidPreparedScene {
+                    reason: "finish_live requires a live-scoped ClassicBrowserPackPlan constructed with from_live_provenance_bytes".to_string(),
+                },
+            ));
+        }
+        let pending = self.pending_requests()?;
+        if let Some(request) = pending.first() {
+            return Err(ClassicLiveSceneError::Classic(ClassicSceneError::Asset(
+                ClassicAssetError::MissingRequiredContent {
+                    path: request.path.clone(),
+                },
+            )));
+        }
+        let (metadata, floor) = {
+            let requested: BTreeSet<AssetRelPath> = self
+                .pack
+                .requests()
+                .into_iter()
+                .map(|request| request.path)
+                .collect();
+            let reader = PlanReader {
+                pack: &self.pack,
+                requested,
+            };
+            let mut resolver = ClassicFrameResolver::from_pack(reader);
+            let metadata = resolver.preflight_live_scene()?;
+            let floor = resolver.build_live_floor()?;
+            (metadata, floor)
+        };
+        self.pack.seal()?;
+        let provider = ClassicFrameResolver::from_pack(self.pack);
+        PreparedClassicLiveScene::new(Box::new(provider), floor, metadata)
+    }
+
     /// Explicitly discard the entire current plan and start over from
     /// `provenance_bytes` with the same [`MemoryPackLimits`].
     ///
@@ -1458,8 +1651,11 @@ impl ClassicBrowserPackPlan {
     /// manifest -> retained -> leaf sequence before they can be staged, and no
     /// prior image/scene state survives. Valid reset is idempotent.
     pub fn reset(&mut self, provenance_bytes: &[u8]) -> Result<(), ClassicSceneError> {
-        let candidate =
-            Self::from_provenance_bytes_with_limits(provenance_bytes, self.pack.limits())?;
+        let candidate = Self::from_provenance_bytes_with_scope(
+            provenance_bytes,
+            self.pack.limits(),
+            self.scope,
+        )?;
         if candidate.pack.provenance() != self.pack.provenance() {
             return Err(ClassicSceneError::Asset(ClassicAssetError::UnverifiedPack {
                 reason: "reset provenance differs from the active plan provenance (build/content identity)"
@@ -1508,6 +1704,9 @@ impl ClassicBrowserPackPlan {
     }
 
     fn derive_leaf_retained_requests(&mut self) -> Result<(), ClassicSceneError> {
+        if self.scope == ClassicBrowserPackScope::Live {
+            return self.derive_live_leaf_retained_requests();
+        }
         let gear_metadata =
             self.gear_metadata
                 .as_ref()
@@ -1585,6 +1784,120 @@ impl ClassicBrowserPackPlan {
         }
         for page in sheet.pages() {
             paths.push(page.clone());
+        }
+
+        for path in &paths {
+            self.pack.provenance().ensure_retained(path)?;
+        }
+        for path in &paths {
+            self.pack.require_retained_file(path)?;
+        }
+        self.phase = ClassicBrowserPackPhase::LeafRetained;
+        Ok(())
+    }
+
+    fn derive_live_leaf_retained_requests(&mut self) -> Result<(), ClassicSceneError> {
+        let gear_metadata =
+            self.gear_metadata
+                .clone()
+                .ok_or_else(|| ClassicSceneError::InvalidPreparedScene {
+                    reason: "live pack plan gear metadata is missing".to_string(),
+                })?;
+        let monster_totals =
+            self.monster_totals
+                .clone()
+                .ok_or_else(|| ClassicSceneError::InvalidPreparedScene {
+                    reason: "live pack plan monster totals are missing".to_string(),
+                })?;
+        let timings =
+            self.timings
+                .clone()
+                .ok_or_else(|| ClassicSceneError::InvalidPreparedScene {
+                    reason: "live pack plan timings are missing".to_string(),
+                })?;
+        let mut paths: BTreeSet<AssetRelPath> = BTreeSet::new();
+
+        // Hero empty STF NU and RN: resolve each real gear animation through
+        // the same validated gear chain and request every source class layer.
+        let sorceress_rel = AssetRelPath::parse(SORCERESS_GEAR_MANIFEST_PATH)?;
+        let sorceress_bytes = self
+            .pack
+            .read_retained_file(&sorceress_rel, SLICE_MAX_FILE_BYTES)?;
+        let manifest = GearClassManifest::from_json_bytes(&sorceress_bytes)?;
+        let profile = GearClassProfile::sorceress_evidenced();
+        for mode in ClassicHeroMode::ALL {
+            let resolved = resolve_gear_animation(
+                &gear_metadata,
+                &manifest,
+                &profile,
+                &GearEquipment::new(),
+                mode.mode_code(),
+            )?;
+            live_gear_metadata(mode, &resolved, &manifest)?;
+            for layer in resolved.layers() {
+                if let Some(stem) = layer.sheet_stem() {
+                    paths.insert(gear_bin_asset_path(profile.class_id(), stem)?);
+                }
+            }
+        }
+
+        // Fallen1 bounded live modes NU/A1/A2: strict manifest/timing
+        // validation and metadata precompilation before any seal.
+        let fallen_rel = AssetRelPath::parse(FALLEN1_MANIFEST_PATH)?;
+        let fallen_bytes = self
+            .pack
+            .read_retained_file(&fallen_rel, SLICE_MAX_FILE_BYTES)?;
+        let fallen_value = d2s_classic_assets::terrain::parse_strict_json_bytes(
+            &fallen_bytes,
+            FALLEN1_MANIFEST_PATH,
+        )?;
+        let modes =
+            fallen_value
+                .as_object()
+                .ok_or_else(|| ClassicSceneError::UnsupportedAsset {
+                    subject: FALLEN1_MANIFEST_PATH.to_string(),
+                    reason: "monster look manifest is not a mode map object".to_string(),
+                })?;
+        for mode in ClassicFallen1Mode::ALL {
+            let mode_code = mode.mode_code();
+            let mode_value =
+                modes
+                    .get(mode_code)
+                    .ok_or_else(|| ClassicSceneError::MissingRequiredContent {
+                        subject: format!("{FALLEN1_MANIFEST_PATH} mode {mode_code}"),
+                    })?;
+            let sheet = PackedSheet::from_manifest_value(mode_value)?;
+            if monster_totals.declared("fallen1", mode_code).is_none() {
+                return Err(ClassicSceneError::MissingRequiredContent {
+                    subject: format!("monsters.json fallen1.{mode_code}"),
+                });
+            }
+            if sheet.directions() != FALLEN1_LIVE_DIRECTIONS {
+                return Err(ClassicSceneError::UnsupportedAsset {
+                    subject: format!("{FALLEN1_MANIFEST_PATH} mode {mode_code}"),
+                    reason: format!(
+                        "live fallen1 mode requires {FALLEN1_LIVE_DIRECTIONS} directions, got {}",
+                        sheet.directions()
+                    ),
+                });
+            }
+            let timing = timings.timing("fallen1", mode_code).ok_or_else(|| {
+                ClassicSceneError::MissingRequiredContent {
+                    subject: format!("timings.json fallen1.{mode_code}"),
+                }
+            })?;
+            timings.validate_sheet("fallen1", mode_code, &sheet)?;
+            ClassicLiveAnimationMetadata::new(
+                ClassicLiveProfile::Fallen1 { mode },
+                format!("fallen1-{mode_code}"),
+                sheet.directions(),
+                sheet.frames_per_direction(),
+                timing.fps,
+                timing.events.clone(),
+            )?;
+            for page in sheet.pages() {
+                paths.insert(page.clone());
+            }
         }
 
         for path in &paths {
@@ -1735,6 +2048,39 @@ pub fn prepare_classic_probe_scene_from_pack<P: ClassicPackReader>(
 ) -> Result<PreparedClassicScene, ClassicSceneError> {
     let mut resolver = ClassicFrameResolver::from_pack(pack);
     resolver.build_probe_scene()
+}
+
+/// Open an explicit snapshot root + provenance path and prepare the bounded
+/// real Classic live scene (owned validated provider + bounded floor +
+/// precompiled live metadata). Native filesystem factory only; WASM hosts use
+/// [`prepare_classic_live_scene_from_pack`] with a sealed
+/// `MemoryClassicPack` or [`ClassicBrowserPackPlan::finish_live`].
+#[cfg(not(target_arch = "wasm32"))]
+pub fn prepare_classic_live_scene(
+    root: &Path,
+    provenance: &Path,
+) -> Result<PreparedClassicLiveScene, ClassicLiveSceneError> {
+    let pack = LocalClassicPack::open(root, provenance).map_err(ClassicSceneError::from)?;
+    prepare_classic_live_scene_from_pack(pack)
+}
+
+/// Prepare the bounded real Classic live scene from an already-open validated
+/// pack (native `LocalClassicPack` or an owned sealed `MemoryClassicPack`).
+///
+/// The pack is owned by the resulting provider; preparation eagerly
+/// preflights all accepted live profiles/pages and builds the bounded radius-8
+/// floor before returning. No OS/browser read occurs in the generic live
+/// scene itself.
+pub fn prepare_classic_live_scene_from_pack<P>(
+    pack: P,
+) -> Result<PreparedClassicLiveScene, ClassicLiveSceneError>
+where
+    P: ClassicPackReader + Send + Sync + 'static,
+{
+    let mut resolver = ClassicFrameResolver::from_pack(pack);
+    let metadata = resolver.preflight_live_scene()?;
+    let floor = resolver.build_live_floor()?;
+    PreparedClassicLiveScene::new(Box::new(resolver), floor, metadata)
 }
 
 // WASM compile-time contract: the explicit memory reader and browser plan are

@@ -22,7 +22,12 @@
 //!   through a guard-created capture artifact/temp.
 //! * [`pack`] — dual-target explicit Classic pack loader/resolver with lazy
 //!   bounded caches over `P: ClassicPackReader`, plus the staged
-//!   [`ClassicBrowserPackPlan`] driver. Native hosts use `LocalClassicPack`
+//!   [`ClassicBrowserPackPlan`] driver (probe and live-scene scopes).
+//! * [`live_scene`] — bounded real Classic live-scene Bevy plugin over the
+//!   validated presentation frame stream plus a typed motion sidecar for an
+//!   explicit Normal staged fixture (one Sorceress hero and at most one
+//!   `fallen1` actor). It never mounts the procedural colored-square systems;
+//!   the static [`ClassicScenePlugin`] probe above is unchanged. Native hosts use `LocalClassicPack`
 //!   through `ClassicFrameResolver::open`; browser hosts derive the exact
 //!   bounded requests from Rust, stage immutable bytes into
 //!   `MemoryClassicPack`, build and validate the same [`PreparedClassicScene`],
@@ -40,6 +45,7 @@
 //! a colored rectangle.
 
 pub mod capture;
+pub mod live_scene;
 pub mod placement;
 pub mod prepared;
 pub mod scene;
@@ -50,6 +56,17 @@ pub mod pack;
 pub use capture::{
     CaptureArtifact, CaptureArtifactRoot, CapturePathError, CaptureTemp,
     DEFAULT_CAPTURE_ARTIFACT_ROOT,
+};
+pub use live_scene::{
+    CLASSIC_LIVE_FLOOR_CELLS, CLASSIC_LIVE_FLOOR_RADIUS, CLASSIC_LIVE_PREPARED_PROFILES,
+    ClassicHeroMotion, ClassicLiveActiveInfo, ClassicLiveActorInfo, ClassicLiveActorRole,
+    ClassicLiveActorVisual, ClassicLiveClipState, ClassicLiveFixtureOpening, ClassicLiveFloor,
+    ClassicLiveFrameProvider, ClassicLiveMotionCursor, ClassicLiveMotionQueue,
+    ClassicLiveMotionQueueError, ClassicLiveMotionSource, ClassicLiveRuntimeState,
+    ClassicLiveRuntimeStatus, ClassicLiveSceneError, ClassicLiveScenePlugin,
+    ClassicLiveSceneProfile, ClassicLiveSceneSystems, ClassicLiveStage, ClassicLiveVisualKey,
+    DEFAULT_LIVE_MOTION_QUEUE_CAPACITY, MAX_LIVE_ACTORS, MAX_LIVE_CACHED_FRAMES,
+    MAX_LIVE_CACHED_PAGES, MAX_LIVE_MOTION_QUEUE_CAPACITY, PreparedClassicLiveScene,
 };
 pub use placement::{
     ACTOR_Z_BASE, BevyPoint, ClassicCameraConfig, ClassicDepthKey, ClassicFacing,
@@ -79,8 +96,11 @@ pub use visual::{
 };
 
 #[cfg(not(target_arch = "wasm32"))]
+pub use pack::prepare_classic_live_scene;
+#[cfg(not(target_arch = "wasm32"))]
 pub use pack::prepare_classic_probe_scene;
 pub use pack::{
-    ClassicBrowserPackPhase, ClassicBrowserPackPlan, ClassicFrameResolver, ClassicResolverStats,
+    ClassicBrowserPackPhase, ClassicBrowserPackPlan, ClassicBrowserPackScope, ClassicFrameResolver,
+    ClassicResolverStats, prepare_classic_live_scene_from_pack,
     prepare_classic_probe_scene_from_pack,
 };

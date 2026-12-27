@@ -32,6 +32,25 @@
 //! versioned semantic screen payload) and is never interpolated or rendered as
 //! game widgets.
 //!
+//! ## Bounded real Classic live scene (Normal staged fixture)
+//!
+//! [`classic::live_scene`] adds a separate headless-capable Bevy plugin,
+//! [`ClassicLiveScenePlugin`], plus in-memory asset preparation
+//! ([`prepare_classic_live_scene_from_pack`], native
+//! [`prepare_classic_live_scene`], and
+//! [`ClassicBrowserPackPlan::from_live_provenance_bytes`] /
+//! [`ClassicBrowserPackPlan::finish_live`]) for a bounded Normal staged fixture
+//! with one Sorceress hero and at most one `fallen1` actor. It consumes the
+//! validated presentation frame stream plus a typed motion sidecar and never
+//! mounts the procedural colored-square presentation systems. It is an
+//! explicit bounded fixture (not a source director, full game, attack/timing
+//! model, world spawner or replay parity claim). Live errors are sticky typed
+//! [`classic::ClassicLiveRuntimeStatus`] values: the first bridge/renderer
+//! error stops the update batch, removes actors/caches, and clears only after
+//! a newly delivered matching self-contained keyframe fully validates and
+//! renders; [`classic::ClassicLiveMotionQueue`] is typed capacity-bounded.
+//! The static [`ClassicScenePlugin`] probe remains unchanged.
+//!
 //! ## Feeding presentation frames: exact adapter contract
 //!
 //! The reviewed production adapter is
@@ -110,10 +129,22 @@ pub use classic::{
     logical_to_bevy_point, logical_to_bevy_translation, packed_frame_center,
     sprite_bevy_translation, tile_center_logical,
 };
+pub use classic::{
+    CLASSIC_LIVE_FLOOR_CELLS, CLASSIC_LIVE_FLOOR_RADIUS, CLASSIC_LIVE_PREPARED_PROFILES,
+    ClassicBrowserPackScope, ClassicHeroMotion, ClassicLiveActiveInfo, ClassicLiveActorInfo,
+    ClassicLiveActorRole, ClassicLiveActorVisual, ClassicLiveClipState, ClassicLiveFixtureOpening,
+    ClassicLiveFloor, ClassicLiveFrameProvider, ClassicLiveMotionCursor, ClassicLiveMotionQueue,
+    ClassicLiveMotionQueueError, ClassicLiveMotionSource, ClassicLiveRuntimeState,
+    ClassicLiveRuntimeStatus, ClassicLiveSceneError, ClassicLiveScenePlugin,
+    ClassicLiveSceneProfile, ClassicLiveSceneSystems, ClassicLiveStage, ClassicLiveVisualKey,
+    DEFAULT_LIVE_MOTION_QUEUE_CAPACITY, MAX_LIVE_ACTORS, MAX_LIVE_CACHED_FRAMES,
+    MAX_LIVE_CACHED_PAGES, MAX_LIVE_MOTION_QUEUE_CAPACITY, PreparedClassicLiveScene,
+    prepare_classic_live_scene_from_pack,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub use classic::{
-    ClassicFrameResolver, ClassicResolverStats, prepare_classic_probe_scene,
-    prepare_classic_probe_scene_from_pack,
+    ClassicFrameResolver, ClassicResolverStats, prepare_classic_live_scene,
+    prepare_classic_probe_scene, prepare_classic_probe_scene_from_pack,
 };
 
 pub use d2s_classic_assets::{ClassicPackReader, MemoryPackLimits, PackRequest, PackRequestKind};

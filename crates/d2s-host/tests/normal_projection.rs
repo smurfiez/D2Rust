@@ -3043,7 +3043,7 @@ fn staged_normal_world_actors_project_authoritatively() {
         Some(api::ClientAnimation::Known(idle))
     );
     assert!(delta.updates.iter().all(|update| update.id == hero_id));
-    let receipt = cursor.apply(second).unwrap();
+    let receipt = cursor.apply(second.clone()).unwrap();
     assert_eq!(receipt.outcome, api::ApplyOutcome::DeltaApplied);
 
     // Facts naming an existing non-hero actor are rejected typed and never
@@ -3080,22 +3080,42 @@ fn staged_normal_world_actors_project_authoritatively() {
     assert_eq!(inspection_after_facts.actors, inspection.actors);
     assert_same_save(&host.export_save().unwrap(), &save_before);
 
-    // Current host save-bundle boundary accepts only the hero live mapping; with
-    // live actor keys the export fails typed without mutating anything.
+    // Live bounded actors are included in the validated host checkpoint and
+    // resumable staged save bundle. Their position/facing/animation and the
+    // exact three-slot mapping must survive the intermediate hero-only fact
+    // delta and failed NPC-fact submissions unchanged.
     let hero_key = host.view().hero_key();
-    let expected_live_boundary = NormalHostError::AdditionalLiveKey {
-        expected: hero_key,
-        found: key1,
-    };
+    let fallen_id =
+        api::PresentationEntityId::new(1, client_generation(hero_key.generation().get()));
+    let zombie_id =
+        api::PresentationEntityId::new(2, client_generation(hero_key.generation().get()));
+    let checkpoint = host.export_presentation_checkpoint().unwrap();
+    assert_eq!(checkpoint.publisher.snapshot, second.snapshot());
     assert_eq!(
-        host.export_presentation_checkpoint().unwrap_err(),
-        expected_live_boundary.clone()
+        checkpoint.projection.live,
+        vec![(hero_key, hero_id), (key1, fallen_id), (key2, zombie_id)]
     );
-    assert_eq!(
-        host.export_save_bundle().unwrap_err(),
-        expected_live_boundary
-    );
-    assert_same_save(&host.export_save().unwrap(), &save_before);
+    assert_eq!(checkpoint.publisher.used_slots, vec![0, 1, 2]);
+    assert_eq!(checkpoint.publisher.max_used_slot, Some(2));
+    assert_eq!(checkpoint.projection.next_slot, 3);
+    let published_ids: Vec<_> = checkpoint
+        .publisher
+        .entities
+        .iter()
+        .map(|entity| entity.id)
+        .collect();
+    assert_eq!(published_ids, vec![hero_id, fallen_id, zombie_id]);
+    let projected_ids: Vec<_> = checkpoint
+        .projection
+        .presentation
+        .iter()
+        .map(|entity| entity.id)
+        .collect();
+    assert_eq!(projected_ids, published_ids);
+    let bundle = host.export_save_bundle().unwrap();
+    assert_same_save(bundle.save(), &save_before);
+    assert_eq!(bundle.presentation(), &checkpoint);
+    bundle.validate().unwrap();
 
     // Authoritative staged save/restore keeps generation-scoped actor identity
     // and presentation values (fresh tick-0 controller reproduces the keyframe).

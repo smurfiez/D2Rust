@@ -26,12 +26,23 @@
 //!   is never silently converted through the Normal flow;
 //! - resumable host saves are exported/loaded as a [`NormalSaveBundle`] pairing the
 //!   unchanged direct `Game` save with its validated publication/projection
-//!   checkpoint for hero-only movement/opening-hand flow. Staged-world save bytes
-//!   exist in simulation, but host staged live-key checkpoints and the required
-//!   encounter-manifest loader/resume path remain explicit unsupported work; a
-//!   direct save/export success is not a staged-resume claim. Supported resumed
-//!   same-session streams continue at the saved sequence plus one with a required
-//!   fresh keyframe instead of resetting to a generic sequence-1 publisher.
+//!   checkpoint. Legacy movement/opening-only saves keep the original loader;
+//!   bounded staged-combat saves require the verified encounter manifest through
+//!   [`NormalController::load_normal_staged_save`] or its resuming-cursor variant.
+//!   Bare bundle validation is structural; full live-key/appearance binding is
+//!   checked against the decoded authoritative view before returning a host or
+//!   mutating a cursor. This validates the hero and currently-live bounded actors.
+//!   Historical dead-actor mappings are presentation history, not authentication
+//!   that those actors were live at the checkpoint tick or that the mapping is
+//!   untampered. Resuming installs the saved snapshot/tick/UI and entity/slot
+//!   ledger only as the cursor's rejection fence and validation baseline; no
+//!   checkpoint snapshot, UI or entity is exposed as accepted cursor state until
+//!   a fresh authoritative keyframe is accepted, and dead actors do not resurrect.
+//!   Missing currently-live, unknown, wrong-kind and wrong-generation identities
+//!   fail typed. A reinserted dead-actor mapping is indistinguishable from history.
+//!   Attack-frame presentation remains explicit unsupported work. Resumed streams
+//!   continue at saved sequence plus one with a required fresh keyframe, not a
+//!   generic sequence-1 publisher.
 //! - live logical input is bridged by a bounded, ordered
 //!   [`NormalLiveInputReceiver`]. It translates typed movement/actual offered
 //!   opening-card choices into canonical command envelopes admitted atomically
@@ -40,6 +51,25 @@
 //!   Unsupported casts/offers fail explicitly; pause/resume requires an empty
 //!   pending queue. OS/DOM event collection and Bevy scheduling remain host-app
 //!   work, not guessed gameplay in this bridge.
+//! - live presentation can be consumed as one paired
+//!   [`NormalPresentationStep`] from [`publish_normal_presentation`] (or
+//!   [`NormalController::publish_presentation_step`]): one sealed
+//!   `Arc<PublishedFrame>` plus typed presentation-only sidecar facts (exact
+//!   session/generation/sequence/tick identity, authoritative hero `MotionStage`,
+//!   actual staged-fixture marker and explicit `NormalOpeningOfferFacts`
+//!   distinguishing no offer displayed, an actual displayed `OpeningFirstPick`
+//!   hand and the explicit unsupported non-opening level-up offer) captured
+//!   from the same authoritative view in one factory call. Callers never poll a
+//!   separate read-only view for these facts; the factory mutates no
+//!   authoritative state/RNG and propagates publication failures (including
+//!   unsupported Normal attack timing) unchanged and atomically. Its
+//!   post-publish metadata checks are defensive only and do not claim to undo an
+//!   already-published frame.
+//! - a Bevy-free bounded [`NormalSession`] application facade drives one
+//!   coherent window chain (typed input admission -> between-tick opening pick
+//!   -> canonical `advance_host_frame` accumulator -> paired publication when
+//!   the tick/UI revision/keyframe hint changed). It owns no second scheduler,
+//!   no wall clock and no mutable-controller escape hatch.
 //!
 //! `d2s-sim` never imports `d2s-client-api` or Bevy; `d2s-host` imports both
 //! `d2s-sim` and `d2s-client-api` (and `d2s-content` for the manifests the sim
@@ -49,7 +79,9 @@
 
 mod host;
 mod normal_input;
+mod normal_presentation;
 mod normal_projection;
+mod normal_session;
 
 pub use crate::host::{NormalController, NormalHostError, NormalSaveBundle};
 pub use crate::normal_input::{
@@ -57,6 +89,10 @@ pub use crate::normal_input::{
     NormalInputDrainFn, NormalInputError, NormalInputOutcome, NormalInputRejectReason,
     NormalInputTransitionFn, NormalLiveInputReceiver, NormalMoveInput, drain_pending_commands,
     pause_host_controller, resume_host_controller,
+};
+pub use crate::normal_presentation::{
+    NormalHeroMotionFacts, NormalOpeningChoice, NormalOpeningChoiceFacts, NormalOpeningOfferFacts,
+    NormalPresentationStep, NormalStagedFixtureFacts, publish_normal_presentation,
 };
 pub use crate::normal_projection::{
     FALLEN1_ACTOR_VISUAL_ID, HERO_VARIANT, HERO_VISUAL_ID, NORMAL_ACTOR_VARIANT,
@@ -66,6 +102,11 @@ pub use crate::normal_projection::{
     NormalProjectionView, NormalStagedActorBoundary, ZOMBIE1_ACTOR_VISUAL_ID, frame_meta,
     hero_appearance, inspect_view, normal_actor_appearance, opening_skill_description_text_id,
     opening_skill_title_text_id, opening_skill_visual_id,
+};
+
+pub use crate::normal_session::{
+    NormalSession, NormalSessionAction, NormalSessionActionOutcome, NormalSessionAdvance,
+    NormalSessionError,
 };
 
 /// Crate schema version for the host projection contract.
