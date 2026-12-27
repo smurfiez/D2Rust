@@ -79,6 +79,11 @@
 //! the caller, as are all drawing, card/choice text resolution, selected-skill
 //! state and HUD commands.
 
+/// Optional Normal-card visual expansion; calling it never changes the
+/// opening loader's source set or behavior.
+#[path = "normal_card_assets/mod.rs"]
+pub mod normal_card_assets;
+
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
