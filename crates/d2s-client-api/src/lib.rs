@@ -156,6 +156,7 @@ mod entity;
 mod frame;
 mod geometry;
 mod ids;
+pub mod normal_offer;
 mod projection;
 mod publisher;
 mod sha256;
