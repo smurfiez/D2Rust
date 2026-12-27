@@ -17,16 +17,21 @@
 //!   the caller supplies validated typed semantic clip facts (which become
 //!   explicit `ClientAnimation::Known`); publication is honest with typed
 //!   unavailability and never forges `Idle`/`Move`/`Attack`/fps/frame values;
-//! - the Normal slice provides no other actor projections yet, surfaced as the
-//!   explicit [`NormalActorBoundary::NoActorProjection`] boundary (never
-//!   fabricated `FoeState` ids or synthetic distances);
+//! - bounded Normal staged fixtures expose genuine authoritative actor positions,
+//!   identities and half-health through [`NormalActorBoundary::StagedFixture`];
+//!   hero-only movement/opening-hand flow reports
+//!   [`NormalActorBoundary::NoActiveWorld`]. Attack timing, projectiles and gems
+//!   remain explicit projection boundaries rather than inferred visuals;
 //! - a synthetic-mode controller is rejected with a typed wrong-mode error and
 //!   is never silently converted through the Normal flow;
-//! - resumable saves are exported/loaded as a [`NormalSaveBundle`] pairing the
+//! - resumable host saves are exported/loaded as a [`NormalSaveBundle`] pairing the
 //!   unchanged direct `Game` save with its validated publication/projection
-//!   checkpoint, so a resumed same-session stream continues at the saved
-//!   sequence plus one with a required fresh keyframe instead of resetting to
-//!   a generic sequence-1 publisher.
+//!   checkpoint for hero-only movement/opening-hand flow. Staged-world save bytes
+//!   exist in simulation, but host staged live-key checkpoints and the required
+//!   encounter-manifest loader/resume path remain explicit unsupported work; a
+//!   direct save/export success is not a staged-resume claim. Supported resumed
+//!   same-session streams continue at the saved sequence plus one with a required
+//!   fresh keyframe instead of resetting to a generic sequence-1 publisher.
 //!
 //! `d2s-sim` never imports `d2s-client-api` or Bevy; `d2s-host` imports both
 //! `d2s-sim` and `d2s-client-api` (and `d2s-content` for the manifests the sim
@@ -39,10 +44,13 @@ mod normal_projection;
 
 pub use crate::host::{NormalController, NormalHostError, NormalSaveBundle};
 pub use crate::normal_projection::{
-    HERO_VARIANT, HERO_VISUAL_ID, NORMAL_SLICE_SCOPE, NormalActorBoundary, NormalAnimationFacts,
+    FALLEN1_ACTOR_VISUAL_ID, HERO_VARIANT, HERO_VISUAL_ID, NORMAL_ACTOR_VARIANT,
+    NORMAL_ACTOR_VISUAL_BASE, NORMAL_ACTOR_VISUAL_MAPPING_VERSION, NORMAL_SLICE_SCOPE,
+    NormalActorAttackBoundary, NormalActorBoundary, NormalActorBoundaryActor, NormalAnimationFacts,
     NormalEntityView, NormalFrameMeta, NormalInspection, NormalProjectionError,
-    NormalProjectionView, frame_meta, hero_appearance, inspect_view,
-    opening_skill_description_text_id, opening_skill_title_text_id, opening_skill_visual_id,
+    NormalProjectionView, NormalStagedActorBoundary, ZOMBIE1_ACTOR_VISUAL_ID, frame_meta,
+    hero_appearance, inspect_view, normal_actor_appearance, opening_skill_description_text_id,
+    opening_skill_title_text_id, opening_skill_visual_id,
 };
 
 /// Crate schema version for the host projection contract.

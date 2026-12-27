@@ -5,21 +5,48 @@
 //! the continuous `UnitVector` facing is transported through checked
 //! `Facing::from_fixed` (no re-normalization, no cardinal snapping and no
 //! coordinate-axis reinterpretation). Sprite/cardinal selection belongs to a
-//! later renderer/profile layer.
+//! later renderer/profile layer. Both the hero and genuine Normal staged-fixture
+//! actors (`NormalWorldActorProjection` attached to the Foe projection input)
+//! travel through the same checked raw path; synthetic Foe inputs without that
+//! grounded projection are rejected typed and never become Normal actors.
 //!
 //! Animation is transported as the typed client [`ClientAnimation`] availability
-//! contract. The bounded Normal controller has no authoritative animation
-//! timeline and reports
-//! `ProjectionField::Unavailable(AnimationStateNotModelled)` for the hero, which
-//! maps honestly to
-//! `ClientAnimation::Unavailable(AnimationUnavailable::HeroAnimationNotModelled)`;
-//! publication therefore succeeds with explicit unavailability rather than
-//! refusing to build or forging `Idle`/`Move`/`Attack`/fps/frame values.
+//! contract:
+//! - the hero has no authoritative animation timeline and reports
+//!   `ProjectionField::Unavailable(AnimationStateNotModelled)`, mapped honestly to
+//!   `ClientAnimation::Unavailable(AnimationUnavailable::HeroAnimationNotModelled)`;
+//! - a Normal-world actor in source `MonsterMode::Normal` reports
+//!   `NormalWorldAnimationUnavailable::NormalModeDoesNotDistinguishIdleWalkOrStand`,
+//!   mapped honestly to
+//!   `ClientAnimation::Unavailable(AnimationUnavailable::ActorModeDoesNotDistinguishIdleWalkOrStand)`
+//!   (that reason is only emitted when the authoritative actor mode is really
+//!   `Normal`);
+//! - a Normal-world actor in `Attack` mode carries verified source frame timing
+//!   (A1/A2 frame, frames per direction, event flag) whose verified 25 fps is not
+//!   an integer multiple of the canonical 30 Hz tick. This bounded adapter
+//!   therefore rejects presenting an attacking actor with the typed
+//!   [`NormalProjectionError::UnsupportedActorAttackAnimation`] error instead of
+//!   guessing fps/rounding `elapsed_ticks`/inventing a `duration_ticks`/coercing
+//!   to an idle pose. The exact attack timing (including source fps rational,
+//!   event frame and action clock) is preserved in
+//!   [`NormalActorAttackBoundary`] and carried by the typed error for the next
+//!   richer timing stage.
+//!
 //! Caller-supplied legitimate typed semantic clip facts keyed by the exact
-//! authoritative [`DomainEntityKey`] become `ClientAnimation::Known(...)` only
-//! after their fields are validated. Nothing in this module infers animation.
+//! authoritative hero [`DomainEntityKey`] become `ClientAnimation::Known(...)`
+//! only after their fields are validated. Actor animation is authoritative-derived
+//! only; caller facts naming a live or dead Normal actor are rejected typed.
+//! Nothing in this module infers animation.
+//!
+//! Dead actors remain visible in the authoritative world view (`alive == false`,
+//! zero half health) and are cloned into the actor boundary, but they are not
+//! emitted as live presentation entities: the client adapter retires their key
+//! (tombstoning the presentation slot, never reusing it) with no invented death
+//! animation. Projectiles and gems present in the authoritative world are counted
+//! in the actor boundary but are not projected yet; this is an explicitly staged
+//! fixture boundary, not a complete world visual pipeline.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use d2s_client_api::{
@@ -28,11 +55,21 @@ use d2s_client_api::{
     ProjectedEntity, ReadOnlyProjectionView, SessionId, Tick, TickDuration, UiSchemaError,
     UiScreen, UiSnapshot, UiTextId, VisualId,
 };
-use d2s_sim::game::{GameModeKind, NormalProfileIdentity, NormalUnsupportedMechanism};
-use d2s_sim::projection::{UiProjectionScreen, WorldFacing, WorldPosition};
+use d2s_sim::game::{
+    GameModeKind, NormalFixtureOpening, NormalProfileIdentity, NormalUnsupportedMechanism,
+};
+use d2s_sim::monster::{AttackMode, MonsterId, MonsterKind, MonsterMode};
+use d2s_sim::normal_world::{
+    NormalWorldActorAnimation, NormalWorldActorView, NormalWorldAnimationUnavailable,
+    NormalWorldScenarioKind,
+};
+use d2s_sim::projection::{
+    NormalStagedFixtureProjection, NormalWorldActorProjection, UiProjectionScreen, WorldFacing,
+    WorldPosition,
+};
 use d2s_sim::{
-    AnimationProjection, DomainEntityId, DomainEntityKey, EntityProjectionInput, GameView,
-    OpeningSkill, ProjectionField, ProjectionUnavailable,
+    AnimationProjection, DomainEntityId, DomainEntityKey, EntityProjectionInput,
+    FoeProjectionInput, GameView, OpeningSkill, ProjectionField, ProjectionUnavailable,
 };
 
 /// Human-readable scope statement carried by [`NormalInspection`]. This is a
@@ -44,6 +81,42 @@ pub const NORMAL_SLICE_SCOPE: &str = "bounded verified Normal Sorceress Act I mo
 pub const HERO_VISUAL_ID: VisualId = VisualId::new(0x0001);
 /// Host-local semantic appearance variant for the Normal hero.
 pub const HERO_VARIANT: u16 = 0;
+
+/// Version of the host-local bounded Normal-actor semantic visual mapping. This
+/// is a presentation-contract version, not a classic sprite/atlas asset id,
+/// image filename or media path claim.
+pub const NORMAL_ACTOR_VISUAL_MAPPING_VERSION: u16 = 1;
+/// Base of the host-local semantic visual id block reserved for bounded Normal
+/// staged-fixture actors (`0x0200..=0x02FF`). `0x0001` is the hero and
+/// `0x0100..` is the opening-skill block; this block is disjoint from both.
+pub const NORMAL_ACTOR_VISUAL_BASE: u32 = 0x0200;
+/// Host-local semantic visual id for the bounded `fallen1` Normal actor. Not a
+/// D2R/classic sprite asset identifier or file path.
+pub const FALLEN1_ACTOR_VISUAL_ID: VisualId = VisualId::new(NORMAL_ACTOR_VISUAL_BASE + 0x0001);
+/// Host-local semantic visual id for the bounded `zombie1` Normal actor. Not a
+/// D2R/classic sprite asset identifier or file path.
+pub const ZOMBIE1_ACTOR_VISUAL_ID: VisualId = VisualId::new(NORMAL_ACTOR_VISUAL_BASE + 0x0002);
+/// Host-local bounded Normal actor appearance variant (the mapping version, not
+/// asset frame/variant data).
+pub const NORMAL_ACTOR_VARIANT: u16 = NORMAL_ACTOR_VISUAL_MAPPING_VERSION;
+
+/// Bounded semantic appearance for the only two content-validated Normal actor
+/// kinds (`fallen1`, `zombie1`). Every other kind returns `None` and the caller
+/// rejects it typed; no arbitrary asset id is ever synthesized. This is a
+/// stable versioned host-local semantic mapping, NOT a claim about classic
+/// sprite filenames, atlas coordinates or D2R art.
+pub const fn normal_actor_appearance(kind: MonsterKind) -> Option<Appearance> {
+    match kind {
+        MonsterKind::Fallen1 => Some(Appearance::new(
+            FALLEN1_ACTOR_VISUAL_ID,
+            NORMAL_ACTOR_VARIANT,
+        )),
+        MonsterKind::Zombie1 => Some(Appearance::new(
+            ZOMBIE1_ACTOR_VISUAL_ID,
+            NORMAL_ACTOR_VARIANT,
+        )),
+    }
+}
 
 /// Explicit typed error boundary for read-only conversion and publication
 /// preparation. No variant substitutes a guessed default frame or position.
@@ -70,10 +143,59 @@ pub enum NormalProjectionError {
         key: DomainEntityKey,
     },
     MissingHero,
-    /// The current bounded Normal slice yields no other actor projections; a
-    /// non-hero input is refused explicitly rather than fabricated from
-    /// synthetic `FoeState` ids/distances or legacy stats.
+    /// A non-hero input is not a genuine authoritative
+    /// [`NormalWorldActorProjection`] (for example a synthetic Foe whose
+    /// `normal_world_actor` is `None`). It is refused explicitly rather than
+    /// fabricated into a Normal actor from synthetic `FoeState` ids/distances or
+    /// legacy stats.
     UnsupportedActorProjection {
+        key: DomainEntityKey,
+    },
+    /// The actor projection's raw `MonsterId`, its `FoeId` projection id, its
+    /// payload key and the generation-scoped `GameView::monster_key` linkage do
+    /// not agree. No random or generated identity is ever invented.
+    ActorIdentityMismatch {
+        key: DomainEntityKey,
+    },
+    /// The actor projection and the authoritative read-only world view disagree
+    /// about this actor's identity, position, facing, half health, mode, alive
+    /// state or verified attack timing.
+    ActorViewMismatch {
+        key: DomainEntityKey,
+    },
+    /// Only `fallen1` and `zombie1` have a bounded host semantic visual id; any
+    /// other actor kind is rejected typed rather than assigned an arbitrary id.
+    UnsupportedActorKind {
+        key: DomainEntityKey,
+        kind: MonsterKind,
+    },
+    /// The authoritative actor mode and its raw animation semantic disagree
+    /// (for example an `Attack` animation while the mode is `Normal`, or an
+    /// `Unavailable` animation while the mode is `Attack`). The truthful
+    /// unavailable actor reason is never emitted for an attacking actor.
+    ActorAnimationModeMismatch {
+        key: DomainEntityKey,
+    },
+    /// The actor's animation is typed unavailable for a source reason this
+    /// bounded adapter does not recognize. It fails closed rather than being
+    /// coerced to the hero reason or a guessed pose.
+    ActorAnimationUnavailable {
+        key: DomainEntityKey,
+        reason: NormalWorldAnimationUnavailable,
+    },
+    /// The actor is in verified `Attack` mode. Its source timing (25 fps for the
+    /// current validated rows) does not map to exact integer canonical 30 Hz
+    /// `AnimState` elapsed/duration ticks without rounding, so the adapter
+    /// refuses explicitly instead of guessing fps or inventing elapsed/duration.
+    /// The exact attack timing is preserved here for the next richer stage.
+    UnsupportedActorAttackAnimation {
+        key: DomainEntityKey,
+        timing: NormalActorAttackBoundary,
+    },
+    /// Caller-supplied semantic clip facts named an existing non-hero Normal
+    /// actor. Actor animation is derived only from the authoritative world
+    /// projection in this stage; facts may not overwrite/forge it.
+    AnimationFactsForActor {
         key: DomainEntityKey,
     },
     PositionUnavailable {
@@ -144,7 +266,43 @@ impl fmt::Display for NormalProjectionError {
             Self::MissingHero => f.write_str("authoritative Normal view has no hero projection"),
             Self::UnsupportedActorProjection { key } => write!(
                 f,
-                "Normal slice has no actor projection boundary for non-hero key {key:?}"
+                "non-hero projection key {key:?} carries no genuine authoritative NormalWorldActorProjection"
+            ),
+            Self::ActorIdentityMismatch { key } => write!(
+                f,
+                "actor projection identity for {key:?} does not link to its authoritative actor key"
+            ),
+            Self::ActorViewMismatch { key } => write!(
+                f,
+                "actor projection for {key:?} does not match the authoritative Normal world view"
+            ),
+            Self::UnsupportedActorKind { key, kind } => write!(
+                f,
+                "Normal actor kind {kind:?} at {key:?} has no bounded semantic visual mapping"
+            ),
+            Self::ActorAnimationModeMismatch { key } => write!(
+                f,
+                "Normal actor {key:?} mode and raw animation semantic disagree"
+            ),
+            Self::ActorAnimationUnavailable { key, reason } => write!(
+                f,
+                "Normal actor {key:?} animation unavailable for unsupported reason {reason:?}"
+            ),
+            Self::UnsupportedActorAttackAnimation { key, timing } => write!(
+                f,
+                "Normal actor {key:?} is in verified Attack mode ({:?} frame {}/{} event_fired={}, source fps {}/{}, event frame {}, action clock {}); exact canonical 30 Hz AnimState conversion is not modelled",
+                timing.attack,
+                timing.frame,
+                timing.frames_per_direction,
+                timing.event_fired,
+                timing.fps_numerator,
+                timing.fps_denominator,
+                timing.event_frame,
+                timing.action_clock_units,
+            ),
+            Self::AnimationFactsForActor { key } => write!(
+                f,
+                "caller animation facts for non-hero Normal actor {key:?} are not supported"
             ),
             Self::PositionUnavailable { key, reason } => {
                 write!(f, "position unavailable for {key:?}: {reason}")
@@ -174,14 +332,100 @@ impl fmt::Display for NormalProjectionError {
 
 impl std::error::Error for NormalProjectionError {}
 
-/// Explicit boundary describing additional actor projections available in the
-/// current bounded Normal world.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+/// Exact preserved authoritative attack timing for one Normal actor in verified
+/// `Attack` mode. `frame`/`frames_per_direction`/`event_fired`/`attack` mirror
+/// the world view's semantic animation result; the fps rational, event frame
+/// and action clock come from the public read-only `MonsterDefinition` timing
+/// and `NormalWorldActorView` at this tick (source time is 30,000 units per
+/// second). This carries the exact facts the client `AnimState` contract cannot
+/// yet express without non-canonical tick rounding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NormalActorAttackBoundary {
+    pub attack: AttackMode,
+    pub frame: u32,
+    pub frames_per_direction: u32,
+    pub event_fired: bool,
+    /// Verified source fps rational from the actor's content-bound definition.
+    pub fps_numerator: i64,
+    pub fps_denominator: u64,
+    /// Verified source attack event frame from the definition timing.
+    pub event_frame: u32,
+    /// Authoritative action clock in source time units (30,000 per second).
+    pub action_clock_units: i64,
+}
+
+/// One authoritative Normal world actor cloned into the immutable host actor
+/// boundary (exact Q16.16 position, checked continuous facing, exact half health,
+/// raw mode/animation and preserved attack timing). Cloned from read-only public
+/// simulation views; never mutable world access and never a parallel history.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NormalActorBoundaryActor {
+    /// Generation-scoped domain key linked to the raw `MonsterId` by
+    /// `GameView::monster_key` (no Bevy id, no RNG-generated key).
+    pub key: DomainEntityKey,
+    pub id: MonsterId,
+    pub kind: MonsterKind,
+    /// Exact raw Q16.16 position transported as the client `Position`.
+    pub position: Position,
+    /// Checked continuous `Facing` (no re-normalization/cardinal snap).
+    pub facing: Facing,
+    /// Bounded host-local semantic appearance (`fallen1`/`zombie1` only).
+    pub appearance: Appearance,
+    /// Client animation to present for a live actor in this frame:
+    /// `Unavailable(ActorModeDoesNotDistinguishIdleWalkOrStand)` for source
+    /// `MonsterMode::Normal`. Attacking actors never reach this boundary value:
+    /// they are rejected typed with `UnsupportedActorAttackAnimation`.
+    pub animation: ClientAnimation,
+    /// Exact raw authoritative animation semantic cloned from the world view
+    /// (preserves `Attack` facts for the next richer timing stage).
+    pub source_animation: NormalWorldActorAnimation,
+    pub health_half: u32,
+    pub max_health_half: u32,
+    /// Whether the actor is alive (`health_half > 0`). Dead actors stay in the
+    /// boundary with `alive == false` but are not emitted as live presentation
+    /// entities (their presentation key is retired/tombstoned).
+    pub alive: bool,
+    pub mode: MonsterMode,
+    /// Preserved exact attack timing when `mode` is `Attack`; `None` in plain
+    /// `Normal` mode.
+    pub attack: Option<NormalActorAttackBoundary>,
+    /// Authoritative action clock in source time units (30,000/second).
+    pub action_clock_units: i64,
+    pub cooldown_units: i64,
+    pub chilled_for_units: i64,
+}
+
+/// Grounded boundary for an active bounded Normal staged-fixture world. Actors
+/// are cloned in authoritative ascending `MonsterId` order with the explicit
+/// fixture marker. Authoritative projectiles and gems are counted so their
+/// presence is not hidden, but they are intentionally NOT projected by this
+/// actor-only host stage: this is not a claim of a complete world visual
+/// pipeline.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NormalStagedActorBoundary {
+    pub scenario: NormalWorldScenarioKind,
+    pub staged_fixture: bool,
+    pub opening: NormalFixtureOpening,
+    pub actors: Vec<NormalActorBoundaryActor>,
+    /// Authoritative live projectile count in the world view at this tick;
+    /// projectiles are not yet projected as presentation entities.
+    pub world_projectile_count: usize,
+    /// Authoritative live XP gem count in the world view at this tick; gems are
+    /// not yet projected as presentation entities.
+    pub world_gem_count: usize,
+}
+
+/// Explicit boundary describing the additional Normal-world actor projections
+/// available in the current bounded Normal view.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NormalActorBoundary {
-    /// The verified Normal slice exposes only the hero; no enemy/foe actor
-    /// projection exists yet. Future grounded world actors must extend this
-    /// typed boundary rather than reuse synthetic `FoeState` data.
-    NoActorProjection,
+    /// No active bounded Normal combat world: the legacy movement/opening-hand
+    /// Normal slice exposes only the hero and has no grounded world actors,
+    /// projectiles or gems.
+    NoActiveWorld,
+    /// The bounded staged-fixture Normal world is active with cloned immutable
+    /// authoritative actor values and its explicit fixture marker.
+    StagedFixture(NormalStagedActorBoundary),
 }
 
 /// Captured frame/stream metadata validated from the authoritative `GameView`.
@@ -228,12 +472,15 @@ pub struct NormalInspection {
 ///
 /// The host does not derive animation from movement, attack state, distance,
 /// cooldown or default values. Callers may only pass actual typed semantic clip
-/// facts keyed by an existing authoritative [`DomainEntityKey`]; entries are
-/// validated (`AnimState::validate`, finite/typed fields only) and stored as
+/// facts keyed by an existing authoritative hero [`DomainEntityKey`]; entries
+/// are validated (`AnimState::validate`, finite/typed fields only) and stored as
 /// explicit `ClientAnimation::Known(state)` with the bounded mapping. Absence
 /// of facts keeps the authoritative typed unavailable state; it is never
 /// wrapped into `Known` or an idle pose. Keys not present in the current view
-/// are rejected as [`NormalProjectionError::UnknownAnimationKey`].
+/// are rejected as [`NormalProjectionError::UnknownAnimationKey`]; facts naming
+/// an existing Normal actor are rejected as
+/// [`NormalProjectionError::AnimationFactsForActor`] (actor animation is derived
+/// only from the authoritative actor projection in this stage).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NormalAnimationFacts {
     states: BTreeMap<DomainEntityKey, ClientAnimation>,
@@ -330,9 +577,13 @@ pub fn frame_meta(view: &GameView<'_>) -> Result<NormalFrameMeta, NormalProjecti
 
 /// Convert the authoritative projection inputs to typed read-only inspection.
 ///
-/// Animation is explicitly `Unavailable(AnimationStateNotModelled)`; the hero's
-/// genuine raw world position/facing and verified Normal HUD are mapped. A
-/// synthetic controller is rejected rather than converted.
+/// The hero maps to explicit `Unavailable(HeroAnimationNotModelled)`; each
+/// genuine authoritative Normal staged-fixture actor is mapped through its
+/// exact raw position/facing, bounded `fallen1`/`zombie1` semantic appearance and
+/// truthful typed animation, and cloned into the grounded
+/// [`NormalActorBoundary`]. A synthetic controller is rejected rather than
+/// converted, and a non-hero input without a genuine
+/// `NormalWorldActorProjection` fails typed.
 pub fn inspect_view(view: &GameView<'_>) -> Result<NormalInspection, NormalProjectionError> {
     let meta = frame_meta(view)?;
     let ui = client_ui(view)?;
@@ -342,8 +593,29 @@ pub fn inspect_view(view: &GameView<'_>) -> Result<NormalInspection, NormalProje
         .position(|(key, _)| key.domain() == DomainEntityId::Hero)
         .ok_or(NormalProjectionError::MissingHero)?;
     let (_, hero) = entity_views.remove(hero_index);
-    if let Some((key, _)) = entity_views.first() {
-        return Err(NormalProjectionError::UnsupportedActorProjection { key: *key });
+    // Remaining entity views must correspond exactly to the live actors in the
+    // grounded boundary (dead actors are boundary-only and retracted).
+    let expected_live: BTreeSet<DomainEntityKey> = match &actors {
+        NormalActorBoundary::NoActiveWorld => BTreeSet::new(),
+        NormalActorBoundary::StagedFixture(staged) => staged
+            .actors
+            .iter()
+            .filter(|actor| actor.alive)
+            .map(|actor| actor.key)
+            .collect(),
+    };
+    for (key, _) in &entity_views {
+        if !expected_live.contains(key) {
+            return Err(NormalProjectionError::ActorViewMismatch { key: *key });
+        }
+    }
+    if entity_views.len() != expected_live.len() {
+        let key = expected_live
+            .iter()
+            .find(|key| !entity_views.iter().any(|(present, _)| present == *key))
+            .copied()
+            .unwrap_or(hero.key);
+        return Err(NormalProjectionError::ActorViewMismatch { key });
     }
     let normal = view
         .normal()
@@ -433,7 +705,7 @@ impl<'a> NormalProjectionView<'a> {
     }
 
     pub fn actor_boundary(&self) -> NormalActorBoundary {
-        self.actors
+        self.actors.clone()
     }
 
     /// The authoritative read-only source view this projection borrows from.
@@ -475,10 +747,14 @@ fn collect_entity_views(
     if view.normal().is_none() {
         return Err(NormalProjectionError::MissingNormalState);
     }
+    let fixture = view.normal_staged_fixture();
+    let combat_world = view.normal_world();
     let mut raw_inputs = Vec::new();
     view.visit_entity_projections(&mut |key, input| raw_inputs.push((key, input)));
     let expected_generation = view.generation_id().get();
     let mut entities: BTreeMap<DomainEntityKey, NormalEntityView> = BTreeMap::new();
+    let mut seen_keys: BTreeSet<DomainEntityKey> = BTreeSet::new();
+    let mut actor_entries: Vec<NormalActorBoundaryActor> = Vec::new();
     for (key, input) in raw_inputs {
         if key.generation().get() != expected_generation {
             return Err(NormalProjectionError::StaleEntityGeneration {
@@ -486,27 +762,76 @@ fn collect_entity_views(
                 expected: expected_generation,
             });
         }
-        if entities.contains_key(&key) {
+        if !seen_keys.insert(key) {
             return Err(NormalProjectionError::DuplicateEntityKey { key });
         }
-        let entity = match input {
+        match input {
             EntityProjectionInput::Hero(hero) => {
                 if hero.key != key {
                     return Err(NormalProjectionError::EntityKeyMismatch { key });
                 }
-                convert_hero(key, hero.position, hero.facing, hero.animation, facts)?
+                let entity = convert_hero(key, hero.position, hero.facing, hero.animation, facts)?;
+                entities.insert(key, entity);
             }
-            EntityProjectionInput::Foe(_) => {
-                // Current Normal world produces no foe projections. Never
-                // reinterpret synthetic distance/ids or legacy stats as actor
-                // presentation data; future grounded actors extend this boundary.
-                return Err(NormalProjectionError::UnsupportedActorProjection { key });
+            EntityProjectionInput::Foe(foe) => {
+                let actor = require_actor_projection(key, &foe)?;
+                let actor_entry =
+                    convert_actor(view, fixture.as_ref(), combat_world, key, &foe, actor)?;
+                if actor_entry.alive {
+                    // Live actors publish as presentation entities; dead actors
+                    // stay in the boundary but are retracted (never a forged
+                    // death animation or resurrected authority).
+                    let entity = NormalEntityView {
+                        key,
+                        position: actor_entry.position,
+                        facing: actor_entry.facing,
+                        appearance: actor_entry.appearance,
+                        animation: actor_entry.animation,
+                    };
+                    entities.insert(key, entity);
+                }
+                actor_entries.push(actor_entry);
             }
-        };
-        entities.insert(key, entity);
+        }
     }
+    let actors = match fixture {
+        Some(fixture) => {
+            if actor_entries.len() != fixture.world.actors.len() {
+                let key = fixture
+                    .world
+                    .actors
+                    .get(actor_entries.len())
+                    .map_or_else(|| view.hero_key(), |actor| view.monster_key(actor.id));
+                return Err(NormalProjectionError::ActorViewMismatch { key });
+            }
+            for (entry, world_actor) in actor_entries.iter().zip(fixture.world.actors.iter()) {
+                if entry.id != world_actor.id {
+                    return Err(NormalProjectionError::ActorViewMismatch {
+                        key: view.monster_key(world_actor.id),
+                    });
+                }
+            }
+            NormalActorBoundary::StagedFixture(NormalStagedActorBoundary {
+                scenario: fixture.scenario,
+                staged_fixture: fixture.staged_fixture,
+                opening: fixture.opening,
+                actors: actor_entries,
+                world_projectile_count: fixture.world.projectiles.len(),
+                world_gem_count: fixture.world.gems.len(),
+            })
+        }
+        None => {
+            if let Some(entry) = actor_entries.first() {
+                return Err(NormalProjectionError::ActorViewMismatch { key: entry.key });
+            }
+            NormalActorBoundary::NoActiveWorld
+        }
+    };
     if let Some(facts) = facts {
         for &key in facts.states.keys() {
+            if key.domain() != DomainEntityId::Hero && seen_keys.contains(&key) {
+                return Err(NormalProjectionError::AnimationFactsForActor { key });
+            }
             if !entities.contains_key(&key) {
                 return Err(NormalProjectionError::UnknownAnimationKey { key });
             }
@@ -518,8 +843,181 @@ fn collect_entity_views(
     {
         return Err(NormalProjectionError::MissingHero);
     }
-    let actors = NormalActorBoundary::NoActorProjection;
     Ok((entities.into_iter().collect(), actors))
+}
+
+/// Require the Foe projection input to carry a genuine authoritative
+/// [`NormalWorldActorProjection`]. A synthetic Foe (`normal_world_actor == None`)
+/// is refused explicitly and never converted into a Normal actor.
+fn require_actor_projection(
+    key: DomainEntityKey,
+    foe: &FoeProjectionInput,
+) -> Result<&NormalWorldActorProjection, NormalProjectionError> {
+    foe.normal_world_actor
+        .as_ref()
+        .ok_or(NormalProjectionError::UnsupportedActorProjection { key })
+}
+
+/// Convert one genuine authoritative Normal actor projection into its immutable
+/// boundary entry (or a typed rejection). Every field is cloned/copied from the
+/// read-only `GameView` public views; nothing is inferred, re-normalized or
+/// fabricated.
+fn convert_actor(
+    view: &GameView<'_>,
+    fixture: Option<&NormalStagedFixtureProjection>,
+    combat_world: Option<&d2s_sim::normal_world::NormalCombatWorld>,
+    key: DomainEntityKey,
+    foe: &FoeProjectionInput,
+    actor: &NormalWorldActorProjection,
+) -> Result<NormalActorBoundaryActor, NormalProjectionError> {
+    if foe.key != key || actor.key != key {
+        return Err(NormalProjectionError::EntityKeyMismatch { key });
+    }
+    if foe.id.get() != actor.id.get() || view.monster_key(actor.id) != key {
+        return Err(NormalProjectionError::ActorIdentityMismatch { key });
+    }
+    let Some(fixture) = fixture else {
+        // A genuine actor projection cannot exist without an active bounded
+        // world; fail closed instead of inventing one.
+        return Err(NormalProjectionError::ActorViewMismatch { key });
+    };
+    let Some(world_actor) = fixture
+        .world
+        .actors
+        .iter()
+        .find(|candidate| candidate.id == actor.id)
+    else {
+        return Err(NormalProjectionError::ActorViewMismatch { key });
+    };
+    if world_actor.kind != actor.kind
+        || world_actor.position != actor.position
+        || world_actor.facing != actor.facing
+        || world_actor.health_half != actor.health_half
+        || world_actor.max_health_half != actor.max_health_half
+        || world_actor.mode != actor.mode
+        || world_actor.animation != actor.animation
+        || world_actor.alive != (actor.health_half > 0)
+    {
+        return Err(NormalProjectionError::ActorViewMismatch { key });
+    }
+    let appearance =
+        normal_actor_appearance(actor.kind).ok_or(NormalProjectionError::UnsupportedActorKind {
+            key,
+            kind: actor.kind,
+        })?;
+    let position = Position::from_raw(actor.position.x.raw(), actor.position.y.raw());
+    let facing = {
+        let (x_raw, y_raw) = actor.facing.raw_components();
+        Facing::from_fixed(FixedCoord::from_raw(x_raw), FixedCoord::from_raw(y_raw))
+            .map_err(|error| NormalProjectionError::InvalidFacing { key, error })?
+    };
+    let (animation, attack) = match &actor.animation {
+        NormalWorldActorAnimation::Unavailable { reason } => {
+            if !actor.mode.is_normal() {
+                return Err(NormalProjectionError::ActorAnimationModeMismatch { key });
+            }
+            let animation = map_actor_unavailable_reason(key, *reason)?;
+            (animation, None)
+        }
+        NormalWorldActorAnimation::Attack {
+            attack,
+            frame,
+            frames_per_direction,
+            event_fired,
+        } => {
+            match actor.mode {
+                MonsterMode::Attack {
+                    attack: mode_attack,
+                    event_fired: mode_event,
+                } if mode_attack == *attack && mode_event == *event_fired => {}
+                _ => return Err(NormalProjectionError::ActorAnimationModeMismatch { key }),
+            }
+            // Preserve the exact verified source timing (definition fps/event
+            // frame and read-only world action clock) without discarding it and
+            // without rounding it into a fabricated canonical AnimState.
+            let timing = actor_attack_timing(
+                combat_world,
+                key,
+                actor.id,
+                *attack,
+                *frame,
+                *frames_per_direction,
+                *event_fired,
+                world_actor,
+            )?;
+            return Err(NormalProjectionError::UnsupportedActorAttackAnimation { key, timing });
+        }
+    };
+    Ok(NormalActorBoundaryActor {
+        key,
+        id: actor.id,
+        kind: actor.kind,
+        position,
+        facing,
+        appearance,
+        animation,
+        source_animation: actor.animation.clone(),
+        health_half: actor.health_half,
+        max_health_half: actor.max_health_half,
+        alive: world_actor.alive,
+        mode: actor.mode,
+        attack,
+        action_clock_units: world_actor.action_clock_units,
+        cooldown_units: world_actor.cooldown_units,
+        chilled_for_units: world_actor.chilled_for_units,
+    })
+}
+
+/// Map one raw Normal actor unavailable reason to the typed client unavailable
+/// state. Only the truthful source `Normal` mode reason maps; an unrecognized
+/// future source reason fails closed with the actor-specific error variant (it
+/// is never mapped to the hero reason or a guessed pose).
+fn map_actor_unavailable_reason(
+    key: DomainEntityKey,
+    reason: NormalWorldAnimationUnavailable,
+) -> Result<ClientAnimation, NormalProjectionError> {
+    match reason {
+        NormalWorldAnimationUnavailable::NormalModeDoesNotDistinguishIdleWalkOrStand => {
+            Ok(ClientAnimation::Unavailable(
+                AnimationUnavailable::ActorModeDoesNotDistinguishIdleWalkOrStand,
+            ))
+        }
+        // The source enum is currently closed with the single truthful Normal
+        // reason above; a future source reason must fail closed typed here.
+        #[allow(unreachable_patterns)]
+        other => Err(NormalProjectionError::ActorAnimationUnavailable { key, reason: other }),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn actor_attack_timing(
+    combat_world: Option<&d2s_sim::normal_world::NormalCombatWorld>,
+    key: DomainEntityKey,
+    id: MonsterId,
+    attack: AttackMode,
+    frame: u32,
+    frames_per_direction: u32,
+    event_fired: bool,
+    world_actor: &NormalWorldActorView,
+) -> Result<NormalActorAttackBoundary, NormalProjectionError> {
+    let world = combat_world.ok_or(NormalProjectionError::ActorViewMismatch { key })?;
+    let monster = world
+        .actor(id)
+        .ok_or(NormalProjectionError::ActorViewMismatch { key })?;
+    let timing = monster.definition().attack_timing(attack);
+    if timing.frames_per_direction() != frames_per_direction {
+        return Err(NormalProjectionError::ActorViewMismatch { key });
+    }
+    Ok(NormalActorAttackBoundary {
+        attack,
+        frame,
+        frames_per_direction,
+        event_fired,
+        fps_numerator: timing.fps_numerator(),
+        fps_denominator: timing.fps_denominator(),
+        event_frame: timing.event_frame(),
+        action_clock_units: world_actor.action_clock_units,
+    })
 }
 
 fn convert_hero(
@@ -624,5 +1122,84 @@ fn require_ui_field<T: Copy>(
             field: name,
             reason,
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use d2s_sim::ids::FoeId;
+    use d2s_sim::synthetic::Health;
+
+    #[test]
+    fn actor_visual_mapping_is_bounded_to_fallen1_and_zombie1() {
+        assert_eq!(NORMAL_ACTOR_VISUAL_MAPPING_VERSION, 1);
+        assert_eq!(NORMAL_ACTOR_VARIANT, 1);
+        let fallen = normal_actor_appearance(MonsterKind::Fallen1).unwrap();
+        let zombie = normal_actor_appearance(MonsterKind::Zombie1).unwrap();
+        assert_eq!(fallen, Appearance::new(VisualId::new(0x0201), 1));
+        assert_eq!(zombie, Appearance::new(VisualId::new(0x0202), 1));
+        // Disjoint from the hero (0x0001) and opening-skill (0x0100+) blocks.
+        for appearance in [fallen, zombie] {
+            assert!(appearance.visual.get() >= NORMAL_ACTOR_VISUAL_BASE);
+            assert!(appearance.visual.get() < NORMAL_ACTOR_VISUAL_BASE + 0x0100);
+            assert_ne!(appearance.visual, HERO_VISUAL_ID);
+            for skill in [
+                OpeningSkill::FireBolt,
+                OpeningSkill::ChargedBolt,
+                OpeningSkill::IceBolt,
+            ] {
+                assert_ne!(appearance.visual, opening_skill_visual_id(skill));
+            }
+        }
+        assert_ne!(fallen.visual, zombie.visual);
+    }
+
+    #[test]
+    fn normal_mode_unavailable_reason_maps_only_to_actor_reason() {
+        let key = DomainEntityKey::new(
+            d2s_sim::GenerationId::new(1),
+            DomainEntityId::Foe(FoeId::new(1)),
+        );
+        let mapped = map_actor_unavailable_reason(
+            key,
+            NormalWorldAnimationUnavailable::NormalModeDoesNotDistinguishIdleWalkOrStand,
+        )
+        .unwrap();
+        assert_eq!(
+            mapped,
+            ClientAnimation::Unavailable(
+                AnimationUnavailable::ActorModeDoesNotDistinguishIdleWalkOrStand
+            )
+        );
+        assert_ne!(
+            mapped,
+            ClientAnimation::Unavailable(AnimationUnavailable::HeroAnimationNotModelled)
+        );
+    }
+
+    #[test]
+    fn synthetic_foe_without_normal_world_actor_is_rejected_typed() {
+        let key = DomainEntityKey::new(
+            d2s_sim::GenerationId::new(3),
+            DomainEntityId::Foe(FoeId::new(3)),
+        );
+        let synthetic_foe = FoeProjectionInput {
+            key,
+            id: FoeId::new(3),
+            health: Health::full(5).unwrap(),
+            distance: 10,
+            target_eligible: true,
+            position: ProjectionField::Unavailable(ProjectionUnavailable::PositionNotModelled),
+            facing: ProjectionField::Unavailable(ProjectionUnavailable::FacingNotModelled),
+            animation: ProjectionField::Unavailable(
+                ProjectionUnavailable::AnimationStateNotModelled,
+            ),
+            normal_world_actor: None,
+        };
+        assert_eq!(
+            require_actor_projection(key, &synthetic_foe).unwrap_err(),
+            NormalProjectionError::UnsupportedActorProjection { key }
+        );
     }
 }

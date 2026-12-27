@@ -438,16 +438,19 @@ impl NormalController {
     }
 
     /// Typed read-only inspection of the current Normal view. Available even
-    /// when animation profile facts are absent: animation stays explicitly
-    /// `Unavailable(AnimationStateNotModelled)` and other actors stay at the
-    /// explicit `NoActorProjection` boundary.
+    /// when animation profile facts are absent: hero animation stays explicitly
+    /// `ClientAnimation::Unavailable(HeroAnimationNotModelled)`. Bounded staged
+    /// actors retain exact positions/facings and source timing in the actor
+    /// boundary; synthetic Foe input and unsupported timing fail explicitly.
     pub fn inspect(&self) -> Result<NormalInspection, NormalHostError> {
         inspect_view(&self.game.view()).map_err(NormalHostError::Projection)
     }
 
     /// Explicit boundary for additional Normal-world actor projections.
-    /// Currently always `NoActorProjection` (or a typed projection error if a
-    /// non-hero input were present); never fabricated foe ids/stats.
+    /// Hero-only flow returns `NoActiveWorld`; a bounded staged fixture returns
+    /// its authoritative actor/timing data with `StagedFixture`. Projectile and
+    /// gem counts are exposed without claiming corresponding visual entities.
+    /// No synthetic foe identity, animation or save/resume support is inferred.
     pub fn actor_boundary(&self) -> Result<NormalActorBoundary, NormalHostError> {
         Ok(self.inspect()?.actors)
     }

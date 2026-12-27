@@ -9,6 +9,7 @@
 use std::sync::{Arc, OnceLock};
 
 use d2s_client_api as api;
+use d2s_content::normal_runtime::{ValidatedNormalContentBundle, normal_static_content};
 use d2s_content::{
     ContentManifest, ImportOptions, MemoryInputProvider, REFERENCE_BUILD, REFERENCE_COMMIT,
     REFERENCE_KIT_ID, REFERENCE_KIT_SHA256, REFERENCE_PRODUCT, import_content_text, sha256_hex,
@@ -20,8 +21,16 @@ use d2s_host::{
     opening_skill_description_text_id, opening_skill_title_text_id, opening_skill_visual_id,
 };
 use d2s_sim as sim;
-use d2s_sim::game::{GameInit, GameModeKind, NormalGameInit, NormalUnsupportedMechanism};
+use d2s_sim::game::{
+    GameInit, GameModeKind, NormalFixtureOpening, NormalGameInit, NormalStagedFixture,
+    NormalUnsupportedMechanism,
+};
+use d2s_sim::monster::{MonsterId, MonsterKind, MonsterMode};
 use d2s_sim::movement::HERO_SPEED_PER_TICK_RAW;
+use d2s_sim::normal_world::{
+    NormalWorldActorAnimation, NormalWorldAnimationUnavailable, NormalWorldScenarioKind,
+    StagedSpawnRequest,
+};
 
 const BASE_ATTR_URI: &str = "test/wiki/attributes/index.html";
 const BASE_SKILLS_URI: &str = "test/wiki/skill-systems/index.html";
@@ -485,10 +494,10 @@ fn inspect_converts_authoritative_normal_hero_position_and_facing_exactly() {
         inspection.hero.animation,
         api::ClientAnimation::Unavailable(api::AnimationUnavailable::HeroAnimationNotModelled)
     );
-    assert_eq!(inspection.actors, NormalActorBoundary::NoActorProjection);
+    assert_eq!(inspection.actors, NormalActorBoundary::NoActiveWorld);
     assert_eq!(
         host.actor_boundary().unwrap(),
-        NormalActorBoundary::NoActorProjection
+        NormalActorBoundary::NoActiveWorld
     );
     assert_eq!(inspection.scope, NORMAL_SLICE_SCOPE);
     assert_eq!(inspection.profile.max_life, 80);
@@ -527,10 +536,7 @@ fn inspect_converts_authoritative_normal_hero_position_and_facing_exactly() {
     let facts = hero_facts(&host);
     let view = NormalProjectionView::try_new(host.view(), &facts).unwrap();
     assert_eq!(view.meta(), meta);
-    assert_eq!(
-        view.actor_boundary(),
-        NormalActorBoundary::NoActorProjection
-    );
+    assert_eq!(view.actor_boundary(), NormalActorBoundary::NoActiveWorld);
     assert_eq!(view.entities().len(), 1);
     assert_eq!(view.entities()[0].0, host.view().hero_key());
     assert_eq!(view.entities()[0].1.position, api::Position::from_raw(0, 0));
@@ -2674,5 +2680,764 @@ fn semantic_ids_are_stable_host_contract_values() {
     assert_eq!(
         opening_skill_description_text_id(sim::OpeningSkill::IceBolt),
         api::UiTextId::new(0x0203)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Grounded Normal staged-fixture actor projection (real public staged world)
+// ---------------------------------------------------------------------------
+
+fn normal_runtime() -> &'static ValidatedNormalContentBundle {
+    static RUNTIME: OnceLock<ValidatedNormalContentBundle> = OnceLock::new();
+    RUNTIME.get_or_init(|| {
+        normal_static_content().expect("compiled-in verified normal-runtime bundle")
+    })
+}
+
+fn staged_point(x: i32, y: i32) -> sim::projection::WorldPosition {
+    sim::projection::WorldPosition::from_units(x, y).expect("bounded staged point")
+}
+
+fn staged_spawn(
+    id: u32,
+    kind: MonsterKind,
+    x: i32,
+    y: i32,
+    facing: sim::projection::WorldFacing,
+) -> StagedSpawnRequest {
+    StagedSpawnRequest::new(MonsterId::new(id), kind, staged_point(x, y), facing)
+}
+
+fn staged_controller(
+    content: &ValidatedNormalContentBundle,
+    seed: u32,
+    generation: u32,
+    fixture: NormalStagedFixture,
+) -> NormalController {
+    let game = sim::Game::new_normal_staged(
+        NormalGameInit::new(
+            session(42),
+            sim::GenerationId::new(generation),
+            sim::RunSeed::new(seed),
+        ),
+        content.base_manifest(),
+        content.opening_manifest(),
+        content.encounter_manifest(),
+        fixture,
+    )
+    .expect("staged Normal game constructs from verified manifests");
+    NormalController::from_game(game).expect("fresh staged Normal host")
+}
+
+fn raw_position_units(x: i32, y: i32) -> api::Position {
+    api::Position::from_raw(x * 65_536, y * 65_536)
+}
+
+fn raw_facing(x: i32, y: i32) -> api::Facing {
+    api::Facing::from_fixed(api::FixedCoord::from_raw(x), api::FixedCoord::from_raw(y))
+        .expect("bounded facing")
+}
+
+#[test]
+fn staged_normal_world_actors_project_authoritatively() {
+    let content = normal_runtime();
+    // Spawn order is deliberately reversed (id 2 first) to prove the boundary
+    // and presentation order use the authoritative ascending raw MonsterId order.
+    let spawns = vec![
+        staged_spawn(
+            2,
+            MonsterKind::Zombie1,
+            0,
+            35,
+            sim::projection::WorldFacing::NORTH,
+        ),
+        staged_spawn(
+            1,
+            MonsterKind::Fallen1,
+            0,
+            30,
+            sim::projection::WorldFacing::WEST,
+        ),
+    ];
+    let mut host = staged_controller(
+        content,
+        0x1234_5678,
+        3,
+        NormalStagedFixture::pinned_opening(sim::OpeningSkill::FireBolt, spawns),
+    );
+
+    // Public authoritative facts: Normal mode, real staged world, no synthetic FoeState.
+    assert_eq!(host.view().mode(), GameModeKind::Normal);
+    assert!(host.view().normal_world().is_some());
+    assert!(host.view().foes().next().is_none());
+    let fixture = host
+        .view()
+        .normal_staged_fixture()
+        .expect("staged fixture marker");
+    assert_eq!(fixture.scenario, NormalWorldScenarioKind::StagedFixture);
+    assert!(fixture.staged_fixture);
+    assert_eq!(
+        fixture.opening,
+        NormalFixtureOpening::PinnedOpeningSkill(sim::OpeningSkill::FireBolt)
+    );
+    assert_eq!(fixture.world.actors.len(), 2);
+    assert_eq!(host.view().gameplay_draws(), 0);
+
+    let generation = sim::GenerationId::new(3);
+    let key1 = host.view().monster_key(MonsterId::new(1));
+    let key2 = host.view().monster_key(MonsterId::new(2));
+    assert_eq!(
+        key1,
+        sim::DomainEntityKey::new(generation, sim::DomainEntityId::Foe(sim::FoeId::new(1)))
+    );
+    assert_eq!(
+        key2,
+        sim::DomainEntityKey::new(generation, sim::DomainEntityId::Foe(sim::FoeId::new(2)))
+    );
+    assert_eq!(host.view().hero_key().generation(), generation);
+
+    let save_before = host.export_save().unwrap();
+    let rng_before = host.view().rng_snapshots();
+    let hero_position_before = authoritative_position(&host);
+    let empty = NormalAnimationFacts::new();
+
+    let inspection = host.inspect().unwrap();
+    assert_eq!(inspection.meta.generation, client_generation(3));
+    assert_eq!(inspection.hero.key, host.view().hero_key());
+    assert_eq!(inspection.hero.position, api::Position::from_raw(0, 0));
+    assert_eq!(inspection.hero.facing, api::Facing::EAST);
+    assert_eq!(
+        inspection.hero.animation,
+        api::ClientAnimation::Unavailable(api::AnimationUnavailable::HeroAnimationNotModelled)
+    );
+    let NormalActorBoundary::StagedFixture(staged) = &inspection.actors else {
+        panic!("staged world must expose the grounded staged actor boundary");
+    };
+    assert_eq!(staged.scenario, NormalWorldScenarioKind::StagedFixture);
+    assert!(staged.staged_fixture);
+    assert_eq!(
+        staged.opening,
+        NormalFixtureOpening::PinnedOpeningSkill(sim::OpeningSkill::FireBolt)
+    );
+    assert_eq!(staged.world_projectile_count, 0);
+    assert_eq!(staged.world_gem_count, 0);
+    assert_eq!(staged.actors.len(), 2);
+    assert_eq!(staged.actors[0].id, MonsterId::new(1));
+    assert_eq!(staged.actors[1].id, MonsterId::new(2));
+
+    let fallen = &staged.actors[0];
+    assert_eq!(fallen.key, key1);
+    assert_eq!(fallen.kind, MonsterKind::Fallen1);
+    assert_eq!(fallen.position, raw_position_units(0, 30));
+    assert_eq!(fallen.facing, raw_facing(-65_536, 0));
+    assert_eq!(
+        fallen.appearance,
+        api::Appearance::new(api::VisualId::new(0x0201), 1)
+    );
+    assert_eq!(
+        fallen.animation,
+        api::ClientAnimation::Unavailable(
+            api::AnimationUnavailable::ActorModeDoesNotDistinguishIdleWalkOrStand
+        )
+    );
+    assert_ne!(
+        fallen.animation,
+        api::ClientAnimation::Unavailable(api::AnimationUnavailable::HeroAnimationNotModelled)
+    );
+    assert_ne!(
+        inspection.hero.animation,
+        api::ClientAnimation::Unavailable(
+            api::AnimationUnavailable::ActorModeDoesNotDistinguishIdleWalkOrStand
+        )
+    );
+    assert_eq!(
+        fallen.source_animation,
+        NormalWorldActorAnimation::Unavailable {
+            reason: NormalWorldAnimationUnavailable::NormalModeDoesNotDistinguishIdleWalkOrStand
+        }
+    );
+    assert_eq!(fallen.health_half, 20);
+    assert_eq!(fallen.max_health_half, 20);
+    assert!(fallen.alive);
+    assert_eq!(fallen.mode, MonsterMode::Normal);
+    assert!(fallen.attack.is_none());
+    assert_eq!(fallen.action_clock_units, 0);
+    assert_eq!(fallen.cooldown_units, 0);
+    assert_eq!(fallen.chilled_for_units, 0);
+
+    let zombie = &staged.actors[1];
+    assert_eq!(zombie.key, key2);
+    assert_eq!(zombie.kind, MonsterKind::Zombie1);
+    assert_eq!(zombie.position, raw_position_units(0, 35));
+    assert_eq!(zombie.facing, raw_facing(0, -65_536));
+    assert_eq!(
+        zombie.appearance,
+        api::Appearance::new(api::VisualId::new(0x0202), 1)
+    );
+    assert_eq!(
+        zombie.animation,
+        api::ClientAnimation::Unavailable(
+            api::AnimationUnavailable::ActorModeDoesNotDistinguishIdleWalkOrStand
+        )
+    );
+    assert_eq!(zombie.health_half, 76);
+    assert_eq!(zombie.max_health_half, 76);
+    assert!(zombie.alive);
+    assert_eq!(zombie.mode, MonsterMode::Normal);
+    assert!(zombie.attack.is_none());
+    assert_eq!(zombie.action_clock_units, 0);
+
+    // The boundary values mirror the authoritative world view exactly.
+    let authoritative_view = host.view();
+    let world = authoritative_view.normal_world().unwrap();
+    assert_eq!(world.actors()[0].position(), staged_point(0, 30));
+    assert_eq!(
+        world.actors()[0].facing(),
+        sim::projection::WorldFacing::WEST
+    );
+    assert_eq!(
+        (
+            world.actors()[0].health().current(),
+            world.actors()[0].health().max()
+        ),
+        (20, 20)
+    );
+    assert_eq!(world.actors()[1].position(), staged_point(0, 35));
+    assert_eq!(
+        world.actors()[1].facing(),
+        sim::projection::WorldFacing::NORTH
+    );
+    assert_eq!(
+        (
+            world.actors()[1].health().current(),
+            world.actors()[1].health().max()
+        ),
+        (76, 76)
+    );
+
+    assert_eq!(inspect_view(&host.view()).unwrap(), inspection);
+    assert_eq!(host.actor_boundary().unwrap(), inspection.actors);
+
+    // Typed projection view: hero first then actors in ascending domain key order.
+    let projection = NormalProjectionView::try_new(host.view(), &empty).unwrap();
+    assert_eq!(projection.actor_boundary(), inspection.actors);
+    assert_eq!(projection.entities().len(), 3);
+    assert_eq!(projection.entities()[0].0, host.view().hero_key());
+    assert_eq!(projection.entities()[1].0, key1);
+    assert_eq!(projection.entities()[2].0, key2);
+    assert_eq!(
+        projection.entities()[0].1.position,
+        api::Position::from_raw(0, 0)
+    );
+    assert_eq!(projection.entities()[0].1.facing, api::Facing::EAST);
+    assert_eq!(projection.entities()[0].1.visual, HERO_VISUAL_ID);
+    assert_eq!(projection.entities()[0].1.variant, HERO_VARIANT);
+    assert_eq!(
+        projection.entities()[0].1.animation,
+        inspection.hero.animation
+    );
+    assert_eq!(
+        projection.entities()[1].1.position,
+        raw_position_units(0, 30)
+    );
+    assert_eq!(projection.entities()[1].1.facing, raw_facing(-65_536, 0));
+    assert_eq!(
+        projection.entities()[1].1.visual,
+        api::VisualId::new(0x0201)
+    );
+    assert_eq!(projection.entities()[1].1.variant, 1);
+    assert_eq!(projection.entities()[1].1.animation, fallen.animation);
+    assert_eq!(
+        projection.entities()[2].1.position,
+        raw_position_units(0, 35)
+    );
+    assert_eq!(projection.entities()[2].1.facing, raw_facing(0, -65_536));
+    assert_eq!(
+        projection.entities()[2].1.visual,
+        api::VisualId::new(0x0202)
+    );
+    assert_eq!(projection.entities()[2].1.variant, 1);
+    assert_eq!(projection.entities()[2].1.animation, zombie.animation);
+
+    // Concrete frame publication: keyframe with hero + both actors, exact slots.
+    let first_frame = host.publish_frame(&empty).unwrap();
+    assert!(first_frame.is_keyframe());
+    assert_eq!(
+        api::validate_header_shape(first_frame.header(), true),
+        Ok(())
+    );
+    let api::FrameBody::Keyframe(keyframe) = first_frame.body() else {
+        panic!("expected keyframe");
+    };
+    assert_eq!(
+        api::validate_keyframe_shape(first_frame.header(), keyframe),
+        Ok(())
+    );
+    assert_eq!(keyframe.entities.len(), 3);
+    let hero_id = api::PresentationEntityId::new(0, client_generation(3));
+    let fallen_id = api::PresentationEntityId::new(1, client_generation(3));
+    let zombie_id = api::PresentationEntityId::new(2, client_generation(3));
+    assert_eq!(keyframe.entities[0].id, hero_id);
+    assert_eq!(keyframe.entities[1].id, fallen_id);
+    assert_eq!(keyframe.entities[2].id, zombie_id);
+    assert_eq!(keyframe.entities[0].position, api::Position::from_raw(0, 0));
+    assert_eq!(keyframe.entities[0].facing, api::Facing::EAST);
+    assert_eq!(keyframe.entities[0].appearance, _hero_appearance());
+    assert_eq!(
+        keyframe.entities[0].animation,
+        api::ClientAnimation::Unavailable(api::AnimationUnavailable::HeroAnimationNotModelled)
+    );
+    assert_eq!(keyframe.entities[1].position, raw_position_units(0, 30));
+    assert_eq!(keyframe.entities[1].facing, raw_facing(-65_536, 0));
+    assert_eq!(
+        keyframe.entities[1].appearance,
+        api::Appearance::new(api::VisualId::new(0x0201), 1)
+    );
+    assert_eq!(
+        keyframe.entities[1].animation,
+        api::ClientAnimation::Unavailable(
+            api::AnimationUnavailable::ActorModeDoesNotDistinguishIdleWalkOrStand
+        )
+    );
+    assert_eq!(keyframe.entities[2].position, raw_position_units(0, 35));
+    assert_eq!(keyframe.entities[2].facing, raw_facing(0, -65_536));
+    assert_eq!(
+        keyframe.entities[2].appearance,
+        api::Appearance::new(api::VisualId::new(0x0202), 1)
+    );
+    assert_eq!(
+        keyframe.entities[2].animation,
+        api::ClientAnimation::Unavailable(
+            api::AnimationUnavailable::ActorModeDoesNotDistinguishIdleWalkOrStand
+        )
+    );
+    assert!(keyframe.cosmetic_events.is_empty());
+    assert_eq!(keyframe.ui.revision, 1);
+    let mut cursor = api::FrameCursor::new();
+    let receipt = cursor.apply(first_frame.clone()).unwrap();
+    assert_eq!(receipt.outcome, api::ApplyOutcome::KeyframeApplied);
+    assert_eq!(cursor.snapshot().unwrap().seq, 1);
+
+    // Publication and inspection never mutate authority, RNG or selection state.
+    assert_same_save(&host.export_save().unwrap(), &save_before);
+    assert_eq!(host.view().rng_snapshots(), rng_before);
+    assert_eq!(host.view().gameplay_draws(), 0);
+    assert_eq!(authoritative_position(&host), hero_position_before);
+    assert_eq!(host.view().ui_revision().get(), 1);
+
+    // Hero semantic clip facts still override the hero only.
+    let hero_only = hero_facts(&host);
+    let idle = api::AnimState::new(api::AnimSemantic::Idle, 0, 1, 0, Some(30));
+    let second = host.publish_frame(&hero_only).unwrap();
+    assert_eq!(second.snapshot().seq, 2);
+    let api::FrameBody::Delta(delta) = second.body() else {
+        panic!("expected hero animation delta");
+    };
+    assert_eq!(api::validate_delta_shape(second.header(), delta), Ok(()));
+    assert!(delta.spawns.is_empty());
+    assert!(delta.retired.is_empty());
+    assert_eq!(delta.updates.len(), 1);
+    assert_eq!(delta.updates[0].id, hero_id);
+    assert_eq!(
+        delta.updates[0].animation,
+        Some(api::ClientAnimation::Known(idle))
+    );
+    assert!(delta.updates.iter().all(|update| update.id == hero_id));
+    let receipt = cursor.apply(second).unwrap();
+    assert_eq!(receipt.outcome, api::ApplyOutcome::DeltaApplied);
+
+    // Facts naming an existing non-hero actor are rejected typed and never
+    // overwrite the hero or invent a position/animation for the actor.
+    let mut actor_facts = NormalAnimationFacts::new();
+    actor_facts.insert(key1, idle).unwrap();
+    assert_eq!(
+        NormalProjectionView::try_new(host.view(), &actor_facts).unwrap_err(),
+        NormalProjectionError::AnimationFactsForActor { key: key1 }
+    );
+    let error = host.publish_frame(&actor_facts).unwrap_err();
+    assert_eq!(
+        error,
+        NormalHostError::Projection(NormalProjectionError::AnimationFactsForActor { key: key1 })
+    );
+    assert_eq!(host.publisher().history_len(), 2);
+    assert_eq!(host.publisher().next_sequence().unwrap(), 3);
+
+    // Facts naming a non-existent NPC key remain explicit unknown-key errors.
+    let absent_npc =
+        sim::DomainEntityKey::new(generation, sim::DomainEntityId::Foe(sim::FoeId::new(9)));
+    let mut npc_facts = NormalAnimationFacts::new();
+    npc_facts.insert(absent_npc, idle).unwrap();
+    assert_eq!(
+        host.publish_frame(&npc_facts).unwrap_err(),
+        NormalHostError::Projection(NormalProjectionError::UnknownAnimationKey { key: absent_npc })
+    );
+    assert_eq!(host.publisher().history_len(), 2);
+    let inspection_after_facts = host.inspect().unwrap();
+    assert_eq!(
+        inspection_after_facts.hero.position,
+        api::Position::from_raw(0, 0)
+    );
+    assert_eq!(inspection_after_facts.actors, inspection.actors);
+    assert_same_save(&host.export_save().unwrap(), &save_before);
+
+    // Current host save-bundle boundary accepts only the hero live mapping; with
+    // live actor keys the export fails typed without mutating anything.
+    let hero_key = host.view().hero_key();
+    let expected_live_boundary = NormalHostError::AdditionalLiveKey {
+        expected: hero_key,
+        found: key1,
+    };
+    assert_eq!(
+        host.export_presentation_checkpoint().unwrap_err(),
+        expected_live_boundary.clone()
+    );
+    assert_eq!(
+        host.export_save_bundle().unwrap_err(),
+        expected_live_boundary
+    );
+    assert_same_save(&host.export_save().unwrap(), &save_before);
+
+    // Authoritative staged save/restore keeps generation-scoped actor identity
+    // and presentation values (fresh tick-0 controller reproduces the keyframe).
+    let restored_game = sim::Game::load_normal_staged_save(
+        save_before.clone(),
+        content.base_manifest(),
+        content.opening_manifest(),
+        content.encounter_manifest(),
+    )
+    .expect("verified staged save restores");
+    assert_eq!(restored_game.view().generation_id(), generation);
+    assert_eq!(restored_game.view().monster_key(MonsterId::new(1)), key1);
+    assert_eq!(restored_game.view().monster_key(MonsterId::new(2)), key2);
+    assert_eq!(inspect_view(&restored_game.view()).unwrap(), inspection);
+    let mut restored_host = NormalController::from_game(restored_game).unwrap();
+    let restored_first = restored_host.publish_frame(&empty).unwrap();
+    assert!(restored_first.is_keyframe());
+    assert_eq!(restored_first.snapshot().seq, 1);
+    assert_eq!(restored_first.digest(), first_frame.digest());
+    assert_eq!(restored_first.body(), first_frame.body());
+
+    // The legacy world-less Normal loader explicitly rejects staged saves.
+    let load_error = sim::Game::load_normal_save(
+        save_before.clone(),
+        content.base_manifest(),
+        content.opening_manifest(),
+    )
+    .unwrap_err();
+    assert_eq!(
+        load_error,
+        sim::SaveError::InvalidPayload {
+            reason: "normal world save requires load_normal_staged_save with the verified encounter manifest"
+        }
+    );
+}
+
+#[test]
+fn staged_normal_world_actor_frames_retract_dead_actor_and_preserve_tombstone() {
+    let content = normal_runtime();
+    let spawns = vec![staged_spawn(
+        1,
+        MonsterKind::Fallen1,
+        100,
+        0,
+        sim::projection::WorldFacing::WEST,
+    )];
+    let mut host = staged_controller(
+        content,
+        0x1234_5678,
+        0,
+        NormalStagedFixture::pinned_opening(sim::OpeningSkill::FireBolt, spawns),
+    );
+    let empty = NormalAnimationFacts::new();
+    let key1 = host.view().monster_key(MonsterId::new(1));
+    let hero_key = host.view().hero_key();
+
+    let first = host.publish_frame(&empty).unwrap();
+    let api::FrameBody::Keyframe(keyframe) = first.body() else {
+        panic!("expected initial keyframe");
+    };
+    assert_eq!(keyframe.entities.len(), 2);
+    let hero_id = api::PresentationEntityId::new(0, client_generation(0));
+    let fallen_id = api::PresentationEntityId::new(1, client_generation(0));
+    assert_eq!(keyframe.entities[0].id, hero_id);
+    assert_eq!(keyframe.entities[1].id, fallen_id);
+    let mut cursor = api::FrameCursor::new();
+    cursor.apply(first.clone()).unwrap();
+
+    // Step the real authoritative game until the Fallen dies from Fire Bolt.
+    let mut dead = false;
+    for _ in 0..40 {
+        let report = step_stepped(&mut host);
+        let fixture = host.view().normal_staged_fixture().expect("active world");
+        let actor = &fixture.world.actors[0];
+        assert_eq!(
+            actor.mode,
+            MonsterMode::Normal,
+            "Fallen must die before reaching melee range (tick {})",
+            report.tick.get()
+        );
+        if !actor.alive {
+            assert_eq!(actor.health_half, 0);
+            dead = true;
+            break;
+        }
+    }
+    assert!(dead, "the pinned Fire Bolt must kill the Fallen");
+    assert!(host.view().normal_world().unwrap().hero_health().is_alive());
+
+    // Boundary keeps the dead authoritative actor (alive=false, zero half health)
+    // and reports the spawned gem without projecting it; live entities include
+    // only the hero plus living actors (none here).
+    let inspection = host.inspect().unwrap();
+    let NormalActorBoundary::StagedFixture(staged) = &inspection.actors else {
+        panic!("staged boundary expected");
+    };
+    assert_eq!(staged.actors.len(), 1);
+    assert_eq!(staged.actors[0].key, key1);
+    assert!(!staged.actors[0].alive);
+    assert_eq!(staged.actors[0].health_half, 0);
+    assert_eq!(staged.actors[0].max_health_half, 20);
+    assert_eq!(staged.actors[0].mode, MonsterMode::Normal);
+    assert_eq!(staged.world_projectile_count, 0);
+    assert!(
+        staged.world_gem_count >= 1,
+        "killed actor spawns an authoritative XP gem"
+    );
+    assert_eq!(inspect_view(&host.view()).unwrap(), inspection);
+    let projected = NormalProjectionView::try_new(host.view(), &empty).unwrap();
+    assert_eq!(projected.entities().len(), 1);
+    assert_eq!(projected.entities()[0].0, hero_key);
+    assert_eq!(projected.actor_boundary(), inspection.actors);
+
+    let save_before = host.export_save().unwrap();
+    let rng_before = host.view().rng_snapshots();
+    let draws_before = host.view().gameplay_draws();
+
+    // Next frame retires exactly the dead actor's presentation slot (tombstone).
+    let retirement = host.publish_frame(&empty).unwrap();
+    assert!(!retirement.is_keyframe());
+    assert_eq!(retirement.snapshot().seq, 2);
+    let api::FrameBody::Delta(delta) = retirement.body() else {
+        panic!("expected retirement delta");
+    };
+    assert_eq!(
+        api::validate_delta_shape(retirement.header(), delta),
+        Ok(())
+    );
+    assert!(delta.spawns.is_empty());
+    assert_eq!(delta.retired, vec![fallen_id]);
+    assert!(delta.updates.iter().all(|update| update.id != fallen_id));
+    assert!(delta.ui.is_some());
+    let receipt = cursor.apply(retirement).unwrap();
+    assert_eq!(receipt.outcome, api::ApplyOutcome::DeltaApplied);
+    assert_eq!(cursor.snapshot().unwrap().seq, 2);
+
+    // With only the hero live, the unchanged host live-hero binding now accepts
+    // the presentation checkpoint and keeps the retired slot as a tombstone.
+    let checkpoint = host.export_presentation_checkpoint().unwrap();
+    assert_eq!(checkpoint.projection.live, vec![(hero_key, hero_id)]);
+    assert_eq!(checkpoint.publisher.used_slots, vec![0, 1]);
+    assert_eq!(checkpoint.publisher.max_used_slot, Some(1));
+    assert_eq!(checkpoint.publisher.entities.len(), 1);
+    assert_eq!(checkpoint.publisher.entities[0].id, hero_id);
+
+    let bundle = host.export_save_bundle().unwrap();
+    assert_same_save(bundle.save(), &save_before);
+    // The unchanged NormalController loader still rejects staged-combat saves
+    // typed (it has no encounter-manifest loader parameter yet).
+    let load_error = NormalController::load_normal_save(
+        bundle,
+        content.base_manifest(),
+        content.opening_manifest(),
+    )
+    .unwrap_err();
+    assert_eq!(
+        load_error,
+        NormalHostError::Save(sim::SaveError::InvalidPayload {
+            reason: "normal world save requires load_normal_staged_save with the verified encounter manifest"
+        })
+    );
+
+    // Forced keyframe never reuses the retired slot and still carries only hero.
+    let resync = host.publish_keyframe(&empty).unwrap();
+    assert!(resync.is_keyframe());
+    assert_eq!(resync.snapshot().seq, 3);
+    let api::FrameBody::Keyframe(keyframe) = resync.body() else {
+        panic!("expected keyframe");
+    };
+    assert_eq!(keyframe.entities.len(), 1);
+    assert_eq!(keyframe.entities[0].id, hero_id);
+    assert_eq!(keyframe.ui.revision, inspection.ui.revision);
+    cursor.apply(resync).unwrap();
+    let checkpoint_after = host.export_presentation_checkpoint().unwrap();
+    assert_eq!(checkpoint_after.publisher.used_slots, vec![0, 1]);
+    assert_eq!(checkpoint_after.publisher.max_used_slot, Some(1));
+
+    // Presentation never mutates authority/RNG; authoritative staged restore of
+    // the dead actor preserves identity/keys and the same projection boundary.
+    assert_same_save(&host.export_save().unwrap(), &save_before);
+    assert_eq!(host.view().rng_snapshots(), rng_before);
+    assert_eq!(host.view().gameplay_draws(), draws_before);
+    let restored = sim::Game::load_normal_staged_save(
+        save_before.clone(),
+        content.base_manifest(),
+        content.opening_manifest(),
+        content.encounter_manifest(),
+    )
+    .expect("dead-actor staged save restores");
+    assert_eq!(restored.view().monster_key(MonsterId::new(1)), key1);
+    assert!(restored.view().normal_world().is_some());
+    assert_eq!(
+        inspect_view(&restored.view()).unwrap(),
+        host.inspect().unwrap()
+    );
+    let restored_projection = NormalProjectionView::try_new(restored.view(), &empty).unwrap();
+    assert_eq!(restored_projection.entities().len(), 1);
+    assert_eq!(restored_projection.entities()[0].0, hero_key);
+}
+
+#[test]
+fn staged_normal_world_actor_attack_is_rejected_with_preserved_exact_timing() {
+    let content = normal_runtime();
+    // Zombie is 100% melee and 25 units away (inside reach 23 + 6), so it enters
+    // verified Attack mode without ever requiring an idle/walk guess.
+    let spawns = vec![staged_spawn(
+        1,
+        MonsterKind::Zombie1,
+        0,
+        25,
+        sim::projection::WorldFacing::NORTH,
+    )];
+    let mut host = staged_controller(
+        content,
+        0x1234_5678,
+        0,
+        NormalStagedFixture::pinned_opening(sim::OpeningSkill::FireBolt, spawns),
+    );
+    let empty = NormalAnimationFacts::new();
+
+    let mut attacking = None;
+    for _ in 0..20 {
+        step_stepped(&mut host);
+        let fixture = host.view().normal_staged_fixture().expect("active world");
+        let actor = fixture.world.actors[0].clone();
+        if let NormalWorldActorAnimation::Attack {
+            attack,
+            frame,
+            frames_per_direction,
+            event_fired,
+        } = &actor.animation
+            && *frame >= 1
+        {
+            attacking = Some((*attack, *frame, *frames_per_direction, *event_fired, actor));
+            break;
+        }
+    }
+    let (attack, frame, frames_per_direction, event_fired, world_actor) =
+        attacking.expect("Zombie enters verified Attack mode with a non-zero frame");
+    assert!(host.view().normal_world().unwrap().hero_health().is_alive());
+    assert_eq!(
+        world_actor.mode,
+        MonsterMode::Attack {
+            attack,
+            event_fired
+        }
+    );
+    assert_eq!(
+        world_actor.animation,
+        NormalWorldActorAnimation::Attack {
+            attack,
+            frame,
+            frames_per_direction,
+            event_fired
+        }
+    );
+    assert!(frames_per_direction > 0);
+    assert!(world_actor.action_clock_units > 0);
+
+    let key = host.view().monster_key(MonsterId::new(1));
+    let authoritative_view = host.view();
+    let definition = authoritative_view
+        .normal_world()
+        .unwrap()
+        .actor(MonsterId::new(1))
+        .unwrap()
+        .definition();
+    let expected_timing = definition.attack_timing(attack);
+    assert_eq!(expected_timing.frames_per_direction(), frames_per_direction);
+
+    let before_save = host.export_save().unwrap();
+    let before_rng = host.view().rng_snapshots();
+    let before_draws = host.view().gameplay_draws();
+    let before_tick = host.view().tick();
+    let before_ui = host.view().ui_revision();
+
+    // The raw model projection still carries the verified Attack semantic.
+    let raw_projection = host
+        .view()
+        .normal_world_actor_projection(MonsterId::new(1))
+        .expect("authoritative actor projection");
+    assert_eq!(
+        raw_projection.animation,
+        NormalWorldActorAnimation::Attack {
+            attack,
+            frame,
+            frames_per_direction,
+            event_fired
+        }
+    );
+
+    // Attack is rejected typed with exact preserved source timing; it is never
+    // coerced into ActorModeDoesNotDistinguishIdleWalkOrStand or a fake idle.
+    let error = host.inspect().unwrap_err();
+    let NormalHostError::Projection(NormalProjectionError::UnsupportedActorAttackAnimation {
+        key: error_key,
+        timing,
+    }) = error
+    else {
+        panic!("expected typed UnsupportedActorAttackAnimation, got {error:?}");
+    };
+    assert_eq!(error_key, key);
+    assert_eq!(timing.attack, attack);
+    assert_eq!(timing.frame, frame);
+    assert_eq!(timing.frames_per_direction, frames_per_direction);
+    assert_eq!(timing.event_fired, event_fired);
+    assert_eq!(timing.fps_numerator, expected_timing.fps_numerator());
+    assert_eq!(timing.fps_denominator, expected_timing.fps_denominator());
+    assert_eq!(timing.event_frame, expected_timing.event_frame());
+    assert_eq!(timing.action_clock_units, world_actor.action_clock_units);
+    // The verified 25 fps rows are not canonical 30 Hz integer tick timing.
+    assert_eq!(timing.fps_numerator, 25);
+    assert_eq!(timing.fps_denominator, 1);
+    assert_ne!(
+        timing.fps_numerator,
+        d2s_sim::ids::TICKS_PER_SECOND as i64 * timing.fps_denominator as i64
+    );
+
+    let expected_projection_error =
+        NormalProjectionError::UnsupportedActorAttackAnimation { key, timing };
+    assert_eq!(
+        NormalProjectionView::try_new(host.view(), &empty).unwrap_err(),
+        expected_projection_error
+    );
+    let publish_error = host.publish_frame(&empty).unwrap_err();
+    assert_eq!(
+        publish_error,
+        NormalHostError::Projection(expected_projection_error)
+    );
+    assert_eq!(host.publisher().history_len(), 0);
+    assert_eq!(host.publisher().next_sequence().unwrap(), 1);
+    assert!(host.latest_frame().is_none());
+    assert_same_save(&host.export_save().unwrap(), &before_save);
+    assert_eq!(host.view().rng_snapshots(), before_rng);
+    assert_eq!(host.view().gameplay_draws(), before_draws);
+    assert_eq!(host.view().tick(), before_tick);
+    assert_eq!(host.view().ui_revision(), before_ui);
+    assert!(host.view().foes().next().is_none());
+    assert_ne!(
+        world_actor.animation,
+        NormalWorldActorAnimation::Unavailable {
+            reason: NormalWorldAnimationUnavailable::NormalModeDoesNotDistinguishIdleWalkOrStand
+        }
     );
 }
