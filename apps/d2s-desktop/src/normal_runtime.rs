@@ -213,10 +213,6 @@ impl HeldDirectionState {
         }
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.held.is_empty()
-    }
-
     /// Exact full-deflection raw vector for the currently held physical keys.
     pub fn raw_vector(&self) -> (i32, i32) {
         let up = self.held.contains(&PhysicalDirKey::W) || self.held.contains(&PhysicalDirKey::Up);
@@ -310,9 +306,20 @@ pub enum NormalRuntimeError {
     NoAcceptedUi {
         action: NormalUiAction,
     },
+    InputDeferred {
+        action: NormalUiAction,
+        accepted_screen: UiScreenClass,
+        accepted_revision: u64,
+        authority_revision: u64,
+        authority_state: &'static str,
+    },
     CurrentScreenUnavailable {
         action: NormalUiAction,
         screen: UiScreenClass,
+    },
+    OpeningPickPending {
+        revision: u64,
+        command_id: CommandId,
     },
     HeroDead,
     UnsupportedOpeningOffer,
@@ -363,7 +370,9 @@ impl NormalRuntimeError {
             Self::MissingStagedFixture => "NORMAL_MISSING_STAGED_FIXTURE",
             Self::UnsupportedFixtureMarker { .. } => "NORMAL_UNSUPPORTED_FIXTURE_MARKER",
             Self::NoAcceptedUi { .. } => "NORMAL_NO_ACCEPTED_UI",
+            Self::InputDeferred { .. } => "NORMAL_INPUT_DEFERRED",
             Self::CurrentScreenUnavailable { .. } => "NORMAL_SCREEN_UNAVAILABLE",
+            Self::OpeningPickPending { .. } => "NORMAL_OPENING_PICK_PENDING",
             Self::HeroDead => "NORMAL_HERO_DEAD",
             Self::UnsupportedOpeningOffer => "NORMAL_UNSUPPORTED_OPENING_OFFER",
             Self::ChoiceUnavailable { .. } => "NORMAL_CHOICE_UNAVAILABLE",
@@ -445,12 +454,30 @@ impl std::fmt::Display for NormalRuntimeError {
                 f,
                 "{action} is unavailable before the first validated presentation frame is accepted"
             ),
+            Self::InputDeferred {
+                action,
+                accepted_screen,
+                accepted_revision,
+                authority_revision,
+                authority_state,
+            } => write!(
+                f,
+                "{action} deferred: accepted {accepted_screen:?} ui revision {accepted_revision} is not consistent with authoritative {authority_state} ui revision {authority_revision}; no command or transition was enqueued"
+            ),
             Self::CurrentScreenUnavailable { action, screen } => {
                 write!(
                     f,
                     "{action} is unavailable on the accepted {screen:?} screen"
                 )
             }
+            Self::OpeningPickPending {
+                revision,
+                command_id,
+            } => write!(
+                f,
+                "an opening card pick (command id {}) is already pending for ui revision {revision}; no duplicate pick was enqueued",
+                command_id.get()
+            ),
             Self::HeroDead => {
                 f.write_str("the Normal hero is dead; movement and pause are unavailable")
             }
@@ -627,6 +654,33 @@ struct AcceptedUi {
     snapshot: PresentSnapshotId,
     revision: u64,
     semantic: UiScreenSemanticView,
+}
+
+/// Accepted rendered UI view classified against the current authoritative
+/// state. Only consistent, current views permit gameplay input/transitions.
+#[derive(Clone, Debug)]
+enum InputBoundary {
+    Hud {
+        accepted: AcceptedUi,
+    },
+    Pause,
+    OpeningFirstPick {
+        accepted: AcceptedUi,
+        choices: NormalOpeningChoiceFacts,
+    },
+    UnsupportedOpeningOffer,
+    Dead,
+}
+
+impl InputBoundary {
+    fn screen(&self) -> UiScreenClass {
+        match self {
+            Self::Hud { .. } => UiScreenClass::Hud,
+            Self::Pause => UiScreenClass::Pause,
+            Self::OpeningFirstPick { .. } | Self::UnsupportedOpeningOffer => UiScreenClass::LevelUp,
+            Self::Dead => UiScreenClass::Death,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -955,24 +1009,50 @@ impl NormalRuntime {
 
     #[cfg(test)]
     pub(crate) fn queue_lengths_for_test(&self) -> Result<(usize, usize), NormalRuntimeError> {
-        let frame = self
-            .frame_queue
-            .lock()
-            .map_err(|_| NormalRuntimeError::QueuePoisoned {
-                queue: "sealed frame",
-            })?;
-        let motion = self
-            .motion_queue
-            .lock()
-            .map_err(|_| NormalRuntimeError::QueuePoisoned { queue: "motion" })?;
-        Ok((frame.len(), motion.len()))
+        // Motion then frame acquisition order, one lock at a time (no nested
+        // guards), matching the producer/consumer lock order.
+        let motion_len = {
+            let motion = self
+                .motion_queue
+                .lock()
+                .map_err(|_| NormalRuntimeError::QueuePoisoned { queue: "motion" })?;
+            motion.len()
+        };
+        let frame_len = {
+            let frame = self
+                .frame_queue
+                .lock()
+                .map_err(|_| NormalRuntimeError::QueuePoisoned {
+                    queue: "sealed frame",
+                })?;
+            frame.len()
+        };
+        Ok((frame_len, motion_len))
     }
 
-    fn mark_queue_poisoned(&self) -> NormalRuntimeError {
+    #[cfg(test)]
+    pub(crate) fn poison_frame_queue_for_test(&self) {
+        let queue = self.frame_queue.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = queue.lock().expect("test locks frame queue before panic");
+            panic!("intentional test poison of sealed frame queue");
+        })
+        .join();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn poison_motion_queue_for_test(&self) {
+        let queue = self.motion_queue.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = queue.lock().expect("test locks motion queue before panic");
+            panic!("intentional test poison of live motion queue");
+        })
+        .join();
+    }
+
+    fn mark_queue_poisoned(&self, queue: &'static str) -> NormalRuntimeError {
         self.queue_poisoned.store(true, Ordering::SeqCst);
-        NormalRuntimeError::QueuePoisoned {
-            queue: "presentation",
-        }
+        NormalRuntimeError::QueuePoisoned { queue }
     }
 
     fn set_fault(&mut self, error: NormalRuntimeError) {
@@ -988,31 +1068,68 @@ impl NormalRuntime {
         error
     }
 
+    /// Whether new key presses may be interpreted from focus state. An
+    /// initial or observed unfocused window (`Some(false)`) ignores presses;
+    /// releases and the focus-loss Stop remain active.
+    pub(crate) fn accepts_new_key_presses(&self) -> bool {
+        self.input.focus_observed != Some(false)
+    }
+
     fn service_keyframe_hint(&mut self) {
-        if self.keyframe_request_pending.swap(false, Ordering::SeqCst) {
-            // Presentation-only recovery hint: no authoritative state, tick,
-            // RNG, ledger or UI revision changes here.
-            self.session.request_keyframe();
-            self.keyframe_hints_serviced = self.keyframe_hints_serviced.saturating_add(1);
+        if !self.keyframe_request_pending.swap(false, Ordering::SeqCst) {
+            return;
         }
+        // A fatal halt is not allowed to mutate even presentation-only epoch
+        // hints. The pending request is consumed and never serviced.
+        if self.fault.is_some() {
+            return;
+        }
+        // Presentation-only recovery hint: no authoritative state, tick, RNG,
+        // ledger or UI revision changes here.
+        self.session.request_keyframe();
+        self.keyframe_hints_serviced = self.keyframe_hints_serviced.saturating_add(1);
     }
 
     fn queue_usage(&self) -> Result<(usize, usize, usize, usize), NormalRuntimeError> {
-        // Consistent lock order with `try_push_pair`: motion then frame.
-        let motion = self
-            .motion_queue
-            .lock()
-            .map_err(|_| self.mark_queue_poisoned())?;
-        let frame = self
-            .frame_queue
-            .lock()
-            .map_err(|_| self.mark_queue_poisoned())?;
-        Ok((
-            frame.len(),
-            frame.capacity(),
-            motion.len(),
-            motion.capacity(),
-        ))
+        // Fixed acquisition order is motion then sealed frame, one lock at a
+        // time (no nested guards hold both mutexes together).
+        let (motion_len, motion_capacity) = {
+            let motion = self
+                .motion_queue
+                .lock()
+                .map_err(|_| self.mark_queue_poisoned("motion"))?;
+            (motion.len(), motion.capacity())
+        };
+        let (frame_len, frame_capacity) = {
+            let frame = self
+                .frame_queue
+                .lock()
+                .map_err(|_| self.mark_queue_poisoned("sealed frame"))?;
+            (frame.len(), frame.capacity())
+        };
+        Ok((frame_len, frame_capacity, motion_len, motion_capacity))
+    }
+
+    /// Verify both shared queue mutexes are healthy before authority or input
+    /// can change. A poisoned lock is latched as the immediate fatal fault
+    /// before the typed error is returned.
+    fn ensure_queues_healthy(
+        &mut self,
+    ) -> Result<(usize, usize, usize, usize), NormalRuntimeError> {
+        if self.queue_poisoned.load(Ordering::SeqCst) {
+            let error = NormalRuntimeError::QueuePoisoned {
+                queue: "presentation",
+            };
+            self.set_fault(error.clone());
+            return Err(error);
+        }
+        match self.queue_usage() {
+            Ok(usage) => Ok(usage),
+            Err(error) => {
+                self.set_fault(error.clone());
+                Err(error)
+            }
+        }
     }
 
     fn try_push_pair(
@@ -1020,20 +1137,22 @@ impl NormalRuntime {
         step: &NormalPresentationStep,
         motion: ClassicHeroMotion,
     ) -> Result<(), NormalRuntimeError> {
-        // Lock motion first then frame; the consumer drains the two queues in
-        // separate non-nested lock acquisitions, so no deadlock cycle exists.
-        let mut motion_guard = self
-            .motion_queue
-            .lock()
-            .map_err(|_| self.mark_queue_poisoned())?;
-        let mut frame_guard = self
-            .frame_queue
-            .lock()
-            .map_err(|_| self.mark_queue_poisoned())?;
-        let frame_len = frame_guard.len();
-        let frame_capacity = frame_guard.capacity();
-        let motion_len = motion_guard.len();
-        let motion_capacity = motion_guard.capacity();
+        // Preflight both bounded queues one lock at a time in the fixed
+        // motion-then-frame order; never hold nested guards.
+        let (motion_len, motion_capacity) = {
+            let motion = self
+                .motion_queue
+                .lock()
+                .map_err(|_| self.mark_queue_poisoned("motion"))?;
+            (motion.len(), motion.capacity())
+        };
+        let (frame_len, frame_capacity) = {
+            let frame = self
+                .frame_queue
+                .lock()
+                .map_err(|_| self.mark_queue_poisoned("sealed frame"))?;
+            (frame.len(), frame.capacity())
+        };
         if frame_len >= frame_capacity || motion_len >= motion_capacity {
             return Err(NormalRuntimeError::PresentationQueueFull {
                 frame_len,
@@ -1042,23 +1161,40 @@ impl NormalRuntime {
                 motion_capacity,
             });
         }
-        if let Err(error) = frame_guard.push(step.frame().clone()) {
-            return Err(match error {
-                SealedQueueError::Full { capacity } => NormalRuntimeError::PresentationQueueFull {
-                    frame_len: frame_guard.len(),
-                    frame_capacity: capacity,
-                    motion_len: motion_guard.len(),
-                    motion_capacity: motion_guard.capacity(),
-                },
-                SealedQueueError::InvalidCapacity { .. } => NormalRuntimeError::QueueConfig {
+        // Push in the same fixed order. Both capacities were verified above;
+        // this runtime has one producer and one consumer on the same thread,
+        // so a push can only fail on an unexpected lock poison.
+        {
+            let mut motion_guard = self
+                .motion_queue
+                .lock()
+                .map_err(|_| self.mark_queue_poisoned("motion"))?;
+            if let Err(error) = motion_guard.push_back(motion) {
+                return Err(NormalRuntimeError::MotionQueue {
                     detail: error.to_string(),
-                },
-            });
+                });
+            }
         }
-        if let Err(error) = motion_guard.push_back(motion) {
-            return Err(NormalRuntimeError::MotionQueue {
-                detail: error.to_string(),
-            });
+        {
+            let mut frame_guard = self
+                .frame_queue
+                .lock()
+                .map_err(|_| self.mark_queue_poisoned("sealed frame"))?;
+            if let Err(error) = frame_guard.push(step.frame().clone()) {
+                return Err(match error {
+                    SealedQueueError::Full { capacity } => {
+                        NormalRuntimeError::PresentationQueueFull {
+                            frame_len: frame_guard.len(),
+                            frame_capacity: capacity,
+                            motion_len: motion_len + 1,
+                            motion_capacity,
+                        }
+                    }
+                    SealedQueueError::InvalidCapacity { .. } => NormalRuntimeError::QueueConfig {
+                        detail: error.to_string(),
+                    },
+                });
+            }
         }
         Ok(())
     }
@@ -1176,26 +1312,150 @@ impl NormalRuntime {
         })
     }
 
+    /// Classify the accepted rendered UI against the authoritative UI revision
+    /// and play/offer state. Gameplay input and transitions require both to be
+    /// current and consistent; a merely lagging frontend is a bounded typed
+    /// deferral (never a fatal authority corruption) and never enqueues.
+    fn classify_input_boundary(
+        &mut self,
+        action: NormalUiAction,
+    ) -> Result<InputBoundary, NormalRuntimeError> {
+        let accepted = match self.accepted_ui() {
+            Some(accepted) => accepted,
+            None => {
+                return Err(self.input_error(NormalRuntimeError::NoAcceptedUi { action }));
+            }
+        };
+        let accepted_screen = accepted.semantic.class();
+        let accepted_revision = accepted.revision;
+        let authority_revision = self.session.view().ui_revision().get();
+        let authority_state = self.session.view().state().name();
+        let deferred = |this: &mut NormalRuntime| {
+            let error = NormalRuntimeError::InputDeferred {
+                action,
+                accepted_screen,
+                accepted_revision,
+                authority_revision,
+                authority_state,
+            };
+            this.input_error(error)
+        };
+        if accepted.revision != authority_revision {
+            return Err(deferred(self));
+        }
+        match &accepted.semantic {
+            UiScreenSemanticView::Hud(hud) => {
+                if !matches!(
+                    self.session.view().state(),
+                    d2s_sim::game::PlayState::Playing
+                ) {
+                    return Err(deferred(self));
+                }
+                if hud.life == 0 {
+                    return match action {
+                        NormalUiAction::Move | NormalUiAction::PauseResume => {
+                            Err(self.input_error(NormalRuntimeError::HeroDead))
+                        }
+                        NormalUiAction::PickOpeningCard => Err(self.input_error(
+                            NormalRuntimeError::CurrentScreenUnavailable {
+                                action,
+                                screen: UiScreenClass::Hud,
+                            },
+                        )),
+                    };
+                }
+                Ok(InputBoundary::Hud { accepted })
+            }
+            UiScreenSemanticView::Pause => {
+                if !matches!(
+                    self.session.view().state(),
+                    d2s_sim::game::PlayState::Paused
+                ) {
+                    return Err(deferred(self));
+                }
+                Ok(InputBoundary::Pause)
+            }
+            UiScreenSemanticView::LevelUp { offers } => {
+                let (offer, cards) = match self.session.view().state() {
+                    d2s_sim::game::PlayState::LevelUp(level) => (level.offer, level.cards.clone()),
+                    _ => return Err(deferred(self)),
+                };
+                let Some(meta) = self.presented.get(&accepted.snapshot).cloned() else {
+                    return Err(self.input_error(NormalRuntimeError::OpeningFactsMissing {
+                        snapshot: accepted.snapshot,
+                    }));
+                };
+                match (&meta.opening, offer) {
+                    (
+                        NormalOpeningOfferFacts::OpeningFirstPick(choices),
+                        d2s_sim::game::LevelUpOffer::OpeningFirstPick,
+                    ) => {
+                        if !opening_choices_match_offers(choices, offers)
+                            || !opening_choices_match_level(choices, &cards)
+                        {
+                            return Err(self.input_error(NormalRuntimeError::OpeningUiMismatch {
+                                snapshot: accepted.snapshot,
+                            }));
+                        }
+                        Ok(InputBoundary::OpeningFirstPick {
+                            accepted,
+                            choices: choices.clone(),
+                        })
+                    }
+                    (
+                        NormalOpeningOfferFacts::UnsupportedNonOpeningLevelUp,
+                        d2s_sim::game::LevelUpOffer::UnsupportedNonOpeningLevelUp,
+                    ) => {
+                        if !offers.is_empty() {
+                            return Err(self.input_error(NormalRuntimeError::OpeningUiMismatch {
+                                snapshot: accepted.snapshot,
+                            }));
+                        }
+                        Ok(InputBoundary::UnsupportedOpeningOffer)
+                    }
+                    (NormalOpeningOfferFacts::NotDisplayed, _) => {
+                        Err(self.input_error(NormalRuntimeError::OpeningFactsMissing {
+                            snapshot: accepted.snapshot,
+                        }))
+                    }
+                    _ => Err(self.input_error(NormalRuntimeError::OpeningUiMismatch {
+                        snapshot: accepted.snapshot,
+                    })),
+                }
+            }
+            UiScreenSemanticView::Death => {
+                if !matches!(
+                    self.session.view().state(),
+                    d2s_sim::game::PlayState::Playing
+                ) {
+                    return Err(deferred(self));
+                }
+                Ok(InputBoundary::Dead)
+            }
+            UiScreenSemanticView::MainMenu | UiScreenSemanticView::None => Err(self.input_error(
+                NormalRuntimeError::CurrentScreenUnavailable {
+                    action,
+                    screen: accepted_screen,
+                },
+            )),
+        }
+    }
+
     /// Execute one authoritative `NormalSession::advance_window` and publish its
-    /// paired step (if any) into the shared queues. Capacity is checked before
-    /// the session call so a full queue never advances authority without a
-    /// coherent deliverable pair.
+    /// paired step (if any) into the shared queues. Queue health and capacity
+    /// are checked before the session call so a poisoned or full bounded queue
+    /// latches a typed fault/backpressure without advancing authority.
     fn execute_window(
         &mut self,
         frame_seconds: f64,
     ) -> Result<NormalWindowReport, NormalRuntimeError> {
-        self.service_keyframe_hint();
         if let Some(fault) = &self.fault {
             return Err(fault.clone());
         }
-        if self.queue_poisoned.load(Ordering::SeqCst) {
-            let error = NormalRuntimeError::QueuePoisoned {
-                queue: "presentation",
-            };
-            self.set_fault(error.clone());
-            return Err(error);
-        }
-        let (frame_len, frame_capacity, motion_len, motion_capacity) = self.queue_usage()?;
+        let (frame_len, frame_capacity, motion_len, motion_capacity) =
+            self.ensure_queues_healthy()?;
+        // Presentation-only hint is serviced only after fatal/queue checks.
+        self.service_keyframe_hint();
         if frame_len >= frame_capacity || motion_len >= motion_capacity {
             let error = NormalRuntimeError::PresentationQueueFull {
                 frame_len,
@@ -1263,29 +1523,26 @@ impl NormalRuntime {
         frame_seconds: f64,
         live: &ClassicLiveRuntimeStatus,
     ) -> Result<NormalWindowReport, NormalRuntimeError> {
-        self.service_keyframe_hint();
         self.observe_renderer(live);
         self.prune_presented();
         if let Some(fault) = &self.fault {
             return Err(fault.clone());
         }
-        if self.queue_poisoned.load(Ordering::SeqCst) {
-            let error = NormalRuntimeError::QueuePoisoned {
-                queue: "presentation",
-            };
-            self.set_fault(error.clone());
-            return Err(error);
-        }
-        // Reconcile one dirty held-key state after a pause/offer screen when
-        // the accepted frame returns to Playing/HUD. This is a one-shot state
-        // change dispatch, never a per-frame held key re-enqueue.
+        // Latch any poisoned queue mutex before held-key reconciliation or
+        // authority advancement can touch state.
+        self.ensure_queues_healthy()?;
+        // Reconcile one dirty held-key state only in actual Playing with the
+        // accepted current-revision HUD. A pause/opening/resume frontend
+        // deferral waits for the rendered frame and never enqueues stale UI
+        // revisions.
         let _ = self.reconcile_held_if_ready();
         self.execute_window(frame_seconds)
     }
 
     /// Apply one semantic key edge (`pressed` true for press, false for
     /// release). Only edge/state changes generate a command; held keys are
-    /// never re-enqueued on subsequent frames.
+    /// never re-enqueued on subsequent frames. New presses are ignored while
+    /// the window is observed unfocused; releases and focus-loss Stop remain.
     pub fn handle_key_event(
         &mut self,
         key: PrototypeKey,
@@ -1294,12 +1551,9 @@ impl NormalRuntime {
         if let Some(fault) = &self.fault {
             return Err(fault.clone());
         }
-        if self.queue_poisoned.load(Ordering::SeqCst) {
-            let error = NormalRuntimeError::QueuePoisoned {
-                queue: "presentation",
-            };
-            self.set_fault(error.clone());
-            return Err(error);
+        self.ensure_queues_healthy()?;
+        if pressed && !self.accepts_new_key_presses() {
+            return Ok(());
         }
         if let Some(_dir) = key.dir_key() {
             return self.handle_direction_key(key, pressed);
@@ -1353,39 +1607,37 @@ impl NormalRuntime {
             return Ok(());
         }
         let new_vector = self.input.held.normalized_vector_signature();
-        let accepted = match self.accepted_ui() {
-            Some(accepted) => accepted,
-            None => {
+        if new_vector == self.input.last_dispatched_vector {
+            // Releasing/cancelling back to the already dispatched vector needs
+            // no command and clears any stale deferred movement latch.
+            self.input.held_dirty = false;
+            return Ok(());
+        }
+        let boundary = match self.classify_input_boundary(NormalUiAction::Move) {
+            Ok(boundary) => boundary,
+            Err(error) => {
+                // Preserve the physical change for reconciliation once the
+                // accepted HUD catches up/focus screen permits movement.
                 self.input.held_dirty = true;
-                return Err(self.input_error(NormalRuntimeError::NoAcceptedUi {
-                    action: NormalUiAction::Move,
-                }));
+                return Err(error);
             }
         };
-        match &accepted.semantic {
-            UiScreenSemanticView::Hud(hud) => {
-                if hud.life == 0 {
-                    self.input.held_dirty = true;
-                    return Err(self.input_error(NormalRuntimeError::HeroDead));
-                }
-            }
+        let accepted = match boundary {
+            InputBoundary::Hud { accepted } => accepted,
             other => {
                 self.input.held_dirty = true;
                 return Err(
                     self.input_error(NormalRuntimeError::CurrentScreenUnavailable {
                         action: NormalUiAction::Move,
-                        screen: other.class(),
+                        screen: other.screen(),
                     }),
                 );
             }
-        }
-        if new_vector == self.input.last_dispatched_vector {
-            self.input.held_dirty = false;
-            return Ok(());
-        }
+        };
         let move_input = match self.input.held.canonical_move_input() {
             Ok(input) => input,
             Err(error) => {
+                self.input.held_dirty = true;
                 return Err(self.input_error(NormalRuntimeError::InvalidMovement(error)));
             }
         };
@@ -1404,7 +1656,10 @@ impl NormalRuntime {
                 self.input.held_dirty = false;
                 Ok(())
             }
-            Err(error) => Err(error),
+            Err(error) => {
+                self.input.held_dirty = new_vector != self.input.last_dispatched_vector;
+                Err(error)
+            }
         }
     }
 
@@ -1413,12 +1668,12 @@ impl NormalRuntime {
         accepted: &AcceptedUi,
         action: NormalCommandAction,
     ) -> Result<(), NormalRuntimeError> {
-        let command_id = self.allocate_command_id()?;
         let revision = UiRevision::new(accepted.revision).map_err(|_| {
             self.input_error(NormalRuntimeError::UiRevisionInvalid {
                 raw: accepted.revision,
             })
         })?;
+        let command_id = self.allocate_command_id()?;
         let input = NormalCommandInput::with_ui_revision(command_id, revision, action);
         match self.session.enqueue_input(input) {
             Ok(()) => {
@@ -1443,26 +1698,57 @@ impl NormalRuntime {
         if !self.input.held_dirty {
             return Ok(());
         }
+        if self.fault.is_some() {
+            return Ok(());
+        }
+        let new_vector = self.input.held.normalized_vector_signature();
+        if new_vector == self.input.last_dispatched_vector {
+            self.input.held_dirty = false;
+            return Ok(());
+        }
+        // Reconcile held state only in actual Playing with the accepted current
+        // revision and HUD screen. Pause/opening/resume waits for publication.
+        if !matches!(
+            self.session.view().state(),
+            d2s_sim::game::PlayState::Playing
+        ) {
+            return Ok(());
+        }
+        let authority_revision = self.session.view().ui_revision().get();
+        let authority_state = self.session.view().state().name();
         let Some(accepted) = self.accepted_ui() else {
             return Ok(());
         };
+        let accepted_screen = accepted.semantic.class();
+        if accepted.revision != authority_revision {
+            let _ = self.input_error(NormalRuntimeError::InputDeferred {
+                action: NormalUiAction::Move,
+                accepted_screen,
+                accepted_revision: accepted.revision,
+                authority_revision,
+                authority_state,
+            });
+            return Ok(());
+        }
         let UiScreenSemanticView::Hud(hud) = &accepted.semantic else {
+            let _ = self.input_error(NormalRuntimeError::InputDeferred {
+                action: NormalUiAction::Move,
+                accepted_screen,
+                accepted_revision: accepted.revision,
+                authority_revision,
+                authority_state,
+            });
             return Ok(());
         };
         if hud.life == 0 {
             return Ok(());
         }
-        // Clear the dirty latch before dispatch so a rejection cannot turn
-        // into a per-render-frame retry loop; the next physical key edge (or
-        // explicit action) is required to try again.
-        self.input.held_dirty = false;
-        let new_vector = self.input.held.normalized_vector_signature();
-        if new_vector == self.input.last_dispatched_vector {
-            return Ok(());
-        }
         let move_input = match self.input.held.canonical_move_input() {
             Ok(input) => input,
-            Err(error) => return Err(self.input_error(NormalRuntimeError::InvalidMovement(error))),
+            Err(error) => {
+                self.input.held_dirty = false;
+                return Err(self.input_error(NormalRuntimeError::InvalidMovement(error)));
+            }
         };
         self.dispatch_move(&accepted, move_input, new_vector)
     }
@@ -1471,48 +1757,39 @@ impl NormalRuntime {
         if let Some(fault) = &self.fault {
             return Err(fault.clone());
         }
-        let accepted = match self.accepted_ui() {
-            Some(accepted) => accepted,
-            None => {
-                return Err(self.input_error(NormalRuntimeError::NoAcceptedUi {
-                    action: NormalUiAction::PickOpeningCard,
-                }));
-            }
-        };
-        let UiScreenSemanticView::LevelUp { offers } = &accepted.semantic else {
-            return Err(
-                self.input_error(NormalRuntimeError::CurrentScreenUnavailable {
-                    action: NormalUiAction::PickOpeningCard,
-                    screen: accepted.semantic.class(),
-                }),
-            );
-        };
-        let meta = self
-            .presented
-            .get(&accepted.snapshot)
-            .cloned()
-            .ok_or_else(|| {
-                self.input_error(NormalRuntimeError::OpeningFactsMissing {
-                    snapshot: accepted.snapshot,
-                })
-            })?;
-        let NormalOpeningOfferFacts::OpeningFirstPick(choices) = meta.opening else {
-            let error = match meta.opening {
-                NormalOpeningOfferFacts::UnsupportedNonOpeningLevelUp => {
-                    NormalRuntimeError::UnsupportedOpeningOffer
+        let (accepted, choices) =
+            match self.classify_input_boundary(NormalUiAction::PickOpeningCard) {
+                Ok(InputBoundary::OpeningFirstPick { accepted, choices }) => (accepted, choices),
+                Ok(InputBoundary::UnsupportedOpeningOffer) => {
+                    return Err(self.input_error(NormalRuntimeError::UnsupportedOpeningOffer));
                 }
-                NormalOpeningOfferFacts::NotDisplayed
-                | NormalOpeningOfferFacts::OpeningFirstPick(_) => {
-                    NormalRuntimeError::OpeningFactsMissing {
-                        snapshot: accepted.snapshot,
-                    }
+                Ok(other) => {
+                    return Err(
+                        self.input_error(NormalRuntimeError::CurrentScreenUnavailable {
+                            action: NormalUiAction::PickOpeningCard,
+                            screen: other.screen(),
+                        }),
+                    );
                 }
+                Err(error) => return Err(error),
             };
-            return Err(self.input_error(error));
-        };
-        if !opening_choices_match_offers(&choices, offers) {
-            return Err(self.input_error(NormalRuntimeError::OpeningUiMismatch {
-                snapshot: accepted.snapshot,
+        let revision = UiRevision::new(accepted.revision).map_err(|_| {
+            self.input_error(NormalRuntimeError::UiRevisionInvalid {
+                raw: accepted.revision,
+            })
+        })?;
+        let pending_pick_id = self
+            .session
+            .pending_inputs()
+            .find(|input| {
+                matches!(input.action, NormalCommandAction::PickOpeningCard { .. })
+                    && input.expected_ui_revision == Some(revision)
+            })
+            .map(|input| input.command_id);
+        if let Some(command_id) = pending_pick_id {
+            return Err(self.input_error(NormalRuntimeError::OpeningPickPending {
+                revision: accepted.revision,
+                command_id,
             }));
         }
         let offered = choices.len();
@@ -1534,100 +1811,79 @@ impl NormalRuntime {
         if let Some(fault) = &self.fault {
             return Err(fault.clone());
         }
-        let accepted = match self.accepted_ui() {
-            Some(accepted) => accepted,
-            None => {
-                return Err(self.input_error(NormalRuntimeError::NoAcceptedUi {
-                    action: NormalUiAction::PauseResume,
-                }));
-            }
-        };
-        match &accepted.semantic {
-            UiScreenSemanticView::Hud(hud) => {
-                if hud.life == 0 {
-                    return Err(self.input_error(NormalRuntimeError::HeroDead));
+        let boundary = self.classify_input_boundary(NormalUiAction::PauseResume)?;
+        match boundary {
+            InputBoundary::Hud { accepted } => {
+                // Pausing from a live Playing HUD while a direction is active
+                // queues the canonical Stop before the transition so resume
+                // never inherits automatic movement from a stale key.
+                if self.input.last_dispatched_vector != (0, 0) {
+                    self.dispatch_move(&accepted, NormalMoveInput::stop(), (0, 0))?;
                 }
-            }
-            UiScreenSemanticView::Pause | UiScreenSemanticView::LevelUp { .. } => {}
-            other => {
-                return Err(
-                    self.input_error(NormalRuntimeError::CurrentScreenUnavailable {
-                        action: NormalUiAction::PauseResume,
-                        screen: other.class(),
-                    }),
-                );
-            }
-        }
-        // Pausing from a live Playing HUD while a direction is active queues
-        // the canonical Stop before the transition so resume never inherits
-        // automatic movement from a key released while paused. This runs only
-        // when the real controller is currently Playing.
-        if matches!(accepted.semantic, UiScreenSemanticView::Hud(_))
-            && matches!(self.session.view().state(), d2s_sim::PlayState::Playing)
-            && self.input.last_dispatched_vector != (0, 0)
-        {
-            match self.dispatch_move(&accepted, NormalMoveInput::stop(), (0, 0)) {
-                Ok(()) => {}
-                Err(error) => return Err(error),
-            }
-        }
-        // Preserve event order: admit already queued logical inputs through
-        // the one canonical zero-second window (no tick, no RNG/time advance)
-        // before any transition that requires an empty logical receiver queue.
-        self.flush_pending_for_transition()?;
-        let state_name_before = self.session.view().state().name();
-        let transition_result = if matches!(self.session.view().state(), d2s_sim::PlayState::Paused)
-        {
-            self.session.resume()
-        } else {
-            self.session.pause()
-        };
-        match transition_result {
-            Ok(_transition) => {
-                if state_name_before == "paused" {
-                    // Resume: re-evaluate the actual held key state once the
-                    // accepted frame returns to HUD.
-                    self.input.held_dirty = true;
-                } else {
-                    // Pause: keep held state, but mark it dirty when keys are
-                    // still down so resume reconciles the current key state.
-                    self.input.held_dirty = !self.input.held.is_empty();
-                }
+                // Preserve event order: admit already queued logical inputs
+                // through the one canonical zero-second window (no tick, no
+                // RNG/time advance) before the transition, which requires an
+                // empty logical receiver queue.
+                self.flush_pending_for_transition()?;
+                self.session
+                    .pause()
+                    .map_err(|error| self.input_error(NormalRuntimeError::Input(error)))?;
+                // Do not mark held keys dirty on pause: a held direction waits
+                // until pause is published and is reconsidered only on resume.
                 self.visible_error = None;
                 Ok(())
             }
-            Err(error) => Err(self.input_error(NormalRuntimeError::Input(error))),
+            InputBoundary::Pause => {
+                self.session
+                    .resume()
+                    .map_err(|error| self.input_error(NormalRuntimeError::Input(error)))?;
+                // Reconsider the actual held key state only once the resumed
+                // HUD is accepted with the current revision.
+                self.input.held_dirty = true;
+                self.visible_error = None;
+                Ok(())
+            }
+            other => Err(
+                self.input_error(NormalRuntimeError::CurrentScreenUnavailable {
+                    action: NormalUiAction::PauseResume,
+                    screen: other.screen(),
+                }),
+            ),
         }
     }
 
     /// Observe native window focus from the Bevy system. Losing focus clears
-    /// held key state and, when a direction was active on a live HUD, emits
-    /// one canonical Stop through the accepted UI revision. It never changes
-    /// pause state or authoritative meta and never auto-resumes.
+    /// held key state and, when a movement direction was active and the
+    /// accepted HUD is current, emits one canonical Stop through the accepted
+    /// UI revision. It never changes pause state or authoritative meta and
+    /// never auto-resumes.
     pub fn observe_focus(&mut self, focused: bool) {
         let previous = self.input.focus_observed.replace(focused);
         if previous != Some(true) || focused {
             return;
         }
-        let had_held = !self.input.held.is_empty();
         self.input.held.clear();
-        if self.fault.is_some() {
-            self.input.held_dirty = had_held;
+        let new_vector = self.input.held.normalized_vector_signature();
+        if new_vector == self.input.last_dispatched_vector {
+            self.input.held_dirty = false;
             return;
         }
-        let mut stop_dispatched = false;
-        if self.input.last_dispatched_vector != (0, 0)
-            && let Some(accepted) = self.accepted_ui()
-            && let UiScreenSemanticView::Hud(hud) = &accepted.semantic
-            && hud.life > 0
-            && self
-                .dispatch_move(&accepted, NormalMoveInput::stop(), (0, 0))
-                .is_ok()
-        {
-            stop_dispatched = true;
+        if self.fault.is_some() || self.ensure_queues_healthy().is_err() {
+            self.input.held_dirty = true;
+            return;
         }
-        self.input.held_dirty =
-            had_held || (!stop_dispatched && self.input.last_dispatched_vector != (0, 0));
+        match self.classify_input_boundary(NormalUiAction::Move) {
+            Ok(InputBoundary::Hud { accepted }) => {
+                self.input.held_dirty = self
+                    .dispatch_move(&accepted, NormalMoveInput::stop(), new_vector)
+                    .is_err();
+            }
+            Ok(_) | Err(_) => {
+                // Preserve the pending Stop/movement difference for the next
+                // consistent HUD reconciliation; no fatal on deferral.
+                self.input.held_dirty = true;
+            }
+        }
     }
 
     /// Compute the typed UI model and diagnostics from the accepted frame UI
@@ -1646,7 +1902,14 @@ impl NormalRuntime {
             error_description = Some(format!("{}: {}", fault.code(), fault));
             body = format!("ERROR {}: {}", fault.code(), fault);
         } else if let Some(snapshot) = accepted {
-            if let Some(ui) = &status.last_ui {
+            let screen_ready = if let Some(ui) = &status.last_ui {
+                let presented_meta_for_ready = self.presented.get(&snapshot).cloned();
+                let screen_ready = ui.semantic.as_ref().is_some_and(|semantic| {
+                    semantic_supports_ready(
+                        semantic,
+                        presented_meta_for_ready.as_ref().map(|meta| &meta.opening),
+                    )
+                });
                 match ui.semantic.clone() {
                     Some(UiScreenSemanticView::Hud(hud)) => {
                         screen_class = Some(UiScreenClass::Hud);
@@ -1692,8 +1955,7 @@ impl NormalRuntime {
                     }
                     Some(UiScreenSemanticView::LevelUp { offers }) => {
                         screen_class = Some(UiScreenClass::LevelUp);
-                        let presented_meta = self.presented.get(&snapshot).cloned();
-                        match presented_meta {
+                        match presented_meta_for_ready {
                             None => {
                                 let fault = NormalRuntimeError::PresentedMetaMissing { snapshot };
                                 error_description = Some(format!("{}: {}", fault.code(), fault));
@@ -1774,13 +2036,16 @@ impl NormalRuntime {
                         body = format!("ERROR {}: {}", fault.code(), fault);
                     }
                 }
+                screen_ready
             } else {
                 let fault = NormalRuntimeError::PresentedMetaMissing { snapshot };
                 error_description = Some(format!("{}: {}", fault.code(), fault));
                 self.set_fault(fault.clone());
                 body = format!("ERROR {}: {}", fault.code(), fault);
-            }
+                false
+            };
             if self.fault.is_none()
+                && screen_ready
                 && let Some(info) = live.active()
             {
                 ready = info.snapshot == snapshot
@@ -1847,6 +2112,46 @@ pub const fn hero_mode_for_stage(stage: MotionStage) -> ClassicHeroMode {
             ClassicHeroMode::Run
         }
     }
+}
+
+/// Whether an accepted semantic screen is supported for the READY marker.
+/// An explicit unsupported non-opening level-up offer is never "ready".
+fn semantic_supports_ready(
+    semantic: &UiScreenSemanticView,
+    opening: Option<&NormalOpeningOfferFacts>,
+) -> bool {
+    match semantic {
+        UiScreenSemanticView::Hud(_)
+        | UiScreenSemanticView::Pause
+        | UiScreenSemanticView::Death => true,
+        UiScreenSemanticView::LevelUp { offers } => matches!(
+            opening,
+            Some(NormalOpeningOfferFacts::OpeningFirstPick(choices))
+                if opening_choices_match_offers(choices, offers)
+        ),
+        UiScreenSemanticView::MainMenu | UiScreenSemanticView::None => false,
+    }
+}
+
+/// Whether paired opening choices exactly match the authoritative LevelUp
+/// cards (actual displayed order, index, skill and level).
+fn opening_choices_match_level(
+    choices: &NormalOpeningChoiceFacts,
+    cards: &[d2s_sim::opening::Card],
+) -> bool {
+    if choices.len() != cards.len() {
+        return false;
+    }
+    choices
+        .choices()
+        .iter()
+        .enumerate()
+        .all(|(position, choice)| {
+            usize::from(choice.index()) == position
+                && cards.get(position).is_some_and(|card| {
+                    choice.skill() == card.skill && choice.level() == card.level
+                })
+        })
 }
 
 /// Whether the paired opening-choice sidecar exactly matches the displayed
@@ -2021,6 +2326,85 @@ mod tests {
         assert_eq!(runtime.pending_input_count(), 0);
         assert_eq!(runtime.frames_queued_total(), 0);
         assert!(runtime.fatal_error().is_none());
+    }
+
+    #[test]
+    fn unsupported_non_opening_offer_is_not_ready_while_real_opening_hand_is_ready() {
+        // An unsupported non-opening level-up offer can never compute ready.
+        let unsupported_screen = UiScreenSemanticView::LevelUp { offers: Vec::new() };
+        assert!(!semantic_supports_ready(
+            &unsupported_screen,
+            Some(&NormalOpeningOfferFacts::UnsupportedNonOpeningLevelUp)
+        ));
+        assert!(!semantic_supports_ready(
+            &unsupported_screen,
+            Some(&NormalOpeningOfferFacts::NotDisplayed)
+        ));
+        assert!(!semantic_supports_ready(&unsupported_screen, None));
+        assert!(!semantic_supports_ready(&UiScreenSemanticView::None, None));
+        assert!(!semantic_supports_ready(
+            &UiScreenSemanticView::MainMenu,
+            None
+        ));
+        assert!(semantic_supports_ready(&UiScreenSemanticView::Pause, None));
+        assert!(semantic_supports_ready(
+            &UiScreenSemanticView::Hud(d2s_bevy::HudUiView {
+                life: 80,
+                max_life: 80,
+                mana: 35,
+                max_mana: 35,
+                level: 1,
+                experience: 0,
+                experience_to_next: 5,
+                gold: 0,
+                kills: 0,
+                elapsed_ticks: 0,
+            }),
+            None
+        ));
+
+        // The actual canonical first-hand step produces matching choices,
+        // offers and authoritative level cards, which are ready and consistent.
+        let mut runtime = NormalRuntime::new(DEFAULT_PROTOTYPE_SEED).expect("fresh runtime");
+        assert!(
+            runtime
+                .session
+                .advance_window(0.0)
+                .expect("tick0 window")
+                .presentation
+                .is_some()
+        );
+        let opening = runtime
+            .session
+            .advance_window(1.0 / 30.0)
+            .expect("opening tick window");
+        let step = opening.presentation.expect("opening paired step");
+        let choices = step.opening_choices().expect("opening choices").clone();
+        let offers: Vec<CardOfferView> = choices
+            .choices()
+            .iter()
+            .map(|choice| CardOfferView {
+                visual: d2s_bevy::VisualIdView(
+                    d2s_host::opening_skill_visual_id(choice.skill()).get(),
+                ),
+                variant: u16::from(choice.level()),
+                title: canonical_ui_text_id(opening_skill_title_text_id(choice.skill())),
+                description: canonical_ui_text_id(d2s_host::opening_skill_description_text_id(
+                    choice.skill(),
+                )),
+            })
+            .collect();
+        let semantic = UiScreenSemanticView::LevelUp { offers };
+        assert!(semantic_supports_ready(
+            &semantic,
+            Some(step.opening_offer())
+        ));
+        let view = runtime.session.view();
+        let d2s_sim::game::PlayState::LevelUp(level) = view.state() else {
+            panic!("opening tick must be LevelUp");
+        };
+        assert_eq!(level.offer, d2s_sim::game::LevelUpOffer::OpeningFirstPick);
+        assert!(opening_choices_match_level(&choices, &level.cards));
     }
 
     #[test]

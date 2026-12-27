@@ -3,7 +3,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use bevy::input::ButtonState;
+use bevy::input::keyboard::{Key, KeyCode, KeyboardInput, NativeKey};
 use bevy::time::TimeUpdateStrategy;
+use bevy::window::{PrimaryWindow, Window};
 use d2s_bevy::classic::visual::{
     ClassicFallen1Mode, ClassicFrameDiagnostics, ClassicHeroMode, ClassicLiveAnimationMetadata,
     ClassicLiveFrameKey, ClassicLiveProfile, ClassicLiveResolvedFrame, ClassicPageImage,
@@ -422,6 +425,49 @@ impl HeadlessHarness {
 
     fn key(&mut self, key: PrototypeKey, pressed: bool) -> Result<(), NormalRuntimeError> {
         self.runtime_mut(|runtime| runtime.handle_key_event(key, pressed))
+    }
+
+    /// Spawn the native primary window entity used by focus-aware input tests.
+    fn spawn_primary_window(&mut self, focused: bool) -> Entity {
+        self.app
+            .world_mut()
+            .spawn((
+                Window {
+                    focused,
+                    ..Window::default()
+                },
+                PrimaryWindow,
+            ))
+            .id()
+    }
+
+    fn set_window_focus(&mut self, window: Entity, focused: bool) {
+        let mut entity = self.app.world_mut().entity_mut(window);
+        let mut component = entity
+            .get_mut::<Window>()
+            .expect("test primary window exists");
+        component.focused = focused;
+    }
+
+    /// Send one real Bevy `KeyboardInput` message; `InputPlugin` translates it
+    /// into `ButtonInput<KeyCode>` edges in `PreUpdate` before the app systems.
+    fn send_key_event(&mut self, window: Entity, code: KeyCode, state: ButtonState) {
+        self.app.world_mut().write_message(KeyboardInput {
+            key_code: code,
+            logical_key: Key::Unidentified(NativeKey::Unidentified),
+            state,
+            text: None,
+            repeat: false,
+            window,
+        });
+    }
+
+    fn press(&mut self, window: Entity, code: KeyCode) {
+        self.send_key_event(window, code, ButtonState::Pressed);
+    }
+
+    fn release(&mut self, window: Entity, code: KeyCode) {
+        self.send_key_event(window, code, ButtonState::Released);
     }
 
     fn fingerprint(&self) -> Fingerprint {
@@ -1448,7 +1494,7 @@ fn pause_resume_preserves_event_order_zero_flush_clock_carry_and_no_automatic_re
     // Escape from a non-paused lifecycle is not invented: a second resume
     // attempt from HUD invokes the real pause transition (which succeeds and
     // bumps revision canonically), while Escape during the opening offer is
-    // rejected by the controller's real lifecycle guard.
+    // declined typed without flushing the pick or touching authority.
     let mut offer = HeadlessHarness::new(DEFAULT_PROTOTYPE_SEED);
     offer.update(Duration::ZERO);
     offer.update(tick_duration());
@@ -1459,22 +1505,22 @@ fn pause_resume_preserves_event_order_zero_flush_clock_carry_and_no_automatic_re
     let before_offer_escape = offer.fingerprint();
     let err = offer
         .key(PrototypeKey::Escape, true)
-        .expect_err("pause during opening offer is guarded typed");
-    match err {
-        NormalRuntimeError::Input(NormalInputError::TransitionRejected(
-            d2s_sim::SimError::InvalidStateTransition {
-                from: "level_up_opening",
-                action: "pause",
-            },
-        )) => {}
-        other => panic!("expected canonical lifecycle guard, got {other:?}"),
-    }
+        .expect_err("pause during opening offer is declined typed");
+    assert_eq!(
+        err,
+        NormalRuntimeError::CurrentScreenUnavailable {
+            action: NormalUiAction::PauseResume,
+            screen: UiScreenClass::LevelUp,
+        }
+    );
+    assert_eq!(offer.runtime().pending_input_count(), 0);
     assert_eq!(offer.fingerprint(), before_offer_escape);
     offer.update(Duration::ZERO);
     assert_eq!(
         offer.runtime().session_play_state_name(),
         "level_up_opening"
     );
+    assert!(offer.runtime().fatal_error().is_none());
 }
 
 #[test]
@@ -1880,30 +1926,23 @@ fn unsupported_appearance_and_renderer_error_latch_once_and_halt_authority() {
     assert_eq!(h.runtime().keyframe_hints_serviced(), 0);
     assert_eq!(h.runtime().presentation_epoch(), 1);
     // The live scene's next drain schedules the latch keyframe hint on the
-    // shared source (adapter coalesced); the following Update services it once
-    // by calling the presentation-only NormalSession::request_keyframe.
-    h.update(Duration::ZERO);
-    assert_eq!(h.runtime().keyframe_hints_serviced(), 0);
-    h.update(Duration::ZERO);
-    assert_eq!(h.runtime().keyframe_hints_serviced(), 1);
-    assert_eq!(h.runtime().presentation_epoch(), 2);
-    let tick_after_service = h.runtime().session_tick();
-    let accepted_after_service = h.accepted_snapshot();
-    assert_eq!(tick_after_service, tick_after_first_error);
-    for _ in 0..4 {
+    // shared source (adapter coalesced), but a fatal halt must never service a
+    // presentation-only keyframe epoch hint afterwards.
+    let accepted_after_fatal = h.accepted_snapshot();
+    for _ in 0..6 {
         h.update(Duration::ZERO);
-        assert_eq!(h.runtime().session_tick(), tick_after_service);
+        assert_eq!(h.runtime().session_tick(), tick_after_first_error);
         assert_eq!(
             h.runtime().keyframe_hints_serviced(),
-            1,
-            "one keyframe hint per latch, never per render frame"
+            0,
+            "no presentation-only keyframe hint may be serviced after a fatal halt"
         );
-        assert_eq!(h.runtime().presentation_epoch(), 2);
-        assert_eq!(h.accepted_snapshot(), accepted_after_service);
+        assert_eq!(h.runtime().presentation_epoch(), 1);
+        assert_eq!(h.accepted_snapshot(), accepted_after_fatal);
         assert_eq!(h.runtime().frames_queued_total(), queued_after_first_error);
         assert!(!h.ui_model().expect("still error").ready);
     }
-    assert_eq!(tick_after_first_error, tick_after_service);
+    assert_eq!(tick_after_first_error, h.runtime().session_tick());
 }
 
 #[test]
@@ -2050,6 +2089,716 @@ fn sanitizer_redacts_paths_digests_and_controls() {
     assert!(out.contains("<redacted-path>"));
     assert!(out.contains("<redacted-digest>"));
     assert!(!out.contains('\u{0007}'));
+}
+
+// ---------------------------------------------------------------------------
+// 6. Review fixes: focus gating through real ButtonInput scheduling, boundary
+//    consistency for held-pause/pick+Escape/duplicate picks, and immediate
+//    poison fault latching.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn initial_unfocused_window_ignores_movement_pause_and_pick_until_focused() {
+    let runtime = NormalRuntime::new(DEFAULT_PROTOTYPE_SEED).expect("runtime");
+    let mut h = HeadlessHarness::with_runtime(runtime);
+    let window = h.spawn_primary_window(false);
+    // First update establishes Bevy's time baseline and observes initial focus
+    // false before any gameplay press arrives.
+    h.update(Duration::ZERO);
+    assert_eq!(h.runtime().session_tick(), 0);
+    let before = h.fingerprint();
+    let cmd_before = h.runtime().next_command_id_raw();
+    h.press(window, KeyCode::ArrowRight);
+    h.press(window, KeyCode::Escape);
+    h.update(Duration::ZERO);
+    assert_eq!(h.fingerprint(), before);
+    assert_eq!(h.runtime().pending_input_count(), 0);
+    assert_eq!(h.runtime().next_command_id_raw(), cmd_before);
+    assert_eq!(h.runtime().session_play_state_name(), "playing");
+    // Stale releases while unfocused consume cleanly with no phantom commands.
+    h.release(window, KeyCode::ArrowRight);
+    h.release(window, KeyCode::Escape);
+    h.update(Duration::ZERO);
+    assert_eq!(h.runtime().pending_input_count(), 0);
+    // Still unfocused: the canonical opening tick opens; an opening digit press
+    // is ignored and leaves the accepted offer/origin state untouched.
+    h.update(tick_duration());
+    assert_eq!(h.runtime().session_play_state_name(), "level_up_opening");
+    let opening_revision = h.runtime().session_ui_revision();
+    let cmd_before_pick = h.runtime().next_command_id_raw();
+    h.press(window, KeyCode::Digit1);
+    h.update(Duration::ZERO);
+    assert_eq!(h.runtime().session_play_state_name(), "level_up_opening");
+    assert_eq!(h.runtime().session_ui_revision(), opening_revision);
+    assert_eq!(h.runtime().pending_input_count(), 0);
+    assert_eq!(h.runtime().next_command_id_raw(), cmd_before_pick);
+    // Refocus with no new key: the consumed unfocused edge never replays.
+    h.set_window_focus(window, true);
+    h.update(Duration::ZERO);
+    assert_eq!(h.runtime().session_play_state_name(), "level_up_opening");
+    assert_eq!(h.runtime().pending_input_count(), 0);
+    assert_eq!(h.runtime().next_command_id_raw(), cmd_before_pick);
+    assert!(h.runtime().fatal_error().is_none());
+    // Releasing a never-registered digit is a no-op; a fresh focused press works.
+    h.release(window, KeyCode::Digit1);
+    h.update(Duration::ZERO);
+    assert_eq!(h.runtime().pending_input_count(), 0);
+    let cards = actual_opening_cards(&h);
+    h.press(window, KeyCode::Digit1);
+    h.update(Duration::ZERO);
+    assert_eq!(h.runtime().session_play_state_name(), "playing");
+    assert_eq!(h.runtime().selected_opening_skill(), Some(cards[0].skill));
+    assert_eq!(h.runtime().next_command_id_raw(), cmd_before_pick + 1);
+    assert!(h.runtime().fatal_error().is_none());
+    h.release(window, KeyCode::Digit1);
+    h.update(Duration::ZERO);
+}
+
+#[test]
+fn focus_loss_plus_press_clears_held_stops_once_ignores_new_press_and_refocus_has_no_phantom() {
+    let mut h = HeadlessHarness::new(DEFAULT_PROTOTYPE_SEED);
+    let window = h.spawn_primary_window(true);
+    reach_playing_hud(&mut h, PrototypeKey::Digit1);
+    h.update(Duration::ZERO);
+
+    h.press(window, KeyCode::ArrowRight);
+    h.update(Duration::ZERO);
+    h.update(tick_duration());
+    assert_eq!(
+        h.runtime().hero_position_raw(),
+        (HERO_SPEED_PER_TICK_RAW, 0)
+    );
+    assert!(matches!(
+        h.runtime().hero_motion_stage(),
+        MotionStage::Direction(_)
+    ));
+    assert_eq!(h.runtime().pending_input_count(), 0);
+
+    let before_loss = h.fingerprint();
+    let cmd_before_loss = h.runtime().next_command_id_raw();
+    // Lose focus and press a new direction plus Escape in the same frame.
+    h.set_window_focus(window, false);
+    h.press(window, KeyCode::ArrowLeft);
+    h.press(window, KeyCode::Escape);
+    h.update(Duration::ZERO);
+    // Focus loss emits only the canonical Stop; the new ArrowLeft/Escape
+    // presses are ignored, so authority tick/UI/position/stage are unchanged
+    // before the next tick and only one command id was allocated.
+    assert_eq!(h.runtime().session_play_state_name(), "playing");
+    assert_eq!(h.runtime().session_tick(), before_loss.tick);
+    assert_eq!(
+        h.runtime().session_ui_revision(),
+        before_loss.ui_revision.get()
+    );
+    assert_eq!(
+        h.runtime().hero_position_raw(),
+        (HERO_SPEED_PER_TICK_RAW, 0)
+    );
+    assert_eq!(h.runtime().hero_motion_stage(), before_loss.stage);
+    assert_eq!(h.runtime().pending_input_count(), 0);
+    assert_eq!(
+        h.runtime().next_command_id_raw(),
+        cmd_before_loss + 1,
+        "only the focus-loss Stop consumed one deterministic command id"
+    );
+    assert_eq!(
+        h.runtime().session_view().pending_command_count(),
+        1,
+        "only the canonical Stop was admitted"
+    );
+    assert!(h.runtime().fatal_error().is_none());
+
+    // Stop executes on the next tick; the ignored ArrowLeft never moves left.
+    h.update(tick_duration());
+    assert_eq!(
+        h.runtime().hero_position_raw(),
+        (HERO_SPEED_PER_TICK_RAW, 0)
+    );
+    assert_eq!(h.runtime().hero_motion_stage(), MotionStage::Idle);
+    assert_eq!(h.runtime().pending_input_count(), 0);
+
+    // Stale releases while unfocused stay harmless.
+    h.release(window, KeyCode::ArrowLeft);
+    h.release(window, KeyCode::Escape);
+    h.update(Duration::ZERO);
+    assert_eq!(h.runtime().pending_input_count(), 0);
+
+    // Refocus without a fresh key: stale ButtonInput pressed state is not
+    // replayed as phantom movement or pause.
+    let before_refocus = h.fingerprint();
+    let cmd_before_refocus = h.runtime().next_command_id_raw();
+    h.set_window_focus(window, true);
+    h.update(Duration::ZERO);
+    assert_eq!(h.fingerprint(), before_refocus);
+    assert_eq!(h.runtime().pending_input_count(), 0);
+    assert_eq!(h.runtime().next_command_id_raw(), cmd_before_refocus);
+    assert_eq!(h.runtime().session_play_state_name(), "playing");
+
+    // Stale release of the original ArrowRight (still marked pressed in the
+    // resource) is a no-op; a fresh focused press works normally.
+    h.release(window, KeyCode::ArrowRight);
+    h.update(Duration::ZERO);
+    assert_eq!(h.runtime().pending_input_count(), 0);
+    assert!(h.runtime().fatal_error().is_none());
+    h.press(window, KeyCode::ArrowLeft);
+    h.update(Duration::ZERO);
+    assert_eq!(h.runtime().pending_input_count(), 0);
+    assert_eq!(h.runtime().next_command_id_raw(), cmd_before_refocus + 1);
+    h.update(tick_duration());
+    assert_eq!(h.runtime().hero_position_raw(), (0, 0));
+    assert!(matches!(
+        h.runtime().hero_motion_stage(),
+        MotionStage::Direction(_)
+    ));
+    assert!(h.runtime().fatal_error().is_none());
+    h.release(window, KeyCode::ArrowLeft);
+    h.update(Duration::ZERO);
+}
+
+#[test]
+fn pause_while_direction_held_never_reconciles_old_hud_and_resumes_consistently() {
+    let mut h = HeadlessHarness::new(DEFAULT_PROTOTYPE_SEED);
+    let window = h.spawn_primary_window(true);
+    reach_playing_hud(&mut h, PrototypeKey::Digit1);
+    h.update(Duration::ZERO);
+
+    h.press(window, KeyCode::ArrowRight);
+    h.update(Duration::ZERO);
+    h.update(tick_duration());
+    assert_eq!(
+        h.runtime().hero_position_raw(),
+        (HERO_SPEED_PER_TICK_RAW, 0)
+    );
+    assert!(matches!(
+        h.runtime().hero_motion_stage(),
+        MotionStage::Direction(_)
+    ));
+    let hud_revision = h.runtime().session_ui_revision();
+    let before_pause = h.fingerprint();
+
+    // Pause while ArrowRight remains physically held (no release).
+    h.press(window, KeyCode::Escape);
+    h.update(Duration::ZERO);
+    assert!(
+        h.runtime().fatal_error().is_none(),
+        "no stale UI fatal from reconciling old HUD after pause revision bump"
+    );
+    assert_eq!(h.runtime().session_play_state_name(), "paused");
+    assert_eq!(h.runtime().session_tick(), before_pause.tick);
+    assert_eq!(h.runtime().session_ui_revision(), hud_revision + 1);
+    assert_eq!(
+        h.runtime().hero_position_raw(),
+        (HERO_SPEED_PER_TICK_RAW, 0)
+    );
+    assert_eq!(h.runtime().pending_input_count(), 0);
+    assert_eq!(
+        h.runtime().session_view().pending_command_count(),
+        1,
+        "canonical Stop was queued before pause"
+    );
+    assert_eq!(h.runtime().visible_error(), None);
+    assert_eq!(h.runtime().clock_carry_seconds(), 0.0);
+    let model = h.ui_model().expect("pause model");
+    assert!(model.ready);
+    assert_eq!(model.screen_class, Some(UiScreenClass::Pause));
+    let paused_ui = h
+        .runtime()
+        .adapter_status()
+        .last_ui
+        .clone()
+        .expect("Pause UI");
+    assert_eq!(paused_ui.revision, hud_revision + 1);
+    assert!(matches!(
+        paused_ui.semantic,
+        Some(UiScreenSemanticView::Pause)
+    ));
+
+    // Release both keys while paused; held key release emits no command and
+    // creates no deferred error.
+    let cmd_after_pause = h.runtime().next_command_id_raw();
+    h.release(window, KeyCode::ArrowRight);
+    h.release(window, KeyCode::Escape);
+    h.update(Duration::from_millis(32));
+    assert_eq!(h.runtime().next_command_id_raw(), cmd_after_pause);
+    assert_eq!(h.runtime().pending_input_count(), 0);
+    assert_eq!(h.runtime().clock_carry_seconds(), 0.0);
+    assert_eq!(
+        h.runtime().hero_position_raw(),
+        (HERO_SPEED_PER_TICK_RAW, 0)
+    );
+    assert_eq!(h.runtime().session_play_state_name(), "paused");
+    assert!(h.runtime().fatal_error().is_none());
+
+    // Resume with the direction released: no automatic movement.
+    h.press(window, KeyCode::Escape);
+    h.update(Duration::from_millis(20));
+    h.release(window, KeyCode::Escape);
+    assert_eq!(h.runtime().session_play_state_name(), "playing");
+    assert!(h.runtime().fatal_error().is_none());
+    assert!((h.runtime().clock_carry_seconds() - 0.02).abs() < 1e-12);
+    assert_eq!(h.runtime().pending_input_count(), 0);
+    assert_eq!(h.runtime().visible_error(), None);
+    h.update(Duration::from_millis(15));
+    assert_eq!(
+        h.runtime().hero_position_raw(),
+        (HERO_SPEED_PER_TICK_RAW, 0),
+        "release during pause must not move on resume"
+    );
+    assert_eq!(h.runtime().hero_motion_stage(), MotionStage::Idle);
+    let model = h.ui_model().expect("resumed HUD model");
+    assert!(model.ready);
+    assert_eq!(model.screen_class, Some(UiScreenClass::Hud));
+    assert!(h.runtime().fatal_error().is_none());
+}
+
+#[test]
+fn resume_while_direction_still_held_defers_held_move_until_current_hud_is_accepted() {
+    let mut h = HeadlessHarness::new(DEFAULT_PROTOTYPE_SEED);
+    let window = h.spawn_primary_window(true);
+    reach_playing_hud(&mut h, PrototypeKey::Digit1);
+    h.update(Duration::ZERO);
+
+    h.press(window, KeyCode::ArrowRight);
+    h.update(Duration::ZERO);
+    h.update(tick_duration());
+    assert_eq!(
+        h.runtime().hero_position_raw(),
+        (HERO_SPEED_PER_TICK_RAW, 0)
+    );
+    // Pause while still holding ArrowRight.
+    h.press(window, KeyCode::Escape);
+    h.update(Duration::ZERO);
+    assert_eq!(h.runtime().session_play_state_name(), "paused");
+    assert!(h.runtime().fatal_error().is_none());
+    let pause_revision = h.runtime().session_ui_revision();
+    let paused_ui = h
+        .runtime()
+        .adapter_status()
+        .last_ui
+        .clone()
+        .expect("Pause UI");
+    assert!(matches!(
+        paused_ui.semantic,
+        Some(UiScreenSemanticView::Pause)
+    ));
+    assert_eq!(paused_ui.revision, pause_revision);
+
+    // Release Escape while paused so resume can be pressed; ArrowRight stays
+    // physically held throughout.
+    h.release(window, KeyCode::Escape);
+    h.update(Duration::ZERO);
+    assert_eq!(h.runtime().pending_input_count(), 0);
+
+    // Resume while ArrowRight is still held. The same-frame reconcile sees
+    // accepted Pause against the new Playing revision and defers without
+    // enqueueing or panicking; the frame publishes and accepts the new HUD.
+    h.press(window, KeyCode::Escape);
+    h.update(Duration::from_millis(20));
+    assert_eq!(h.runtime().session_play_state_name(), "playing");
+    assert!(h.runtime().fatal_error().is_none());
+    assert!((h.runtime().clock_carry_seconds() - 0.02).abs() < 1e-12);
+    assert_eq!(h.runtime().pending_input_count(), 0);
+    match h.runtime().visible_error() {
+        Some(NormalRuntimeError::InputDeferred {
+            action: NormalUiAction::Move,
+            accepted_screen: UiScreenClass::Pause,
+            accepted_revision,
+            authority_revision,
+            authority_state: "playing",
+        }) => {
+            assert_eq!(*accepted_revision, pause_revision);
+            assert_eq!(*authority_revision, pause_revision + 1);
+        }
+        other => panic!("expected typed deferred held reconcile diagnostic, got {other:?}"),
+    }
+    let resumed_ui = h
+        .runtime()
+        .adapter_status()
+        .last_ui
+        .clone()
+        .expect("HUD UI");
+    assert!(matches!(
+        resumed_ui.semantic,
+        Some(UiScreenSemanticView::Hud(_))
+    ));
+    assert_eq!(resumed_ui.revision, pause_revision + 1);
+    assert_eq!(resumed_ui.revision, h.runtime().session_ui_revision());
+    let model = h.ui_model().expect("resumed HUD model");
+    assert!(model.ready);
+    assert_eq!(model.screen_class, Some(UiScreenClass::Hud));
+    assert!(model.title.contains("NOTE NORMAL_INPUT_DEFERRED"));
+    h.release(window, KeyCode::Escape);
+
+    // Next window: accepted HUD now matches the current revision, so the held
+    // direction reconciles once against the new revision and clears the note.
+    let cmd_before_reconcile = h.runtime().next_command_id_raw();
+    h.update(Duration::ZERO);
+    assert!(h.runtime().fatal_error().is_none());
+    assert_eq!(h.runtime().visible_error(), None);
+    assert_eq!(h.runtime().next_command_id_raw(), cmd_before_reconcile + 1);
+    assert_eq!(h.runtime().pending_input_count(), 0);
+    assert_eq!(
+        h.runtime().session_view().pending_command_count(),
+        2,
+        "held move follows the queued pause Stop for the resumed tick"
+    );
+    h.update(tick_duration());
+    assert_eq!(
+        h.runtime().hero_position_raw(),
+        (HERO_SPEED_PER_TICK_RAW * 2, 0),
+        "still-held direction resumes movement after current HUD acceptance"
+    );
+    assert!(matches!(
+        h.runtime().hero_motion_stage(),
+        MotionStage::Direction(_)
+    ));
+    assert!(h.runtime().fatal_error().is_none());
+    let model = h.ui_model().expect("moving HUD model");
+    assert!(model.ready);
+    assert_eq!(model.screen_class, Some(UiScreenClass::Hud));
+    assert!(!model.title.contains("NOTE"));
+    h.release(window, KeyCode::ArrowRight);
+    h.update(Duration::ZERO);
+}
+
+#[test]
+fn stale_accepted_hud_against_paused_authority_defers_move_and_escape_without_inversion() {
+    let mut h = HeadlessHarness::new(DEFAULT_PROTOTYPE_SEED);
+    reach_playing_hud(&mut h, PrototypeKey::Digit1);
+    let hud_ui = h
+        .runtime()
+        .adapter_status()
+        .last_ui
+        .clone()
+        .expect("HUD UI");
+    let hud_revision = hud_ui.revision;
+
+    // Pause via the semantic key handler before any frame publication: raw
+    // authority is Paused at revision+1 while accepted UI still shows HUD.
+    h.key(PrototypeKey::Escape, true)
+        .expect("pause from current HUD");
+    assert_eq!(h.runtime().session_play_state_name(), "paused");
+    assert_eq!(h.runtime().session_ui_revision(), hud_revision + 1);
+    assert_eq!(h.runtime().pending_input_count(), 0);
+    let accepted_before = h.accepted_snapshot();
+    let fp_before = h.fingerprint();
+
+    // Movement against the lagging HUD is deferred typed with no enqueue.
+    let err = h
+        .key(PrototypeKey::ArrowRight, true)
+        .expect_err("move deferred while accepted HUD lags Paused");
+    assert_eq!(
+        err,
+        NormalRuntimeError::InputDeferred {
+            action: NormalUiAction::Move,
+            accepted_screen: UiScreenClass::Hud,
+            accepted_revision: hud_revision,
+            authority_revision: hud_revision + 1,
+            authority_state: "paused",
+        }
+    );
+    assert_eq!(h.runtime().pending_input_count(), 0);
+    assert_eq!(h.fingerprint(), fp_before);
+    assert_eq!(h.accepted_snapshot(), accepted_before);
+
+    // Escape against the lagging HUD must not resume/invert state.
+    let err = h
+        .key(PrototypeKey::Escape, true)
+        .expect_err("escape deferred while accepted HUD lags Paused");
+    assert_eq!(
+        err,
+        NormalRuntimeError::InputDeferred {
+            action: NormalUiAction::PauseResume,
+            accepted_screen: UiScreenClass::Hud,
+            accepted_revision: hud_revision,
+            authority_revision: hud_revision + 1,
+            authority_state: "paused",
+        }
+    );
+    assert_eq!(h.runtime().session_play_state_name(), "paused");
+    assert_eq!(h.runtime().session_ui_revision(), hud_revision + 1);
+    assert_eq!(h.runtime().pending_input_count(), 0);
+    assert_eq!(h.fingerprint(), fp_before);
+    assert!(h.runtime().fatal_error().is_none());
+
+    // Release the deferred direction; resuming after publication has no held move.
+    h.key(PrototypeKey::ArrowRight, false)
+        .expect("release clears held state");
+    assert_eq!(h.runtime().pending_input_count(), 0);
+    h.update(Duration::ZERO);
+    let pause_ui = h
+        .runtime()
+        .adapter_status()
+        .last_ui
+        .clone()
+        .expect("Pause UI");
+    assert!(matches!(
+        pause_ui.semantic,
+        Some(UiScreenSemanticView::Pause)
+    ));
+    assert_eq!(pause_ui.revision, hud_revision + 1);
+    let model = h.ui_model().expect("pause model");
+    assert!(model.ready);
+    assert_eq!(model.screen_class, Some(UiScreenClass::Pause));
+
+    // Accepted Pause now matches Paused authority; Escape resumes normally.
+    h.key(PrototypeKey::Escape, true)
+        .expect("resume from accepted Pause");
+    assert_eq!(h.runtime().session_play_state_name(), "playing");
+    assert_eq!(h.runtime().session_ui_revision(), hud_revision + 2);
+    h.update(Duration::from_millis(20));
+    let resumed_ui = h
+        .runtime()
+        .adapter_status()
+        .last_ui
+        .clone()
+        .expect("HUD UI");
+    assert!(matches!(
+        resumed_ui.semantic,
+        Some(UiScreenSemanticView::Hud(_))
+    ));
+    assert_eq!(resumed_ui.revision, hud_revision + 2);
+    assert!(h.runtime().fatal_error().is_none());
+    assert_eq!(h.runtime().pending_input_count(), 0);
+    assert_eq!(h.runtime().hero_position_raw(), (0, 0));
+}
+
+#[test]
+fn multiple_opening_digits_in_one_frame_enqueue_only_the_first_and_report_typed_error() {
+    let mut h = HeadlessHarness::new(DEFAULT_PROTOTYPE_SEED);
+    let window = h.spawn_primary_window(true);
+    h.update(Duration::ZERO);
+    h.update(tick_duration());
+    assert_eq!(h.runtime().session_play_state_name(), "level_up_opening");
+    let opening_revision = h.runtime().session_ui_revision();
+    let cards = actual_opening_cards(&h);
+    let cmd_before = h.runtime().next_command_id_raw();
+
+    h.press(window, KeyCode::Digit1);
+    h.press(window, KeyCode::Digit2);
+    h.update(Duration::ZERO);
+
+    assert!(h.runtime().fatal_error().is_none());
+    assert_eq!(h.runtime().session_play_state_name(), "playing");
+    assert_eq!(h.runtime().selected_opening_skill(), Some(cards[0].skill));
+    assert_eq!(h.runtime().pending_input_count(), 0);
+    assert_eq!(
+        h.runtime().next_command_id_raw(),
+        cmd_before + 1,
+        "the rejected second digit must not allocate a command id"
+    );
+    match h.runtime().visible_error() {
+        Some(NormalRuntimeError::OpeningPickPending {
+            revision,
+            command_id,
+        }) => {
+            assert_eq!(*revision, opening_revision);
+            assert_eq!(command_id.get(), cmd_before);
+        }
+        other => panic!("expected typed pending pick diagnostic, got {other:?}"),
+    }
+    let accepted = h
+        .runtime()
+        .adapter_status()
+        .last_ui
+        .clone()
+        .expect("HUD UI");
+    assert!(matches!(
+        accepted.semantic,
+        Some(UiScreenSemanticView::Hud(_))
+    ));
+    assert_eq!(accepted.revision, h.runtime().session_ui_revision());
+    let model = h.ui_model().expect("HUD model");
+    assert!(model.ready);
+    assert_eq!(model.screen_class, Some(UiScreenClass::Hud));
+    assert!(model.title.contains("NOTE NORMAL_OPENING_PICK_PENDING"));
+    assert!(model.title.contains("no duplicate pick was enqueued"));
+
+    // Releases and another window do not grant a second pick.
+    h.release(window, KeyCode::Digit1);
+    h.release(window, KeyCode::Digit2);
+    h.update(Duration::ZERO);
+    assert_eq!(h.runtime().selected_opening_skill(), Some(cards[0].skill));
+    assert_eq!(h.runtime().pending_input_count(), 0);
+    assert!(h.runtime().fatal_error().is_none());
+}
+
+#[test]
+fn opening_pick_plus_escape_same_frame_declines_pause_then_movement_and_escape_stay_consistent() {
+    let mut h = HeadlessHarness::new(DEFAULT_PROTOTYPE_SEED);
+    let window = h.spawn_primary_window(true);
+    h.update(Duration::ZERO);
+    h.update(tick_duration());
+    assert_eq!(h.runtime().session_play_state_name(), "level_up_opening");
+    let cards = actual_opening_cards(&h);
+    let chosen = cards[1];
+
+    // Same frame: pick Digit2 then Escape. Escape must be declined typed
+    // against the accepted LevelUp view; it must not flush the pick and then
+    // pause (which previously left accepted HUD lagging Paused authority).
+    h.press(window, KeyCode::Digit2);
+    h.press(window, KeyCode::Escape);
+    h.update(Duration::ZERO);
+    assert!(h.runtime().fatal_error().is_none());
+    assert_eq!(h.runtime().session_play_state_name(), "playing");
+    assert_eq!(h.runtime().selected_opening_skill(), Some(chosen.skill));
+    assert_eq!(h.runtime().pending_input_count(), 0);
+    assert!(matches!(
+        h.runtime().visible_error(),
+        Some(NormalRuntimeError::CurrentScreenUnavailable {
+            action: NormalUiAction::PauseResume,
+            screen: UiScreenClass::LevelUp,
+        })
+    ));
+    let hud_ui = h
+        .runtime()
+        .adapter_status()
+        .last_ui
+        .clone()
+        .expect("HUD UI");
+    assert!(matches!(
+        hud_ui.semantic,
+        Some(UiScreenSemanticView::Hud(_))
+    ));
+    assert_eq!(hud_ui.revision, h.runtime().session_ui_revision());
+    let model = h.ui_model().expect("HUD model");
+    assert!(model.ready);
+    assert_eq!(model.screen_class, Some(UiScreenClass::Hud));
+
+    // Release both keys before further presses.
+    h.release(window, KeyCode::Digit2);
+    h.release(window, KeyCode::Escape);
+    h.update(Duration::ZERO);
+    assert_eq!(h.runtime().session_play_state_name(), "playing");
+    assert!(h.runtime().fatal_error().is_none());
+
+    // Movement now works against the current accepted HUD revision.
+    h.press(window, KeyCode::ArrowRight);
+    h.update(Duration::ZERO);
+    h.update(tick_duration());
+    assert_eq!(
+        h.runtime().hero_position_raw(),
+        (HERO_SPEED_PER_TICK_RAW, 0)
+    );
+    assert!(matches!(
+        h.runtime().hero_motion_stage(),
+        MotionStage::Direction(_)
+    ));
+    assert!(h.runtime().fatal_error().is_none());
+    h.release(window, KeyCode::ArrowRight);
+    h.update(Duration::ZERO);
+    assert!(h.runtime().fatal_error().is_none());
+
+    // Escape pauses the current HUD (not inverted to a resume).
+    h.press(window, KeyCode::Escape);
+    h.update(Duration::ZERO);
+    assert_eq!(h.runtime().session_play_state_name(), "paused");
+    assert_eq!(h.runtime().session_tick(), 2);
+    assert!(h.runtime().fatal_error().is_none());
+    let pause_ui = h
+        .runtime()
+        .adapter_status()
+        .last_ui
+        .clone()
+        .expect("Pause UI");
+    assert!(matches!(
+        pause_ui.semantic,
+        Some(UiScreenSemanticView::Pause)
+    ));
+    assert_eq!(pause_ui.revision, h.runtime().session_ui_revision());
+    let model = h.ui_model().expect("pause model");
+    assert!(model.ready);
+    assert_eq!(model.screen_class, Some(UiScreenClass::Pause));
+
+    // Release and press Escape again resumes the accepted Pause view.
+    h.release(window, KeyCode::Escape);
+    h.update(Duration::ZERO);
+    h.press(window, KeyCode::Escape);
+    h.update(Duration::from_millis(20));
+    h.release(window, KeyCode::Escape);
+    assert_eq!(h.runtime().session_play_state_name(), "playing");
+    assert!(h.runtime().fatal_error().is_none());
+    let resume_ui = h
+        .runtime()
+        .adapter_status()
+        .last_ui
+        .clone()
+        .expect("HUD UI");
+    assert!(matches!(
+        resume_ui.semantic,
+        Some(UiScreenSemanticView::Hud(_))
+    ));
+    assert_eq!(resume_ui.revision, h.runtime().session_ui_revision());
+    let model = h.ui_model().expect("resumed HUD model");
+    assert!(model.ready);
+    assert_eq!(model.screen_class, Some(UiScreenClass::Hud));
+    assert_eq!(
+        h.runtime().hero_position_raw(),
+        (HERO_SPEED_PER_TICK_RAW, 0)
+    );
+    assert_eq!(h.runtime().pending_input_count(), 0);
+    assert!(h.runtime().visible_error().is_none());
+}
+
+#[test]
+fn poisoned_frame_or_motion_queue_latches_fatal_same_update_without_authority_change() {
+    for poison_motion in [false, true] {
+        let mut h = HeadlessHarness::new(DEFAULT_PROTOTYPE_SEED);
+        reach_playing_hud(&mut h, PrototypeKey::Digit1);
+        assert_eq!(h.runtime().queue_lengths_for_test().unwrap(), (0, 0));
+        let before = h.fingerprint();
+        let tick_before = h.runtime().session_tick();
+        let rev_before = h.runtime().session_ui_revision();
+        let carry_before = h.runtime().clock_carry_seconds();
+        let hints_before = h.runtime().keyframe_hints_serviced();
+        let epoch_before = h.runtime().presentation_epoch();
+        if poison_motion {
+            h.runtime_mut(|runtime| runtime.poison_motion_queue_for_test());
+        } else {
+            h.runtime_mut(|runtime| runtime.poison_frame_queue_for_test());
+        }
+
+        // One single Update must latch fatal and compute ready=false.
+        h.update(Duration::ZERO);
+        let fatal = h
+            .runtime()
+            .fatal_error()
+            .cloned()
+            .expect("poison latched in the same update");
+        match &fatal {
+            NormalRuntimeError::QueuePoisoned { queue } => {
+                if poison_motion {
+                    assert_eq!(*queue, "motion");
+                } else {
+                    assert_eq!(*queue, "sealed frame");
+                }
+            }
+            other => panic!("expected typed queue poison, got {other:?}"),
+        }
+        assert_eq!(fatal.code(), "NORMAL_QUEUE_POISONED");
+        assert_eq!(h.runtime().session_tick(), tick_before);
+        assert_eq!(h.runtime().session_ui_revision(), rev_before);
+        assert_eq!(h.runtime().clock_carry_seconds(), carry_before);
+        assert_eq!(h.runtime().pending_input_count(), 0);
+        assert_eq!(h.fingerprint(), before, "authority unchanged by poison");
+        let model = h.ui_model().expect("same-update ui model");
+        assert!(!model.ready, "ready false in the same update");
+        assert!(model.title.contains("ERROR"));
+        assert!(model.title.contains("NORMAL_QUEUE_POISONED"));
+        assert_eq!(h.runtime().keyframe_hints_serviced(), hints_before);
+        assert_eq!(h.runtime().presentation_epoch(), epoch_before);
+
+        // Further updates remain halted without servicing presentation-only
+        // keyframe hints or moving authority.
+        let epoch_at_fatal = h.runtime().presentation_epoch();
+        h.update(Duration::ZERO);
+        h.update(Duration::ZERO);
+        assert_eq!(h.runtime().keyframe_hints_serviced(), hints_before);
+        assert_eq!(h.runtime().presentation_epoch(), epoch_at_fatal);
+        assert_eq!(h.fingerprint(), before);
+        assert!(!h.ui_model().expect("still fatal").ready);
+        assert_eq!(h.runtime().fatal_error(), Some(&fatal));
+    }
 }
 
 #[test]

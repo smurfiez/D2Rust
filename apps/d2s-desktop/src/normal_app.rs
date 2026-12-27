@@ -139,6 +139,9 @@ fn build_normal_app_with_plugins(
     let mut app = App::new();
     if headless {
         app.add_plugins(MinimalPlugins);
+        // Headless tests drive real `ButtonInput`/`KeyboardInput` scheduling
+        // through the same Bevy input plugin the native app uses.
+        app.add_plugins(bevy::input::InputPlugin);
         app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::ZERO));
     } else {
         app.add_plugins(
@@ -168,18 +171,23 @@ fn normal_advance_system(
 
 fn normal_input_system(
     mut runtime: ResMut<NormalRuntime>,
-    keys: Option<Res<ButtonInput<KeyCode>>>,
+    mut keys: Option<ResMut<ButtonInput<KeyCode>>>,
     windows: Query<&Window, With<PrimaryWindow>>,
 ) {
     if let Some(window) = windows.iter().next() {
         runtime.observe_focus(window.focused);
     }
-    let Some(keys) = keys else {
+    let Some(keys) = keys.as_deref_mut() else {
         return;
     };
+    // New presses are ignored while the window is observed unfocused (including
+    // an initially unfocused window); releases and focus-loss Stop still run.
+    // Every edge is consumed even when ignored so a stale unfocused press can
+    // never replay as a phantom input after refocus.
+    let allow_presses = runtime.accepts_new_key_presses();
     // Fixed order makes same-frame edges deterministic. Direction edges are
     // processed first, then opening-card picks, then Escape so a same-frame
-    // pick/transition is admitted before the transition flush.
+    // pick is admitted before any transition/flush consideration.
     const INPUT_KEYS: [(KeyCode, PrototypeKey); 12] = [
         (KeyCode::KeyW, PrototypeKey::W),
         (KeyCode::KeyA, PrototypeKey::A),
@@ -196,10 +204,14 @@ fn normal_input_system(
     ];
     for (code, key) in INPUT_KEYS {
         if keys.just_pressed(code) {
-            let _ = runtime.handle_key_event(key, true);
+            if allow_presses {
+                let _ = runtime.handle_key_event(key, true);
+            }
+            keys.clear_just_pressed(code);
         }
         if keys.just_released(code) {
             let _ = runtime.handle_key_event(key, false);
+            keys.clear_just_released(code);
         }
     }
 }
