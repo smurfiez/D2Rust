@@ -9,9 +9,8 @@ use std::sync::OnceLock;
 use d2s_client_api as api;
 use d2s_content::normal_runtime::{ValidatedNormalContentBundle, normal_static_content};
 use d2s_host::{
-    NormalActorBoundary, NormalAnimationFacts, NormalController, NormalHostError,
-    NormalProjectionError, NormalSaveBundle, hero_appearance, normal_actor_appearance,
-    opening_skill_visual_id,
+    NormalActorBoundary, NormalAnimationFacts, NormalController, NormalHostError, NormalSaveBundle,
+    hero_appearance, normal_actor_appearance, opening_skill_visual_id,
 };
 use d2s_sim as sim;
 use d2s_sim::game::{GameModeKind, NormalGameInit, NormalStagedFixture, PlayState, TickOutcome};
@@ -1563,11 +1562,11 @@ fn forged_staged_live_bindings_and_foreign_content_are_rejected_before_cursor_mu
 }
 
 // ---------------------------------------------------------------------------
-// 5. Attacking actor boundary remains typed-unsupported during staged export
+// 5. Attacking actor projection, checkpoint and staged resume keep exact timing
 // ---------------------------------------------------------------------------
 
 #[test]
-fn attacking_actor_projection_boundary_fails_typed_on_staged_export() {
+fn attacking_actor_projection_maps_timed_state_and_resumes_from_save_bundle() {
     let content = content();
     // Zombie 25 units away enters verified Attack mode without any idle/walk
     // guess, exactly as in the accepted projection tests.
@@ -1583,68 +1582,225 @@ fn attacking_actor_projection_boundary_fails_typed_on_staged_export() {
     );
     let mut host = staged_host(0x1234_5678, 0, fixture);
     let empty = NormalAnimationFacts::new();
-    let initial = host.publish_frame(&empty).unwrap();
-    assert!(initial.is_keyframe());
-    let initial_snapshot = host.publisher().checkpoint().unwrap();
 
-    let mut attacking = false;
+    let mut attacking = None;
     for _ in 0..30 {
         step(&mut host);
-        if let Err(NormalHostError::Projection(
-            NormalProjectionError::UnsupportedActorAttackAnimation { .. },
-        )) = host.inspect()
-        {
-            attacking = true;
-            break;
-        }
         assert!(
             host.view().normal_world().unwrap().hero_health().is_alive(),
-            "hero must survive until the typed attack projection boundary"
+            "hero must survive until the attacking projection boundary"
         );
+        let fixture = host.view().normal_staged_fixture().unwrap();
+        let actor = fixture.world.actors[0].clone();
+        if let sim::normal_world::NormalWorldActorAnimation::Attack {
+            attack,
+            frame,
+            frames_per_direction,
+            event_fired,
+        } = &actor.animation
+            && *frame >= 1
+        {
+            attacking = Some((*attack, *frame, *frames_per_direction, *event_fired, actor));
+            break;
+        }
     }
-    assert!(attacking, "Zombie must enter verified Attack mode");
+    let (attack, frame, frames_per_direction, event_fired, world_actor) =
+        attacking.expect("Zombie enters verified Attack mode with a non-zero frame");
+
+    let key = host.view().monster_key(sim::monster::MonsterId::new(1));
+    let timing = host
+        .view()
+        .normal_world()
+        .unwrap()
+        .actor(sim::monster::MonsterId::new(1))
+        .unwrap()
+        .definition()
+        .attack_timing(attack);
+    assert_eq!(timing.fps_numerator(), 25);
+    assert_eq!(timing.fps_denominator(), 1);
+    assert_eq!(timing.frames_per_direction(), frames_per_direction);
+    let mode = match attack {
+        sim::monster::AttackMode::A1 => api::TimedAttackMode::A1,
+        sim::monster::AttackMode::A2 => api::TimedAttackMode::A2,
+    };
+    let expected_state = api::ClientTimedAttackState::new(
+        mode,
+        api::TimedAttackFrameRate::new(25, 1).unwrap(),
+        timing.frames_per_direction(),
+        timing.event_frame(),
+        world_actor.action_clock_units,
+    )
+    .expect("valid exact source attack state");
+    assert_eq!(expected_state.frame, frame);
+    assert_eq!(expected_state.event_fired, event_fired);
+    assert_eq!(expected_state.validate(), Ok(()));
 
     let save_before = host.export_save().unwrap();
     let rng_before = host.view().rng_snapshots();
     let draws_before = host.view().gameplay_draws();
     let tick_before = host.view().tick();
     let ui_before = host.view().ui_revision();
+    let next_seq_before = host.view().next_expected_seq();
 
-    // Both export routes reject typed (never forge a checkpoint without the
-    // attacking actor or downgrade the actor to an unavailable pose).
-    let checkpoint_error = host.export_presentation_checkpoint().unwrap_err();
-    let bundle_error = host.export_save_bundle().unwrap_err();
-    assert!(matches!(
-        checkpoint_error,
-        NormalHostError::Projection(NormalProjectionError::UnsupportedActorAttackAnimation { .. })
-    ));
-    assert_eq!(bundle_error, checkpoint_error);
-    assert_eq!(host.publisher().history_len(), 1);
-    assert_eq!(host.publisher().next_sequence().unwrap(), 2);
-    assert_eq!(host.publisher().checkpoint().unwrap(), initial_snapshot);
-    assert_eq!(host.latest_frame().unwrap().digest(), initial.digest());
+    let inspection = host
+        .inspect()
+        .expect("attacking actor inspection maps to timed protocol state");
+    let NormalActorBoundary::StagedFixture(staged) = &inspection.actors else {
+        panic!("staged boundary");
+    };
+    let boundary_actor = &staged.actors[0];
+    assert_eq!(boundary_actor.key, key);
+    assert_eq!(
+        boundary_actor.animation,
+        api::ClientAnimation::TimedAttack(expected_state)
+    );
+    assert_eq!(
+        boundary_actor.source_animation,
+        sim::normal_world::NormalWorldActorAnimation::Attack {
+            attack,
+            frame,
+            frames_per_direction,
+            event_fired
+        }
+    );
+    assert_same_save(&host.export_save().unwrap(), &save_before);
+    assert_eq!(host.view().rng_snapshots(), rng_before);
+    assert_eq!(host.view().gameplay_draws(), draws_before);
+    assert_eq!(host.view().tick(), tick_before);
+    assert_eq!(host.view().ui_revision(), ui_before);
+    assert_eq!(host.view().next_expected_seq(), next_seq_before);
+
+    // Publication exports a sealed frame carrying the exact timed state; no
+    // projection path mutates authoritative save, RNG, tick, UI or commands.
+    let published = host.publish_frame(&empty).unwrap();
+    assert_eq!(published.header().schema, api::FRAME_SCHEMA_VERSION);
+    assert_eq!(published.header().schema, 4);
+    assert!(published.is_keyframe());
+    let api::FrameBody::Keyframe(keyframe) = published.body() else {
+        panic!("first staged publication is a keyframe");
+    };
+    api::validate_keyframe_shape(published.header(), keyframe).unwrap();
+    let actor_entity = keyframe
+        .entities
+        .iter()
+        .find(|entity| {
+            entity.appearance
+                == normal_actor_appearance(sim::monster::MonsterKind::Zombie1).unwrap()
+        })
+        .expect("attacking actor published");
+    let actor_id = actor_entity.id;
+    assert_eq!(
+        actor_entity.animation,
+        api::ClientAnimation::TimedAttack(expected_state)
+    );
+    let mut cursor = api::FrameCursor::new();
+    let receipt = cursor.apply(published.clone()).unwrap();
+    assert_eq!(receipt.outcome, api::ApplyOutcome::KeyframeApplied);
+    assert_eq!(
+        cursor.entity(actor_id).unwrap().animation,
+        api::ClientAnimation::TimedAttack(expected_state)
+    );
     assert_same_save(&host.export_save().unwrap(), &save_before);
     assert_eq!(host.view().rng_snapshots(), rng_before);
     assert_eq!(host.view().gameplay_draws(), draws_before);
     assert_eq!(host.view().tick(), tick_before);
     assert_eq!(host.view().ui_revision(), ui_before);
 
-    // Authoritative staged restore still works and keeps the same typed
-    // projection boundary (not projected as a fake animation frame).
-    let restored = sim::Game::load_normal_staged_save(
+    // Presentation checkpoint and resumable save bundle carry the timed attack
+    // state for both publisher and projection halves.
+    let checkpoint = host
+        .export_presentation_checkpoint()
+        .expect("attack checkpoint exports");
+    checkpoint.validate().unwrap();
+    let bundle = host
+        .export_save_bundle()
+        .expect("attack save bundle exports");
+    bundle.validate().unwrap();
+    assert_same_save(bundle.save(), &save_before);
+    let published_actor = bundle
+        .presentation()
+        .publisher
+        .entities
+        .iter()
+        .find(|entity| entity.id == actor_id)
+        .expect("published publisher checkpoint carries actor");
+    assert_eq!(
+        published_actor.animation,
+        api::ClientAnimation::TimedAttack(expected_state)
+    );
+    let projected_actor = bundle
+        .presentation()
+        .projection
+        .presentation
+        .iter()
+        .find(|entity| entity.id == actor_id)
+        .expect("projection checkpoint carries actor");
+    assert_eq!(
+        projected_actor.animation,
+        api::ClientAnimation::TimedAttack(expected_state)
+    );
+
+    // Authoritative staged restore and host+cursor resume both preserve exact
+    // source-timed attack state and continue at saved sequence + 1 with a
+    // required fresh keyframe.
+    let restored_direct = sim::Game::load_normal_staged_save(
         save_before.clone(),
         content.base_manifest(),
         content.opening_manifest(),
         content.encounter_manifest(),
     )
     .expect("authoritative restore at attack frame succeeds");
+    let restored_inspection = d2s_host::inspect_view(&restored_direct.view())
+        .expect("restored attacking actor still maps losslessly");
+    assert_eq!(restored_inspection.actors, inspection.actors);
+
+    let mut resumed_cursor = api::FrameCursor::new();
+    let mut resumed = NormalController::load_normal_staged_save_resuming_cursor(
+        bundle,
+        &mut resumed_cursor,
+        content.base_manifest(),
+        content.opening_manifest(),
+        content.encounter_manifest(),
+    )
+    .expect("staged attack save bundle resumes");
     assert_eq!(
-        d2s_host::inspect_view(&restored.view()).unwrap_err(),
-        match checkpoint_error {
-            NormalHostError::Projection(error) => error,
-            other => panic!("unexpected error {other:?}"),
-        }
+        resumed_cursor.fence_snapshot().unwrap().seq,
+        published.snapshot().seq
     );
+    assert!(resumed_cursor.needs_keyframe());
+    let resumed_keyframe = resumed
+        .publish_frame(&empty)
+        .expect("resumed host publishes required fresh keyframe");
+    assert!(resumed_keyframe.is_keyframe());
+    assert_eq!(
+        resumed_keyframe.snapshot().seq,
+        published.snapshot().seq + 1
+    );
+    let api::FrameBody::Keyframe(resumed_keyframe_body) = resumed_keyframe.body() else {
+        panic!("resumed publication is a keyframe");
+    };
+    assert_eq!(
+        resumed_keyframe_body
+            .entities
+            .iter()
+            .find(|entity| entity.id == actor_id)
+            .expect("resumed keyframe contains attacking actor")
+            .animation,
+        api::ClientAnimation::TimedAttack(expected_state)
+    );
+    resumed_cursor.apply(resumed_keyframe).unwrap();
+    assert_eq!(
+        resumed_cursor.entity(actor_id).unwrap().animation,
+        api::ClientAnimation::TimedAttack(expected_state)
+    );
+    assert_same_save(&resumed.export_save().unwrap(), &save_before);
+    assert_eq!(resumed.view().rng_snapshots(), rng_before);
+    assert_eq!(resumed.view().gameplay_draws(), draws_before);
+    assert_eq!(resumed.view().tick(), tick_before);
+    assert_eq!(resumed.view().ui_revision(), ui_before);
+
+    // The existing typed incompatibilities remain explicit for non-timed
+    // actor projection shapes (synthetic Foe / unknown kind are still refused).
 }
 
 // ---------------------------------------------------------------------------

@@ -106,23 +106,30 @@
 //!    cannot change authoritative generation; a stale generation/session
 //!    keyframe cannot restore through that path.
 //!
-//! # Animation availability (frame protocol v3)
+//! # Animation availability (frame protocol v4)
 //!
 //! Every authoritative animation facet (`PresentationEntity::animation`,
 //! `ProjectedEntity::animation` and the optional `EntityUpdate::animation`
-//! facet) uses [`ClientAnimation`]: either [`ClientAnimation::Known`] with a
-//! complete semantic [`AnimState`], or [`ClientAnimation::Unavailable`] with an
-//! explicit typed [`AnimationUnavailable`] reason. Unavailability is
-//! first-class stable data, never an incidental UI error and never a fabricated
-//! idle pose/frame/sequence. Optional update facets use `None` only to mean
-//! "unchanged", preserving the exact prior `Known` or `Unavailable` state.
+//! facet) uses [`ClientAnimation`]: [`ClientAnimation::Known`] with a complete
+//! semantic [`AnimState`], [`ClientAnimation::Unavailable`] with an explicit
+//! typed [`AnimationUnavailable`] reason, or [`ClientAnimation::TimedAttack`]
+//! with exact source-timed attack metadata ([`ClientTimedAttackState`]): A1/A2
+//! mode, reduced non-zero fps rational, exact action clock in the explicit
+//! 30,000-units-per-second clock domain, derived frame, frames per direction,
+//! event frame and event-fired flag. Unavailability is first-class stable data,
+//! never an incidental UI error and never a fabricated idle pose/frame/sequence.
+//! Optional update facets use `None` only to mean "unchanged", preserving the
+//! exact prior `Known`, `Unavailable` or `TimedAttack` state. This is
+//! presentation metadata only (not damage logic) and protocol availability,
+//! not live Classic attack rendering acceptance.
 //!
-//! [`FRAME_SCHEMA_VERSION`] is `3`. The version-2 body did not carry animation
-//! availability; v2 frames are explicitly rejected as unsupported (no implicit
-//! migration to known/idle) and every v3 frame payload digest intentionally
-//! covers the availability tag/reason as well as the schema version. Strict
+//! [`FRAME_SCHEMA_VERSION`] is `4`. Version 3 and earlier frames are explicitly
+//! rejected as unsupported (no implicit migration to known/idle or guessed
+//! attack timing) and every v4 frame payload digest intentionally covers the
+//! complete availability tag/payload as well as the schema version. Strict
 //! canonical decoding ([`ClientAnimation::decode_canonical`]) rejects unknown
-//! availability tags, semantic discriminants, duration tags and unavailable
+//! availability tags, semantic/attack-mode discriminants, clock-domain tags,
+//! event-flag bytes, duration tags, invalid timed attack states and unavailable
 //! reasons rather than defaulting. This is a new client protocol, not a legacy
 //! replay compatibility claim.
 //!
@@ -153,8 +160,10 @@ pub use cursor::{ApplyOutcome, ApplyReceipt, CursorError, FrameCursor, ResumeBou
 pub use digest::PayloadDigest;
 pub use entity::{
     AnimError, AnimSemantic, AnimState, AnimationCodecError, AnimationUnavailable, Appearance,
-    ClientAnimation, CosmeticEventError, EntityUpdate, EntityUpdateError, FloatingTextId,
-    PresentationEntity, PresentationEvent, SoundId, VisualId,
+    ClientAnimation, ClientTimedAttackState, CosmeticEventError, EntityUpdate, EntityUpdateError,
+    FloatingTextId, MAX_TIMED_ATTACK_CLOCK_UNITS, PresentationEntity, PresentationEvent, SoundId,
+    TIMED_ATTACK_CLOCK_UNITS_PER_SECOND, TimedAttackError, TimedAttackFrameRate, TimedAttackMode,
+    VisualId,
 };
 pub use frame::{
     Delta, FRAME_SCHEMA_VERSION, Frame, FrameBody, FrameHeader, Keyframe, ProtocolError,

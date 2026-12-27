@@ -140,9 +140,10 @@ fn encode_entity(out: &mut Encoder, entity: &PresentationEntity) {
 
 fn encode_animation(out: &mut Encoder, animation: &ClientAnimation) {
     // Delegates to the single canonical encoding: an availability tag first,
-    // then either the complete known AnimState fields or the unavailable reason
-    // discriminant. This version of the protocol intentionally changes every
-    // frame digest instead of reusing v2 body bytes.
+    // then the complete known AnimState fields, the unavailable reason
+    // discriminant, or the full source-timed attack metadata. This version of
+    // the protocol intentionally changes every frame digest instead of reusing
+    // an older schema's body bytes.
     animation.encode_canonical(&mut out.bytes);
 }
 

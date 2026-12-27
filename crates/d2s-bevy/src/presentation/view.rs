@@ -311,19 +311,85 @@ pub enum AnimationUnavailableView {
     ActorModeDoesNotDistinguishIdleWalkOrStand,
 }
 
+/// Source attack animation mode carried by [`TimedAttackView`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TimedAttackModeView {
+    /// Source attack mode `A1`.
+    A1,
+    /// Source attack mode `A2`.
+    A2,
+}
+
+/// Exact source-timed attack metadata transcribed verbatim from validated
+/// frame protocol v4 [`ClientAnimationView::TimedAttack`].
+///
+/// This is protocol/host presentation availability only, NOT live Classic
+/// attack rendering acceptance: renderers decide their own profile/frame
+/// compatibility explicitly from these facts. No floating point, wall clock,
+/// interpolation or invented attack-start serial is present; the absolute
+/// source action clock and derived frame are sufficient.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TimedAttackView {
+    /// Authoritative source attack mode selected by the simulation.
+    pub mode: TimedAttackModeView,
+    /// Reduced non-zero source animation fps numerator.
+    pub fps_numerator: u32,
+    /// Reduced non-zero source animation fps denominator.
+    pub fps_denominator: u32,
+    /// Exact source action clock at 30,000 units per second.
+    pub action_clock_units: i64,
+    /// Exact derived source frame index.
+    pub frame: u32,
+    /// Source frames per animation direction.
+    pub frames_per_direction: u32,
+    /// Source attack event frame index.
+    pub event_frame: u32,
+    /// Whether the source attack event frame has been reached.
+    pub event_fired: bool,
+}
+
+impl TimedAttackView {
+    pub(crate) fn is_valid(self) -> bool {
+        if self.fps_numerator == 0
+            || self.fps_denominator == 0
+            || gcd_u32(self.fps_numerator, self.fps_denominator) != 1
+            || self.action_clock_units < 0
+            || self.frames_per_direction == 0
+            || self.event_frame >= self.frames_per_direction
+            || self.frame >= self.frames_per_direction
+        {
+            return false;
+        }
+        self.event_fired == (self.action_clock_units > 0 && self.frame >= self.event_frame)
+    }
+}
+
+fn gcd_u32(mut left: u32, mut right: u32) -> u32 {
+    while right != 0 {
+        let remainder = left % right;
+        left = right;
+        right = remainder;
+    }
+    left
+}
+
 /// Typed semantic animation availability carried by the presentation view.
 ///
 /// `Known` carries a complete semantic [`AnimStateView`]; `Unavailable` carries
-/// an explicit closed [`AnimationUnavailableView`] reason. Optional update
-/// facets use `Option<ClientAnimationView>` where `None` means the animation
-/// facet is unchanged (preserving the previous exact `Known` or `Unavailable`
-/// state), never unavailability.
+/// an explicit closed [`AnimationUnavailableView`] reason; `TimedAttack`
+/// carries exact source-timed attack metadata ([`TimedAttackView`]) that is not
+/// rounded into fake `AnimStateView` ticks. Optional update facets use
+/// `Option<ClientAnimationView>` where `None` means the animation facet is
+/// unchanged (preserving the previous exact `Known`, `Unavailable` or
+/// `TimedAttack` state), never unavailability.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ClientAnimationView {
     /// Authoritative known semantic animation state.
     Known(AnimStateView),
     /// Explicit typed unavailability; never a default or fallback pose.
     Unavailable(AnimationUnavailableView),
+    /// Exact source-timed attack metadata carried by frame protocol v4.
+    TimedAttack(TimedAttackView),
 }
 
 impl ClientAnimationView {
@@ -337,28 +403,43 @@ impl ClientAnimationView {
         Self::Unavailable(reason)
     }
 
+    /// Constructs a source-timed attack animation view.
+    pub const fn timed_attack(state: TimedAttackView) -> Self {
+        Self::TimedAttack(state)
+    }
+
     /// Known semantic state, if any.
     pub const fn known_state(self) -> Option<AnimStateView> {
         match self {
             Self::Known(state) => Some(state),
-            Self::Unavailable(_) => None,
+            Self::Unavailable(_) | Self::TimedAttack(_) => None,
         }
     }
 
     /// Explicit unavailable reason, if any.
     pub const fn unavailable_reason(self) -> Option<AnimationUnavailableView> {
         match self {
-            Self::Known(_) => None,
+            Self::Known(_) | Self::TimedAttack(_) => None,
             Self::Unavailable(reason) => Some(reason),
         }
     }
 
+    /// Exact source-timed attack metadata, if any.
+    pub const fn timed_attack_state(self) -> Option<TimedAttackView> {
+        match self {
+            Self::TimedAttack(state) => Some(state),
+            Self::Known(_) | Self::Unavailable(_) => None,
+        }
+    }
+
     /// Known presentation sequence number used to reset interpolation/playhead
-    /// on semantic sequence changes. Explicit unavailability has no sequence.
+    /// on semantic sequence changes. Explicit unavailability and source-timed
+    /// attack metadata have no sequence (the presented absolute frame/clock is
+    /// sufficient; no attack-start serial is invented).
     pub const fn sequence(self) -> Option<u32> {
         match self {
             Self::Known(state) => Some(state.sequence),
-            Self::Unavailable(_) => None,
+            Self::Unavailable(_) | Self::TimedAttack(_) => None,
         }
     }
 
@@ -366,6 +447,7 @@ impl ClientAnimationView {
         match self {
             Self::Known(state) => state.is_valid(),
             Self::Unavailable(_) => true,
+            Self::TimedAttack(state) => state.is_valid(),
         }
     }
 }
@@ -423,9 +505,9 @@ pub struct EntityUpdateView {
     /// Optional replacement facing.
     pub facing: Option<FacingView>,
     /// Optional replacement animation availability; `None` keeps the previous
-    /// exact `Known` or `Unavailable` state. Known sequence changes reset
-    /// interpolation; explicit unavailability is a real typed change, never
-    /// conflated with `None`.
+    /// exact `Known`, `Unavailable` or `TimedAttack` state. Known sequence
+    /// changes reset interpolation; explicit unavailability and source-timed
+    /// attack metadata are real typed changes, never conflated with `None`.
     pub animation: Option<ClientAnimationView>,
     /// Optional replacement appearance.
     pub appearance: Option<AppearanceView>,

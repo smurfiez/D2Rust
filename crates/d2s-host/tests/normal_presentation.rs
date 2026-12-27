@@ -5,15 +5,13 @@
 //! controller is converted into Normal, no test fabricates sealed frames or
 //! mutates a UI revision to mimic an opening pick, and no test relies on Bevy.
 
-use std::sync::Arc;
-
 use d2s_client_api as api;
 use d2s_content::normal_runtime::normal_static_content;
 use d2s_host::{
     NormalActorAttackBoundary, NormalAnimationFacts, NormalCommandAction, NormalCommandInput,
     NormalController, NormalHostError, NormalInputError, NormalInputRejectReason,
     NormalLiveInputReceiver, NormalOpeningOfferFacts, NormalPresentationStep,
-    NormalProjectionError, NormalStagedFixtureFacts, hero_appearance, normal_actor_appearance,
+    NormalStagedFixtureFacts, hero_appearance, normal_actor_appearance,
     opening_skill_description_text_id, opening_skill_title_text_id, opening_skill_visual_id,
     publish_normal_presentation,
 };
@@ -22,7 +20,7 @@ use d2s_sim::game::{
     Game, GameInit, GameModeKind, LevelUpOffer, NormalFixtureOpening, NormalGameInit,
     NormalStagedFixture, PlayState, TickOutcome,
 };
-use d2s_sim::monster::{MonsterId, MonsterKind};
+use d2s_sim::monster::{MonsterId, MonsterKind, MonsterMode};
 use d2s_sim::movement::{AnalogMagnitude, MotionStage};
 use d2s_sim::normal_world::{
     NormalWorldActorAnimation, NormalWorldScenarioKind, StagedSpawnRequest,
@@ -995,152 +993,203 @@ fn synthetic_game_is_rejected_typed_before_any_factory_call() {
 }
 
 #[test]
-fn staged_actor_attack_error_is_exact_atomic_and_preserves_prior_sealed_frame() {
+fn staged_actor_attack_mid_swing_pause_keyframe_and_resume_preserve_timed_state() {
     let mut host = attack_host();
     let mut cursor = api::FrameCursor::new();
+    let mut receiver = NormalLiveInputReceiver::new();
 
     let initial = paired_step(&mut host, &mut cursor, 1);
     assert_eq!(initial.tick(), api_tick(0));
     assert_actor_unavailable(&cursor, MonsterKind::Zombie1);
-    let mut last_step = initial;
-    let mut published_seq = 1u64;
 
-    let mut attacking = None;
-    let mut attack_observed = false;
+    let mut mid_swing = None;
     for _ in 0..20 {
         step_once(&mut host);
         let fixture = host
             .view()
             .normal_staged_fixture()
             .expect("active staged world");
-        let world_actor = fixture.world.actors[0].clone();
+        let actor = fixture.world.actors[0].clone();
         if let NormalWorldActorAnimation::Attack {
             attack,
             frame,
             frames_per_direction,
             event_fired,
-        } = &world_actor.animation
+        } = &actor.animation
+            && *frame >= 1
+            && !*event_fired
         {
-            attack_observed = true;
-            if *frame >= 1 {
-                attacking = Some((
-                    *attack,
-                    *frame,
-                    *frames_per_direction,
-                    *event_fired,
-                    world_actor,
-                ));
-                break;
-            }
-            // Attack frame 0 is already an unsupported attack presentation;
-            // keep stepping only to capture a non-zero frame fixture.
-            continue;
+            mid_swing = Some((*attack, *frame, *frames_per_direction, *event_fired, actor));
+            break;
         }
-        assert!(
-            !attack_observed,
-            "verified Attack mode must not revert to a normal actor animation"
-        );
-        published_seq += 1;
-        last_step = paired_step(&mut host, &mut cursor, published_seq);
     }
-    let (attack, frame, frames_per_direction, event_fired, world_actor) =
-        attacking.expect("Zombie enters verified Attack mode with a non-zero frame");
-    assert!(host.view().normal_world().unwrap().hero_health().is_alive());
-    assert!(frames_per_direction > 0);
-    assert!(world_actor.action_clock_units > 0);
-
-    let key = host.view().monster_key(MonsterId::new(1));
-    let expected_timing = {
-        let view = host.view();
-        view.normal_world()
-            .expect("active staged world")
-            .actor(MonsterId::new(1))
-            .expect("authoritative actor")
-            .definition()
-            .attack_timing(attack)
+    let (attack, frame, frames_per_direction, event_fired, actor) =
+        mid_swing.expect("Zombie reaches a non-event mid-swing attack frame");
+    assert!(actor.action_clock_units > 0);
+    assert_eq!(
+        actor.mode,
+        MonsterMode::Attack {
+            attack,
+            event_fired
+        }
+    );
+    let timing = host
+        .view()
+        .normal_world()
+        .unwrap()
+        .actor(MonsterId::new(1))
+        .unwrap()
+        .definition()
+        .attack_timing(attack);
+    assert_eq!(timing.frames_per_direction(), frames_per_direction);
+    let mode = match attack {
+        sim::monster::AttackMode::A1 => api::TimedAttackMode::A1,
+        sim::monster::AttackMode::A2 => api::TimedAttackMode::A2,
     };
+    let expected = api::ClientTimedAttackState::new(
+        mode,
+        api::TimedAttackFrameRate::new(25, 1).unwrap(),
+        timing.frames_per_direction(),
+        timing.event_frame(),
+        actor.action_clock_units,
+    )
+    .unwrap();
+    assert_eq!(expected.frame, frame);
+    assert!(!expected.event_fired);
+    assert_eq!(expected.validate(), Ok(()));
     let expected_boundary = NormalActorAttackBoundary {
         attack,
         frame,
         frames_per_direction,
         event_fired,
-        fps_numerator: expected_timing.fps_numerator(),
-        fps_denominator: expected_timing.fps_denominator(),
-        event_frame: expected_timing.event_frame(),
-        action_clock_units: world_actor.action_clock_units,
+        fps_numerator: timing.fps_numerator(),
+        fps_denominator: timing.fps_denominator(),
+        event_frame: timing.event_frame(),
+        action_clock_units: actor.action_clock_units,
     };
-    let expected_error =
-        NormalHostError::Projection(NormalProjectionError::UnsupportedActorAttackAnimation {
-            key,
-            timing: expected_boundary,
-        });
-    assert_eq!(expected_boundary.fps_numerator, 25);
-    assert_eq!(expected_boundary.fps_denominator, 1);
-    assert_ne!(
-        expected_boundary.fps_numerator,
-        i64::from(d2s_sim::ids::TICKS_PER_SECOND) * expected_boundary.fps_denominator as i64
-    );
-
-    let before_save = host.export_save().expect("save before attack publish");
-    let before_rng = host.view().rng_snapshots();
-    let before_draws = host.view().gameplay_draws();
-    let before_tick = host.view().tick();
-    let before_ui = host.view().ui_revision();
-    let before_seq = host.view().next_expected_seq();
-    let before_history = host.publisher().history_len();
-    let before_next_sequence = host
-        .publisher()
-        .next_sequence()
-        .expect("publisher sequence");
-    let earlier_frame: Arc<api::PublishedFrame> =
-        host.latest_frame().expect("earlier sealed frame");
-    assert!(Arc::ptr_eq(&earlier_frame, last_step.frame()));
-    assert_eq!(earlier_frame.header().snapshot, last_step.snapshot());
-    assert_eq!(earlier_frame.header().tick, last_step.tick());
-    let earlier_digest = earlier_frame.digest();
-    let earlier_cursor_snapshot = cursor.snapshot();
-    assert!(host.view().tick().get() > earlier_frame.header().tick.get());
-
-    // The factory propagates the exact host attack-metadata error unchanged.
-    let error = publish_normal_presentation(&mut host)
-        .expect_err("verified Attack mode must fail typed, never guessed");
-    assert_eq!(error, expected_error);
-    let NormalHostError::Projection(NormalProjectionError::UnsupportedActorAttackAnimation {
-        key: error_key,
-        timing: error_timing,
-    }) = error
-    else {
-        panic!("expected exact typed attack animation error");
+    let inspection = host.inspect().unwrap();
+    let d2s_host::NormalActorBoundary::StagedFixture(staged) = &inspection.actors else {
+        panic!("staged boundary");
     };
-    assert_eq!(error_key, key);
-    assert_eq!(error_timing, expected_boundary);
-    assert_eq!(error_timing.fps_numerator, 25);
-    assert_eq!(error_timing.fps_denominator, 1);
-
-    // Atomic failure: save/ledger/RNG/UI/tick unchanged, publisher history and
-    // last sealed frame unchanged, prior Arc still immutable and not passed off
-    // as the current tick snapshot.
-    assert_eq!(host.export_save().expect("save after error"), before_save);
-    assert_eq!(host.view().rng_snapshots(), before_rng);
-    assert_eq!(host.view().gameplay_draws(), before_draws);
-    assert_eq!(host.view().tick(), before_tick);
-    assert_eq!(host.view().ui_revision(), before_ui);
-    assert_eq!(host.view().next_expected_seq(), before_seq);
-    assert_eq!(host.publisher().history_len(), before_history);
+    assert_eq!(staged.actors[0].attack, Some(expected_boundary));
     assert_eq!(
-        host.publisher()
-            .next_sequence()
-            .expect("publisher sequence"),
-        before_next_sequence
+        staged.actors[0].animation,
+        api::ClientAnimation::TimedAttack(expected)
     );
-    let latest = host.latest_frame().expect("prior frame remains latest");
-    assert!(Arc::ptr_eq(&latest, &earlier_frame));
-    assert_eq!(latest.header(), earlier_frame.header());
-    assert_eq!(latest.digest(), earlier_digest);
-    assert_eq!(latest.header().snapshot, last_step.snapshot());
-    assert!(latest.header().tick.get() < host.view().tick().get());
-    assert_eq!(cursor.snapshot(), earlier_cursor_snapshot);
-    assert_eq!(cursor.snapshot(), Some(last_step.snapshot()));
+
+    let actor_appearance = normal_actor_appearance(MonsterKind::Zombie1).unwrap();
+    let timed_actor_animation = |cursor: &api::FrameCursor| {
+        cursor
+            .entities()
+            .find(|entity| entity.appearance == actor_appearance)
+            .expect("staged actor entity")
+            .animation
+    };
+
+    // Mid-swing publication carries the exact source-timed attack; the paired
+    // factory preserves authority, RNG, tick and sealed-frame metadata.
+    let mid_step = paired_step(&mut host, &mut cursor, 2);
+    assert_eq!(mid_step.snapshot_seq(), 2);
+    assert_eq!(
+        timed_actor_animation(&cursor),
+        api::ClientAnimation::TimedAttack(expected)
+    );
+
+    // Pause is a real authoritative transition at the same tick. A forced
+    // keyframe mid-swing preserves the exact absolute frame/clock state (no
+    // invented attack serial, no interpolation, no reset).
+    let paused = receiver.pause(&mut host).expect("host pause");
+    assert_eq!(paused.tick, host.view().tick());
+    assert!(matches!(paused.state, PlayState::Paused));
+    let paused_save = host.export_save().expect("paused save");
+    let paused_rng = host.view().rng_snapshots();
+    let paused_draws = host.view().gameplay_draws();
+    let paused_tick = host.view().tick();
+    let paused_seq = host.view().next_expected_seq();
+    host.request_keyframe();
+    let paused_step = paired_step(&mut host, &mut cursor, 3);
+    assert_eq!(paused_step.snapshot_seq(), 3);
+    assert!(paused_step.frame().is_keyframe());
+    assert_eq!(paused_step.tick(), api_tick(paused_tick.get()));
+    assert_eq!(
+        timed_actor_animation(&cursor),
+        api::ClientAnimation::TimedAttack(expected)
+    );
+    let paused_ui = cursor.ui().expect("cursor UI");
+    assert_eq!(paused_ui.revision, paused.ui_revision.get());
+    assert!(matches!(paused_ui.screen, api::UiScreen::Pause));
+    assert_eq!(host.export_save().unwrap(), paused_save);
+    assert_eq!(host.view().rng_snapshots(), paused_rng);
+    assert_eq!(host.view().gameplay_draws(), paused_draws);
+    assert_eq!(host.view().tick(), paused_tick);
+    assert_eq!(host.view().next_expected_seq(), paused_seq);
+
+    // Paused steps do not advance the source clock or frozen timed state.
+    for _ in 0..2 {
+        let outcome = host.step_tick().expect("paused step");
+        assert!(matches!(outcome, TickOutcome::NoAdvance(_)));
+    }
+    assert_eq!(host.export_save().unwrap(), paused_save);
+    let still_paused = paired_step(&mut host, &mut cursor, 4);
+    assert_eq!(still_paused.tick(), api_tick(paused_tick.get()));
+    assert_eq!(
+        timed_actor_animation(&cursor),
+        api::ClientAnimation::TimedAttack(expected)
+    );
+
+    // Resume does not manufacture time; the next real tick advances the source
+    // action clock by exactly one 1000-unit uncooled step and publishes the
+    // matching derived frame/event state.
+    let resumed = receiver.resume(&mut host).expect("host resume");
+    assert_eq!(resumed.tick, paused_tick);
+    assert!(matches!(resumed.state, PlayState::Playing));
+    let resumed_step = paired_step(&mut host, &mut cursor, 5);
+    assert_eq!(resumed_step.tick(), api_tick(paused_tick.get()));
+    assert_eq!(
+        timed_actor_animation(&cursor),
+        api::ClientAnimation::TimedAttack(expected)
+    );
+
+    step_once(&mut host);
+    let fixture = host
+        .view()
+        .normal_staged_fixture()
+        .expect("active staged world");
+    let next_actor = fixture.world.actors[0].clone();
+    let NormalWorldActorAnimation::Attack {
+        attack: next_attack,
+        frame: next_frame,
+        frames_per_direction: next_frames,
+        event_fired: next_event,
+    } = next_actor.animation
+    else {
+        panic!("attack must remain active on the next tick");
+    };
+    assert_eq!(next_attack, attack);
+    assert_eq!(next_frames, frames_per_direction);
+    assert_eq!(
+        next_actor.action_clock_units,
+        expected.action_clock_units + 1_000
+    );
+    let next_expected = api::ClientTimedAttackState::new(
+        mode,
+        api::TimedAttackFrameRate::new(25, 1).unwrap(),
+        next_frames,
+        timing.event_frame(),
+        next_actor.action_clock_units,
+    )
+    .unwrap();
+    assert_eq!(next_expected.frame, next_frame);
+    assert_eq!(next_expected.event_fired, next_event);
+    assert_ne!(next_expected, expected);
+    let before_next_publish = host.export_save().unwrap();
+    let next_step = paired_step(&mut host, &mut cursor, 6);
+    assert_eq!(next_step.snapshot_seq(), 6);
+    assert_eq!(
+        timed_actor_animation(&cursor),
+        api::ClientAnimation::TimedAttack(next_expected)
+    );
+    assert_eq!(host.export_save().unwrap(), before_next_publish);
 }
 
 #[test]

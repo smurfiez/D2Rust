@@ -101,17 +101,30 @@ impl AnimSemantic {
     }
 }
 
-/// Errors in a semantic animation state.
+/// Errors in a presentation animation state.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum AnimError {
     /// A zero-tick duration cannot describe a valid animation.
     ZeroDuration,
+    /// A source-timed attack state violated its exact timing invariants.
+    TimedAttack(TimedAttackError),
+}
+
+impl AnimError {
+    /// Stable validation reason used by frame-protocol errors.
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Self::ZeroDuration => "duration_ticks must be non-zero",
+            Self::TimedAttack(error) => error.reason(),
+        }
+    }
 }
 
 impl fmt::Display for AnimError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::ZeroDuration => write!(f, "animation duration_ticks must be non-zero"),
+            Self::TimedAttack(error) => write!(f, "{error}"),
         }
     }
 }
@@ -128,6 +141,10 @@ pub enum AnimationCodecError {
     UnknownSemantic(u8),
     UnknownDurationTag(u8),
     UnknownUnavailableReason(u8),
+    UnknownTimedAttackMode(u8),
+    UnknownTimedAttackClockDomain(u8),
+    InvalidTimedAttackEventFlag(u8),
+    InvalidTimedAttack(TimedAttackError),
     ZeroDuration,
     Truncated,
     TrailingBytes,
@@ -148,6 +165,16 @@ impl fmt::Display for AnimationCodecError {
             Self::UnknownUnavailableReason(raw) => {
                 write!(f, "unknown animation unavailable reason discriminant {raw}")
             }
+            Self::UnknownTimedAttackMode(raw) => {
+                write!(f, "unknown timed attack mode discriminant {raw}")
+            }
+            Self::UnknownTimedAttackClockDomain(raw) => {
+                write!(f, "unknown timed attack clock domain tag {raw}")
+            }
+            Self::InvalidTimedAttackEventFlag(raw) => {
+                write!(f, "invalid timed attack event flag byte {raw}")
+            }
+            Self::InvalidTimedAttack(error) => write!(f, "invalid timed attack state: {error}"),
             Self::ZeroDuration => write!(f, "animation duration_ticks must be non-zero"),
             Self::Truncated => write!(f, "truncated canonical animation encoding"),
             Self::TrailingBytes => write!(f, "trailing bytes after canonical animation encoding"),
@@ -207,32 +234,458 @@ impl fmt::Display for AnimationUnavailable {
 
 impl std::error::Error for AnimationUnavailable {}
 
+/// Authoritative source action-clock unit convention for
+/// [`ClientTimedAttackState`]: exactly 30,000 integer units per second
+/// (the canonical 30 Hz tick cadence times 1,000 source units per tick). No
+/// floating point, wall-clock time or renderer elapsed time enters this
+/// representation.
+pub const TIMED_ATTACK_CLOCK_UNITS_PER_SECOND: u32 = 30_000;
+
+/// Largest action-clock value representable in the source clock domain
+/// (`2^53 - 1`, the JSON-safe integer bound used by the authoritative
+/// simulation).
+pub const MAX_TIMED_ATTACK_CLOCK_UNITS: i64 = 9_007_199_254_740_991;
+
+const TIMED_ATTACK_CLOCK_DOMAIN_SOURCE: u8 = 0;
+
+/// Source attack animation mode selected by the authoritative simulation.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TimedAttackMode {
+    A1 = 0,
+    A2 = 1,
+}
+
+impl TimedAttackMode {
+    pub const fn discriminant(self) -> u8 {
+        self as u8
+    }
+
+    /// Strict decoding of a versioned attack-mode discriminant. Unknown modes
+    /// fail explicitly instead of defaulting to A1/A2 or a guessed clip.
+    pub const fn from_discriminant(raw: u8) -> Result<Self, AnimationCodecError> {
+        match raw {
+            0 => Ok(Self::A1),
+            1 => Ok(Self::A2),
+            other => Err(AnimationCodecError::UnknownTimedAttackMode(other)),
+        }
+    }
+}
+
+impl fmt::Display for TimedAttackMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::A1 => f.write_str("A1"),
+            Self::A2 => f.write_str("A2"),
+        }
+    }
+}
+
+/// Validation errors for source-timed attack presentation metadata.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum TimedAttackError {
+    ZeroFpsNumerator,
+    ZeroFpsDenominator,
+    NonReducedFrameRate {
+        numerator: u32,
+        denominator: u32,
+    },
+    ZeroFramesPerDirection,
+    EventFrameOutOfRange {
+        event_frame: u32,
+        frames_per_direction: u32,
+    },
+    FrameOutOfRange {
+        frame: u32,
+        frames_per_direction: u32,
+    },
+    ActionClockNegative {
+        units: i64,
+    },
+    ActionClockOutOfRange {
+        units: i64,
+    },
+    ActionClockPastCompletion {
+        units: i64,
+    },
+    FrameMismatch {
+        found: u32,
+        expected: u32,
+    },
+    EventFlagMismatch {
+        event_fired: bool,
+        expected: bool,
+    },
+    ArithmeticOverflow,
+}
+
+impl TimedAttackError {
+    /// Stable short validation reason used by frame-protocol errors.
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Self::ZeroFpsNumerator => "attack frame rate numerator must be non-zero",
+            Self::ZeroFpsDenominator => "attack frame rate denominator must be non-zero",
+            Self::NonReducedFrameRate { .. } => "attack frame rate rational must be reduced",
+            Self::ZeroFramesPerDirection => "attack frames_per_direction must be positive",
+            Self::EventFrameOutOfRange { .. } => {
+                "attack event_frame must be lower than frames_per_direction"
+            }
+            Self::FrameOutOfRange { .. } => "attack frame must be lower than frames_per_direction",
+            Self::ActionClockNegative { .. } => "attack action clock must be non-negative",
+            Self::ActionClockOutOfRange { .. } => {
+                "attack action clock exceeds the safe clock domain bound"
+            }
+            Self::ActionClockPastCompletion { .. } => {
+                "attack action clock is at or past animation completion"
+            }
+            Self::FrameMismatch { .. } => {
+                "attack frame does not match the exact source action clock derivation"
+            }
+            Self::EventFlagMismatch { .. } => {
+                "attack event_fired disagrees with the derived frame and event frame"
+            }
+            Self::ArithmeticOverflow => "attack timing arithmetic overflowed",
+        }
+    }
+}
+
+impl fmt::Display for TimedAttackError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ZeroFpsNumerator => f.write_str("attack frame rate numerator must be non-zero"),
+            Self::ZeroFpsDenominator => {
+                f.write_str("attack frame rate denominator must be non-zero")
+            }
+            Self::NonReducedFrameRate {
+                numerator,
+                denominator,
+            } => write!(
+                f,
+                "attack frame rate rational {numerator}/{denominator} must be reduced"
+            ),
+            Self::ZeroFramesPerDirection => {
+                f.write_str("attack frames_per_direction must be positive")
+            }
+            Self::EventFrameOutOfRange {
+                event_frame,
+                frames_per_direction,
+            } => write!(
+                f,
+                "attack event frame {event_frame} must be lower than frames per direction {frames_per_direction}"
+            ),
+            Self::FrameOutOfRange {
+                frame,
+                frames_per_direction,
+            } => write!(
+                f,
+                "attack frame {frame} must be lower than frames per direction {frames_per_direction}"
+            ),
+            Self::ActionClockNegative { units } => {
+                write!(f, "attack action clock {units} must be non-negative")
+            }
+            Self::ActionClockOutOfRange { units } => write!(
+                f,
+                "attack action clock {units} exceeds the safe clock domain bound {MAX_TIMED_ATTACK_CLOCK_UNITS}"
+            ),
+            Self::ActionClockPastCompletion { units } => write!(
+                f,
+                "attack action clock {units} is at or past animation completion"
+            ),
+            Self::FrameMismatch { found, expected } => write!(
+                f,
+                "attack frame {found} does not match the exact source derivation {expected}"
+            ),
+            Self::EventFlagMismatch {
+                event_fired,
+                expected,
+            } => write!(
+                f,
+                "attack event_fired {event_fired} disagrees with the derived event flag {expected}"
+            ),
+            Self::ArithmeticOverflow => f.write_str("attack timing arithmetic overflowed"),
+        }
+    }
+}
+
+impl std::error::Error for TimedAttackError {}
+
+/// Exact reduced, non-zero source animation frame rate rational.
+///
+/// The authoritative source fps is represented as an exact integer ratio
+/// (`numerator/denominator` frames per second), never as a float. Both
+/// components must be non-zero and share no common factor greater than one.
+/// [`Self::new`] validates this; canonical decoding and frame/checkpoint
+/// validation repeat it so a raw public value cannot bypass validation.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct TimedAttackFrameRate {
+    pub numerator: u32,
+    pub denominator: u32,
+}
+
+impl TimedAttackFrameRate {
+    /// Construct a validated reduced non-zero frame rate rational.
+    pub fn new(numerator: u32, denominator: u32) -> Result<Self, TimedAttackError> {
+        let rate = Self {
+            numerator,
+            denominator,
+        };
+        rate.validate()?;
+        Ok(rate)
+    }
+
+    /// Validate non-zero components and exact reduced form.
+    pub fn validate(self) -> Result<(), TimedAttackError> {
+        if self.numerator == 0 {
+            return Err(TimedAttackError::ZeroFpsNumerator);
+        }
+        if self.denominator == 0 {
+            return Err(TimedAttackError::ZeroFpsDenominator);
+        }
+        if gcd_u32(self.numerator, self.denominator) != 1 {
+            return Err(TimedAttackError::NonReducedFrameRate {
+                numerator: self.numerator,
+                denominator: self.denominator,
+            });
+        }
+        Ok(())
+    }
+
+    /// Exact source frame derivation matching the authoritative simulation's
+    /// `attack_frame`: `floor(action_clock_units * fps_numerator /
+    /// (30000 * fps_denominator))`, clamped to `0..=frames_per_direction-1`.
+    /// All arithmetic is widened to `i128` with checked multiplication.
+    pub fn derived_frame(
+        self,
+        frames_per_direction: u32,
+        action_clock_units: i64,
+    ) -> Result<u32, TimedAttackError> {
+        self.validate()?;
+        if frames_per_direction == 0 {
+            return Err(TimedAttackError::ZeroFramesPerDirection);
+        }
+        validate_action_clock_units(action_clock_units)?;
+        compute_attack_frame(self, frames_per_direction, action_clock_units)
+    }
+}
+
+/// Exact source-timed attack presentation metadata carried by frame protocol
+/// v4's [`ClientAnimation::TimedAttack`] variant.
+///
+/// The authoritative simulation already chose the attack mode (`A1`/`A2`) and
+/// advances an integer source action clock; this type preserves those exact
+/// facts for renderers without rounding 25 fps timing into fake 30 Hz ticks,
+/// without wall-clock interpolation and without inventing an attack-start
+/// serial. [`Self::new`] derives `frame` and `event_fired` with the exact
+/// source formula; [`Self::validate`] rejects any state whose fields disagree
+/// with that derivation or leave the bounded clock domain.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ClientTimedAttackState {
+    /// Authoritative source attack mode selected for this swing.
+    pub mode: TimedAttackMode,
+    /// Exact reduced non-zero source animation fps rational.
+    pub frame_rate: TimedAttackFrameRate,
+    /// Exact authoritative action clock in source units (30,000 per second).
+    pub action_clock_units: i64,
+    /// Exact derived source frame index (`0..frames_per_direction`).
+    pub frame: u32,
+    /// Source frames per animation direction (strictly positive).
+    pub frames_per_direction: u32,
+    /// Source event frame index (`0..frames_per_direction`).
+    pub event_frame: u32,
+    /// Whether the source attack event frame has been reached.
+    pub event_fired: bool,
+}
+
+impl ClientTimedAttackState {
+    /// Construct exact source-timed attack metadata, deriving `frame` and
+    /// `event_fired` from the authoritative action clock using the source
+    /// formula. The clock must remain inside the active attack domain (not at
+    /// or past completion) and the event frame must be coherent.
+    pub fn new(
+        mode: TimedAttackMode,
+        frame_rate: TimedAttackFrameRate,
+        frames_per_direction: u32,
+        event_frame: u32,
+        action_clock_units: i64,
+    ) -> Result<Self, TimedAttackError> {
+        frame_rate.validate()?;
+        if frames_per_direction == 0 {
+            return Err(TimedAttackError::ZeroFramesPerDirection);
+        }
+        if event_frame >= frames_per_direction {
+            return Err(TimedAttackError::EventFrameOutOfRange {
+                event_frame,
+                frames_per_direction,
+            });
+        }
+        validate_action_clock_units(action_clock_units)?;
+        if clock_at_or_past_completion(frame_rate, frames_per_direction, action_clock_units)? {
+            return Err(TimedAttackError::ActionClockPastCompletion {
+                units: action_clock_units,
+            });
+        }
+        let frame = compute_attack_frame(frame_rate, frames_per_direction, action_clock_units)?;
+        let event_fired = event_fired_at(action_clock_units, event_frame, frame);
+        let state = Self {
+            mode,
+            frame_rate,
+            action_clock_units,
+            frame,
+            frames_per_direction,
+            event_frame,
+            event_fired,
+        };
+        state.validate()?;
+        Ok(state)
+    }
+
+    /// Validate every field and exact source derivation.
+    pub fn validate(self) -> Result<(), TimedAttackError> {
+        self.frame_rate.validate()?;
+        if self.frames_per_direction == 0 {
+            return Err(TimedAttackError::ZeroFramesPerDirection);
+        }
+        if self.event_frame >= self.frames_per_direction {
+            return Err(TimedAttackError::EventFrameOutOfRange {
+                event_frame: self.event_frame,
+                frames_per_direction: self.frames_per_direction,
+            });
+        }
+        validate_action_clock_units(self.action_clock_units)?;
+        if self.frame >= self.frames_per_direction {
+            return Err(TimedAttackError::FrameOutOfRange {
+                frame: self.frame,
+                frames_per_direction: self.frames_per_direction,
+            });
+        }
+        if clock_at_or_past_completion(
+            self.frame_rate,
+            self.frames_per_direction,
+            self.action_clock_units,
+        )? {
+            return Err(TimedAttackError::ActionClockPastCompletion {
+                units: self.action_clock_units,
+            });
+        }
+        let expected_frame = compute_attack_frame(
+            self.frame_rate,
+            self.frames_per_direction,
+            self.action_clock_units,
+        )?;
+        if self.frame != expected_frame {
+            return Err(TimedAttackError::FrameMismatch {
+                found: self.frame,
+                expected: expected_frame,
+            });
+        }
+        let expected_event =
+            event_fired_at(self.action_clock_units, self.event_frame, expected_frame);
+        if self.event_fired != expected_event {
+            return Err(TimedAttackError::EventFlagMismatch {
+                event_fired: self.event_fired,
+                expected: expected_event,
+            });
+        }
+        Ok(())
+    }
+}
+
+fn gcd_u32(mut left: u32, mut right: u32) -> u32 {
+    while right != 0 {
+        let remainder = left % right;
+        left = right;
+        right = remainder;
+    }
+    left
+}
+
+fn validate_action_clock_units(units: i64) -> Result<(), TimedAttackError> {
+    if units < 0 {
+        return Err(TimedAttackError::ActionClockNegative { units });
+    }
+    if units > MAX_TIMED_ATTACK_CLOCK_UNITS {
+        return Err(TimedAttackError::ActionClockOutOfRange { units });
+    }
+    Ok(())
+}
+
+fn clock_at_or_past_completion(
+    frame_rate: TimedAttackFrameRate,
+    frames_per_direction: u32,
+    action_clock_units: i64,
+) -> Result<bool, TimedAttackError> {
+    let numerator = i128::from(action_clock_units)
+        .checked_mul(i128::from(frame_rate.numerator))
+        .ok_or(TimedAttackError::ArithmeticOverflow)?;
+    let denominator = i128::from(TIMED_ATTACK_CLOCK_UNITS_PER_SECOND)
+        .checked_mul(i128::from(frame_rate.denominator))
+        .ok_or(TimedAttackError::ArithmeticOverflow)?;
+    let completion = i128::from(frames_per_direction)
+        .checked_mul(denominator)
+        .ok_or(TimedAttackError::ArithmeticOverflow)?;
+    Ok(numerator >= completion)
+}
+
+fn compute_attack_frame(
+    frame_rate: TimedAttackFrameRate,
+    frames_per_direction: u32,
+    action_clock_units: i64,
+) -> Result<u32, TimedAttackError> {
+    if frames_per_direction == 0 {
+        return Err(TimedAttackError::ZeroFramesPerDirection);
+    }
+    validate_action_clock_units(action_clock_units)?;
+    if action_clock_units == 0 {
+        return Ok(0);
+    }
+    let numerator = i128::from(action_clock_units)
+        .checked_mul(i128::from(frame_rate.numerator))
+        .ok_or(TimedAttackError::ArithmeticOverflow)?;
+    let denominator = i128::from(TIMED_ATTACK_CLOCK_UNITS_PER_SECOND)
+        .checked_mul(i128::from(frame_rate.denominator))
+        .ok_or(TimedAttackError::ArithmeticOverflow)?;
+    if denominator <= 0 {
+        return Err(TimedAttackError::ArithmeticOverflow);
+    }
+    let last = i128::from(frames_per_direction) - 1;
+    let frame = (numerator / denominator).clamp(0, last);
+    u32::try_from(frame).map_err(|_| TimedAttackError::ArithmeticOverflow)
+}
+
+fn event_fired_at(action_clock_units: i64, event_frame: u32, frame: u32) -> bool {
+    // Match the authoritative `MonsterActor::validate` event coherence: at
+    // clock zero its un-clamped `frame_at` returns -1 (event not fired); for a
+    // positive active clock the clamped frame equals `frame_at`.
+    action_clock_units > 0 && frame >= event_frame
+}
+
 /// Typed availability of a presentation entity's semantic animation.
 ///
 /// `Known` carries a complete semantic [`AnimState`]; `Unavailable` carries an
-/// explicit typed [`AnimationUnavailable`] reason. There is no default or
-/// legacy meaning: absence of known source animation is never represented as
-/// [`AnimSemantic::Idle`] or any fabricated pose/frame/sequence, and optional
-/// update facets use `Option<ClientAnimation>` only where `None` means the
-/// animation facet is unchanged.
+/// explicit typed [`AnimationUnavailable`] reason; `TimedAttack` carries exact
+/// source-timed attack metadata ([`ClientTimedAttackState`]) that cannot be
+/// represented as a rounded integer-tick `AnimState` without lying. There is
+/// no default or legacy meaning: absence of known source animation is never
+/// represented as [`AnimSemantic::Idle`] or any fabricated pose/frame/sequence,
+/// and optional update facets use `Option<ClientAnimation>` only where `None`
+/// means the animation facet is unchanged.
 ///
-/// This type is versioned with the frame protocol (v3). The canonical byte
-/// encoding begins with the availability tag (`0` known, `1` unavailable) so
-/// every payload digest distinguishes availability and reason. Decoding is
-/// strict: unknown tags, discriminants, duration tags or reasons are rejected.
-///
-/// Attack chronology from a host clock/fps requires grounded clip metadata
-/// (frame rate rational and frames-per-direction/event frame) from the source
-/// stage; this protocol layer does not guess fps or convert fractional frame
-/// timing into fake ticks.
+/// This type is versioned with the frame protocol (v4). The canonical byte
+/// encoding begins with the availability tag (`0` known, `1` unavailable,
+/// `2` source-timed attack) so every payload digest distinguishes
+/// availability, mode and reason. Decoding is strict: unknown tags,
+/// discriminants, clock-domain tags, event flags, duration tags, invalid timed
+/// attack states, reasons, truncation and trailing bytes are rejected.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ClientAnimation {
     Known(AnimState),
     Unavailable(AnimationUnavailable),
+    TimedAttack(ClientTimedAttackState),
 }
 
 const ANIMATION_TAG_KNOWN: u8 = 0;
 const ANIMATION_TAG_UNAVAILABLE: u8 = 1;
+const ANIMATION_TAG_TIMED_ATTACK: u8 = 2;
 const DURATION_TAG_NONE: u8 = 0;
 const DURATION_TAG_SOME: u8 = 1;
 
@@ -245,22 +698,32 @@ impl ClientAnimation {
         Self::Unavailable(reason)
     }
 
-    /// Validate the known semantic state. Explicit unavailable metadata is
-    /// already valid by construction (its closed enum cannot encode zero
-    /// duration or a fabricated pose).
+    pub const fn timed_attack(state: ClientTimedAttackState) -> Self {
+        Self::TimedAttack(state)
+    }
+
+    /// Validate the carried state. Explicit unavailable metadata is already
+    /// valid by construction (its closed enum cannot encode zero duration or a
+    /// fabricated pose); timed attacks must satisfy every exact source
+    /// derivation invariant.
     pub fn validate(self) -> Result<(), AnimError> {
         match self {
             Self::Known(state) => state.validate().map(|_| ()),
             Self::Unavailable(_) => Ok(()),
+            Self::TimedAttack(state) => state.validate().map_err(AnimError::TimedAttack),
         }
     }
 
     /// Canonical deterministic byte encoding shared by the frame payload
     /// digest and strict round-trip decoding. Layout (little-endian):
-    /// - availability tag `u8` (`0` known, `1` unavailable);
+    /// - availability tag `u8` (`0` known, `1` unavailable, `2` timed attack);
     /// - known: semantic discriminant `u8`, variant `u16`, sequence `u32`,
     ///   elapsed `u32`, duration tag `u8`, optional duration `u32`;
-    /// - unavailable: reason discriminant `u8`.
+    /// - unavailable: reason discriminant `u8`;
+    /// - timed attack: mode discriminant `u8`, clock-domain tag `u8` (`0` =
+    ///   30,000 source units per second), fps numerator `u32`, fps denominator
+    ///   `u32`, exact action clock `i64`, frame `u32`, frames per direction
+    ///   `u32`, event frame `u32`, event-fired flag `u8` (`0`/`1`).
     pub fn encode_canonical(&self, out: &mut Vec<u8>) {
         match self {
             Self::Known(state) => {
@@ -280,6 +743,18 @@ impl ClientAnimation {
             Self::Unavailable(reason) => {
                 out.push(ANIMATION_TAG_UNAVAILABLE);
                 out.push(reason.discriminant());
+            }
+            Self::TimedAttack(state) => {
+                out.push(ANIMATION_TAG_TIMED_ATTACK);
+                out.push(state.mode.discriminant());
+                out.push(TIMED_ATTACK_CLOCK_DOMAIN_SOURCE);
+                out.extend_from_slice(&state.frame_rate.numerator.to_le_bytes());
+                out.extend_from_slice(&state.frame_rate.denominator.to_le_bytes());
+                out.extend_from_slice(&state.action_clock_units.to_le_bytes());
+                out.extend_from_slice(&state.frame.to_le_bytes());
+                out.extend_from_slice(&state.frames_per_direction.to_le_bytes());
+                out.extend_from_slice(&state.event_frame.to_le_bytes());
+                out.push(u8::from(state.event_fired));
             }
         }
     }
@@ -318,6 +793,43 @@ impl ClientAnimation {
                 let reason = AnimationUnavailable::from_discriminant(take_u8(bytes, &mut offset)?)?;
                 Self::Unavailable(reason)
             }
+            ANIMATION_TAG_TIMED_ATTACK => {
+                let mode = TimedAttackMode::from_discriminant(take_u8(bytes, &mut offset)?)?;
+                let clock_domain = take_u8(bytes, &mut offset)?;
+                if clock_domain != TIMED_ATTACK_CLOCK_DOMAIN_SOURCE {
+                    return Err(AnimationCodecError::UnknownTimedAttackClockDomain(
+                        clock_domain,
+                    ));
+                }
+                let frame_rate = TimedAttackFrameRate {
+                    numerator: take_u32(bytes, &mut offset)?,
+                    denominator: take_u32(bytes, &mut offset)?,
+                };
+                let action_clock_units = take_i64(bytes, &mut offset)?;
+                let frame = take_u32(bytes, &mut offset)?;
+                let frames_per_direction = take_u32(bytes, &mut offset)?;
+                let event_frame = take_u32(bytes, &mut offset)?;
+                let event_fired = match take_u8(bytes, &mut offset)? {
+                    0 => false,
+                    1 => true,
+                    other => {
+                        return Err(AnimationCodecError::InvalidTimedAttackEventFlag(other));
+                    }
+                };
+                let state = ClientTimedAttackState {
+                    mode,
+                    frame_rate,
+                    action_clock_units,
+                    frame,
+                    frames_per_direction,
+                    event_frame,
+                    event_fired,
+                };
+                state
+                    .validate()
+                    .map_err(AnimationCodecError::InvalidTimedAttack)?;
+                Self::TimedAttack(state)
+            }
             other => return Err(AnimationCodecError::UnknownAvailabilityTag(other)),
         };
         if offset != bytes.len() {
@@ -347,6 +859,14 @@ fn take_u32(bytes: &[u8], offset: &mut usize) -> Result<u32, AnimationCodecError
         *byte = take_u8(bytes, offset)?;
     }
     Ok(u32::from_le_bytes(raw))
+}
+
+fn take_i64(bytes: &[u8], offset: &mut usize) -> Result<i64, AnimationCodecError> {
+    let mut raw = [0u8; 8];
+    for byte in &mut raw {
+        *byte = take_u8(bytes, offset)?;
+    }
+    Ok(i64::from_le_bytes(raw))
 }
 
 /// Semantic animation timing for one presentation entity.
@@ -443,7 +963,7 @@ impl EntityUpdate {
         if let Some(animation) = self.animation {
             animation
                 .validate()
-                .map_err(|_| EntityUpdateError::InvalidAnimation)?;
+                .map_err(EntityUpdateError::InvalidAnimation)?;
         }
         Ok(())
     }
@@ -453,14 +973,26 @@ impl EntityUpdate {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum EntityUpdateError {
     NoFacets,
-    InvalidAnimation,
+    InvalidAnimation(AnimError),
+}
+
+impl EntityUpdateError {
+    /// Stable validation reason used by frame-protocol errors.
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Self::NoFacets => "entity update has no changed facets",
+            Self::InvalidAnimation(error) => error.reason(),
+        }
+    }
 }
 
 impl fmt::Display for EntityUpdateError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NoFacets => write!(f, "entity update has no changed facets"),
-            Self::InvalidAnimation => write!(f, "entity update has an invalid animation state"),
+            Self::InvalidAnimation(error) => {
+                write!(f, "entity update has an invalid animation state: {error}")
+            }
         }
     }
 }
@@ -540,7 +1072,10 @@ mod tests {
         );
         let mut update = EntityUpdate::new(id);
         update.animation = Some(ClientAnimation::known(bad));
-        assert_eq!(update.validate(), Err(EntityUpdateError::InvalidAnimation));
+        assert_eq!(
+            update.validate(),
+            Err(EntityUpdateError::InvalidAnimation(AnimError::ZeroDuration))
+        );
         update.animation = Some(ClientAnimation::known(ok));
         assert_eq!(update.validate(), Ok(()));
         update.animation = Some(ClientAnimation::unavailable(
@@ -608,8 +1143,8 @@ mod tests {
             Err(AnimationCodecError::UnknownUnavailableReason(2))
         );
         assert_eq!(
-            ClientAnimation::decode_canonical(&[2, 0]),
-            Err(AnimationCodecError::UnknownAvailabilityTag(2))
+            ClientAnimation::decode_canonical(&[3, 0]),
+            Err(AnimationCodecError::UnknownAvailabilityTag(3))
         );
         assert_eq!(
             ClientAnimation::decode_canonical(&[ANIMATION_TAG_UNAVAILABLE, 7]),

@@ -14,12 +14,15 @@ use crate::ui::UiSnapshot;
 /// Current frame protocol schema. Incompatible changes require a new version
 /// and review; there is no implicit migration.
 ///
-/// Version 3 replaced every authoritative animation facet with the typed
-/// [`crate::ClientAnimation`] availability contract (`Known` semantic state or
-/// explicit `Unavailable` reason). Version 2 frames are explicitly unsupported
-/// by [`validate_header_shape`] and rejected by the cursor/publisher; they are
-/// never migrated into a known/idle animation.
-pub const FRAME_SCHEMA_VERSION: u16 = 3;
+/// Version 4 extends the typed [`crate::ClientAnimation`] availability
+/// contract with the strictly validated source-timed attack variant
+/// [`crate::ClientAnimation::TimedAttack`] carrying exact attack mode, reduced
+/// non-zero fps rational, 30,000-units/second action clock, derived frame and
+/// event-frame coherence. Version 3 and earlier frames are explicitly
+/// unsupported by [`validate_header_shape`] and rejected by the
+/// cursor/publisher; their payload meanings are never silently reinterpreted
+/// or migrated.
+pub const FRAME_SCHEMA_VERSION: u16 = 4;
 
 /// The frame header shared by keyframes and deltas.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -449,8 +452,9 @@ impl fmt::Display for ProtocolError {
 impl std::error::Error for ProtocolError {}
 
 /// Validate schema, tick duration and base/snapshot shape independent of a
-/// reader's current state. Only frame schema v3 is accepted; v2 frames are
-/// explicitly rejected and never migrated into known/idle animation.
+/// reader's current state. Only frame schema v4 is accepted; v3 and earlier
+/// frames are explicitly rejected and never migrated into known/idle or timed
+/// attack animation.
 pub fn validate_header_shape(header: &FrameHeader, is_keyframe: bool) -> Result<(), ProtocolError> {
     if header.schema != FRAME_SCHEMA_VERSION {
         return Err(ProtocolError::UnsupportedFrameSchema {
@@ -532,9 +536,9 @@ pub fn validate_entity(
     }
     entity
         .validate()
-        .map_err(|_| ProtocolError::InvalidAnimation {
+        .map_err(|error| ProtocolError::InvalidAnimation {
             id: entity.id,
-            reason: "duration_ticks must be non-zero",
+            reason: error.reason(),
         })
 }
 
@@ -610,10 +614,12 @@ pub fn validate_delta_shape(header: &FrameHeader, delta: &Delta) -> Result<(), P
             crate::entity::EntityUpdateError::NoFacets => {
                 ProtocolError::EmptyEntityUpdate { id: update.id }
             }
-            crate::entity::EntityUpdateError::InvalidAnimation => ProtocolError::InvalidAnimation {
-                id: update.id,
-                reason: "duration_ticks must be non-zero",
-            },
+            crate::entity::EntityUpdateError::InvalidAnimation(animation_error) => {
+                ProtocolError::InvalidAnimation {
+                    id: update.id,
+                    reason: animation_error.reason(),
+                }
+            }
         })?;
     }
 
