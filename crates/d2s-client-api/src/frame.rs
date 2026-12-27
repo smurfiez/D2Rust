@@ -14,15 +14,17 @@ use crate::ui::UiSnapshot;
 /// Current frame protocol schema. Incompatible changes require a new version
 /// and review; there is no implicit migration.
 ///
-/// Version 4 extends the typed [`crate::ClientAnimation`] availability
-/// contract with the strictly validated source-timed attack variant
-/// [`crate::ClientAnimation::TimedAttack`] carrying exact attack mode, reduced
-/// non-zero fps rational, 30,000-units/second action clock, derived frame and
-/// event-frame coherence. Version 3 and earlier frames are explicitly
+/// Version 5 extends the typed [`crate::ClientAnimation`] availability
+/// contract with the strictly validated source-timed projectile variant
+/// [`crate::ClientAnimation::TimedProjectile`] carrying the closed opening
+/// skill, exact raw `Turn`, absolute source clock, initial lifetime and
+/// completed elapsed age in the explicit 30,000-units/second clock domain.
+/// Version 4's `Known`, `Unavailable` and `TimedAttack` tags and canonical
+/// payloads are unchanged in v5. Version 4 and earlier frames are explicitly
 /// unsupported by [`validate_header_shape`] and rejected by the
 /// cursor/publisher; their payload meanings are never silently reinterpreted
 /// or migrated.
-pub const FRAME_SCHEMA_VERSION: u16 = 4;
+pub const FRAME_SCHEMA_VERSION: u16 = 5;
 
 /// The frame header shared by keyframes and deltas.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -452,9 +454,9 @@ impl fmt::Display for ProtocolError {
 impl std::error::Error for ProtocolError {}
 
 /// Validate schema, tick duration and base/snapshot shape independent of a
-/// reader's current state. Only frame schema v4 is accepted; v3 and earlier
-/// frames are explicitly rejected and never migrated into known/idle or timed
-/// attack animation.
+/// reader's current state. Only frame schema v5 is accepted; v4 and earlier
+/// frames are explicitly rejected and never migrated into known/idle, timed
+/// attack or timed projectile animation.
 pub fn validate_header_shape(header: &FrameHeader, is_keyframe: bool) -> Result<(), ProtocolError> {
     if header.schema != FRAME_SCHEMA_VERSION {
         return Err(ProtocolError::UnsupportedFrameSchema {

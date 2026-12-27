@@ -261,7 +261,7 @@ fn mark_classic_gpu_startup(marker: Res<ClassicGpuStartupMarker>) {
     marker.revision.fetch_add(1, Ordering::SeqCst);
 }
 
-/// Pure readiness decision used by [`classic_host_signal_system`]: readiness
+/// Pure readiness decision used by `classic_host_signal_system`: readiness
 /// requires real GPU resources and completed render startup, plus a loaded
 /// Classic scene when requested.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

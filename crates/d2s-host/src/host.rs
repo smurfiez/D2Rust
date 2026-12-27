@@ -24,9 +24,31 @@
 //! The live presentation binding is derived from the actual decoded read-only
 //! `Game` view and its [`NormalInspection`]: the authoritative hero plus every
 //! authoritative LIVE bounded Normal actor (generation-scoped `Foe(FoeId)` key,
-//! exact `MonsterKind` semantic appearance). A dead boundary actor may remain in
-//! an earlier checkpoint's live map (historical death) without being resurrected
-//! at resume; retired slots stay in the generic tombstone/high-water ledger.
+//! exact `MonsterKind` semantic appearance) and every authoritative LIVE Normal
+//! projectile (generation-scoped `DomainEntityId::Projectile(ProjectileId)` key,
+//! closed semantic projectile appearance and exact frame protocol v5
+//! `TimedProjectile` position/facing/clock/lifetime/elapsed timing derived from
+//! the verified skill rule and current view). A dead boundary actor may remain
+//! in an earlier checkpoint's live map (historical death) without being
+//! resurrected at resume; retired slots stay in the generic tombstone/high-water
+//! ledger. Projectile ids are never reused after retraction, so an unknown or
+//! already-retracted projectile key in a checkpoint is rejected typed rather
+//! than treated as history; a missing live projectile mapping (for example an
+//! old snapshot that omits projectiles) is rejected typed before any controller
+//! or cursor mutation. A live projectile checkpoint is accepted only when its
+//! publication tick equals the current authoritative game tick and its exact
+//! raw position, checked facing and `TimedProjectile` timing equal the decoded
+//! authoritative view/rule at that tick. A checkpoint published at an older
+//! tick that carries live projectile state is explicitly unsupported and
+//! rejected typed with [`NormalHostError::StaleLiveProjectileCheckpoint`]:
+//! this format records no authenticated historical projectile position or
+//! direction evidence (including intermediate Charged Bolt jitter) and no
+//! inverse/replay trajectory reconstruction is invented. Callers export after
+//! publishing at the current authoritative tick (publishing never steps the
+//! Game, changes authority/UI revision, consumes RNG or changes save bytes).
+//! Older hero/actor-only checkpoints and worlds without live projectiles remain
+//! accepted; an old saved snapshot with active projectiles is never downgraded
+//! to a hero/actor-only legacy save.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -51,8 +73,9 @@ use d2s_sim::{
 use crate::normal_projection::{
     NormalActorBoundary, NormalAnimationFacts, NormalFrameMeta, NormalInspection,
     NormalProjectionError, NormalProjectionView, frame_meta as capture_frame_meta, hero_appearance,
-    inspect_view, normal_actor_appearance,
+    inspect_view, normal_actor_appearance, projectile_projected_entity,
 };
+use crate::projectile_projection::{NormalProjectileBoundary, project_normal_world_view};
 
 /// Typed host errors. No variant silently substitutes presentation defaults or
 /// mutates authoritative state on failure.
@@ -102,6 +125,41 @@ pub enum NormalHostError {
     /// currently-live actor is never treated as an earlier checkpoint.
     LiveActorMissing {
         expected: DomainEntityKey,
+    },
+    /// An authoritative LIVE Normal projectile at the decoded game view has no
+    /// live presentation mapping in the checkpoint (for example an old snapshot
+    /// that omits projectile mappings). Missing a currently-live projectile is
+    /// never substituted or ignored.
+    LiveProjectileMissing {
+        expected: DomainEntityKey,
+    },
+    /// A live projection mapping names a `DomainEntityId::Projectile` key that
+    /// is not an authoritative currently-live projectile in the decoded view
+    /// (unknown/forged projectile id, wrong generation or already-retracted id).
+    UnknownLiveProjectile {
+        found: DomainEntityKey,
+    },
+    /// A live projectile presentation entity's exact position/facing/timing
+    /// disagrees with the decoded authoritative projectile and its rules at the
+    /// checkpoint/presentation tick. No stale or forged projectile time is
+    /// accepted.
+    LiveProjectileTimingMismatch {
+        key: DomainEntityKey,
+        reason: &'static str,
+    },
+    /// A presentation checkpoint containing live Normal projectile mappings was
+    /// published at a tick strictly older than the authoritative game view.
+    /// The checkpoint format records only the published tick's projectile
+    /// transform/direction/timing and has no authenticated historical
+    /// position/direction evidence, so an older live-projectile checkpoint
+    /// cannot be validated without inventing trajectory reconstruction and is
+    /// explicitly unsupported. Publish the presentation at the current
+    /// authoritative tick (publishing never advances the Game, tick, RNG or
+    /// save bytes) before exporting. Hero/actor-only older checkpoints and
+    /// worlds without live projectiles are unaffected.
+    StaleLiveProjectileCheckpoint {
+        publisher_tick: u64,
+        game_tick: u64,
     },
     /// A live presentation entity's semantic appearance does not match the
     /// exact authoritative identity (hero appearance or bounded actor
@@ -163,6 +221,25 @@ impl fmt::Display for NormalHostError {
             Self::LiveActorMissing { expected } => write!(
                 f,
                 "projection live map is missing the authoritative live Normal actor key {expected:?}"
+            ),
+            Self::LiveProjectileMissing { expected } => write!(
+                f,
+                "projection live map is missing the authoritative live Normal projectile key {expected:?}"
+            ),
+            Self::UnknownLiveProjectile { found } => write!(
+                f,
+                "projection live map contains unknown or forged Normal projectile key {found:?} that is not live in the authoritative view"
+            ),
+            Self::LiveProjectileTimingMismatch { key, reason } => write!(
+                f,
+                "live projectile presentation entity for {key:?} does not match authoritative rules/time: {reason}"
+            ),
+            Self::StaleLiveProjectileCheckpoint {
+                publisher_tick,
+                game_tick,
+            } => write!(
+                f,
+                "live projectile presentation checkpoint was published at tick {publisher_tick} before authoritative tick {game_tick}; older live-projectile checkpoints are unsupported because no authenticated historical projectile position/direction exists (publish presentation at the current authoritative tick before saving)"
             ),
             Self::LiveEntityIdentityMismatch {
                 key,
@@ -259,12 +336,13 @@ impl NormalSaveBundle {
     ///   are rejected typed before any controller is loaded or cursor mutated.
     /// - For a save that declares an embedded staged world, this is explicitly
     ///   **structural-only**: hero presence/generation and the shape of
-    ///   additional live keys (`Foe` keys of the saved generation) are checked,
-    ///   but actor existence/`MonsterKind` identity is NOT authenticated here
-    ///   because that requires decoding the authoritative `Game` view with the
-    ///   verified encounter manifest. Every host load entry point performs the
-    ///   full hero + authoritative live-actor binding after decode and before
-    ///   adopting a host or touching a consumer cursor.
+    ///   additional live keys (`Foe` or `Projectile` keys of the saved
+    ///   generation) are checked, but actor/projectile existence, kind/skill
+    ///   appearance and exact timing are NOT authenticated here because that
+    ///   requires decoding the authoritative `Game` view with the verified
+    ///   encounter manifest. Every host load entry point performs the full
+    ///   hero + authoritative live-actor + live-projectile binding after decode
+    ///   and before adopting a host or touching a consumer cursor.
     ///
     /// This method never reads the presentation payload as authority beyond the
     /// structural payload discriminant and the saved header/checkpoint data.
@@ -607,8 +685,9 @@ impl NormalController {
 
     /// Explicit boundary for additional Normal-world actor projections.
     /// Hero-only flow returns `NoActiveWorld`; a bounded staged fixture returns
-    /// its authoritative actor/timing data with `StagedFixture`. Projectile and
-    /// gem counts are exposed without claiming corresponding visual entities.
+    /// its authoritative actor/timing data and mapped live projectile datum
+    /// entries with `StagedFixture`. Gems remain counted only without claiming
+    /// corresponding visual entities.
     /// No synthetic foe identity or animation is inferred; staged save/resume is
     /// explicit through [`Self::load_normal_staged_save`] with the verified
     /// encounter manifest and never adds a default fixture.
@@ -736,7 +815,13 @@ impl NormalController {
     /// published (no valid publication checkpoint exists yet). The live
     /// binding is validated against the actual decoded view/inspection: hero
     /// plus every authoritative LIVE bounded actor (dead boundary actors may
-    /// appear as historical mappings from an earlier checkpoint).
+    /// appear as historical mappings from an earlier checkpoint) and every
+    /// currently-live Normal projectile. For live projectiles the publication
+    /// tick must equal the current authoritative game tick; otherwise this
+    /// fails typed with [`NormalHostError::StaleLiveProjectileCheckpoint`]
+    /// because the checkpoint has no authenticated historical projectile
+    /// position/direction evidence. Publish a frame at the current
+    /// authoritative tick first (no Game step/RNG/authority change occurs).
     pub fn export_presentation_checkpoint(
         &self,
     ) -> Result<PresentationResumeCheckpoint<DomainEntityKey>, NormalHostError> {
@@ -754,7 +839,12 @@ impl NormalController {
     /// full authoritative live binding are validated against the decoded view
     /// before returning. Genuine projection incompatibilities (for example a
     /// source attack timing state that fails strict timed-attack validation)
-    /// fail typed and produce no bundle or checkpoint.
+    /// fail typed and produce no bundle or checkpoint. Staged worlds with live
+    /// projectiles require a publication at the current authoritative tick
+    /// (call [`Self::publish_frame`]/[`Self::publish_presentation_step`] before
+    /// export; publishing does not advance the Game, tick, RNG or save bytes);
+    /// an older live-projectile checkpoint is rejected typed with
+    /// [`NormalHostError::StaleLiveProjectileCheckpoint`].
     pub fn export_save_bundle(&self) -> Result<NormalSaveBundle, NormalHostError> {
         let (presentation, inspection) = self.export_checkpoint_with_inspection()?;
         let save = self.game.export_save().map_err(NormalHostError::Save)?;
@@ -1009,11 +1099,15 @@ fn validate_live_binding_structural(
         });
     }
     if allow_authoritative_actor_keys {
-        // Structural shape only: actor existence/kind needs the decoded view.
+        // Structural shape only: actor/projectile existence, kind/skill and
+        // timing need the decoded authoritative view.
         for key in &other_keys {
-            let same_generation_foe = matches!(key.domain(), DomainEntityId::Foe(_))
-                && key.generation().get() == expected_hero_key.generation().get();
-            if !same_generation_foe {
+            let same_generation_world_key = matches!(
+                key.domain(),
+                DomainEntityId::Foe(_) | DomainEntityId::Projectile(_)
+            ) && key.generation().get()
+                == expected_hero_key.generation().get();
+            if !same_generation_world_key {
                 return Err(NormalHostError::AdditionalLiveKey {
                     expected: expected_hero_key,
                     found: *key,
@@ -1055,6 +1149,41 @@ struct AuthoritativeActorBinding {
     alive: bool,
 }
 
+#[derive(Clone)]
+struct AuthoritativeProjectileBinding {
+    appearance: Appearance,
+    expected: d2s_client_api::ProjectedEntity,
+}
+
+fn validate_projectile_entity_against_binding(
+    key: DomainEntityKey,
+    entity: &d2s_client_api::PresentationEntity,
+    binding: &AuthoritativeProjectileBinding,
+) -> Result<(), NormalHostError> {
+    let fail = |reason: &'static str| NormalHostError::LiveProjectileTimingMismatch { key, reason };
+    // Exact equality at the same authoritative tick is the only live
+    // projectile presentation state this checkpoint contract can authenticate:
+    // position, checked facing from the authoritative raw Turn, and exact
+    // closed-skill/clock/lifetime/elapsed timing are all compared against the
+    // decoded view. No reconstructed/historical trajectory is ever accepted.
+    if entity.position != binding.expected.position {
+        return Err(fail(
+            "live projectile position does not match the authoritative view at the publication tick",
+        ));
+    }
+    if entity.facing != binding.expected.facing {
+        return Err(fail(
+            "live projectile facing does not match the authoritative raw direction turn at the publication tick",
+        ));
+    }
+    if entity.animation != binding.expected.animation {
+        return Err(fail(
+            "live projectile timing does not match the authoritative clock, lifetime and elapsed age at the publication tick",
+        ));
+    }
+    Ok(())
+}
+
 /// Validate the complete presentation live binding against the actual decoded
 /// read-only `Game` view and its [`NormalInspection`].
 ///
@@ -1063,15 +1192,32 @@ struct AuthoritativeActorBinding {
 ///   the bounded semantic hero appearance;
 /// - each authoritative bounded Normal actor contributes its generation-scoped
 ///   `Foe(FoeId(raw MonsterId))` key, exact `MonsterKind` semantic appearance
-///   and liveness from the decoded boundary.
+///   and liveness from the decoded boundary;
+/// - each authoritative live Normal projectile contributes its exact
+///   generation-scoped `Projectile(ProjectileId)` key (`GameView::projectile_key`),
+///   closed projectile skill appearance and exact frame protocol v5
+///   `TimedProjectile` timing derived from the verified skill rule and current
+///   view at the authoritative tick.
 ///
-/// Every authoritative LIVE actor (and the hero) must have a live mapping in
-/// the checkpoint. A dead boundary actor is allowed to be absent (retired) or
-/// to remain as a historical mapping from an earlier checkpoint tick, but if it
-/// is present its key, generation and monster-type appearance must still match
-/// exactly. Any other live key (unknown Foe id, wrong generation, non-Foe) is a
-/// typed rejection. Publisher and projection live identities must agree, and
-/// presentation slots/ids must be unique (never reused/aliased).
+/// Every authoritative LIVE actor, every currently-live projectile and the hero
+/// must have a live mapping in the checkpoint. A dead boundary actor is allowed
+/// to be absent (retired) or to remain as a historical mapping from an earlier
+/// checkpoint tick, but if it is present its key, generation and monster-type
+/// appearance must still match exactly. A projectile id is never reused after
+/// retraction, so a projectile key that is not currently live is a typed
+/// unknown/forged rejection. A live projectile mapping is accepted only when
+/// the checkpoint's publication tick equals the authoritative game tick and
+/// the entity's exact appearance, raw position, checked facing and
+/// `TimedProjectile` timing equal the decoded view/rule at that tick. A
+/// checkpoint published at an older tick that carries any live projectile
+/// mapping (or would need one for a currently-live projectile) is rejected
+/// typed with [`NormalHostError::StaleLiveProjectileCheckpoint`]: this format
+/// has no authenticated historical projectile position/direction evidence and
+/// no trajectory reconstruction is invented. Hero/actor-only older checkpoints
+/// remain accepted. Any other live key (unknown Foe id, wrong generation,
+/// non-hero/non-foe/non-projectile) is a typed rejection. Publisher and
+/// projection live identities must agree, and presentation slots/ids must be
+/// unique (never reused/aliased).
 fn validate_live_binding(
     view: &GameView<'_>,
     inspection: &NormalInspection,
@@ -1133,6 +1279,111 @@ fn validate_live_binding(
                     reason: "decoded authoritative Normal actor keys are not unique",
                 });
             }
+        }
+    }
+
+    // Derive the authoritative live projectile identity/appearance/timing table
+    // from the exact decoded `NormalCombatWorld::view()` through the shared
+    // read-only datum boundary (never from counts alone).
+    let mut projectiles: BTreeMap<DomainEntityKey, AuthoritativeProjectileBinding> =
+        BTreeMap::new();
+    let authoritative_projectiles = match view.normal_world() {
+        Some(world) => {
+            let boundary =
+                project_normal_world_view(view_generation, world.rules(), &world.view()).map_err(
+                    |_| NormalHostError::IncompatibleCheckpoint {
+                        reason: "decoded authoritative Normal projectiles failed the bounded datum projection",
+                    },
+                )?;
+            match boundary {
+                NormalProjectileBoundary::Active(active) => active.projectiles,
+                NormalProjectileBoundary::NoActiveWorld => Vec::new(),
+            }
+        }
+        None => Vec::new(),
+    };
+    match &inspection.actors {
+        NormalActorBoundary::StagedFixture(staged) => {
+            if staged.projectiles != authoritative_projectiles {
+                return Err(NormalHostError::IncompatibleCheckpoint {
+                    reason: "decoded inspection projectile boundary disagrees with the authoritative world view",
+                });
+            }
+        }
+        NormalActorBoundary::NoActiveWorld => {
+            if !authoritative_projectiles.is_empty() {
+                return Err(NormalHostError::IncompatibleCheckpoint {
+                    reason: "decoded authoritative projectiles exist without an active staged world boundary",
+                });
+            }
+        }
+    }
+    // Older live-projectile checkpoints are explicitly unsupported. The
+    // checkpoint records only the published tick's projectile transform,
+    // direction and timing; there is no authenticated historical position or
+    // direction evidence (including intermediate Charged Bolt jitter) and no
+    // sound reconstruction from later positions/speed/lifetime/collision
+    // history, so a forged or merely different older picture cannot be
+    // distinguished from genuine authority. Only exact equality at the
+    // current authoritative tick is accepted. Hero/actor-only older
+    // checkpoints and worlds without live projectiles remain valid.
+    let publisher_tick = publisher.tick.get();
+    let game_tick = view.tick().get();
+    if publisher_tick > game_tick {
+        return Err(NormalHostError::IncompatibleCheckpoint {
+            reason: "presentation checkpoint tick is after the authoritative game tick",
+        });
+    }
+    let checkpoint_has_live_projectile = projection
+        .live
+        .iter()
+        .any(|(key, _)| matches!(key.domain(), DomainEntityId::Projectile(_)));
+    if publisher_tick < game_tick
+        && (!authoritative_projectiles.is_empty() || checkpoint_has_live_projectile)
+    {
+        return Err(NormalHostError::StaleLiveProjectileCheckpoint {
+            publisher_tick,
+            game_tick,
+        });
+    }
+    for item in authoritative_projectiles {
+        let expected_key =
+            view.projectile_key(item.id)
+                .map_err(|_| NormalHostError::IncompatibleCheckpoint {
+                    reason: "decoded authoritative Normal projectile id failed bounded identity validation",
+                })?;
+        if item.key != expected_key
+            || item.key.generation() != view_generation
+            || item.key.domain() != DomainEntityId::Projectile(item.id)
+        {
+            return Err(NormalHostError::IncompatibleCheckpoint {
+                reason: "decoded authoritative Normal projectile key does not match its ProjectileId mapping",
+            });
+        }
+        let expected = projectile_projected_entity(&item, view.tick()).map_err(|_| {
+            NormalHostError::IncompatibleCheckpoint {
+                reason: "decoded authoritative Normal projectile timing is not representable",
+            }
+        })?;
+        let appearance = item.appearance.appearance();
+        if expected.visual != appearance.visual || expected.variant != appearance.variant {
+            return Err(NormalHostError::IncompatibleCheckpoint {
+                reason: "decoded authoritative Normal projectile appearance disagrees with its closed skill mapping",
+            });
+        }
+        if projectiles
+            .insert(
+                item.key,
+                AuthoritativeProjectileBinding {
+                    appearance,
+                    expected,
+                },
+            )
+            .is_some()
+        {
+            return Err(NormalHostError::IncompatibleCheckpoint {
+                reason: "decoded authoritative Normal projectile keys are not unique",
+            });
         }
     }
 
@@ -1207,10 +1458,14 @@ fn validate_live_binding(
                 reason: "live presentation identity generation does not match authoritative game generation",
             });
         }
-        let expected_appearance = if *key == expected_hero_key {
-            hero_appearance()
+        let (expected_appearance, projectile_binding) = if *key == expected_hero_key {
+            (hero_appearance(), None)
         } else if let Some(actor) = actors.get(key) {
-            actor.appearance
+            (actor.appearance, None)
+        } else if let Some(projectile) = projectiles.get(key) {
+            (projectile.appearance, Some(projectile))
+        } else if matches!(key.domain(), DomainEntityId::Projectile(_)) {
+            return Err(NormalHostError::UnknownLiveProjectile { found: *key });
         } else {
             return Err(NormalHostError::AdditionalLiveKey {
                 expected: expected_hero_key,
@@ -1245,10 +1500,19 @@ fn validate_live_binding(
                 found: publisher_entity.appearance,
             });
         }
+        if let Some(binding) = projectile_binding {
+            validate_projectile_entity_against_binding(*key, projection_entity, binding)?;
+            validate_projectile_entity_against_binding(*key, publisher_entity, binding)?;
+        }
     }
     for (key, actor) in &actors {
         if actor.alive && !live_keys.contains(key) {
             return Err(NormalHostError::LiveActorMissing { expected: *key });
+        }
+    }
+    for key in projectiles.keys() {
+        if !live_keys.contains(key) {
+            return Err(NormalHostError::LiveProjectileMissing { expected: *key });
         }
     }
     if projection.presentation.len() != projection.live.len()

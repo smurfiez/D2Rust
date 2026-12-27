@@ -157,6 +157,8 @@ pub enum ClassicSceneError {
     InvalidLiveClockInput {
         reason: String,
     },
+    /// Classic primary-projectile preparation/render failure.
+    Projectile(super::live_scene::live_projectiles::ClassicLiveProjectileError),
 }
 
 impl std::fmt::Display for ClassicSceneError {
@@ -206,6 +208,7 @@ impl std::fmt::Display for ClassicSceneError {
             Self::InvalidLiveClockInput { reason } => {
                 write!(f, "invalid live classic clip clock input: {reason}")
             }
+            Self::Projectile(error) => write!(f, "classic projectile failure: {error}"),
         }
     }
 }
@@ -251,6 +254,12 @@ impl From<GeometryError> for ClassicSceneError {
 impl From<PlacementError> for ClassicSceneError {
     fn from(error: PlacementError) -> Self {
         Self::Placement(error)
+    }
+}
+
+impl From<super::live_scene::live_projectiles::ClassicLiveProjectileError> for ClassicSceneError {
+    fn from(error: super::live_scene::live_projectiles::ClassicLiveProjectileError) -> Self {
+        Self::Projectile(error)
     }
 }
 

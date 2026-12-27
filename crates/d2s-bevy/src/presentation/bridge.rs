@@ -333,8 +333,10 @@ impl PresentationEntityState {
     }
 
     /// Latest accepted typed animation availability (`Known` semantic state,
-    /// explicit closed `Unavailable` reason, or exact protocol v4 source-timed
-    /// `TimedAttack` metadata; never an inferred idle/tick-rounded fallback).
+    /// explicit closed `Unavailable` reason, exact protocol v4+ source-timed
+    /// `TimedAttack` metadata, or exact protocol v5 source-timed
+    /// `TimedProjectile` metadata; never an inferred idle/tick-rounded
+    /// fallback).
     pub fn animation(&self) -> ClientAnimationView {
         self.animation
     }
@@ -1107,8 +1109,8 @@ fn validate_update_values(update: &EntityUpdateView) -> Result<(), FrameRejectio
 mod tests {
     use super::*;
     use crate::presentation::view::{
-        AnimStateView, AnimationUnavailableView, KeyframeView, SnapshotId, TimedAttackModeView,
-        TimedAttackView,
+        AnimStateView, AnimationUnavailableView, KeyframeView, ProjectileSkillView, SnapshotId,
+        TimedAttackModeView, TimedAttackView, TimedProjectileView,
     };
 
     fn snapshot(session: u64, generation: u32, seq: u64) -> SnapshotId {
@@ -2863,6 +2865,269 @@ mod tests {
         let mut entity = entity(slot, 0, x, 0.0);
         entity.animation = ClientAnimationView::timed_attack(view);
         entity
+    }
+
+    fn projectile_view(
+        skill: ProjectileSkillView,
+        turn: u16,
+        clock: i64,
+        lifetime: i64,
+        elapsed: i64,
+    ) -> TimedProjectileView {
+        TimedProjectileView {
+            skill,
+            direction_turn: turn,
+            absolute_clock_units: clock,
+            lifetime_units: lifetime,
+            elapsed_units: elapsed,
+        }
+    }
+
+    fn timed_projectile_entity(
+        slot: u32,
+        x: f32,
+        view: TimedProjectileView,
+    ) -> PresentationEntityView {
+        let mut entity = entity(slot, 0, x, 0.0);
+        entity.animation = ClientAnimationView::timed_projectile(view);
+        entity
+    }
+
+    #[test]
+    fn timed_projectile_view_validation_rejects_keyframe_and_multi_update_delta_atomically() {
+        let valid = projectile_view(
+            ProjectileSkillView::ChargedBolt,
+            48_723,
+            1_000,
+            82_320,
+            1_000,
+        );
+        let next = projectile_view(
+            ProjectileSkillView::ChargedBolt,
+            50_001,
+            2_000,
+            82_320,
+            2_000,
+        );
+        // Positive sub-tick remaining lifetime (320 < 1,000) is valid at the
+        // last live tick of the verified 82_320 Charged Bolt lifetime; no
+        // whole-tick multiple is required by the protocol contract.
+        for (elapsed, lifetime) in [(82_000, 82_320), (82_319, 82_320)] {
+            let sub_tick_remaining = projectile_view(
+                ProjectileSkillView::ChargedBolt,
+                48_723,
+                elapsed,
+                lifetime,
+                elapsed,
+            );
+            assert!(ClientAnimationView::timed_projectile(sub_tick_remaining).is_valid());
+        }
+        let invalid_views = [
+            (
+                "zero elapsed age",
+                projectile_view(ProjectileSkillView::FireBolt, 0, 1_000, 150_000, 0),
+            ),
+            (
+                "zero lifetime",
+                projectile_view(ProjectileSkillView::FireBolt, 0, 1_000, 0, 1_000),
+            ),
+            (
+                "elapsed at lifetime",
+                projectile_view(ProjectileSkillView::FireBolt, 0, 2_000, 2_000, 2_000),
+            ),
+            (
+                "clock before elapsed",
+                projectile_view(ProjectileSkillView::FireBolt, 0, 500, 150_000, 1_000),
+            ),
+            (
+                "negative clock",
+                projectile_view(ProjectileSkillView::IceBolt, 0, -1, 150_000, 1_000),
+            ),
+            (
+                "lifetime above safe domain",
+                projectile_view(
+                    ProjectileSkillView::IceBolt,
+                    0,
+                    1_000,
+                    d2s_client_api::MAX_TIMED_PROJECTILE_CLOCK_UNITS + 1,
+                    1_000,
+                ),
+            ),
+        ];
+        for (name, invalid) in invalid_views {
+            let mut bridge = PresentationBridge::new();
+            let snap = snapshot(1, 0, 1);
+            let frame = keyframe_frame(
+                snap,
+                1,
+                vec![timed_projectile_entity(1, 0.0, invalid)],
+                UiSnapshotView::screen(1, 10),
+            );
+            assert_eq!(
+                bridge.apply_frame(frame),
+                Err(FrameRejection::InvalidAnimation),
+                "invalid projectile keyframe case: {name}"
+            );
+            assert!(bridge.needs_keyframe(), "case: {name}");
+            assert_eq!(bridge.accepted_snapshot(), None);
+            assert_eq!(bridge.entity_count(), 0);
+            assert_eq!(bridge.accepted_frame_count(), 0);
+            assert_eq!(bridge.rejected_frame_count(), 1);
+            assert_eq!(bridge.ui(), &UiSnapshotView::none());
+        }
+
+        // Valid keyframe accepts exact projectile facts; animation: None keeps
+        // them intact, explicit update changes them, and a retired projectile
+        // slot never resurrects.
+        let mut bridge = PresentationBridge::new();
+        let snap = snapshot(1, 0, 1);
+        let id1 = PresentationEntityId {
+            slot: 1,
+            generation: GenerationId(0),
+        };
+        let id2 = PresentationEntityId {
+            slot: 2,
+            generation: GenerationId(0),
+        };
+        bridge
+            .apply_frame(keyframe_frame(
+                snap,
+                1,
+                vec![
+                    timed_projectile_entity(1, 0.0, valid),
+                    timed_projectile_entity(2, 5.0, next),
+                ],
+                UiSnapshotView::screen(1, 10),
+            ))
+            .unwrap();
+        let valid_animation = ClientAnimationView::timed_projectile(valid);
+        let next_animation = ClientAnimationView::timed_projectile(next);
+        assert!(valid_animation.is_valid());
+        assert_eq!(bridge.entity(id1).unwrap().animation(), valid_animation);
+        assert_eq!(bridge.entity(id2).unwrap().animation(), next_animation);
+
+        let position_only = delta_frame(
+            snapshot(1, 0, 2),
+            snap,
+            2,
+            DeltaView {
+                updates: vec![
+                    EntityUpdateView::new(id1).with_position(PositionView::new(4.0, 0.0)),
+                ],
+                ..DeltaView::empty()
+            },
+        );
+        bridge.apply_frame(position_only).unwrap();
+        assert_eq!(
+            bridge.entity(id1).unwrap().position(),
+            PositionView::new(4.0, 0.0)
+        );
+        assert_eq!(bridge.entity(id1).unwrap().animation(), valid_animation);
+        assert_eq!(bridge.entity(id2).unwrap().animation(), next_animation);
+
+        // Atomic multi-update rejection: a valid position update for slot 1 plus
+        // an invalid TimedProjectile update for slot 2 and a UI change are all
+        // rejected without any partial mutation.
+        let before_id1 = bridge.entity(id1).unwrap().clone();
+        let before_id2 = bridge.entity(id2).unwrap().clone();
+        let before_ui = bridge.ui().clone();
+        let before_snapshot = bridge.accepted_snapshot();
+        let before_count = bridge.accepted_frame_count();
+        let bad_delta = delta_frame(
+            snapshot(1, 0, 3),
+            snapshot(1, 0, 2),
+            3,
+            DeltaView {
+                updates: vec![
+                    EntityUpdateView::new(id1).with_position(PositionView::new(99.0, 99.0)),
+                    EntityUpdateView::new(id2).with_animation(
+                        ClientAnimationView::timed_projectile(projectile_view(
+                            ProjectileSkillView::FireBolt,
+                            0,
+                            1_000,
+                            1_000,
+                            1_000,
+                        )),
+                    ),
+                ],
+                ui: Some(UiSnapshotView::screen(2, 11)),
+                ..DeltaView::empty()
+            },
+        );
+        assert_eq!(
+            bridge.apply_frame(bad_delta),
+            Err(FrameRejection::InvalidAnimation)
+        );
+        assert!(bridge.needs_keyframe());
+        assert_eq!(bridge.entity(id1).unwrap(), &before_id1);
+        assert_eq!(bridge.entity(id2).unwrap(), &before_id2);
+        assert_eq!(bridge.ui(), &before_ui);
+        assert_eq!(bridge.accepted_snapshot(), before_snapshot);
+        assert_eq!(bridge.accepted_frame_count(), before_count);
+        assert_eq!(
+            bridge.entity(id1).unwrap().position(),
+            PositionView::new(4.0, 0.0)
+        );
+
+        // Fresh keyframe clears the latch and restores exact projectile state.
+        let recovery_snap = snapshot(1, 0, 4);
+        let next_view = ClientAnimationView::timed_projectile(next);
+        bridge
+            .apply_frame(keyframe_frame(
+                recovery_snap,
+                4,
+                vec![
+                    timed_projectile_entity(1, 4.0, next),
+                    timed_projectile_entity(2, 5.0, next),
+                ],
+                UiSnapshotView::screen(1, 10),
+            ))
+            .unwrap();
+        assert!(!bridge.needs_keyframe());
+        assert_eq!(bridge.entity(id1).unwrap().animation(), next_view);
+
+        // Retiring the projectile slot and then attempting to resurrect it is
+        // rejected; a fresh slot is accepted with its own exact timed state.
+        let retire = delta_frame(
+            snapshot(1, 0, 5),
+            recovery_snap,
+            5,
+            DeltaView {
+                retired: vec![id2],
+                ..DeltaView::empty()
+            },
+        );
+        bridge.apply_frame(retire).unwrap();
+        assert!(bridge.entity(id2).is_none());
+        let resurrect = keyframe_frame(
+            snapshot(1, 0, 6),
+            6,
+            vec![timed_projectile_entity(2, 5.0, next)],
+            UiSnapshotView::screen(1, 10),
+        );
+        assert_eq!(
+            bridge.apply_frame(resurrect.clone()),
+            Err(FrameRejection::RetiredSlotResurrected { id: id2 })
+        );
+        let _ = resurrect;
+        let fresh_snap = snapshot(1, 0, 6);
+        bridge
+            .apply_frame(keyframe_frame(
+                fresh_snap,
+                7,
+                vec![
+                    timed_projectile_entity(1, 4.0, next),
+                    timed_projectile_entity(3, 12.0, valid),
+                ],
+                UiSnapshotView::screen(1, 10),
+            ))
+            .unwrap();
+        let id3 = PresentationEntityId {
+            slot: 3,
+            generation: GenerationId(0),
+        };
+        assert!(bridge.entity(id2).is_none());
+        assert_eq!(bridge.entity(id3).unwrap().animation(), valid_animation);
     }
 
     #[test]

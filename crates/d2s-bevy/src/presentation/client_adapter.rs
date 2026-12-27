@@ -51,15 +51,19 @@
 //!   preserving variant, sequence, elapsed and optional duration ticks (zero
 //!   duration is rejected explicitly); `ClientAnimation::Unavailable` maps its
 //!   closed reason to the typed [`AnimationUnavailableView`] and is never
-//!   converted into `Idle` or another fallback pose; frame protocol v4
+//!   converted into `Idle` or another fallback pose; frame protocol v4+
 //!   `ClientAnimation::TimedAttack` maps losslessly to
 //!   [`ClientAnimationView::TimedAttack`] with exact A1/A2 mode, reduced fps
 //!   rational, 30,000-units/second source action clock, derived frame, frames
-//!   per direction, event frame and event-fired flag (never rounded into
-//!   `AnimStateView` ticks or coerced to a fallback). This is typed propagation
-//!   of protocol/host presentation availability, not live Classic attack
-//!   rendering acceptance. Optional update facets preserve `None` as
-//!   "unchanged" for Known, Unavailable and TimedAttack.
+//!   per direction, event frame and event-fired flag; frame protocol v5
+//!   `ClientAnimation::TimedProjectile` maps losslessly to
+//!   [`ClientAnimationView::TimedProjectile`] with the closed opening skill,
+//!   exact raw `Turn`, absolute source clock, initial lifetime and completed
+//!   elapsed age (never rounded into `AnimStateView` ticks or coerced to a
+//!   fallback). This is typed propagation of protocol/host presentation
+//!   availability, not live Classic attack or projectile rendering acceptance.
+//!   Optional update facets preserve `None` as "unchanged" for Known,
+//!   Unavailable, TimedAttack and TimedProjectile.
 //! - UI screens map through one canonical [`UiScreenClass`] table. Every
 //!   present screen (`MainMenu`, `Hud`, `LevelUp`, `Pause`, `Death`) is distinct
 //!   from `None`; HUD values and level-up card offers (including opaque
@@ -93,7 +97,8 @@ use d2s_client_api::{
     HudUi, Position, PresentationEntity, PresentationEntityId as ClientEntityId, PresentationEvent,
     PresentationResumeCheckpoint, PresentationResumeError, PublishedFrame, ResumeBoundary,
     SessionId as ClientSessionId, SnapshotId as ClientSnapshotId, Tick as ClientTick,
-    TimedAttackError, TimedAttackMode, UI_SCHEMA_VERSION, UiScreen, UiSnapshot, UiTextId,
+    TimedAttackError, TimedAttackMode, TimedProjectileError, TimedProjectileSkill,
+    UI_SCHEMA_VERSION, UiScreen, UiSnapshot, UiTextId,
 };
 
 use super::plugin::PresentationFrameCursor;
@@ -102,9 +107,9 @@ use super::view::{
     ClientAnimationView, CosmeticEventKind, CosmeticEventPayloadView, CosmeticEventView, DeltaView,
     EntityUpdateView, FacingView, FrameHeaderView, GenerationId, HudUiView, KeyframeView,
     PositionView, PresentationEntityId, PresentationEntityView, PresentationFrameView,
-    PresentationPayloadView, SessionId, SnapshotId, Tick, TickDurationView, TimedAttackModeView,
-    TimedAttackView, UiScreenClass, UiScreenSemanticView, UiSnapshotView, UiTextIdView,
-    UnknownUiScreenId, VerifiedPayloadDigest, VisualIdView,
+    PresentationPayloadView, ProjectileSkillView, SessionId, SnapshotId, Tick, TickDurationView,
+    TimedAttackModeView, TimedAttackView, TimedProjectileView, UiScreenClass, UiScreenSemanticView,
+    UiSnapshotView, UiTextIdView, UnknownUiScreenId, VerifiedPayloadDigest, VisualIdView,
 };
 
 /// Maximum number of sealed frame handles accepted by
@@ -183,6 +188,15 @@ pub enum ClientMapError {
         /// Exact protocol validation error.
         error: TimedAttackError,
     },
+    /// A source-timed projectile state failed exact timing validation.
+    InvalidTimedProjectileAnimation {
+        /// Presentation slot of the offending entity.
+        slot: u32,
+        /// Generation of the offending entity.
+        generation: u32,
+        /// Exact protocol validation error.
+        error: TimedProjectileError,
+    },
     /// An entity update carried no changed facet.
     EmptyEntityUpdate {
         /// Presentation slot of the offending entity.
@@ -242,6 +256,14 @@ impl fmt::Display for ClientMapError {
             } => write!(
                 f,
                 "timed attack animation for entity {generation}:{slot} is invalid: {error}"
+            ),
+            Self::InvalidTimedProjectileAnimation {
+                slot,
+                generation,
+                error,
+            } => write!(
+                f,
+                "timed projectile animation for entity {generation}:{slot} is invalid: {error}"
             ),
             Self::EmptyEntityUpdate { slot, generation } => {
                 write!(
@@ -1069,6 +1091,26 @@ fn map_animation(
                 event_fired: state.event_fired,
             }))
         }
+        ClientAnimation::TimedProjectile(state) => {
+            state
+                .validate()
+                .map_err(|error| ClientMapError::InvalidTimedProjectileAnimation {
+                    slot: entity.slot,
+                    generation: entity.generation.get(),
+                    error,
+                })?;
+            Ok(ClientAnimationView::TimedProjectile(TimedProjectileView {
+                skill: match state.skill {
+                    TimedProjectileSkill::FireBolt => ProjectileSkillView::FireBolt,
+                    TimedProjectileSkill::ChargedBolt => ProjectileSkillView::ChargedBolt,
+                    TimedProjectileSkill::IceBolt => ProjectileSkillView::IceBolt,
+                },
+                direction_turn: state.direction_turn,
+                absolute_clock_units: state.absolute_clock_units,
+                lifetime_units: state.lifetime_units,
+                elapsed_units: state.elapsed_units,
+            }))
+        }
     }
 }
 
@@ -1277,21 +1319,22 @@ mod tests {
     use bevy::time::TimeUpdateStrategy;
     use d2s_client_api::{
         AnimSemantic, AnimState, AnimationUnavailable, Appearance, CANONICAL_TICK_DURATION,
-        CardOfferUi, ClientAnimation, ClientTimedAttackState, Delta, EntityUpdate,
-        FRAME_SCHEMA_VERSION, Facing, FixedCoord, FloatingTextId, Frame, FrameBody, FrameHeader,
-        FramePublisher, GenerationId as ClientGenerationId, HudUi, Keyframe, LevelUpUi, Position,
-        PresentationEntity, PresentationEntityId as ClientEntityId, PresentationEvent,
-        ProjectedEntity, ProjectionAdapter, ProtocolError, ReadOnlyProjectionView,
-        SessionId as ClientSessionId, SnapshotId as ClientSnapshotId, SoundId, Tick as ClientTick,
-        TickDuration as ClientTickDuration, TimedAttackFrameRate, UiScreen, UiSnapshot, UiTextId,
-        VisualId,
+        CardOfferUi, ClientAnimation, ClientTimedAttackState, ClientTimedProjectileState, Delta,
+        EntityUpdate, FRAME_SCHEMA_VERSION, Facing, FixedCoord, FloatingTextId, Frame, FrameBody,
+        FrameHeader, FramePublisher, GenerationId as ClientGenerationId, HudUi, Keyframe,
+        LevelUpUi, Position, PresentationEntity, PresentationEntityId as ClientEntityId,
+        PresentationEvent, ProjectedEntity, ProjectionAdapter, ProtocolError,
+        ReadOnlyProjectionView, SessionId as ClientSessionId, SnapshotId as ClientSnapshotId,
+        SoundId, Tick as ClientTick, TickDuration as ClientTickDuration, TimedAttackFrameRate,
+        TimedProjectileError, TimedProjectileSkill, UiScreen, UiSnapshot, UiTextId, VisualId,
     };
 
     use super::*;
     use crate::presentation::bridge::{FrameOutcome, PresentationBridge};
     use crate::presentation::plugin::{PresentationFrameSource, PresentationPlugin};
     use crate::presentation::view::{
-        PRESENTATION_VIEW_SCHEMA_VERSION, UI_SEMANTIC_VIEW_VERSION, UiScreenView,
+        PRESENTATION_VIEW_SCHEMA_VERSION, ProjectileSkillView, TimedProjectileView,
+        UI_SEMANTIC_VIEW_VERSION, UiScreenView,
     };
 
     fn assert_approx(actual: f32, expected: f32) {
@@ -1528,7 +1571,7 @@ mod tests {
             ),
         );
         assert_eq!(source_frame.header().schema, FRAME_SCHEMA_VERSION);
-        assert_eq!(FRAME_SCHEMA_VERSION, 4);
+        assert_eq!(FRAME_SCHEMA_VERSION, 5);
         assert_eq!(PRESENTATION_VIEW_SCHEMA_VERSION, 1);
 
         let (source, _state) = QueueSource::new(vec![source_frame.clone()]);
@@ -2442,6 +2485,209 @@ mod tests {
                 error: TimedAttackError::ActionClockOutOfRange { units: i64::MAX },
             })
         ));
+    }
+
+    #[test]
+    fn timed_projectile_animation_maps_exact_and_delta_none_preserves_timed_state() {
+        let generation = ClientGenerationId::new(1);
+        let state = ClientTimedProjectileState::new(
+            TimedProjectileSkill::ChargedBolt,
+            48_723,
+            4_000,
+            82_320,
+            4_000,
+        )
+        .unwrap();
+        let next_state = ClientTimedProjectileState::new(
+            TimedProjectileSkill::ChargedBolt,
+            50_001,
+            5_000,
+            82_320,
+            5_000,
+        )
+        .unwrap();
+        let mut projectile = client_entity(0, generation, 0);
+        projectile.animation = ClientAnimation::timed_projectile(state);
+        let mut timed_projectile = client_entity(1, generation, 0);
+        timed_projectile.animation = ClientAnimation::timed_projectile(state);
+        let source_keyframe = seal_keyframe(
+            61,
+            1,
+            1,
+            0,
+            Keyframe::new(
+                vec![projectile, timed_projectile],
+                UiSnapshot::new(1, sample_hud(80)),
+            ),
+        );
+        let mut update_position = EntityUpdate::new(client_id(0, 1));
+        update_position.position = Some(Position::from_raw(65_536, 0));
+        let mut update_timed = EntityUpdate::new(client_id(1, 1));
+        update_timed.animation = Some(ClientAnimation::timed_projectile(next_state));
+        let source_delta = seal_delta(
+            61,
+            1,
+            2,
+            1,
+            1,
+            Delta {
+                spawns: Vec::new(),
+                updates: vec![update_position, update_timed],
+                retired: Vec::new(),
+                cosmetic_events: Vec::new(),
+                ui: None,
+            },
+        );
+        let view = ClientAnimationView::TimedProjectile(TimedProjectileView {
+            skill: ProjectileSkillView::ChargedBolt,
+            direction_turn: 48_723,
+            absolute_clock_units: 4_000,
+            lifetime_units: 82_320,
+            elapsed_units: 4_000,
+        });
+        let next_view = ClientAnimationView::TimedProjectile(TimedProjectileView {
+            skill: ProjectileSkillView::ChargedBolt,
+            direction_turn: 50_001,
+            absolute_clock_units: 5_000,
+            lifetime_units: 82_320,
+            elapsed_units: 5_000,
+        });
+        assert!(view.is_valid());
+        assert!(next_view.is_valid());
+        assert_eq!(view.sequence(), None);
+        assert_eq!(view.known_state(), None);
+        assert_eq!(view.unavailable_reason(), None);
+        assert_eq!(view.timed_attack_state(), None);
+        assert_eq!(
+            view.timed_projectile_state(),
+            Some(TimedProjectileView {
+                skill: ProjectileSkillView::ChargedBolt,
+                direction_turn: 48_723,
+                absolute_clock_units: 4_000,
+                lifetime_units: 82_320,
+                elapsed_units: 4_000,
+            })
+        );
+        let (source, state_store) = QueueSource::new(vec![source_keyframe]);
+        let mut adapter = ClientFrameAdapter::new(source);
+        let mut bridge = PresentationBridge::new();
+        let keyframe_view = adapter.next_validated_frame().unwrap();
+        let PresentationPayloadView::Keyframe(keyframe) = &keyframe_view.payload else {
+            panic!("expected keyframe payload");
+        };
+        assert_eq!(keyframe.entities[0].animation, view);
+        assert_eq!(keyframe.entities[1].animation, view);
+        assert_eq!(
+            bridge.apply_frame(keyframe_view).unwrap(),
+            FrameOutcome::AppliedKeyframe {
+                lifecycle_reset: true,
+                entity_count: 2,
+            }
+        );
+        state_store
+            .lock()
+            .unwrap()
+            .frames
+            .push_back(source_delta.clone());
+        let delta_view = adapter
+            .next_validated_frame()
+            .expect("projectile delta maps");
+        let PresentationPayloadView::Delta(delta) = &delta_view.payload else {
+            panic!("expected delta payload");
+        };
+        assert_eq!(delta.updates[0].position, Some(PositionView::new(1.0, 0.0)));
+        assert_eq!(delta.updates[0].animation, None);
+        assert_eq!(delta.updates[1].animation, Some(next_view));
+        assert_eq!(
+            bridge.apply_frame(delta_view).unwrap(),
+            FrameOutcome::AppliedDelta {
+                spawned: 0,
+                updated: 2,
+                retired: 0,
+            }
+        );
+        let id0 = PresentationEntityId {
+            slot: 0,
+            generation: GenerationId(1),
+        };
+        let id1 = PresentationEntityId {
+            slot: 1,
+            generation: GenerationId(1),
+        };
+        assert_approx(bridge.entity(id0).unwrap().position().x, 1.0);
+        assert_eq!(bridge.entity(id0).unwrap().animation(), view);
+        assert_eq!(bridge.entity(id1).unwrap().animation(), next_view);
+
+        // Every closed skill maps exactly, preserving all timing fields.
+        for (skill, skill_view) in [
+            (
+                TimedProjectileSkill::FireBolt,
+                ProjectileSkillView::FireBolt,
+            ),
+            (
+                TimedProjectileSkill::ChargedBolt,
+                ProjectileSkillView::ChargedBolt,
+            ),
+            (TimedProjectileSkill::IceBolt, ProjectileSkillView::IceBolt),
+        ] {
+            let mapped_state =
+                ClientTimedProjectileState::new(skill, 65_535, 30_000, 150_000, 1_000).unwrap();
+            assert_eq!(
+                map_animation(
+                    &ClientAnimation::timed_projectile(mapped_state),
+                    client_id(3, 4),
+                ),
+                Ok(ClientAnimationView::TimedProjectile(TimedProjectileView {
+                    skill: skill_view,
+                    direction_turn: 65_535,
+                    absolute_clock_units: 30_000,
+                    lifetime_units: 150_000,
+                    elapsed_units: 1_000,
+                }))
+            );
+        }
+
+        // Adapter-side conversion validates canonical projectile timing and
+        // returns a typed error instead of a mapped view.
+        let invalid_state = ClientTimedProjectileState {
+            skill: TimedProjectileSkill::FireBolt,
+            direction_turn: 0,
+            absolute_clock_units: 1_000,
+            lifetime_units: 1_000,
+            elapsed_units: 1_000,
+        };
+        assert_eq!(
+            map_animation(
+                &ClientAnimation::timed_projectile(invalid_state),
+                client_id(7, 2),
+            ),
+            Err(ClientMapError::InvalidTimedProjectileAnimation {
+                slot: 7,
+                generation: 2,
+                error: TimedProjectileError::ElapsedNotBeforeLifetime {
+                    elapsed: 1_000,
+                    lifetime: 1_000,
+                },
+            })
+        );
+        let zero_age = ClientTimedProjectileState {
+            skill: TimedProjectileSkill::IceBolt,
+            direction_turn: 0,
+            absolute_clock_units: 1_000,
+            lifetime_units: 150_000,
+            elapsed_units: 0,
+        };
+        assert_eq!(
+            map_animation(
+                &ClientAnimation::timed_projectile(zero_age),
+                client_id(8, 2),
+            ),
+            Err(ClientMapError::InvalidTimedProjectileAnimation {
+                slot: 8,
+                generation: 2,
+                error: TimedProjectileError::ZeroElapsed { units: 0 },
+            })
+        );
     }
 
     fn assert_idempotent_delta_replay(

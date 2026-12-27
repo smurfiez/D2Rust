@@ -43,36 +43,109 @@
 //!   rectangle; `originX`/`originY` are preserved exactly (the real Fire/Ice
 //!   `originY` values exceed `frameHeight` and are not clamped or rejected).
 //!
-//! # Bounded asset playback policy (not a legacy animation schedule claim)
+//! # Primary-body playback policy (source-derived, bounded)
 //!
-//! The real source shows Fire Bolt and Ice Bolt with a full-range loop
-//! (`loopStart = 0`, `loopEnd = framesPerDirection - 1`), `fps = 25`, and no
-//! event map. For those two profiles this module implements only the bounded
-//! *asset playback* selection policy
+//! Read-only archived source evidence (pinned build `20261224.1`, commit
+//! `b9cdbd537`; `/Users/smurf/games/d2-survivors-web` is read-only) gives an
+//! exact primary-body frame rule for all three curated opening projectiles.
+//! The deminified `work/deminified/web/assets/itemArt-B-9yAROa.js` has SHA-256
+//! `73f5066c1c6ae8f3bc6220ba4dbc74ca852be34fee670537f319a146cc27941d` (raw
+//! extracted `42243854bb66193c53b4f4e10a9b9ce7376c95c2e26f4b6edc7c43caff1507b4`):
+//! `fn464` (lines 9659-9668) computes an integer frame index from the sprite
+//! `age` and manifest `fps`:
 //!
 //! ```text
-//! frame = floor(elapsed_units * fps_numerator / (30000 * fps_denominator))
-//!         modulo framesPerDirection
+//! raw = max(0, floor(age * fps))
+//! if loop && raw >= loop[0]:
+//!     raw = loop[0] + (raw - loop[0] + phase) % (loop[1] - loop[0] + 1)
+//! else:
+//!     raw = min(raw, framesPerDirection - 1)
 //! ```
 //!
-//! using checked integer arithmetic over the authoritative integer clock
-//! domain of 30,000 units per second. This policy is deliberately an
-//! evidence-bounded asset playback rule for the actual source records; it is
-//! not a claim that legacy animation schedules for every missile were fully
-//! reproduced. No wall clock, renderer frame time, `Time` resource or
-//! simulation timer is read here: the caller must supply the authoritative
-//! projectile elapsed clock (for example the fixed tick accumulation used by
-//! the private projectile projection), and elapsed zero is an explicit input
-//! (never an implicit fallback frame when no clock exists).
+//! `fn560` (lines 14354-14386) increments `age += dt` before selecting the
+//! texture through `fn464(anim, direction, age)` with the default `phase = 0`
+//! for world projectiles; `fn460`/`fn461` (lines 9595/9621) preserve the
+//! manifest `loop: [loopStart, loopEnd]`. No JavaScript is executed, imported
+//! or emulated here; this is typed Rust from the read-only source evidence
+//! and the pinned snapshot manifest (SHA-256
+//! `b35b176e831f3a2068b9fdfa7cbe933f65897adf303e69ee877aedc09bfddce4`).
 //!
-//! Charged Bolt's real metadata has `loopStart = 2`, `loopEnd = 8`, an
-//! overlay and a flickering light. That loop/metadata interplay is not
-//! normalized here: Charged Bolt frame playback selection fails explicitly
-//! and never substitutes idle, Fire Bolt, frame 0, or the 0..9 full-frame
-//! range. Its metadata and geometry remain available for later evidenced
-//! effect/frame handling.
+//! The closed profile geometry/loop layout and policy are validated exactly
+//! (profile token, asset path, 16 directions, frame count, frame box + origin,
+//! loop range and no declared events); the exact positive reduced source fps
+//! rational is preserved and applied without a float round-trip (non-integer
+//! JSON `fps` remains typed-unsupported):
 //!
-//! # Orientation
+//! * Fire Bolt: 5 frames, `116x66` frame box, origin `(58, 76)`, loop `0..=4`
+//!   => [`ProjectilePrimaryPlaybackPolicy::FullRange`].
+//! * Ice Bolt: 6 frames, `92x55` frame box, origin `(46, 71)`, loop `0..=5`
+//!   => [`ProjectilePrimaryPlaybackPolicy::FullRange`].
+//! * Charged Bolt: 10 frames, `85x78` frame box, origin `(41, 42)`, loop
+//!   `2..=8` => [`ProjectilePrimaryPlaybackPolicy::IntroThenLoop`] with
+//!   `intro_end = 1`, `loop_start = 2`, `loop_end = 8`. Frames `0, 1` play
+//!   once, then `2..=8` repeats inclusively; **frame 9 is never selected**
+//!   even though its grid cell/geometry remains part of the retained sheet.
+//!
+//! With `frame_index` computed by exact checked integer arithmetic over the
+//! authoritative integer clock domain of 30,000 units per second
+//! (`frame_index = floor(elapsed_units * fps_numerator / (30000 * fps_denominator))`,
+//! kept in `u128`), [`ClassicProjectileAssetTiming::primary_frame_index`]
+//! selects:
+//!
+//! ```text
+//! FullRange:       frame = frame_index % framesPerDirection
+//! IntroThenLoop:   if frame_index < loop_start { frame = frame_index }
+//!                  else { frame = loop_start
+//!                         + (frame_index - loop_start) % (loop_end - loop_start + 1) }
+//! ```
+//!
+//! `frame_index` is never negative, never cast/wrapped and the result stays
+//! within `0..framesPerDirection`. For the real 25/1 source fps this is
+//! 1,200 clock units per frame (for example 1000 -> frame 0, 2000 -> frame 1
+//! for Charged Bolt; see tests for all boundaries). No wall clock, renderer
+//! frame time, `Time` resource, interpolation `delta` or simulation residual
+//! is read here: the caller must supply the authoritative absolute projectile
+//! elapsed clock, and elapsed zero is an explicit input (never an implicit
+//! fallback frame when no clock exists). Identical accepted elapsed values
+//! always produce the identical frame index (pause/resume or keyframe never
+//! resets phase); a large keyframe age selects the phase-correct frame.
+//! Canonical elapsed/lifetime and positive-remaining validation stays in the
+//! presentation protocol/host; this module consumes only the accepted
+//! absolute elapsed units and invents no whole-tick lifetime rule.
+//!
+//! This is an evidence-bounded asset-playback rule for the three actual source
+//! records only. It is not a legacy replay-parity claim and it does not
+//! extrapolate other missile kinds, secondary effects or non-integer source
+//! fps values (non-integer JSON `fps` remains explicitly unsupported).
+//!
+//! # Legacy full-range policy retained
+//!
+//! [`ClassicProjectileAssetTiming::bounded_full_range_loop_frame`] and
+//! [`MissileSheet::resolve_playback_frame`] keep their previously reviewed
+//! full-range-only semantics: Fire/Ice full-range loops resolve there and
+//! Charged Bolt remains a typed
+//! [`ProjectileAssetError::UnsupportedProjectilePlayback`] on that legacy
+//! path. The source-supported Charged Bolt primary-body path is exposed only
+//! through the explicit [`ProjectilePrimaryPlaybackPolicy`],
+//! [`ClassicProjectileAssetTiming::primary_playback_policy`],
+//! [`ClassicProjectileAssetTiming::primary_frame_index`],
+//! [`MissileSheet::resolve_primary_frame`] and
+//! [`LoadedClassicProjectile::resolve_primary_frame`] APIs; it never weakens
+//! the full-range guards.
+//!
+//! # Explicitly not modeled / deferred
+//!
+//! Primary-body frame selection is not whole-effect support. The source's
+//! secondary `explosion` and `overlay` effects spawned on hit (`_se` lines
+//! 15063-15070 via `fn580`), their animation, and the `light` metadata
+//! (including Charged Bolt's `flicker`) are preserved verbatim but not
+//! rendered or scheduled here. `blend`, additive/premultiplied upload,
+//! source color space and GPU/material compositing are also outside this
+//! crate's frame/geometry scope; no GPU material, shader or live-scene claim
+//! is made, and the original PNG pixels remain the unmodified source data
+//! (no premultiply, tint, color conversion or palette rewrite here).
+//!
+//! # Orientation and geometry
 //!
 //! Projectile sprite direction is derived from the exact previous
 //! authoritative `Turn` raw position (`0..=65535`, `0 = +x` clockwise in
@@ -80,6 +153,16 @@
 //! table. The mapping from turn position to the 16 angular buckets is a
 //! deterministic integer interval table; no runtime `atan2`, no velocity
 //! re-derivation and no snapping/re-aiming is performed here.
+//!
+//! Frame indexing is `row = direction`, `column = frame` over the actual
+//! [`GridSheet`] frame box; `originY` values greater than the frame height
+//! (Fire `76 > 66`, Ice `71 > 55`) are preserved exactly and never clamped.
+//! [`ProjectileFramePlacement`] is a pure image-down logical-pixel helper
+//! (`+x` right, `+y` down): it never silently converts to a Y-up renderer
+//! space. [`LoadedClassicProjectile::crop_frame_rgba8`] copies exact original
+//! RGBA8 bytes; [`LoadedClassicProjectile::page_rgba8_sha256`] and
+//! [`LoadedClassicProjectile::frame_rgba8_sha256`] expose digests of those
+//! existing buffers without storing duplicate image bytes.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -157,6 +240,97 @@ impl ClassicProjectileProfile {
             }),
         }
     }
+
+    /// Exact closed source layout and primary-body policy evidence for this
+    /// profile from the pinned archived snapshot (build `20261224.1`, commit
+    /// `b9cdbd537`).
+    ///
+    /// Fire Bolt: 16 directions, 5 frames, `116x66` frame box, origin
+    /// `(58, 76)`, loop `0..=4` -> [`ProjectilePrimaryPlaybackPolicy::FullRange`].
+    /// Ice Bolt: 16 directions, 6 frames, `92x55` frame box, origin
+    /// `(46, 71)`, loop `0..=5` -> [`ProjectilePrimaryPlaybackPolicy::FullRange`].
+    /// Charged Bolt: 16 directions, 10 frames, `85x78` frame box, origin
+    /// `(41, 42)`, loop `2..=8` -> [`ProjectilePrimaryPlaybackPolicy::IntroThenLoop`]
+    /// with intro frames `0, 1` then loop `2..=8` (frame 9 never selected).
+    pub const fn primary_source_layout(self) -> ProjectilePrimarySourceLayout {
+        match self {
+            Self::FireBolt => ProjectilePrimarySourceLayout {
+                directions: PROJECTILE_SOURCE_DIRECTIONS,
+                frames_per_direction: 5,
+                frame_box: FrameBox {
+                    width: 116,
+                    height: 66,
+                    origin_x: 58,
+                    origin_y: 76,
+                },
+                loop_range: ProjectileLoopRange { start: 0, end: 4 },
+                policy: ProjectilePrimaryPlaybackPolicy::FullRange,
+            },
+            Self::IceBolt => ProjectilePrimarySourceLayout {
+                directions: PROJECTILE_SOURCE_DIRECTIONS,
+                frames_per_direction: 6,
+                frame_box: FrameBox {
+                    width: 92,
+                    height: 55,
+                    origin_x: 46,
+                    origin_y: 71,
+                },
+                loop_range: ProjectileLoopRange { start: 0, end: 5 },
+                policy: ProjectilePrimaryPlaybackPolicy::FullRange,
+            },
+            Self::ChargedBolt => ProjectilePrimarySourceLayout {
+                directions: PROJECTILE_SOURCE_DIRECTIONS,
+                frames_per_direction: 10,
+                frame_box: FrameBox {
+                    width: 85,
+                    height: 78,
+                    origin_x: 41,
+                    origin_y: 42,
+                },
+                loop_range: ProjectileLoopRange { start: 2, end: 8 },
+                policy: ProjectilePrimaryPlaybackPolicy::IntroThenLoop {
+                    intro_end: 1,
+                    loop_start: 2,
+                    loop_end: 8,
+                },
+            },
+        }
+    }
+}
+
+/// Typed primary-body playback policy derived from archived source `fn464`
+/// for the three closed opening projectile profiles.
+///
+/// This is an evidence-bounded asset-playback policy, not a full animation or
+/// effect schedule claim. `phase` is always `0` for world projectiles in the
+/// archived source (`fn560` calls `fn464` without a phase argument), so no
+/// random or per-entity phase is represented here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ProjectilePrimaryPlaybackPolicy {
+    /// `loopStart = 0`, `loopEnd = framesPerDirection - 1`: all source frames
+    /// `0..=framesPerDirection-1` loop (Fire Bolt `0..=4`, Ice Bolt `0..=5`).
+    FullRange,
+    /// Frames `0..=intro_end` play once in order, then the inclusive loop
+    /// `loop_start..=loop_end` repeats. Charged Bolt is
+    /// `IntroThenLoop { intro_end: 1, loop_start: 2, loop_end: 8 }` with 10
+    /// frames, so frame 9 is never selected.
+    IntroThenLoop {
+        intro_end: u32,
+        loop_start: u32,
+        loop_end: u32,
+    },
+}
+
+/// Exact closed source layout for one curated opening projectile profile,
+/// preserved from the pinned `missiles.json` (manifest SHA-256
+/// `b35b176e831f3a2068b9fdfa7cbe933f65897adf303e69ee877aedc09bfddce4`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ProjectilePrimarySourceLayout {
+    pub directions: u32,
+    pub frames_per_direction: u32,
+    pub frame_box: FrameBox,
+    pub loop_range: ProjectileLoopRange,
+    pub policy: ProjectilePrimaryPlaybackPolicy,
 }
 
 /// Exact reduced positive source frame rate preserved from an integer JSON
@@ -465,8 +639,14 @@ impl MissileSheet {
         }
     }
 
-    /// Resolve one playback frame using the bounded asset policy and exact
+    /// Resolve one legacy bounded full-range playback frame using the exact
     /// authoritative turn raw position.
+    ///
+    /// This previously reviewed API keeps its earlier semantics: only
+    /// Fire Bolt and Ice Bolt full-range loops resolve; Charged Bolt stays a
+    /// typed [`ProjectileAssetError::UnsupportedProjectilePlayback`] on this
+    /// path. Use [`Self::resolve_primary_frame`] for the source-derived
+    /// Charged Bolt primary-body policy.
     pub fn resolve_playback_frame(
         &self,
         profile: ClassicProjectileProfile,
@@ -485,16 +665,7 @@ impl MissileSheet {
         elapsed_units: u64,
     ) -> Result<ClassicProjectileFrame, ProjectileAssetError> {
         timing.validate()?;
-        if self.token != profile.asset_token() || self.sheet.file().as_str() != profile.asset_path()
-        {
-            return Err(ProjectileAssetError::ProfileAssetMismatch {
-                profile,
-                expected_token: profile.asset_token(),
-                expected_path: profile.asset_path(),
-                actual_token: self.token.clone(),
-                actual_path: self.sheet.file().as_str().to_string(),
-            });
-        }
+        self.ensure_profile_identity(profile)?;
         if timing.directions != PROJECTILE_SOURCE_DIRECTIONS {
             return Err(ProjectileAssetError::UnsupportedDirections {
                 profile,
@@ -508,7 +679,7 @@ impl MissileSheet {
             ClassicProjectileProfile::ChargedBolt => {
                 return Err(ProjectileAssetError::UnsupportedProjectilePlayback {
                     profile,
-                    reason: "Charged Bolt loop 2..8 with overlay/light metadata is not normalized; no idle/firebolt/0..9 fallback"
+                    reason: "Charged Bolt loop 2..8 with overlay/light metadata is not normalized on the legacy full-range API; use resolve_primary_frame for the source-derived primary policy"
                         .to_string(),
                 });
             }
@@ -523,6 +694,83 @@ impl MissileSheet {
             frame,
             source,
         })
+    }
+
+    /// Validate the exact closed source layout for `profile` and return its
+    /// typed primary-body playback policy.
+    ///
+    /// Fire Bolt / Ice Bolt require the actual full-range loops
+    /// (`0..=4` / `0..=5`) and resolve to
+    /// [`ProjectilePrimaryPlaybackPolicy::FullRange`]. Charged Bolt requires
+    /// its actual `2..=8` loop over 10 frames and resolves to
+    /// [`ProjectilePrimaryPlaybackPolicy::IntroThenLoop`] (frames `0, 1` once
+    /// then `2..=8` inclusive; frame 9 never selected). Any token/path,
+    /// direction, frame count, frame box/origin, loop range or event mismatch
+    /// fails explicitly rather than applying a generic or guessed layout.
+    pub fn primary_playback_policy(
+        &self,
+        profile: ClassicProjectileProfile,
+    ) -> Result<ProjectilePrimaryPlaybackPolicy, ProjectileAssetError> {
+        let timing = self.asset_timing()?;
+        self.ensure_profile_identity(profile)?;
+        timing.primary_playback_policy(profile)
+    }
+
+    /// Resolve one source-derived primary-body frame from the exact
+    /// authoritative turn raw position and absolute elapsed clock.
+    ///
+    /// This supports all three closed profiles, including Charged Bolt's
+    /// source `IntroThenLoop` primary rule, while returning the same
+    /// validated grid [`SourceRef`] geometry as the legacy resolver. It does
+    /// not add secondary effect, blend or color-space support.
+    pub fn resolve_primary_frame(
+        &self,
+        profile: ClassicProjectileProfile,
+        turn_raw: u16,
+        elapsed_units: u64,
+    ) -> Result<ClassicProjectileFrame, ProjectileAssetError> {
+        let timing = self.asset_timing()?;
+        self.resolve_primary_frame_with_timing(profile, &timing, turn_raw, elapsed_units)
+    }
+
+    fn resolve_primary_frame_with_timing(
+        &self,
+        profile: ClassicProjectileProfile,
+        timing: &ClassicProjectileAssetTiming,
+        turn_raw: u16,
+        elapsed_units: u64,
+    ) -> Result<ClassicProjectileFrame, ProjectileAssetError> {
+        timing.validate()?;
+        self.ensure_profile_identity(profile)?;
+        let policy = timing.primary_playback_policy(profile)?;
+        let frame = timing.primary_frame_index(policy, elapsed_units)?;
+        let direction = sprite_direction_for_turn(turn_raw);
+        let source = self.frame_source(u32::from(direction), frame)?;
+        Ok(ClassicProjectileFrame {
+            profile,
+            turn_raw,
+            elapsed_units,
+            direction,
+            frame,
+            source,
+        })
+    }
+
+    fn ensure_profile_identity(
+        &self,
+        profile: ClassicProjectileProfile,
+    ) -> Result<(), ProjectileAssetError> {
+        if self.token != profile.asset_token() || self.sheet.file().as_str() != profile.asset_path()
+        {
+            return Err(ProjectileAssetError::ProfileAssetMismatch {
+                profile,
+                expected_token: profile.asset_token(),
+                expected_path: profile.asset_path(),
+                actual_token: self.token.clone(),
+                actual_path: self.sheet.file().as_str().to_string(),
+            });
+        }
+        Ok(())
     }
 }
 
@@ -674,6 +922,192 @@ impl ClassicProjectileAssetTiming {
                 frames_per_direction: self.frames_per_direction,
             });
         }
+        let frame_index = self.source_frame_index(elapsed_units)?;
+        let frame = frame_index
+            .checked_rem(u128::from(self.frames_per_direction))
+            .ok_or(ProjectileAssetError::ArithmeticOverflow)?;
+        u32::try_from(frame).map_err(|_| ProjectileAssetError::ArithmeticOverflow)
+    }
+
+    /// Validate the exact closed source layout for `profile` and return its
+    /// typed source-derived primary-body playback policy.
+    ///
+    /// This is the evidence-bounded policy from archived `fn464` for the
+    /// pinned snapshot records; it is not a generic layout normalizer. The
+    /// asset path, direction count, frame count, full frame box + origin,
+    /// loop range and event policy must all match the closed profile. Exact
+    /// positive reduced `fps` is preserved and used as a rational without a
+    /// float round-trip (non-integer manifest fps is rejected earlier by
+    /// [`MissileSheet::asset_timing`]).
+    pub fn primary_playback_policy(
+        &self,
+        profile: ClassicProjectileProfile,
+    ) -> Result<ProjectilePrimaryPlaybackPolicy, ProjectileAssetError> {
+        self.validate()?;
+        let expected = profile.primary_source_layout();
+        if self.asset_path.as_str() != profile.asset_path() {
+            return Err(ProjectileAssetError::PrimaryProfileLayoutMismatch {
+                profile,
+                field: "assetPath",
+                expected: profile.asset_path().to_string(),
+                actual: self.asset_path.as_str().to_string(),
+            });
+        }
+        if self.directions != expected.directions {
+            return Err(ProjectileAssetError::UnsupportedDirections {
+                profile,
+                directions: self.directions,
+            });
+        }
+        if self.frames_per_direction != expected.frames_per_direction {
+            return Err(ProjectileAssetError::PrimaryProfileLayoutMismatch {
+                profile,
+                field: "framesPerDirection",
+                expected: expected.frames_per_direction.to_string(),
+                actual: self.frames_per_direction.to_string(),
+            });
+        }
+        if self.frame_box != expected.frame_box {
+            return Err(ProjectileAssetError::PrimaryProfileLayoutMismatch {
+                profile,
+                field: "frameBox",
+                expected: format_frame_box(expected.frame_box),
+                actual: format_frame_box(self.frame_box),
+            });
+        }
+        if self.loop_range != Some(expected.loop_range) {
+            return Err(ProjectileAssetError::PrimaryProfileLayoutMismatch {
+                profile,
+                field: "loopRange",
+                expected: format_loop_range(Some(expected.loop_range)),
+                actual: format_loop_range(self.loop_range),
+            });
+        }
+        let event_count = self.events.event_count();
+        if event_count != 0 {
+            return Err(ProjectileAssetError::UnsupportedEventPlayback {
+                event_count,
+                frames_per_direction: self.frames_per_direction,
+            });
+        }
+        self.validate_primary_policy(expected.policy)?;
+        Ok(expected.policy)
+    }
+
+    /// Compute the exact source-derived primary-body frame index for `policy`
+    /// from the absolute authoritative elapsed clock (`30_000` units/second).
+    ///
+    /// The policy must match this timing's validated loop/frame metadata; a
+    /// mismatched or malformed policy is a typed error rather than a generic
+    /// override. The source `frame_index` is computed in `u128` and is never
+    /// negative or wrapped; `FullRange` selects `frame_index %
+    /// framesPerDirection`, and `IntroThenLoop` selects the intro frame while
+    /// `frame_index < loop_start`, otherwise `loop_start + ((frame_index -
+    /// loop_start) % (loop_end - loop_start + 1))` (inclusive loop). Result
+    /// values are always bounded to `0..framesPerDirection`.
+    pub fn primary_frame_index(
+        &self,
+        policy: ProjectilePrimaryPlaybackPolicy,
+        elapsed_units: u64,
+    ) -> Result<u32, ProjectileAssetError> {
+        self.validate()?;
+        if elapsed_units > MAX_PROJECTILE_CLOCK_UNITS {
+            return Err(ProjectileAssetError::ClockOutOfRange {
+                units: elapsed_units,
+                max: MAX_PROJECTILE_CLOCK_UNITS,
+            });
+        }
+        let event_count = self.events.event_count();
+        if event_count != 0 {
+            return Err(ProjectileAssetError::UnsupportedEventPlayback {
+                event_count,
+                frames_per_direction: self.frames_per_direction,
+            });
+        }
+        self.validate_primary_policy(policy)?;
+        let frame_index = self.source_frame_index(elapsed_units)?;
+        match policy {
+            ProjectilePrimaryPlaybackPolicy::FullRange => {
+                let frame = frame_index
+                    .checked_rem(u128::from(self.frames_per_direction))
+                    .ok_or(ProjectileAssetError::ArithmeticOverflow)?;
+                u32::try_from(frame).map_err(|_| ProjectileAssetError::ArithmeticOverflow)
+            }
+            ProjectilePrimaryPlaybackPolicy::IntroThenLoop {
+                loop_start,
+                loop_end,
+                ..
+            } => {
+                let loop_start = u128::from(loop_start);
+                if frame_index < loop_start {
+                    u32::try_from(frame_index).map_err(|_| ProjectileAssetError::ArithmeticOverflow)
+                } else {
+                    let span = u128::from(loop_end)
+                        .checked_sub(loop_start)
+                        .and_then(|span| span.checked_add(1))
+                        .ok_or(ProjectileAssetError::ArithmeticOverflow)?;
+                    let offset = frame_index
+                        .checked_sub(loop_start)
+                        .and_then(|relative| relative.checked_rem(span))
+                        .ok_or(ProjectileAssetError::ArithmeticOverflow)?;
+                    let frame = loop_start
+                        .checked_add(offset)
+                        .ok_or(ProjectileAssetError::ArithmeticOverflow)?;
+                    u32::try_from(frame).map_err(|_| ProjectileAssetError::ArithmeticOverflow)
+                }
+            }
+        }
+    }
+
+    fn validate_primary_policy(
+        &self,
+        policy: ProjectilePrimaryPlaybackPolicy,
+    ) -> Result<(), ProjectileAssetError> {
+        let invalid = |reason: &'static str| -> Result<(), ProjectileAssetError> {
+            Err(ProjectileAssetError::InvalidPrimaryPlaybackPolicy {
+                policy,
+                frames_per_direction: self.frames_per_direction,
+                reason,
+            })
+        };
+        match policy {
+            ProjectilePrimaryPlaybackPolicy::FullRange => {
+                let is_full_range = self
+                    .loop_range
+                    .is_some_and(|range| range.is_full_range(self.frames_per_direction));
+                if !is_full_range {
+                    return invalid("FullRange requires loopRange 0..=framesPerDirection-1");
+                }
+            }
+            ProjectilePrimaryPlaybackPolicy::IntroThenLoop {
+                intro_end,
+                loop_start,
+                loop_end,
+            } => {
+                if intro_end.checked_add(1) != Some(loop_start) {
+                    return invalid("IntroThenLoop requires loop_start == intro_end + 1");
+                }
+                if loop_start > loop_end {
+                    return invalid("IntroThenLoop requires loop_start <= loop_end");
+                }
+                if loop_end >= self.frames_per_direction {
+                    return invalid("IntroThenLoop loop_end must be < framesPerDirection");
+                }
+                let expected_range = ProjectileLoopRange {
+                    start: loop_start,
+                    end: loop_end,
+                };
+                if self.loop_range != Some(expected_range) {
+                    return invalid(
+                        "IntroThenLoop policy loop range must equal the timing loopRange",
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn source_frame_index(&self, elapsed_units: u64) -> Result<u128, ProjectileAssetError> {
         let numerator = u128::from(elapsed_units)
             .checked_mul(u128::from(self.fps.numerator()))
             .ok_or(ProjectileAssetError::ArithmeticOverflow)?;
@@ -686,13 +1120,23 @@ impl ClassicProjectileAssetTiming {
                 denominator: self.fps.denominator(),
             });
         }
-        let frame_index = numerator
+        numerator
             .checked_div(denominator)
-            .ok_or(ProjectileAssetError::ArithmeticOverflow)?;
-        let frame = frame_index
-            .checked_rem(u128::from(self.frames_per_direction))
-            .ok_or(ProjectileAssetError::ArithmeticOverflow)?;
-        u32::try_from(frame).map_err(|_| ProjectileAssetError::ArithmeticOverflow)
+            .ok_or(ProjectileAssetError::ArithmeticOverflow)
+    }
+}
+
+fn format_frame_box(frame_box: FrameBox) -> String {
+    format!(
+        "{}x{}+{}, {}",
+        frame_box.width, frame_box.height, frame_box.origin_x, frame_box.origin_y
+    )
+}
+
+fn format_loop_range(loop_range: Option<ProjectileLoopRange>) -> String {
+    match loop_range {
+        Some(range) => format!("{}..={}", range.start, range.end),
+        None => "none".to_string(),
     }
 }
 
@@ -711,6 +1155,119 @@ pub struct ClassicProjectileFrame {
 impl ClassicProjectileFrame {
     pub fn anchor(&self) -> (f32, f32) {
         self.source.anchor()
+    }
+
+    /// Full untrimmed source frame box (dimensions and origin anchor).
+    pub fn frame_box(&self) -> FrameBox {
+        self.source.frame_box
+    }
+
+    /// Pure image-down logical placement of this resolved frame anchored at
+    /// `anchor` (one logical pixel per source pixel). See
+    /// [`ProjectileFramePlacement`]; no Y-up renderer conversion is performed.
+    pub fn placement_at(
+        &self,
+        anchor: (f32, f32),
+    ) -> Result<ProjectileFramePlacement, ProjectileAssetError> {
+        ProjectileFramePlacement::from_frame_box(self.source.frame_box, anchor)
+    }
+}
+
+/// Pure logical placement of one source frame box anchored at a projectile
+/// world point.
+///
+/// Coordinates are explicitly the source Classic logical **image-down**
+/// space: `+x` right, `+y` down, one unit per source pixel. The frame box
+/// origin `(origin_x, origin_y)` coincides with the projectile anchor/world
+/// point, so the full frame box's image-down corners are:
+///
+/// * upper-left `(anchor_x - origin_x, anchor_y - origin_y)`
+/// * lower-right `(anchor_x - origin_x + width, anchor_y - origin_y + height)`
+/// * center `anchor + (width/2 - origin_x, height/2 - origin_y)`
+///
+/// Evidence: archived `fn593` (line 15081) creates the sprite with anchor
+/// `(originX/frameWidth, originY/frameHeight)` and `fn554` (line 14214) sets
+/// the projectile sprite position to the authoritative projectile `(x, y)`;
+/// the same point is used by source collision (`_se`). Origins are preserved
+/// exactly, including `origin_y > frame_height` (Fire `76 > 66`, Ice
+/// `71 > 55`); nothing is clamped, normalized or wrapped. No conversion to a
+/// Y-up renderer space is performed here; a renderer using Y-up must apply
+/// its own declared inversion instead of treating these image-down values as
+/// Y-up.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ProjectileFramePlacement {
+    /// Authoritative projectile anchor point in image-down logical pixels.
+    pub anchor: (f32, f32),
+    /// Full frame-box center relative to the anchor in image-down pixels
+    /// (`width/2 - origin_x`, `height/2 - origin_y`).
+    pub center_offset: (f32, f32),
+    /// Full frame-box center in image-down logical pixels.
+    pub center: (f32, f32),
+    /// Full frame-box upper-left corner in image-down logical pixels.
+    pub top_left: (f32, f32),
+    /// Full frame-box lower-right corner in image-down logical pixels.
+    pub bottom_right: (f32, f32),
+    /// Full frame-box pixel dimensions (`width x height`).
+    pub size: PixelSize,
+}
+
+impl ProjectileFramePlacement {
+    /// Compute image-down logical placement for `frame_box` at `anchor`.
+    ///
+    /// Arithmetic is performed in `f64` from exact integer metadata and then
+    /// converted to `f32`; a non-finite anchor or unrepresentable result
+    /// fails explicitly.
+    pub fn from_frame_box(
+        frame_box: FrameBox,
+        anchor: (f32, f32),
+    ) -> Result<Self, ProjectileAssetError> {
+        if !anchor.0.is_finite() || !anchor.1.is_finite() {
+            return Err(ProjectileAssetError::NonFinitePlacement { subject: "anchor" });
+        }
+        frame_box.validate()?;
+        let anchor_x = f64::from(anchor.0);
+        let anchor_y = f64::from(anchor.1);
+        let center_offset_x = f64::from(frame_box.width) / 2.0 - f64::from(frame_box.origin_x);
+        let center_offset_y = f64::from(frame_box.height) / 2.0 - f64::from(frame_box.origin_y);
+        let center_x = anchor_x + center_offset_x;
+        let center_y = anchor_y + center_offset_y;
+        let top_left_x = anchor_x - f64::from(frame_box.origin_x);
+        let top_left_y = anchor_y - f64::from(frame_box.origin_y);
+        let bottom_right_x = top_left_x + f64::from(frame_box.width);
+        let bottom_right_y = top_left_y + f64::from(frame_box.height);
+        let center_offset = (
+            finite_f32(center_offset_x, "center offset x")?,
+            finite_f32(center_offset_y, "center offset y")?,
+        );
+        let center = (
+            finite_f32(center_x, "center x")?,
+            finite_f32(center_y, "center y")?,
+        );
+        let top_left = (
+            finite_f32(top_left_x, "top-left x")?,
+            finite_f32(top_left_y, "top-left y")?,
+        );
+        let bottom_right = (
+            finite_f32(bottom_right_x, "bottom-right x")?,
+            finite_f32(bottom_right_y, "bottom-right y")?,
+        );
+        Ok(Self {
+            anchor,
+            center_offset,
+            center,
+            top_left,
+            bottom_right,
+            size: PixelSize::new(frame_box.width, frame_box.height),
+        })
+    }
+}
+
+fn finite_f32(value: f64, subject: &'static str) -> Result<f32, ProjectileAssetError> {
+    let converted = value as f32;
+    if converted.is_finite() {
+        Ok(converted)
+    } else {
+        Err(ProjectileAssetError::NonFinitePlacement { subject })
     }
 }
 
@@ -738,13 +1295,39 @@ impl LoadedClassicProjectile {
         self.sheet.frame_source(direction, frame)
     }
 
-    /// Resolve playback frame from exact authoritative turn + elapsed clock.
+    /// Resolve legacy full-range playback frame from the exact authoritative
+    /// turn and elapsed clock (Fire/Ice only; Charged remains typed
+    /// unsupported on this legacy path).
     pub fn resolve_playback_frame(
         &self,
         turn_raw: u16,
         elapsed_units: u64,
     ) -> Result<ClassicProjectileFrame, ProjectileAssetError> {
         self.sheet.resolve_playback_frame_with_timing(
+            self.profile,
+            &self.timing,
+            turn_raw,
+            elapsed_units,
+        )
+    }
+
+    /// Validate the exact closed source layout and return this loaded
+    /// profile's source-derived primary-body playback policy.
+    pub fn primary_playback_policy(
+        &self,
+    ) -> Result<ProjectilePrimaryPlaybackPolicy, ProjectileAssetError> {
+        self.sheet.primary_playback_policy(self.profile)
+    }
+
+    /// Resolve one source-derived primary-body frame from exact authoritative
+    /// turn + absolute elapsed clock (all three closed profiles, including
+    /// Charged Bolt's `IntroThenLoop` primary rule).
+    pub fn resolve_primary_frame(
+        &self,
+        turn_raw: u16,
+        elapsed_units: u64,
+    ) -> Result<ClassicProjectileFrame, ProjectileAssetError> {
+        self.sheet.resolve_primary_frame_with_timing(
             self.profile,
             &self.timing,
             turn_raw,
@@ -768,6 +1351,25 @@ impl LoadedClassicProjectile {
             });
         }
         crop_rgba8_rect(&self.decoded_page.image, frame.source.source)
+    }
+
+    /// SHA-256 digest of the decoded RGBA8 page pixels.
+    ///
+    /// Computed from the existing decoded buffer; no duplicate image bytes
+    /// are stored. Useful for future headless/material checks without copying
+    /// media into tests or the repository.
+    pub fn page_rgba8_sha256(&self) -> [u8; 32] {
+        crate::sha256_bytes(self.decoded_page.image.pixels())
+    }
+
+    /// SHA-256 digest of one resolved frame's exact RGBA8 crop bytes (the same
+    /// bytes returned by [`Self::crop_frame_rgba8`]).
+    pub fn frame_rgba8_sha256(
+        &self,
+        frame: &ClassicProjectileFrame,
+    ) -> Result<[u8; 32], ProjectileAssetError> {
+        let crop = self.crop_frame_rgba8(frame)?;
+        Ok(crate::sha256_bytes(&crop))
     }
 }
 
@@ -1250,6 +1852,20 @@ pub enum ProjectileAssetError {
         profile: ClassicProjectileProfile,
         directions: u32,
     },
+    PrimaryProfileLayoutMismatch {
+        profile: ClassicProjectileProfile,
+        field: &'static str,
+        expected: String,
+        actual: String,
+    },
+    InvalidPrimaryPlaybackPolicy {
+        policy: ProjectilePrimaryPlaybackPolicy,
+        frames_per_direction: u32,
+        reason: &'static str,
+    },
+    NonFinitePlacement {
+        subject: &'static str,
+    },
     ProfileAssetMismatch {
         profile: ClassicProjectileProfile,
         expected_token: &'static str,
@@ -1328,6 +1944,26 @@ impl fmt::Display for ProjectileAssetError {
                 f,
                 "projectile profile {profile:?} requires 16 directions, manifest declares {directions}"
             ),
+            Self::PrimaryProfileLayoutMismatch {
+                profile,
+                field,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "projectile profile {profile:?} primary source layout mismatch for {field}: expected {expected}, found {actual}"
+            ),
+            Self::InvalidPrimaryPlaybackPolicy {
+                policy,
+                frames_per_direction,
+                reason,
+            } => write!(
+                f,
+                "invalid primary playback policy {policy:?} for framesPerDirection {frames_per_direction}: {reason}"
+            ),
+            Self::NonFinitePlacement { subject } => {
+                write!(f, "projectile placement {subject} must be finite")
+            }
             Self::ProfileAssetMismatch {
                 profile,
                 expected_token,
@@ -1473,6 +2109,112 @@ mod tests {
         pack.stage_file(&png_rel, png_bytes).unwrap();
         pack.seal().unwrap();
         pack
+    }
+
+    fn exact_profile_sheet(profile: ClassicProjectileProfile) -> Value {
+        match profile {
+            ClassicProjectileProfile::FireBolt => json!({
+                "file": "sprites/missiles/firebolt.png",
+                "directions": 16,
+                "framesPerDirection": 5,
+                "frameWidth": 116,
+                "frameHeight": 66,
+                "originX": 58,
+                "originY": 76,
+                "fps": 25,
+                "blend": "add",
+                "loopStart": 0,
+                "loopEnd": 4,
+                "explosion": "fireexplode",
+                "light": {"radius": 7, "color": 16_757_312}
+            }),
+            ClassicProjectileProfile::IceBolt => json!({
+                "file": "sprites/missiles/icebolt.png",
+                "directions": 16,
+                "framesPerDirection": 6,
+                "frameWidth": 92,
+                "frameHeight": 55,
+                "originX": 46,
+                "originY": 71,
+                "fps": 25,
+                "blend": "add",
+                "loopStart": 0,
+                "loopEnd": 5,
+                "explosion": "iceexplode",
+                "light": {"radius": 7, "color": 5_329_407}
+            }),
+            ClassicProjectileProfile::ChargedBolt => json!({
+                "file": "sprites/missiles/chargedbolt.png",
+                "directions": 16,
+                "framesPerDirection": 10,
+                "frameWidth": 85,
+                "frameHeight": 78,
+                "originX": 41,
+                "originY": 42,
+                "fps": 25,
+                "blend": "add",
+                "loopStart": 2,
+                "loopEnd": 8,
+                "overlay": "lightning",
+                "light": {"radius": 3, "color": 16_777_215, "flicker": 4}
+            }),
+        }
+    }
+
+    fn exact_profile_sheet_mutated(
+        profile: ClassicProjectileProfile,
+        mutate: impl FnOnce(&mut Map<String, Value>),
+    ) -> Value {
+        let mut value = exact_profile_sheet(profile);
+        mutate(value.as_object_mut().unwrap());
+        value
+    }
+
+    fn manifest_from_single(
+        token: &str,
+        sheet: Value,
+    ) -> Result<MissileManifest, ProjectileAssetError> {
+        let mut root = Map::new();
+        root.insert(token.to_string(), sheet);
+        MissileManifest::from_value(&Value::Object(root))
+    }
+
+    fn exact_profile_manifest(profile: ClassicProjectileProfile) -> MissileManifest {
+        manifest_from_single(profile.asset_token(), exact_profile_sheet(profile)).unwrap()
+    }
+
+    fn reference_frame_index(elapsed_units: u64, numerator: u32, denominator: u32) -> u128 {
+        u128::from(elapsed_units) * u128::from(numerator)
+            / (u128::from(PROJECTILE_CLOCK_UNITS_PER_SECOND) * u128::from(denominator))
+    }
+
+    fn reference_full_range_frame(
+        elapsed_units: u64,
+        numerator: u32,
+        denominator: u32,
+        frames: u32,
+    ) -> u32 {
+        u32::try_from(
+            reference_frame_index(elapsed_units, numerator, denominator) % u128::from(frames),
+        )
+        .unwrap()
+    }
+
+    fn reference_intro_then_loop_frame(
+        elapsed_units: u64,
+        numerator: u32,
+        denominator: u32,
+        loop_start: u32,
+        loop_end: u32,
+    ) -> u32 {
+        let frame_index = reference_frame_index(elapsed_units, numerator, denominator);
+        let loop_start = u128::from(loop_start);
+        if frame_index < loop_start {
+            u32::try_from(frame_index).unwrap()
+        } else {
+            let span = u128::from(loop_end) - loop_start + 1;
+            u32::try_from(loop_start + (frame_index - loop_start) % span).unwrap()
+        }
     }
 
     #[test]
@@ -1894,6 +2636,1029 @@ mod tests {
         // Direct geometry stays available and exact (85x78 cell row-major).
         let source = sheet.frame_source(15, 9).unwrap();
         assert_eq!(source.source, URect::new(9 * 85, 15 * 78, 85, 78));
+        // The legacy API above is preserved; the new source-derived primary
+        // API resolves Charged Bolt separately (see the primary policy tests).
+    }
+
+    #[test]
+    fn primary_policy_maps_exact_source_layouts_for_three_profiles() {
+        let fire = exact_profile_manifest(ClassicProjectileProfile::FireBolt);
+        let fire_sheet = fire.sheet("firebolt").unwrap();
+        assert_eq!(
+            fire_sheet
+                .primary_playback_policy(ClassicProjectileProfile::FireBolt)
+                .unwrap(),
+            ProjectilePrimaryPlaybackPolicy::FullRange
+        );
+        let ice = exact_profile_manifest(ClassicProjectileProfile::IceBolt);
+        let ice_sheet = ice.sheet("icebolt").unwrap();
+        assert_eq!(
+            ice_sheet
+                .primary_playback_policy(ClassicProjectileProfile::IceBolt)
+                .unwrap(),
+            ProjectilePrimaryPlaybackPolicy::FullRange
+        );
+        let charged = exact_profile_manifest(ClassicProjectileProfile::ChargedBolt);
+        let charged_sheet = charged.sheet("chargedbolt").unwrap();
+        assert_eq!(
+            charged_sheet
+                .primary_playback_policy(ClassicProjectileProfile::ChargedBolt)
+                .unwrap(),
+            ProjectilePrimaryPlaybackPolicy::IntroThenLoop {
+                intro_end: 1,
+                loop_start: 2,
+                loop_end: 8,
+            }
+        );
+
+        for profile in ClassicProjectileProfile::ALL {
+            let layout = profile.primary_source_layout();
+            assert_eq!(layout.directions, 16);
+            let manifest = exact_profile_manifest(profile);
+            let sheet = manifest.sheet(profile.asset_token()).unwrap();
+            let timing = sheet.asset_timing().unwrap();
+            assert_eq!(layout.frames_per_direction, sheet.frames_per_direction());
+            assert_eq!(layout.frame_box, sheet.frame_box());
+            assert_eq!(layout.loop_range, sheet.loop_range().unwrap());
+            assert_eq!(
+                layout.policy,
+                sheet.primary_playback_policy(profile).unwrap()
+            );
+            assert_eq!(
+                layout.policy,
+                timing.primary_playback_policy(profile).unwrap()
+            );
+            // Actual source metadata/effects remain preserved unchanged.
+            assert_eq!(timing.fps.numerator(), 25);
+            assert_eq!(timing.fps.denominator(), 1);
+            assert_eq!(*sheet.blend(), ProjectileBlend::Add);
+            assert_eq!(*sheet.events(), ProjectileEventPolicy::Absent);
+            if profile == ClassicProjectileProfile::ChargedBolt {
+                assert_eq!(sheet.overlay(), Some("lightning"));
+                assert_eq!(sheet.light().unwrap().flicker, Some(4));
+                assert_eq!(layout.frame_box.origin(), (41, 42));
+            } else {
+                assert_eq!(sheet.overlay(), None);
+                assert!(sheet.light().is_some());
+                assert!(layout.frame_box.origin_y > layout.frame_box.height as i32);
+            }
+            match profile {
+                ClassicProjectileProfile::FireBolt => {
+                    assert_eq!(layout.frames_per_direction, 5);
+                    assert_eq!((layout.frame_box.width, layout.frame_box.height), (116, 66));
+                    assert_eq!(layout.frame_box.origin(), (58, 76));
+                    assert_eq!(layout.loop_range, ProjectileLoopRange { start: 0, end: 4 });
+                }
+                ClassicProjectileProfile::IceBolt => {
+                    assert_eq!(layout.frames_per_direction, 6);
+                    assert_eq!((layout.frame_box.width, layout.frame_box.height), (92, 55));
+                    assert_eq!(layout.frame_box.origin(), (46, 71));
+                    assert_eq!(layout.loop_range, ProjectileLoopRange { start: 0, end: 5 });
+                }
+                ClassicProjectileProfile::ChargedBolt => {
+                    assert_eq!(layout.frames_per_direction, 10);
+                    assert_eq!((layout.frame_box.width, layout.frame_box.height), (85, 78));
+                    assert_eq!(layout.frame_box.origin(), (41, 42));
+                    assert_eq!(layout.loop_range, ProjectileLoopRange { start: 2, end: 8 });
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn primary_frame_boundaries_match_archived_source_rule() {
+        let fire_manifest = exact_profile_manifest(ClassicProjectileProfile::FireBolt);
+        let fire_sheet = fire_manifest.sheet("firebolt").unwrap();
+        let fire_timing = fire_sheet.asset_timing().unwrap();
+        let fire_cases = [
+            (0u64, 0u32),
+            (1000, 0),
+            (1199, 0),
+            (1200, 1),
+            (2399, 1),
+            (2400, 2),
+            (3599, 2),
+            (3600, 3),
+            (4799, 3),
+            (4800, 4),
+            (5999, 4),
+            (6000, 0),
+            (6001, 0),
+            (7199, 0),
+            (7200, 1),
+            (12_000, 0),
+            (12_001, 0),
+        ];
+        for (elapsed, expected) in fire_cases {
+            let resolved = fire_sheet
+                .resolve_primary_frame(ClassicProjectileProfile::FireBolt, 16384, elapsed)
+                .unwrap();
+            assert_eq!(resolved.profile, ClassicProjectileProfile::FireBolt);
+            assert_eq!(resolved.turn_raw, 16384);
+            assert_eq!(resolved.elapsed_units, elapsed);
+            assert_eq!(resolved.direction, 4);
+            assert_eq!(resolved.frame, expected, "Fire elapsed {elapsed}");
+            assert_eq!(
+                resolved.source.source,
+                URect::new(expected * 116, 4 * 66, 116, 66)
+            );
+            assert_eq!(resolved.frame_box(), fire_timing.frame_box);
+        }
+
+        let ice_manifest = exact_profile_manifest(ClassicProjectileProfile::IceBolt);
+        let ice_sheet = ice_manifest.sheet("icebolt").unwrap();
+        let ice_cases = [
+            (0u64, 0u32),
+            (1000, 0),
+            (1199, 0),
+            (1200, 1),
+            (2399, 1),
+            (2400, 2),
+            (3599, 2),
+            (3600, 3),
+            (4799, 3),
+            (4800, 4),
+            (5999, 4),
+            (6000, 5),
+            (7199, 5),
+            (7200, 0),
+            (7201, 0),
+            (8400, 1),
+            (14_400, 0),
+        ];
+        for (elapsed, expected) in ice_cases {
+            let resolved = ice_sheet
+                .resolve_primary_frame(ClassicProjectileProfile::IceBolt, 16384, elapsed)
+                .unwrap();
+            assert_eq!(resolved.direction, 4);
+            assert_eq!(resolved.frame, expected, "Ice elapsed {elapsed}");
+            assert_eq!(
+                resolved.source.source,
+                URect::new(expected * 92, 4 * 55, 92, 55)
+            );
+            assert_eq!(resolved.frame_box().origin(), (46, 71));
+        }
+
+        let charged_manifest = exact_profile_manifest(ClassicProjectileProfile::ChargedBolt);
+        let charged_sheet = charged_manifest.sheet("chargedbolt").unwrap();
+        let charged_cases = [
+            (0u64, 0u32),
+            (1000, 0),
+            (1199, 0),
+            (1200, 1),
+            (2000, 1),
+            (2399, 1),
+            (2400, 2),
+            (3599, 2),
+            (3600, 3),
+            (4799, 3),
+            (4800, 4),
+            (5999, 4),
+            (6000, 5),
+            (7199, 5),
+            (7200, 6),
+            (8399, 6),
+            (8400, 7),
+            (9599, 7),
+            (9600, 8),
+            (10799, 8),
+            (10800, 2),
+            (12000, 3),
+            (60000, 8),
+        ];
+        for (elapsed, expected) in charged_cases {
+            let resolved = charged_sheet
+                .resolve_primary_frame(ClassicProjectileProfile::ChargedBolt, 16384, elapsed)
+                .unwrap();
+            assert_eq!(resolved.direction, 4);
+            assert_eq!(resolved.frame, expected, "Charged elapsed {elapsed}");
+            assert_ne!(resolved.frame, 9);
+            assert_eq!(
+                resolved.source.source,
+                URect::new(expected * 85, 4 * 78, 85, 78)
+            );
+            assert_eq!(resolved.frame_box().origin(), (41, 42));
+        }
+
+        // Spawn ticks, keyframe/resume phase and pause identity: the absolute
+        // elapsed input drives the frame, never a render-frame counter or a
+        // reset on resume.
+        for profile in ClassicProjectileProfile::ALL {
+            let manifest = exact_profile_manifest(profile);
+            let sheet = manifest.sheet(profile.asset_token()).unwrap();
+            let spawn = sheet.resolve_primary_frame(profile, 16384, 1000).unwrap();
+            assert_eq!(spawn.frame, 0, "{profile:?} spawn tick 1000");
+            let second = sheet.resolve_primary_frame(profile, 16384, 2000).unwrap();
+            assert_eq!(second.frame, 1, "{profile:?} tick 2000");
+            let paused_a = sheet.resolve_primary_frame(profile, 16384, 5000).unwrap();
+            let paused_b = sheet.resolve_primary_frame(profile, 16384, 5000).unwrap();
+            assert_eq!(paused_a, paused_b);
+            assert_eq!(paused_a.frame, 4, "{profile:?} aged keyframe 5000");
+            let resumed_first = sheet.resolve_primary_frame(profile, 16384, 5000).unwrap();
+            assert_eq!(resumed_first, paused_a);
+            let next = sheet.resolve_primary_frame(profile, 16384, 6000).unwrap();
+            let expected_next = match profile {
+                ClassicProjectileProfile::FireBolt => 0,
+                ClassicProjectileProfile::IceBolt => 5,
+                ClassicProjectileProfile::ChargedBolt => 5,
+            };
+            assert_eq!(next.frame, expected_next, "{profile:?} next frame");
+        }
+
+        // Exhaustive exact-index sweep across all frame/loop boundaries.
+        let sweep_timing = |profile: ClassicProjectileProfile| {
+            let manifest = exact_profile_manifest(profile);
+            let timing = manifest
+                .sheet(profile.asset_token())
+                .unwrap()
+                .asset_timing()
+                .unwrap();
+            let policy = timing.primary_playback_policy(profile).unwrap();
+            (timing, policy)
+        };
+        let (fire_timing, fire_policy) = sweep_timing(ClassicProjectileProfile::FireBolt);
+        for elapsed in 0u64..=12_000 {
+            let actual = fire_timing
+                .primary_frame_index(fire_policy, elapsed)
+                .unwrap();
+            assert_eq!(
+                actual,
+                reference_full_range_frame(elapsed, 25, 1, 5),
+                "Fire sweep {elapsed}"
+            );
+            assert!(actual < 5);
+        }
+        let (ice_timing, ice_policy) = sweep_timing(ClassicProjectileProfile::IceBolt);
+        for elapsed in 0u64..=14_400 {
+            let actual = ice_timing.primary_frame_index(ice_policy, elapsed).unwrap();
+            assert_eq!(
+                actual,
+                reference_full_range_frame(elapsed, 25, 1, 6),
+                "Ice sweep {elapsed}"
+            );
+            assert!(actual < 6);
+        }
+        let (charged_timing, charged_policy) = sweep_timing(ClassicProjectileProfile::ChargedBolt);
+        for elapsed in 0u64..=20_000 {
+            let actual = charged_timing
+                .primary_frame_index(charged_policy, elapsed)
+                .unwrap();
+            assert_eq!(
+                actual,
+                reference_intro_then_loop_frame(elapsed, 25, 1, 2, 8),
+                "Charged sweep {elapsed}"
+            );
+            assert!(actual <= 8, "frame 9 must never be selected at {elapsed}");
+        }
+
+        // MAX_SAFE elapsed bound: checked u128 arithmetic, no truncation or
+        // overflow; one past the bound is a typed clock error.
+        let max = MAX_PROJECTILE_CLOCK_UNITS;
+        let max_cases = [
+            (
+                ClassicProjectileProfile::FireBolt,
+                reference_full_range_frame(max, 25, 1, 5),
+            ),
+            (
+                ClassicProjectileProfile::IceBolt,
+                reference_full_range_frame(max, 25, 1, 6),
+            ),
+            (
+                ClassicProjectileProfile::ChargedBolt,
+                reference_intro_then_loop_frame(max, 25, 1, 2, 8),
+            ),
+        ];
+        for (profile, expected_max) in max_cases {
+            let manifest = exact_profile_manifest(profile);
+            let sheet = manifest.sheet(profile.asset_token()).unwrap();
+            let timing = sheet.asset_timing().unwrap();
+            let policy = timing.primary_playback_policy(profile).unwrap();
+            assert_eq!(
+                timing.primary_frame_index(policy, max).unwrap(),
+                expected_max
+            );
+            let expected_prev = match profile {
+                ClassicProjectileProfile::FireBolt => reference_full_range_frame(max - 1, 25, 1, 5),
+                ClassicProjectileProfile::IceBolt => reference_full_range_frame(max - 1, 25, 1, 6),
+                ClassicProjectileProfile::ChargedBolt => {
+                    reference_intro_then_loop_frame(max - 1, 25, 1, 2, 8)
+                }
+            };
+            assert_eq!(
+                sheet
+                    .resolve_primary_frame(profile, 0, max - 1)
+                    .unwrap()
+                    .frame,
+                expected_prev
+            );
+            for over in [max + 1, u64::MAX] {
+                assert!(matches!(
+                    timing.primary_frame_index(policy, over),
+                    Err(ProjectileAssetError::ClockOutOfRange { units, max: bound })
+                        if units == over && bound == max
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn primary_policy_handles_exact_rational_fps_without_drift() {
+        let fire_manifest = exact_profile_manifest(ClassicProjectileProfile::FireBolt);
+        let fire_timing = fire_manifest
+            .sheet("firebolt")
+            .unwrap()
+            .asset_timing()
+            .unwrap();
+        for (fps, units_per_frame, frames) in [
+            (ExactProjectileSourceFps::new(24, 1).unwrap(), 1250u64, 5u32),
+            (ExactProjectileSourceFps::new(25, 1).unwrap(), 1200, 5),
+            (ExactProjectileSourceFps::new(25, 2).unwrap(), 2400, 5),
+            (ExactProjectileSourceFps::new(80, 1).unwrap(), 375, 5),
+        ] {
+            let timing = ClassicProjectileAssetTiming {
+                fps,
+                ..fire_timing.clone()
+            };
+            assert_eq!(
+                timing
+                    .primary_frame_index(
+                        ProjectilePrimaryPlaybackPolicy::FullRange,
+                        units_per_frame - 1
+                    )
+                    .unwrap(),
+                0
+            );
+            assert_eq!(
+                timing
+                    .primary_frame_index(
+                        ProjectilePrimaryPlaybackPolicy::FullRange,
+                        units_per_frame
+                    )
+                    .unwrap(),
+                1
+            );
+            assert_eq!(
+                timing
+                    .primary_frame_index(
+                        ProjectilePrimaryPlaybackPolicy::FullRange,
+                        2 * units_per_frame
+                    )
+                    .unwrap(),
+                2
+            );
+            assert_eq!(
+                timing
+                    .primary_frame_index(
+                        ProjectilePrimaryPlaybackPolicy::FullRange,
+                        u64::from(frames) * units_per_frame,
+                    )
+                    .unwrap(),
+                0
+            );
+        }
+        let charged_timing = exact_profile_manifest(ClassicProjectileProfile::ChargedBolt)
+            .sheet("chargedbolt")
+            .unwrap()
+            .asset_timing()
+            .unwrap();
+        let charged_24fps = ClassicProjectileAssetTiming {
+            fps: ExactProjectileSourceFps::new(24, 1).unwrap(),
+            ..charged_timing
+        };
+        let policy = ProjectilePrimaryPlaybackPolicy::IntroThenLoop {
+            intro_end: 1,
+            loop_start: 2,
+            loop_end: 8,
+        };
+        assert_eq!(charged_24fps.primary_frame_index(policy, 2499).unwrap(), 1);
+        assert_eq!(charged_24fps.primary_frame_index(policy, 2500).unwrap(), 2);
+        assert_eq!(
+            charged_24fps
+                .primary_frame_index(policy, 2500 + 7 * 1250)
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            charged_24fps
+                .primary_frame_index(policy, 2500 + 7 * 1250 + 1250)
+                .unwrap(),
+            3
+        );
+        // Valid exact 80/1 fps at the maximum clock bound remains checked
+        // u128 arithmetic with no float/truncation drift.
+        let fire_80fps = ClassicProjectileAssetTiming {
+            fps: ExactProjectileSourceFps::new(80, 1).unwrap(),
+            ..fire_manifest
+                .sheet("firebolt")
+                .unwrap()
+                .asset_timing()
+                .unwrap()
+        };
+        assert_eq!(
+            fire_80fps
+                .primary_frame_index(
+                    ProjectilePrimaryPlaybackPolicy::FullRange,
+                    MAX_PROJECTILE_CLOCK_UNITS
+                )
+                .unwrap(),
+            reference_full_range_frame(MAX_PROJECTILE_CLOCK_UNITS, 80, 1, 5)
+        );
+
+        // Non-integer manifest fps stays explicitly typed-unsupported on all
+        // primary lookup entry points.
+        let non_integer =
+            fixture_manifest(ClassicProjectileProfile::FireBolt, json!({"fps": 12.5}));
+        let sheet = non_integer.sheet("firebolt").unwrap();
+        assert!(matches!(
+            sheet.asset_timing(),
+            Err(ProjectileAssetError::UnsupportedSourceFps { raw, .. }) if raw == 12.5
+        ));
+        assert!(matches!(
+            sheet.primary_playback_policy(ClassicProjectileProfile::FireBolt),
+            Err(ProjectileAssetError::UnsupportedSourceFps { raw, .. }) if raw == 12.5
+        ));
+        assert!(matches!(
+            sheet.resolve_primary_frame(ClassicProjectileProfile::FireBolt, 0, 1000),
+            Err(ProjectileAssetError::UnsupportedSourceFps { raw, .. }) if raw == 12.5
+        ));
+    }
+
+    #[test]
+    fn primary_policy_rejects_hostile_metadata_typed() {
+        // Non-positive / overflow / zero frame geometry manifest fields fail
+        // at the existing strict parser, never defaulted.
+        for hostile in [
+            exact_profile_sheet_mutated(ClassicProjectileProfile::FireBolt, |obj| {
+                obj.insert("fps".to_string(), json!(0));
+            }),
+            exact_profile_sheet_mutated(ClassicProjectileProfile::ChargedBolt, |obj| {
+                obj.insert("loopStart".to_string(), json!(5000));
+                obj.insert("loopEnd".to_string(), json!(8));
+            }),
+            exact_profile_sheet_mutated(ClassicProjectileProfile::FireBolt, |obj| {
+                obj.insert("fps".to_string(), json!(-25));
+            }),
+            exact_profile_sheet_mutated(ClassicProjectileProfile::FireBolt, |obj| {
+                obj.insert("loopEnd".to_string(), json!(4_294_967_296u64));
+            }),
+            exact_profile_sheet_mutated(ClassicProjectileProfile::FireBolt, |obj| {
+                obj.insert("loopEnd".to_string(), json!(5));
+            }),
+            exact_profile_sheet_mutated(ClassicProjectileProfile::ChargedBolt, |obj| {
+                obj.insert("loopStart".to_string(), json!(10));
+            }),
+            exact_profile_sheet_mutated(ClassicProjectileProfile::FireBolt, |obj| {
+                obj.insert("framesPerDirection".to_string(), json!(0));
+            }),
+            exact_profile_sheet_mutated(ClassicProjectileProfile::FireBolt, |obj| {
+                obj.insert("directions".to_string(), json!(0));
+            }),
+            exact_profile_sheet_mutated(ClassicProjectileProfile::FireBolt, |obj| {
+                obj.insert("frameWidth".to_string(), json!(0));
+            }),
+            exact_profile_sheet_mutated(ClassicProjectileProfile::FireBolt, |obj| {
+                obj.insert("frameHeight".to_string(), json!(0));
+            }),
+        ] {
+            let token = "firebolt";
+            assert!(matches!(
+                manifest_from_single(token, hostile),
+                Err(ProjectileAssetError::Manifest(_))
+            ));
+        }
+        // Bad token is strict and typed.
+        assert!(matches!(
+            ClassicProjectileProfile::from_asset_token("fire"),
+            Err(ProjectileAssetError::UnsupportedProfileToken { .. })
+        ));
+        assert!(matches!(
+            ClassicProjectileProfile::from_asset_token("FireBolt"),
+            Err(ProjectileAssetError::UnsupportedProfileToken { .. })
+        ));
+        assert!(matches!(
+            ClassicProjectileProfile::from_asset_token("116"),
+            Err(ProjectileAssetError::UnsupportedProfileToken { .. })
+        ));
+
+        // Token/path and profile identity mismatches are typed, never aliased.
+        let wrong_path = manifest_from_single(
+            "firebolt",
+            exact_profile_sheet_mutated(ClassicProjectileProfile::FireBolt, |obj| {
+                obj.insert("file".to_string(), json!("sprites/missiles/icebolt.png"));
+            }),
+        )
+        .unwrap();
+        let wrong_path_sheet = wrong_path.sheet("firebolt").unwrap();
+        assert!(matches!(
+            wrong_path_sheet.resolve_primary_frame(ClassicProjectileProfile::FireBolt, 0, 0),
+            Err(ProjectileAssetError::ProfileAssetMismatch { .. })
+        ));
+        let fire_manifest = exact_profile_manifest(ClassicProjectileProfile::FireBolt);
+        let fire_sheet = fire_manifest.sheet("firebolt").unwrap();
+        assert!(matches!(
+            fire_sheet.resolve_primary_frame(ClassicProjectileProfile::IceBolt, 0, 0),
+            Err(ProjectileAssetError::ProfileAssetMismatch { .. })
+        ));
+        assert!(matches!(
+            fire_sheet.primary_playback_policy(ClassicProjectileProfile::IceBolt),
+            Err(ProjectileAssetError::ProfileAssetMismatch { .. })
+        ));
+        let fire_timing = fire_sheet.asset_timing().unwrap();
+        assert!(matches!(
+            fire_timing.primary_playback_policy(ClassicProjectileProfile::IceBolt),
+            Err(ProjectileAssetError::PrimaryProfileLayoutMismatch {
+                field: "assetPath",
+                ..
+            })
+        ));
+
+        // Wrong source layout (dims, clamped/wrong origin, frame count,
+        // directions, loop range, declared events) is rejected explicitly
+        // rather than accepting generic metadata.
+        let wrong_dims = manifest_from_single(
+            "firebolt",
+            exact_profile_sheet_mutated(ClassicProjectileProfile::FireBolt, |obj| {
+                obj.insert("frameWidth".to_string(), json!(92));
+                obj.insert("frameHeight".to_string(), json!(55));
+            }),
+        )
+        .unwrap();
+        let wrong_dims_sheet = wrong_dims.sheet("firebolt").unwrap();
+        assert!(matches!(
+            wrong_dims_sheet.primary_playback_policy(ClassicProjectileProfile::FireBolt),
+            Err(ProjectileAssetError::PrimaryProfileLayoutMismatch {
+                field: "frameBox",
+                ..
+            })
+        ));
+        for (field, value) in [("originX", 57), ("originY", 66)] {
+            let wrong_origin = manifest_from_single(
+                "firebolt",
+                exact_profile_sheet_mutated(ClassicProjectileProfile::FireBolt, |obj| {
+                    obj.insert(field.to_string(), json!(value));
+                }),
+            )
+            .unwrap();
+            assert!(matches!(
+                wrong_origin
+                    .sheet("firebolt")
+                    .unwrap()
+                    .resolve_primary_frame(ClassicProjectileProfile::FireBolt, 0, 0),
+                Err(ProjectileAssetError::PrimaryProfileLayoutMismatch {
+                    field: "frameBox",
+                    ..
+                })
+            ));
+        }
+        let wrong_frames = manifest_from_single(
+            "firebolt",
+            exact_profile_sheet_mutated(ClassicProjectileProfile::FireBolt, |obj| {
+                obj.insert("framesPerDirection".to_string(), json!(6));
+            }),
+        )
+        .unwrap();
+        assert!(matches!(
+            wrong_frames
+                .sheet("firebolt")
+                .unwrap()
+                .primary_playback_policy(ClassicProjectileProfile::FireBolt),
+            Err(ProjectileAssetError::PrimaryProfileLayoutMismatch {
+                field: "framesPerDirection",
+                ..
+            })
+        ));
+        let wrong_directions = manifest_from_single(
+            "firebolt",
+            exact_profile_sheet_mutated(ClassicProjectileProfile::FireBolt, |obj| {
+                obj.insert("directions".to_string(), json!(8));
+            }),
+        )
+        .unwrap();
+        assert!(matches!(
+            wrong_directions
+                .sheet("firebolt")
+                .unwrap()
+                .primary_playback_policy(ClassicProjectileProfile::FireBolt),
+            Err(ProjectileAssetError::UnsupportedDirections { directions: 8, .. })
+        ));
+        for hostile_loop in [
+            exact_profile_sheet_mutated(ClassicProjectileProfile::ChargedBolt, |obj| {
+                obj.insert("loopStart".to_string(), json!(0));
+                obj.insert("loopEnd".to_string(), json!(9));
+            }),
+            exact_profile_sheet_mutated(ClassicProjectileProfile::ChargedBolt, |obj| {
+                obj.insert("loopStart".to_string(), json!(5));
+                obj.insert("loopEnd".to_string(), json!(8));
+            }),
+            exact_profile_sheet_mutated(ClassicProjectileProfile::FireBolt, |obj| {
+                obj.insert("loopStart".to_string(), json!(2));
+                obj.insert("loopEnd".to_string(), json!(4));
+            }),
+            exact_profile_sheet_mutated(ClassicProjectileProfile::FireBolt, |obj| {
+                obj.remove("loopStart");
+                obj.remove("loopEnd");
+            }),
+        ] {
+            let token = if hostile_loop
+                .get("file")
+                .and_then(Value::as_str)
+                .is_some_and(|path| path.ends_with("chargedbolt.png"))
+            {
+                "chargedbolt"
+            } else {
+                "firebolt"
+            };
+            let profile = if token == "chargedbolt" {
+                ClassicProjectileProfile::ChargedBolt
+            } else {
+                ClassicProjectileProfile::FireBolt
+            };
+            let manifest = manifest_from_single(token, hostile_loop).unwrap();
+            assert!(matches!(
+                manifest
+                    .sheet(token)
+                    .unwrap()
+                    .primary_playback_policy(profile),
+                Err(ProjectileAssetError::PrimaryProfileLayoutMismatch {
+                    field: "loopRange",
+                    ..
+                })
+            ));
+        }
+        let events = manifest_from_single(
+            "chargedbolt",
+            exact_profile_sheet_mutated(ClassicProjectileProfile::ChargedBolt, |obj| {
+                obj.insert("events".to_string(), json!({"2": 1}));
+            }),
+        )
+        .unwrap();
+        assert!(matches!(
+            events
+                .sheet("chargedbolt")
+                .unwrap()
+                .primary_playback_policy(ClassicProjectileProfile::ChargedBolt),
+            Err(ProjectileAssetError::UnsupportedEventPlayback { event_count: 1, .. })
+        ));
+
+        // A caller-constructed policy is validated against the timing
+        // metadata; malformed or cross-profile policies fail typed.
+        let charged_manifest = exact_profile_manifest(ClassicProjectileProfile::ChargedBolt);
+        let charged_timing = charged_manifest
+            .sheet("chargedbolt")
+            .unwrap()
+            .asset_timing()
+            .unwrap();
+        let malformed = [
+            ProjectilePrimaryPlaybackPolicy::IntroThenLoop {
+                intro_end: 2,
+                loop_start: 2,
+                loop_end: 8,
+            },
+            ProjectilePrimaryPlaybackPolicy::IntroThenLoop {
+                intro_end: 1,
+                loop_start: 2,
+                loop_end: 9,
+            },
+            ProjectilePrimaryPlaybackPolicy::IntroThenLoop {
+                intro_end: 0,
+                loop_start: 1,
+                loop_end: 8,
+            },
+        ];
+        for policy in malformed {
+            assert!(matches!(
+                charged_timing.primary_frame_index(policy, 2400),
+                Err(ProjectileAssetError::InvalidPrimaryPlaybackPolicy {
+                    frames_per_direction: 10,
+                    ..
+                })
+            ));
+        }
+        assert!(matches!(
+            charged_timing.primary_frame_index(ProjectilePrimaryPlaybackPolicy::FullRange, 0),
+            Err(ProjectileAssetError::InvalidPrimaryPlaybackPolicy {
+                frames_per_direction: 10,
+                ..
+            })
+        ));
+        assert!(matches!(
+            fire_timing.primary_frame_index(
+                ProjectilePrimaryPlaybackPolicy::IntroThenLoop {
+                    intro_end: 1,
+                    loop_start: 2,
+                    loop_end: 8,
+                },
+                0,
+            ),
+            Err(ProjectileAssetError::InvalidPrimaryPlaybackPolicy {
+                frames_per_direction: 5,
+                ..
+            })
+        ));
+
+        // Raw grid/page mismatch against the exact source layout is a typed
+        // dimension failure from the existing decoder/validator.
+        let fire_manifest_value = Value::Object({
+            let mut root = Map::new();
+            root.insert(
+                "firebolt".to_string(),
+                exact_profile_sheet(ClassicProjectileProfile::FireBolt),
+            );
+            root
+        });
+        let tiny_page = encode_rgba(4, 32, &[0u8; 4 * 32 * 4]);
+        let pack = memory_pack_with_manifest(
+            &fire_manifest_value,
+            "sprites/missiles/firebolt.png",
+            &tiny_page,
+        );
+        match load_classic_projectile_asset(
+            &pack,
+            ClassicProjectileProfile::FireBolt,
+            4 * 1024 * 1024,
+            PngDecodeLimits::default(),
+        ) {
+            Err(ProjectileAssetError::Asset(ClassicAssetError::DimsMismatch {
+                expected,
+                actual,
+                ..
+            })) => {
+                assert_eq!(expected, PixelSize::new(580, 1056));
+                assert_eq!(actual, PixelSize::new(4, 32));
+            }
+            other => panic!("expected typed page dimension mismatch, got {other:?}"),
+        }
+        let wrong_fpd_manifest = Value::Object({
+            let mut root = Map::new();
+            root.insert(
+                "firebolt".to_string(),
+                exact_profile_sheet_mutated(ClassicProjectileProfile::FireBolt, |obj| {
+                    obj.insert("framesPerDirection".to_string(), json!(6));
+                }),
+            );
+            root
+        });
+        let pack = memory_pack_with_manifest(
+            &wrong_fpd_manifest,
+            "sprites/missiles/firebolt.png",
+            &tiny_page,
+        );
+        assert!(matches!(
+            load_classic_projectile_asset(
+                &pack,
+                ClassicProjectileProfile::FireBolt,
+                4 * 1024 * 1024,
+                PngDecodeLimits::default(),
+            ),
+            Err(ProjectileAssetError::Asset(ClassicAssetError::DimsMismatch {
+                expected,
+                actual,
+                ..
+            })) if expected == PixelSize::new(696, 1056) && actual == PixelSize::new(4, 32)
+        ));
+    }
+
+    #[test]
+    fn primary_geometry_and_placement_match_source_frame_boxes() {
+        let expected = [
+            (
+                ClassicProjectileProfile::FireBolt,
+                116u32,
+                66u32,
+                (58i32, 76i32),
+                (0.0f32, -43.0f32),
+                (195.0f32, -43.0f32),
+                (137.0f32, -76.0f32),
+                (253.0f32, -10.0f32),
+            ),
+            (
+                ClassicProjectileProfile::IceBolt,
+                92u32,
+                55u32,
+                (46i32, 71i32),
+                (0.0f32, -43.5f32),
+                (195.0f32, -43.5f32),
+                (149.0f32, -71.0f32),
+                (241.0f32, -16.0f32),
+            ),
+            (
+                ClassicProjectileProfile::ChargedBolt,
+                85u32,
+                78u32,
+                (41i32, 42i32),
+                (1.5f32, -3.0f32),
+                (196.5f32, -3.0f32),
+                (154.0f32, -42.0f32),
+                (239.0f32, 36.0f32),
+            ),
+        ];
+        for (profile, width, height, origin, center_offset, center, top_left, bottom_right) in
+            expected
+        {
+            let layout = profile.primary_source_layout();
+            let expected_box = FrameBox {
+                width,
+                height,
+                origin_x: origin.0,
+                origin_y: origin.1,
+            };
+            assert_eq!(layout.frame_box, expected_box);
+            let manifest = exact_profile_manifest(profile);
+            let sheet = manifest.sheet(profile.asset_token()).unwrap();
+            assert_eq!(sheet.frame_box(), expected_box);
+            if matches!(
+                profile,
+                ClassicProjectileProfile::FireBolt | ClassicProjectileProfile::IceBolt
+            ) {
+                assert!(origin.1 > height as i32);
+            }
+            let placement =
+                ProjectileFramePlacement::from_frame_box(expected_box, (195.0, 0.0)).unwrap();
+            assert_eq!(placement.anchor, (195.0, 0.0));
+            assert_eq!(placement.size, PixelSize::new(width, height));
+            assert_eq!(placement.center_offset, center_offset);
+            assert_eq!(placement.center, center);
+            assert_eq!(placement.top_left, top_left);
+            assert_eq!(placement.bottom_right, bottom_right);
+
+            let resolved = sheet.resolve_primary_frame(profile, 0, 0).unwrap();
+            assert_eq!(resolved.frame, 0);
+            assert_eq!(resolved.direction, sprite_direction_for_turn(0));
+            assert_eq!(resolved.frame_box(), expected_box);
+            assert_eq!(resolved.placement_at((195.0, 0.0)).unwrap(), placement);
+            assert_eq!(
+                resolved.source.source,
+                URect::new(0, u32::from(resolved.direction) * height, width, height)
+            );
+        }
+        // Manual synthetic rectangle with originY beyond frame height: no
+        // clamping or normalizing, and no implicit Y-up conversion.
+        let synthetic = FrameBox {
+            width: 10,
+            height: 8,
+            origin_x: 3,
+            origin_y: 12,
+        };
+        let placement = ProjectileFramePlacement::from_frame_box(synthetic, (7.0, -2.0)).unwrap();
+        assert_eq!(placement.center_offset, (2.0, -8.0));
+        assert_eq!(placement.center, (9.0, -10.0));
+        assert_eq!(placement.top_left, (4.0, -14.0));
+        assert_eq!(placement.bottom_right, (14.0, -6.0));
+        for anchor in [
+            (f32::NAN, 0.0),
+            (0.0, f32::INFINITY),
+            (f32::NEG_INFINITY, 1.0),
+        ] {
+            assert!(matches!(
+                ProjectileFramePlacement::from_frame_box(synthetic, anchor),
+                Err(ProjectileAssetError::NonFinitePlacement { .. })
+            ));
+        }
+        // All directions/frames use the actual row-major grid and frame box;
+        // out-of-range requests reject typed; Charged's unused frame 9 still
+        // has its genuine source geometry.
+        for profile in ClassicProjectileProfile::ALL {
+            let layout = profile.primary_source_layout();
+            let manifest = exact_profile_manifest(profile);
+            let sheet = manifest.sheet(profile.asset_token()).unwrap();
+            for direction in 0..16u32 {
+                for frame in 0..layout.frames_per_direction {
+                    let source = sheet.frame_source(direction, frame).unwrap();
+                    assert_eq!(
+                        source.source,
+                        URect::new(
+                            frame * layout.frame_box.width,
+                            direction * layout.frame_box.height,
+                            layout.frame_box.width,
+                            layout.frame_box.height
+                        )
+                    );
+                    assert_eq!(source.frame_box, layout.frame_box);
+                    assert_eq!(
+                        source.trim,
+                        URect::new(0, 0, layout.frame_box.width, layout.frame_box.height)
+                    );
+                }
+            }
+            assert!(matches!(
+                sheet.frame_source(16, 0),
+                Err(ProjectileAssetError::Geometry(_))
+            ));
+            assert!(matches!(
+                sheet.frame_source(0, layout.frames_per_direction),
+                Err(ProjectileAssetError::Geometry(_))
+            ));
+        }
+        let charged = exact_profile_manifest(ClassicProjectileProfile::ChargedBolt);
+        let charged_sheet = charged.sheet("chargedbolt").unwrap();
+        let unused_frame = charged_sheet.frame_source(15, 9).unwrap();
+        assert_eq!(unused_frame.source, URect::new(9 * 85, 15 * 78, 85, 78));
+        assert!(matches!(
+            charged_sheet.resolve_primary_frame(ClassicProjectileProfile::ChargedBolt, 0, u64::MAX),
+            Err(ProjectileAssetError::ClockOutOfRange { .. })
+        ));
+        // Primary direction resolution reuses the exact validated turn LUT;
+        // no re-normalization, atan2 or new quantization is introduced.
+        use std::f64::consts::TAU;
+        for turn in [
+            0u16, 1033, 1034, 3363, 3364, 6700, 6701, 12434, 12435, 20333, 20334, 26067, 26068,
+            29404, 29405, 31734, 31735, 33801, 33802, 36131, 36132, 39468, 39469, 45202, 45203,
+            53101, 53102, 58835, 58836, 62172, 62173, 64502, 64503, 65535,
+        ] {
+            let resolved = charged_sheet
+                .resolve_primary_frame(ClassicProjectileProfile::ChargedBolt, turn, 2400)
+                .unwrap();
+            assert_eq!(resolved.frame, 2);
+            let expected_direction = sprite_direction_for_turn(turn);
+            assert_eq!(resolved.direction, expected_direction);
+            assert_eq!(
+                resolved.source.source,
+                URect::new(2 * 85, u32::from(expected_direction) * 78, 85, 78)
+            );
+            let theta = f64::from(u32::from(turn)) * TAU / 65536.0;
+            assert_eq!(
+                expected_direction,
+                DirectionLut::Sixteen.facing_direction(theta.cos(), theta.sin())
+            );
+        }
+    }
+
+    #[test]
+    fn loaded_primary_resolution_uses_existing_crop_and_exposes_hashes() {
+        let page_width = 580u32;
+        let page_height = 1056u32;
+        let mut pixels = Vec::with_capacity((page_width * page_height * 4) as usize);
+        for y in 0..page_height {
+            for x in 0..page_width {
+                pixels.extend_from_slice(&[
+                    (x % 251) as u8,
+                    (y % 241) as u8,
+                    ((x + y) % 239) as u8,
+                    if (x + y) % 3 == 0 { 255 } else { 0 },
+                ]);
+            }
+        }
+        let image = RgbaImage::from_rgba8(page_width, page_height, pixels);
+        let manifest = exact_profile_manifest(ClassicProjectileProfile::FireBolt);
+        let sheet = manifest.sheet("firebolt").unwrap().clone();
+        let timing = sheet.asset_timing().unwrap();
+        let loaded = LoadedClassicProjectile {
+            profile: ClassicProjectileProfile::FireBolt,
+            sheet,
+            timing,
+            decoded_page: DecodedPng {
+                image,
+                encoding: crate::PngInputEncoding::Rgba8,
+            },
+        };
+        let frame = loaded
+            .resolve_primary_frame(16384, 1200)
+            .expect("Fire Bolt frame 1");
+        assert_eq!(frame.direction, 4);
+        assert_eq!(frame.frame, 1);
+        assert_eq!(
+            frame.frame_box(),
+            FrameBox {
+                width: 116,
+                height: 66,
+                origin_x: 58,
+                origin_y: 76
+            }
+        );
+        assert_eq!(frame.source.source, URect::new(116, 4 * 66, 116, 66));
+        let crop = loaded.crop_frame_rgba8(&frame).unwrap();
+        assert_eq!(crop.len(), 116 * 66 * 4);
+        assert_eq!(
+            crop,
+            crop_rgba8_rect(&loaded.decoded_page.image, frame.source.source).unwrap()
+        );
+        let page_pixels = loaded.decoded_page.image.pixels();
+        let stride = page_width as usize * 4;
+        let start_x = 116usize * 4;
+        let mut manual = Vec::with_capacity(116 * 66 * 4);
+        for row in 0..66usize {
+            let row_start = (4 * 66 + row) * stride + start_x;
+            manual.extend_from_slice(&page_pixels[row_start..row_start + 116 * 4]);
+        }
+        assert_eq!(crop, manual);
+        assert_eq!(loaded.page_rgba8_sha256(), crate::sha256_bytes(page_pixels));
+        assert_eq!(
+            loaded.frame_rgba8_sha256(&frame).unwrap(),
+            crate::sha256_bytes(&crop)
+        );
+        let mut wrong_profile = frame;
+        wrong_profile.profile = ClassicProjectileProfile::IceBolt;
+        assert!(matches!(
+            loaded.crop_frame_rgba8(&wrong_profile),
+            Err(ProjectileAssetError::FrameProfileMismatch {
+                expected: ClassicProjectileProfile::FireBolt,
+                actual: ClassicProjectileProfile::IceBolt,
+            })
+        ));
+        assert!(matches!(
+            loaded.frame_rgba8_sha256(&wrong_profile),
+            Err(ProjectileAssetError::FrameProfileMismatch { .. })
+        ));
     }
 
     #[test]
@@ -2066,8 +3831,12 @@ mod tests {
             // Real page pixel map is fixed; every pixel is binary alpha with
             // zero RGB under transparent pixels (which also documents the
             // exact straight-vs-premultiplied equivalence for these pages).
-            let page_sha = crate::to_hex(&crate::sha256_bytes(loaded.decoded_page.image.pixels()));
+            let page_sha = crate::to_hex(&loaded.page_rgba8_sha256());
             assert_eq!(page_sha, rgba_sha);
+            assert_eq!(
+                loaded.page_rgba8_sha256(),
+                crate::sha256_bytes(loaded.decoded_page.image.pixels())
+            );
             for pixel in loaded.decoded_page.image.pixels().as_chunks::<4>().0 {
                 assert!(pixel[3] == 0 || pixel[3] == 255);
                 if pixel[3] == 0 {
@@ -2119,6 +3888,42 @@ mod tests {
             let timing = &loaded.timing;
             assert_eq!(timing.fps.numerator(), 25);
             assert_eq!(timing.fps.denominator(), 1);
+            let layout = profile.primary_source_layout();
+            assert_eq!(layout.frames_per_direction, frames);
+            assert_eq!(layout.frame_box, sheet.frame_box());
+            assert_eq!(layout.frame_box.origin(), origin);
+            assert_eq!(layout.loop_range, sheet.loop_range().unwrap());
+            assert_eq!(layout.policy, loaded.primary_playback_policy().unwrap());
+            assert_eq!(
+                layout.policy,
+                sheet.primary_playback_policy(profile).unwrap()
+            );
+            assert_eq!(
+                layout.policy,
+                timing.primary_playback_policy(profile).unwrap()
+            );
+            let resolved_mid = loaded
+                .resolve_primary_frame(16384, 1200)
+                .expect("real primary frame");
+            assert_eq!(resolved_mid.direction, 4);
+            assert_eq!(resolved_mid.frame, 1);
+            assert_eq!(
+                resolved_mid.source.source,
+                URect::new(frame_width, 4 * frame_height, frame_width, frame_height)
+            );
+            assert_eq!(resolved_mid.frame_box(), sheet.frame_box());
+            let mid_crop = loaded.crop_frame_rgba8(&resolved_mid).unwrap();
+            assert_eq!(
+                loaded.frame_rgba8_sha256(&resolved_mid).unwrap(),
+                crate::sha256_bytes(&mid_crop)
+            );
+            assert!(
+                mid_crop
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|pixel| pixel[3] == 0 || pixel[3] == 255)
+            );
             match profile {
                 ClassicProjectileProfile::FireBolt | ClassicProjectileProfile::IceBolt => {
                     let period = frames * 1200;
@@ -2155,12 +3960,90 @@ mod tests {
                             1
                         );
                     }
+                    // Primary path explicit Fire/Ice boundaries and all
+                    // frame start/end/loop reset values.
+                    for frame_index in 0..frames {
+                        let start = u64::from(frame_index) * 1200;
+                        for (elapsed, expected) in [
+                            (1000, 0u32),
+                            (1199, 0),
+                            (1200, 1),
+                            (2399, 1),
+                            (2400, 2),
+                            (start, frame_index),
+                            (start + 1199, frame_index),
+                        ] {
+                            let resolved = loaded.resolve_primary_frame(16384, elapsed).unwrap();
+                            assert_eq!(resolved.frame, expected, "{profile:?} elapsed {elapsed}");
+                            assert_eq!(resolved.direction, 4);
+                            assert_eq!(
+                                resolved.source.source,
+                                URect::new(
+                                    expected * frame_width,
+                                    4 * frame_height,
+                                    frame_width,
+                                    frame_height
+                                )
+                            );
+                        }
+                    }
+                    for (elapsed, expected) in [
+                        (u64::from(period), 0u32),
+                        (u64::from(period) + 1199, 0),
+                        (u64::from(period) + 1200, 1),
+                        (2 * u64::from(period), 0),
+                        (2 * u64::from(period) + 1200, 1),
+                    ] {
+                        assert_eq!(
+                            loaded.resolve_primary_frame(16384, elapsed).unwrap().frame,
+                            expected,
+                            "{profile:?} loop reset elapsed {elapsed}"
+                        );
+                    }
                 }
                 ClassicProjectileProfile::ChargedBolt => {
+                    // Legacy API keeps its reviewed restriction.
                     assert!(matches!(
                         loaded.resolve_playback_frame(16384, 0),
                         Err(ProjectileAssetError::UnsupportedProjectilePlayback { .. })
                     ));
+                    for (elapsed, expected) in [
+                        (1000u64, 0u32),
+                        (2000, 1),
+                        (2399, 1),
+                        (2400, 2),
+                        (3599, 2),
+                        (3600, 3),
+                        (10799, 8),
+                        (10800, 2),
+                        (12000, 3),
+                        (60000, 8),
+                    ] {
+                        let resolved = loaded.resolve_primary_frame(16384, elapsed).unwrap();
+                        assert_eq!(resolved.frame, expected, "Charged elapsed {elapsed}");
+                        assert_ne!(resolved.frame, 9);
+                        assert_eq!(resolved.direction, 4);
+                        assert_eq!(
+                            resolved.source.source,
+                            URect::new(
+                                expected * frame_width,
+                                4 * frame_height,
+                                frame_width,
+                                frame_height
+                            )
+                        );
+                        assert_eq!(resolved.frame_box().origin(), (41, 42));
+                        let crop = loaded.crop_frame_rgba8(&resolved).unwrap();
+                        assert_eq!(
+                            crop,
+                            crop_rgba8_rect(&loaded.decoded_page.image, resolved.source.source)
+                                .unwrap()
+                        );
+                    }
+                    for elapsed in 0u64..=20_000 {
+                        let frame = loaded.resolve_primary_frame(16384, elapsed).unwrap().frame;
+                        assert!(frame <= 8, "frame 9 selected at elapsed {elapsed}");
+                    }
                 }
             }
         }

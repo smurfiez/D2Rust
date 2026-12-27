@@ -2,18 +2,18 @@
 //!
 //! This module maps the actual public read-only simulation views
 //! ([`NormalWorldProjectileView`] slices, [`NormalWorldView`] /
-//! [`NormalCombatWorld::view()`], and the live [`GameView`] visitor into an
-//! explicit immutable host boundary for a later client encode stage. It is a
-//! datum mapping only, **not** a claim that projectiles are rendered, that the
-//! client frame protocol carries them, or that the host presentation collection
-//! includes them:
+//! [`NormalCombatWorld::view()`], and the live [`GameView`] visitor) into an
+//! explicit immutable host boundary consumed by the Normal projection/frame
+//! factory and its paired resume binding:
 //!
-//! - no protocol/frame schema change is made here; the existing
-//!   `NormalStagedActorBoundary`/`inspect_view` and published frame entities
-//!   remain hero/actor-only, and live projectile keys are still rejected by the
-//!   current save-bundle/loader live-key validation (`NormalSaveBundle::validate`
-//!   and the host loaders) until a separately reviewed resume/protocol stage
-//!   binds them;
+//! - the datum boundary itself is presentation data only and never mutates
+//!   simulation; the host projection now publishes live projectile keys as
+//!   `DomainEntityId::Projectile` presentation entities carrying frame protocol
+//!   v5 `ClientAnimation::TimedProjectile` timing, and staged save/checkpoint
+//!   binding validates those exact live projectile keys; this remains a
+//!   protocol/host boundary, **not** a claim that Classic renders flying or
+//!   impacting projectile visuals (Classic live projectile rendering and
+//!   Charged Bolt loop/secondary effects stay explicitly unsupported);
 //! - no cast, targeting, mana, RNG, movement, combat, cooldown, expiry or
 //!   collision rule is evaluated or mutated. Every value is cloned/copied from
 //!   the authoritative read-only view at the inspection tick;
@@ -47,7 +47,10 @@
 use std::collections::BTreeSet;
 use std::fmt;
 
-use d2s_client_api::{Appearance, Facing, FacingError, FixedCoord, Position, VisualId};
+use d2s_client_api::{
+    Appearance, ClientTimedProjectileState, Facing, FacingError, FixedCoord, Position,
+    TimedProjectileError, TimedProjectileSkill, VisualId,
+};
 use d2s_sim::game::{GameModeKind, GameView};
 use d2s_sim::ids::{FoeId, GenerationId};
 use d2s_sim::normal_world::{NormalCombatWorld, NormalWorldProjectileView, NormalWorldView};
@@ -141,6 +144,35 @@ impl NormalProjectileAppearance {
     pub const fn appearance(self) -> Appearance {
         Appearance::new(self.semantic_visual_id(), self.variant())
     }
+}
+
+/// Map the closed authoritative opening skill to the closed client protocol
+/// projectile skill discriminant. One-to-one, total, no fallback.
+pub const fn timed_projectile_skill(skill: SkillKind) -> TimedProjectileSkill {
+    match skill {
+        SkillKind::FireBolt => TimedProjectileSkill::FireBolt,
+        SkillKind::ChargedBolt => TimedProjectileSkill::ChargedBolt,
+        SkillKind::IceBolt => TimedProjectileSkill::IceBolt,
+    }
+}
+
+/// Build exact frame protocol v5 source-timed projectile metadata from one
+/// mapped boundary item and the authoritative absolute clock (30,000 units per
+/// second). Every value is copied from the mapped authoritative datum; the
+/// exact raw `Turn`, initial rule lifetime and completed elapsed age are
+/// validated by the strict canonical client contract with widened checked
+/// arithmetic. No trajectory/jitter/RNG is inferred.
+pub fn timed_projectile_state(
+    item: &NormalProjectileBoundaryItem,
+    absolute_clock_units: i64,
+) -> Result<ClientTimedProjectileState, TimedProjectileError> {
+    ClientTimedProjectileState::new(
+        timed_projectile_skill(item.skill),
+        item.direction.raw(),
+        absolute_clock_units,
+        item.static_lifetime_units,
+        item.age_units,
+    )
 }
 
 /// Explicit typed projectile presentation unavailability.
@@ -249,7 +281,9 @@ pub struct NormalActiveProjectileBoundary {
 /// [`Self::NoActiveWorld`] mirrors the hero-only movement/opening-hand Normal
 /// slice (no bounded [`NormalCombatWorld`], hence no projectiles); an active
 /// world with no live projectiles reports [`Self::Active`] with an empty list.
-/// Neither variant claims presentation/frame inclusion.
+/// The host projection consumes this boundary to publish live projectile
+/// presentation entities with frame protocol v5 `TimedProjectile` timing; the
+/// datum boundary itself still never mutates authoritative state.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NormalProjectileBoundary {
     NoActiveWorld,
@@ -1378,10 +1412,11 @@ mod tests {
             6
         );
 
-        // Host controller save bundle: the authoritative save preserves mid-flight projectiles
-        // and the resumed read-only boundary matches exactly. The actor boundary still counts
-        // projectiles without projecting them as entities and its live keys stay hero/actor-only
-        // (current host resume/presentation limitation documented by the module).
+        // Host controller save bundle: the authoritative save preserves mid-flight
+        // projectiles and the resumed read-only boundary matches exactly. The
+        // staged boundary maps the five live projectiles as presentation entities
+        // with frame protocol v5 TimedProjectile timing and binds their exact live
+        // keys in the paired checkpoint.
         let mut host = staged_controller(content, 9, 0x1234_5678, fixture);
         let _ = step_host(&mut host);
         let host_before = project_normal_game_view(&host.view()).unwrap();
@@ -1431,19 +1466,20 @@ mod tests {
     }
 
     #[test]
-    fn host_save_bundle_still_rejects_live_projectile_presentation_keys() {
+    fn forged_live_projectile_key_replacing_actor_is_rejected_before_load() {
         let content = content();
         let fixture = NormalStagedFixture::pinned_opening(
             OpeningSkill::FireBolt,
             vec![spawn(1, MonsterKind::Fallen1, 300, 0)],
         );
+        // Tick 0: no live projectile exists yet (no cast has run), while the
+        // Fallen actor is authoritative and live.
         let mut host = staged_controller(content, 3, 0x1234_5678, fixture);
         let empty = NormalAnimationFacts::new();
         let _ = host.publish_frame(&empty).unwrap();
         let bundle = host.export_save_bundle().unwrap();
         let save = bundle.save().clone();
         let pair = bundle.presentation().clone();
-        let hero_key = host.view().hero_key();
         let actor_key = host.view().monster_key(MonsterId::new(1));
         let projectile_key = host.view().projectile_key(ProjectileId::new(1)).unwrap();
         assert_ne!(projectile_key, actor_key);
@@ -1466,11 +1502,12 @@ mod tests {
                 .expect("forged pair remains structurally paired");
         let forged =
             NormalSaveBundle::new(save, forged_pair).expect("metadata-compatible forged bundle");
-        let expected = NormalHostError::AdditionalLiveKey {
-            expected: hero_key,
+        // Structural staged validation cannot authenticate projectile/Foe
+        // existence; the decoded authoritative binding rejects the forged key.
+        assert_eq!(forged.validate(), Ok(()));
+        let expected = NormalHostError::UnknownLiveProjectile {
             found: projectile_key,
         };
-        assert_eq!(forged.validate().unwrap_err(), expected);
         assert_eq!(
             NormalController::load_normal_staged_save(
                 forged.clone(),

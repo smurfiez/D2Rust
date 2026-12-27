@@ -108,6 +108,8 @@ pub enum AnimError {
     ZeroDuration,
     /// A source-timed attack state violated its exact timing invariants.
     TimedAttack(TimedAttackError),
+    /// A source-timed projectile state violated its exact timing invariants.
+    TimedProjectile(TimedProjectileError),
 }
 
 impl AnimError {
@@ -116,6 +118,7 @@ impl AnimError {
         match self {
             Self::ZeroDuration => "duration_ticks must be non-zero",
             Self::TimedAttack(error) => error.reason(),
+            Self::TimedProjectile(error) => error.reason(),
         }
     }
 }
@@ -125,6 +128,7 @@ impl fmt::Display for AnimError {
         match self {
             Self::ZeroDuration => write!(f, "animation duration_ticks must be non-zero"),
             Self::TimedAttack(error) => write!(f, "{error}"),
+            Self::TimedProjectile(error) => write!(f, "{error}"),
         }
     }
 }
@@ -145,6 +149,9 @@ pub enum AnimationCodecError {
     UnknownTimedAttackClockDomain(u8),
     InvalidTimedAttackEventFlag(u8),
     InvalidTimedAttack(TimedAttackError),
+    UnknownTimedProjectileSkill(u8),
+    UnknownTimedProjectileClockDomain(u8),
+    InvalidTimedProjectile(TimedProjectileError),
     ZeroDuration,
     Truncated,
     TrailingBytes,
@@ -175,6 +182,15 @@ impl fmt::Display for AnimationCodecError {
                 write!(f, "invalid timed attack event flag byte {raw}")
             }
             Self::InvalidTimedAttack(error) => write!(f, "invalid timed attack state: {error}"),
+            Self::UnknownTimedProjectileSkill(raw) => {
+                write!(f, "unknown timed projectile skill discriminant {raw}")
+            }
+            Self::UnknownTimedProjectileClockDomain(raw) => {
+                write!(f, "unknown timed projectile clock domain tag {raw}")
+            }
+            Self::InvalidTimedProjectile(error) => {
+                write!(f, "invalid timed projectile state: {error}")
+            }
             Self::ZeroDuration => write!(f, "animation duration_ticks must be non-zero"),
             Self::Truncated => write!(f, "truncated canonical animation encoding"),
             Self::TrailingBytes => write!(f, "trailing bytes after canonical animation encoding"),
@@ -469,7 +485,7 @@ impl TimedAttackFrameRate {
 }
 
 /// Exact source-timed attack presentation metadata carried by frame protocol
-/// v4's [`ClientAnimation::TimedAttack`] variant.
+/// v4's (preserved in v5) [`ClientAnimation::TimedAttack`] variant.
 ///
 /// The authoritative simulation already chose the attack mode (`A1`/`A2`) and
 /// advances an integer source action clock; this type preserves those exact
@@ -659,6 +675,288 @@ fn event_fired_at(action_clock_units: i64, event_frame: u32, frame: u32) -> bool
     action_clock_units > 0 && frame >= event_frame
 }
 
+/// Authoritative source clock unit convention for [`ClientTimedProjectileState`]:
+/// exactly 30,000 integer units per second (the canonical 30 Hz tick cadence
+/// times 1,000 source units per tick). No floating point, wall-clock time or
+/// renderer elapsed time enters this representation.
+pub const TIMED_PROJECTILE_CLOCK_UNITS_PER_SECOND: u32 = 30_000;
+
+/// Largest projectile clock value representable in the source clock domain
+/// (`2^53 - 1`, the safe-integer bound used by the authoritative simulation).
+pub const MAX_TIMED_PROJECTILE_CLOCK_UNITS: i64 = 9_007_199_254_740_991;
+
+/// Closed opening projectile skill carried by [`ClientTimedProjectileState`].
+///
+/// The three variants correspond one-to-one to the authoritative
+/// `d2s_sim::skill_casts::SkillKind` (`FireBolt`, `ChargedBolt`, `IceBolt`);
+/// this is not a missile taxonomy, asset profile or monster kind. Unknown
+/// discriminants fail strict decoding instead of defaulting.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TimedProjectileSkill {
+    FireBolt = 0,
+    ChargedBolt = 1,
+    IceBolt = 2,
+}
+
+impl TimedProjectileSkill {
+    pub const ALL: [Self; 3] = [Self::FireBolt, Self::ChargedBolt, Self::IceBolt];
+
+    pub const fn discriminant(self) -> u8 {
+        self as u8
+    }
+
+    /// Strict decoding of a versioned projectile skill discriminant.
+    pub const fn from_discriminant(raw: u8) -> Result<Self, AnimationCodecError> {
+        match raw {
+            0 => Ok(Self::FireBolt),
+            1 => Ok(Self::ChargedBolt),
+            2 => Ok(Self::IceBolt),
+            other => Err(AnimationCodecError::UnknownTimedProjectileSkill(other)),
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::FireBolt => "Fire Bolt",
+            Self::ChargedBolt => "Charged Bolt",
+            Self::IceBolt => "Ice Bolt",
+        }
+    }
+}
+
+impl fmt::Display for TimedProjectileSkill {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// Validation errors for source-timed projectile presentation metadata.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum TimedProjectileError {
+    ZeroLifetime { units: i64 },
+    LifetimeOutOfRange { units: i64 },
+    ZeroElapsed { units: i64 },
+    ElapsedNegative { units: i64 },
+    ElapsedOutOfRange { units: i64 },
+    ElapsedNotBeforeLifetime { elapsed: i64, lifetime: i64 },
+    AbsoluteClockNegative { units: i64 },
+    AbsoluteClockOutOfRange { units: i64 },
+    ClockBeforeElapsed { clock: i64, elapsed: i64 },
+    ArithmeticOverflow,
+}
+
+impl TimedProjectileError {
+    /// Stable short validation reason used by frame-protocol errors.
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Self::ZeroLifetime { .. } => "projectile lifetime must be positive",
+            Self::LifetimeOutOfRange { .. } => {
+                "projectile lifetime exceeds the safe clock domain bound"
+            }
+            Self::ZeroElapsed { .. } => {
+                "projectile elapsed age must be positive (a live post-tick projectile is never at age zero)"
+            }
+            Self::ElapsedNegative { .. } => "projectile elapsed age must be non-negative",
+            Self::ElapsedOutOfRange { .. } => {
+                "projectile elapsed age exceeds the safe clock domain bound"
+            }
+            Self::ElapsedNotBeforeLifetime { .. } => {
+                "projectile elapsed age must be lower than its initial lifetime (positive remaining life)"
+            }
+            Self::AbsoluteClockNegative { .. } => "projectile absolute clock must be non-negative",
+            Self::AbsoluteClockOutOfRange { .. } => {
+                "projectile absolute clock exceeds the safe clock domain bound"
+            }
+            Self::ClockBeforeElapsed { .. } => {
+                "projectile absolute clock cannot precede its elapsed age"
+            }
+            Self::ArithmeticOverflow => "projectile timing arithmetic overflowed",
+        }
+    }
+}
+
+impl fmt::Display for TimedProjectileError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ZeroLifetime { units } => {
+                write!(f, "projectile lifetime {units} must be positive")
+            }
+            Self::LifetimeOutOfRange { units } => write!(
+                f,
+                "projectile lifetime {units} exceeds the safe clock domain bound {MAX_TIMED_PROJECTILE_CLOCK_UNITS}"
+            ),
+            Self::ZeroElapsed { units } => {
+                write!(f, "projectile elapsed age {units} must be positive")
+            }
+            Self::ElapsedNegative { units } => {
+                write!(f, "projectile elapsed age {units} must be non-negative")
+            }
+            Self::ElapsedOutOfRange { units } => write!(
+                f,
+                "projectile elapsed age {units} exceeds the safe clock domain bound {MAX_TIMED_PROJECTILE_CLOCK_UNITS}"
+            ),
+            Self::ElapsedNotBeforeLifetime { elapsed, lifetime } => write!(
+                f,
+                "projectile elapsed age {elapsed} must be lower than initial lifetime {lifetime}"
+            ),
+            Self::AbsoluteClockNegative { units } => {
+                write!(f, "projectile absolute clock {units} must be non-negative")
+            }
+            Self::AbsoluteClockOutOfRange { units } => write!(
+                f,
+                "projectile absolute clock {units} exceeds the safe clock domain bound {MAX_TIMED_PROJECTILE_CLOCK_UNITS}"
+            ),
+            Self::ClockBeforeElapsed { clock, elapsed } => write!(
+                f,
+                "projectile absolute clock {clock} precedes its elapsed age {elapsed}"
+            ),
+            Self::ArithmeticOverflow => f.write_str("projectile timing arithmetic overflowed"),
+        }
+    }
+}
+
+impl std::error::Error for TimedProjectileError {}
+
+/// Exact source-timed projectile presentation metadata carried by frame
+/// protocol v5's [`ClientAnimation::TimedProjectile`] variant.
+///
+/// The authoritative simulation already owns the projectile's exact raw
+/// position/facing transport, quantized `Turn` direction,
+/// static per-skill lifetime, remaining life and post-tick elapsed age in the
+/// explicit 30,000-units-per-second clock domain. This type preserves the
+/// closed opening skill, exact raw turn, exact absolute source clock
+/// (authoritative tick times 1,000 units), initial lifetime and completed
+/// elapsed phase as data. It never infers trajectory, jitter, RNG, damage or
+/// interpolation, and it is not renderer control. Validation uses widened
+/// checked arithmetic so `remaining + elapsed == lifetime` and every bound
+/// are exact in debug and release.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ClientTimedProjectileState {
+    /// Closed authoritative opening projectile skill.
+    pub skill: TimedProjectileSkill,
+    /// Exact authoritative quantized direction in full-turn positions
+    /// (`0..=65_535`, `0 = +x` clockwise); preserved raw, never snapped.
+    pub direction_turn: u16,
+    /// Exact absolute authoritative source clock in 30,000 units/second.
+    pub absolute_clock_units: i64,
+    /// Exact initial/source lifetime in integer time units.
+    pub lifetime_units: i64,
+    /// Exact completed elapsed phase in integer time units (post-spawn-tick
+    /// completed age, normally 1,000 units on the spawn tick, never a
+    /// fabricated zero-age frame).
+    pub elapsed_units: i64,
+}
+
+impl ClientTimedProjectileState {
+    /// Construct validated source-timed projectile metadata. `direction_turn`
+    /// is the exact raw `Turn`; no snapping or re-normalization occurs.
+    pub fn new(
+        skill: TimedProjectileSkill,
+        direction_turn: u16,
+        absolute_clock_units: i64,
+        lifetime_units: i64,
+        elapsed_units: i64,
+    ) -> Result<Self, TimedProjectileError> {
+        let state = Self {
+            skill,
+            direction_turn,
+            absolute_clock_units,
+            lifetime_units,
+            elapsed_units,
+        };
+        state.validate()?;
+        Ok(state)
+    }
+
+    /// Validate every timing invariant with widened checked arithmetic.
+    pub fn validate(self) -> Result<(), TimedProjectileError> {
+        if self.lifetime_units <= 0 {
+            return Err(TimedProjectileError::ZeroLifetime {
+                units: self.lifetime_units,
+            });
+        }
+        if self.lifetime_units > MAX_TIMED_PROJECTILE_CLOCK_UNITS {
+            return Err(TimedProjectileError::LifetimeOutOfRange {
+                units: self.lifetime_units,
+            });
+        }
+        if self.elapsed_units < 0 {
+            return Err(TimedProjectileError::ElapsedNegative {
+                units: self.elapsed_units,
+            });
+        }
+        if self.elapsed_units == 0 {
+            return Err(TimedProjectileError::ZeroElapsed {
+                units: self.elapsed_units,
+            });
+        }
+        if self.elapsed_units > MAX_TIMED_PROJECTILE_CLOCK_UNITS {
+            return Err(TimedProjectileError::ElapsedOutOfRange {
+                units: self.elapsed_units,
+            });
+        }
+        if self.elapsed_units >= self.lifetime_units {
+            return Err(TimedProjectileError::ElapsedNotBeforeLifetime {
+                elapsed: self.elapsed_units,
+                lifetime: self.lifetime_units,
+            });
+        }
+        if self.absolute_clock_units < 0 {
+            return Err(TimedProjectileError::AbsoluteClockNegative {
+                units: self.absolute_clock_units,
+            });
+        }
+        if self.absolute_clock_units > MAX_TIMED_PROJECTILE_CLOCK_UNITS {
+            return Err(TimedProjectileError::AbsoluteClockOutOfRange {
+                units: self.absolute_clock_units,
+            });
+        }
+        if self.absolute_clock_units < self.elapsed_units {
+            return Err(TimedProjectileError::ClockBeforeElapsed {
+                clock: self.absolute_clock_units,
+                elapsed: self.elapsed_units,
+            });
+        }
+        let _ = self.remaining_checked()?;
+        Ok(())
+    }
+
+    /// Exact remaining lifetime `lifetime - elapsed`, computed with widened
+    /// checked arithmetic and verified to satisfy `remaining + elapsed ==
+    /// lifetime` exactly. A zero/negative remaining life is rejected; this
+    /// method first runs complete canonical validation so an invalid clock or
+    /// zero age is never reported as a valid remaining lifetime.
+    pub fn remaining_units(self) -> Result<i64, TimedProjectileError> {
+        self.validate()?;
+        self.remaining_checked()
+    }
+
+    fn remaining_checked(self) -> Result<i64, TimedProjectileError> {
+        let widened = i128::from(self.lifetime_units)
+            .checked_sub(i128::from(self.elapsed_units))
+            .ok_or(TimedProjectileError::ArithmeticOverflow)?;
+        if widened <= 0 {
+            return Err(TimedProjectileError::ElapsedNotBeforeLifetime {
+                elapsed: self.elapsed_units,
+                lifetime: self.lifetime_units,
+            });
+        }
+        if widened > i128::from(MAX_TIMED_PROJECTILE_CLOCK_UNITS) {
+            return Err(TimedProjectileError::ArithmeticOverflow);
+        }
+        let remaining =
+            i64::try_from(widened).map_err(|_| TimedProjectileError::ArithmeticOverflow)?;
+        let reconstructed = i128::from(remaining)
+            .checked_add(i128::from(self.elapsed_units))
+            .ok_or(TimedProjectileError::ArithmeticOverflow)?;
+        if reconstructed != i128::from(self.lifetime_units) {
+            return Err(TimedProjectileError::ArithmeticOverflow);
+        }
+        Ok(remaining)
+    }
+}
+
 /// Typed availability of a presentation entity's semantic animation.
 ///
 /// `Known` carries a complete semantic [`AnimState`]; `Unavailable` carries an
@@ -670,24 +968,28 @@ fn event_fired_at(action_clock_units: i64, event_frame: u32, frame: u32) -> bool
 /// and optional update facets use `Option<ClientAnimation>` only where `None`
 /// means the animation facet is unchanged.
 ///
-/// This type is versioned with the frame protocol (v4). The canonical byte
+/// This type is versioned with the frame protocol (v5). The canonical byte
 /// encoding begins with the availability tag (`0` known, `1` unavailable,
-/// `2` source-timed attack) so every payload digest distinguishes
-/// availability, mode and reason. Decoding is strict: unknown tags,
-/// discriminants, clock-domain tags, event flags, duration tags, invalid timed
-/// attack states, reasons, truncation and trailing bytes are rejected.
+/// `2` source-timed attack, `3` source-timed projectile) so every payload
+/// digest distinguishes availability, mode, skill, timing and reason. Decoding
+/// is strict: unknown tags, discriminants, clock-domain tags, event flags,
+/// duration tags, invalid timed attack/projectile states, reasons, truncation
+/// and trailing bytes are rejected.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ClientAnimation {
     Known(AnimState),
     Unavailable(AnimationUnavailable),
     TimedAttack(ClientTimedAttackState),
+    TimedProjectile(ClientTimedProjectileState),
 }
 
 const ANIMATION_TAG_KNOWN: u8 = 0;
 const ANIMATION_TAG_UNAVAILABLE: u8 = 1;
 const ANIMATION_TAG_TIMED_ATTACK: u8 = 2;
+const ANIMATION_TAG_TIMED_PROJECTILE: u8 = 3;
 const DURATION_TAG_NONE: u8 = 0;
 const DURATION_TAG_SOME: u8 = 1;
+const TIMED_PROJECTILE_CLOCK_DOMAIN_SOURCE: u8 = 0;
 
 impl ClientAnimation {
     pub const fn known(state: AnimState) -> Self {
@@ -702,15 +1004,21 @@ impl ClientAnimation {
         Self::TimedAttack(state)
     }
 
+    pub const fn timed_projectile(state: ClientTimedProjectileState) -> Self {
+        Self::TimedProjectile(state)
+    }
+
     /// Validate the carried state. Explicit unavailable metadata is already
     /// valid by construction (its closed enum cannot encode zero duration or a
     /// fabricated pose); timed attacks must satisfy every exact source
-    /// derivation invariant.
+    /// derivation invariant and timed projectiles every exact source clock,
+    /// lifetime and elapsed-age invariant.
     pub fn validate(self) -> Result<(), AnimError> {
         match self {
             Self::Known(state) => state.validate().map(|_| ()),
             Self::Unavailable(_) => Ok(()),
             Self::TimedAttack(state) => state.validate().map_err(AnimError::TimedAttack),
+            Self::TimedProjectile(state) => state.validate().map_err(AnimError::TimedProjectile),
         }
     }
 
@@ -755,6 +1063,15 @@ impl ClientAnimation {
                 out.extend_from_slice(&state.frames_per_direction.to_le_bytes());
                 out.extend_from_slice(&state.event_frame.to_le_bytes());
                 out.push(u8::from(state.event_fired));
+            }
+            Self::TimedProjectile(state) => {
+                out.push(ANIMATION_TAG_TIMED_PROJECTILE);
+                out.push(state.skill.discriminant());
+                out.push(TIMED_PROJECTILE_CLOCK_DOMAIN_SOURCE);
+                out.extend_from_slice(&state.direction_turn.to_le_bytes());
+                out.extend_from_slice(&state.absolute_clock_units.to_le_bytes());
+                out.extend_from_slice(&state.lifetime_units.to_le_bytes());
+                out.extend_from_slice(&state.elapsed_units.to_le_bytes());
             }
         }
     }
@@ -829,6 +1146,30 @@ impl ClientAnimation {
                     .validate()
                     .map_err(AnimationCodecError::InvalidTimedAttack)?;
                 Self::TimedAttack(state)
+            }
+            ANIMATION_TAG_TIMED_PROJECTILE => {
+                let skill = TimedProjectileSkill::from_discriminant(take_u8(bytes, &mut offset)?)?;
+                let clock_domain = take_u8(bytes, &mut offset)?;
+                if clock_domain != TIMED_PROJECTILE_CLOCK_DOMAIN_SOURCE {
+                    return Err(AnimationCodecError::UnknownTimedProjectileClockDomain(
+                        clock_domain,
+                    ));
+                }
+                let direction_turn = take_u16(bytes, &mut offset)?;
+                let absolute_clock_units = take_i64(bytes, &mut offset)?;
+                let lifetime_units = take_i64(bytes, &mut offset)?;
+                let elapsed_units = take_i64(bytes, &mut offset)?;
+                let state = ClientTimedProjectileState {
+                    skill,
+                    direction_turn,
+                    absolute_clock_units,
+                    lifetime_units,
+                    elapsed_units,
+                };
+                state
+                    .validate()
+                    .map_err(AnimationCodecError::InvalidTimedProjectile)?;
+                Self::TimedProjectile(state)
             }
             other => return Err(AnimationCodecError::UnknownAvailabilityTag(other)),
         };
@@ -1144,8 +1485,8 @@ mod tests {
             Err(AnimationCodecError::UnknownUnavailableReason(2))
         );
         assert_eq!(
-            ClientAnimation::decode_canonical(&[3, 0]),
-            Err(AnimationCodecError::UnknownAvailabilityTag(3))
+            ClientAnimation::decode_canonical(&[4, 0]),
+            Err(AnimationCodecError::UnknownAvailabilityTag(4))
         );
         assert_eq!(
             ClientAnimation::decode_canonical(&[ANIMATION_TAG_UNAVAILABLE, 7]),

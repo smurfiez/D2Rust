@@ -3,10 +3,16 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use bevy::image::ImageSampler;
 use bevy::input::ButtonState;
 use bevy::input::keyboard::{Key, KeyCode, KeyboardInput, NativeKey};
+use bevy::mesh::Mesh2d;
+use bevy::render::render_resource::TextureFormat;
+use bevy::sprite_render::MeshMaterial2d;
 use bevy::time::TimeUpdateStrategy;
 use bevy::window::{PrimaryWindow, Window};
+use d2s_bevy::classic::live_scene::ClassicLiveProjectileInfo;
+use d2s_bevy::classic::projectile_material::ClassicProjectileMaterial;
 use d2s_bevy::classic::visual::{
     ClassicFallen1Mode, ClassicFrameDiagnostics, ClassicHeroMode, ClassicLiveAnimationMetadata,
     ClassicLiveFrameKey, ClassicLiveProfile, ClassicLiveResolvedFrame, ClassicPageImage,
@@ -293,6 +299,18 @@ impl ClassicLiveFrameProvider for StubProvider {
         self.frames.insert(key, resolved.clone());
         Ok(resolved)
     }
+
+    fn resolve_live_projectile_frame(
+        &mut self,
+        profile: d2s_classic_assets::missiles::ClassicProjectileProfile,
+        direction: u8,
+        frame: u32,
+    ) -> Result<
+        Arc<d2s_bevy::classic::live_scene::ClassicLiveProjectileResolvedFrame>,
+        d2s_bevy::classic::live_scene::ClassicLiveProjectileError,
+    > {
+        crate::normal_runtime::stub_projectile_resolved_frame(profile, direction, frame)
+    }
 }
 
 fn synthetic_floor() -> ClassicLiveFloor {
@@ -359,8 +377,13 @@ fn synthetic_floor() -> ClassicLiveFloor {
 fn synthetic_prepared() -> PreparedClassicLiveScene {
     let metadata = live_metadata();
     let provider = StubProvider::new(metadata.clone());
-    PreparedClassicLiveScene::new(Box::new(provider), synthetic_floor(), metadata)
-        .expect("synthetic prepared live scene validates")
+    PreparedClassicLiveScene::new_with_projectiles(
+        Box::new(provider),
+        synthetic_floor(),
+        metadata,
+        crate::normal_runtime::stub_projectile_prepared_profiles(),
+    )
+    .expect("synthetic prepared live scene validates")
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -578,6 +601,39 @@ impl HeadlessHarness {
 
     fn image_count(&self) -> usize {
         self.app.world().resource::<Assets<Image>>().len()
+    }
+
+    fn projectile_snaps(
+        &mut self,
+    ) -> Vec<(
+        ClassicLiveProjectileInfo,
+        Handle<Mesh>,
+        Handle<ClassicProjectileMaterial>,
+        Transform,
+    )> {
+        let world = self.app.world_mut();
+        let mut query = world.query::<(
+            &ClassicLiveProjectileInfo,
+            &Mesh2d,
+            &MeshMaterial2d<ClassicProjectileMaterial>,
+            &Transform,
+        )>();
+        query
+            .iter(world)
+            .map(|(info, mesh, material, transform)| {
+                (info.clone(), mesh.0.clone(), material.0.clone(), *transform)
+            })
+            .collect()
+    }
+
+    fn projectile_image(&self, material: &Handle<ClassicProjectileMaterial>) -> Option<&Image> {
+        let material_assets = self
+            .app
+            .world()
+            .resource::<Assets<ClassicProjectileMaterial>>();
+        let material = material_assets.get(material.id())?;
+        let images = self.app.world().resource::<Assets<Image>>();
+        images.get(material.texture.id())
     }
 
     fn bridge(&self) -> &PresentationBridge {
@@ -842,6 +898,235 @@ fn real_pack_opt_in_first_frame_is_validated_keyframe_with_two_real_actors() {
     let active = h.live_active().expect("live active");
     assert_eq!(active.snapshot.seq, 2);
     assert_eq!(active.actor_count, 2);
+}
+
+#[test]
+fn autocast_fire_bolt_renders_real_scene_meshes_and_pause_keeps_frame_without_authority_change() {
+    let mut h = HeadlessHarness::new(DEFAULT_PROTOTYPE_SEED);
+    reach_playing_hud(&mut h, PrototypeKey::Digit1);
+    assert_eq!(
+        h.runtime().selected_opening_skill(),
+        Some(OpeningSkill::FireBolt)
+    );
+    let before_cast = h.fingerprint();
+
+    // Next authoritative tick autocasts the selected opening skill; the host
+    // publishes a v5 TimedProjectile that the live scene now presents.
+    h.update(tick_duration());
+    assert!(!h.live_is_error(), "{:?}", h.live_error_text());
+    let active = h.live_active().expect("live active after autocast");
+    assert!(active.projectile_count >= 1, "autocast projectile rendered");
+    let snaps = h.projectile_snaps();
+    assert_eq!(snaps.len(), active.projectile_count);
+    let (fire_info, _mesh, material, _transform) = snaps
+        .iter()
+        .find(|(info, ..)| {
+            info.profile == d2s_classic_assets::missiles::ClassicProjectileProfile::FireBolt
+        })
+        .cloned()
+        .expect("real Fire Bolt projectile presentation");
+    assert_eq!(fire_info.frame, 0, "elapsed 1000 selects Fire frame 0");
+    assert_eq!(fire_info.elapsed_units, 1_000);
+    assert_eq!(
+        fire_info.direction,
+        d2s_classic_assets::missiles::sprite_direction_for_turn(fire_info.direction_turn)
+    );
+    assert_eq!(fire_info.frame_size, [116, 66]);
+    assert_eq!(fire_info.page_size, [580, 1056]);
+    let hero = h.actor(ClassicLiveActorRole::Hero).expect("hero actor");
+    // The accepted authoritative projectile position is the frame-origin
+    // anchor (already integrated/jittered by authority, never re-derived from
+    // the hero or a bbox center); the camera keeps following the hero.
+    let authority_position = h
+        .bridge()
+        .entity(fire_info.presentation_id)
+        .expect("bridge projectile entity")
+        .position();
+    assert_eq!(
+        fire_info.anchor_logical,
+        LogicalPoint::new(authority_position.x, authority_position.y)
+    );
+    assert_ne!(fire_info.anchor_logical, hero.0.foot_logical);
+    assert_eq!(fire_info.center_offset, LogicalPoint::new(0.0, -43.0));
+    assert_eq!(
+        fire_info.logical_center,
+        fire_info
+            .anchor_logical
+            .checked_add(LogicalPoint::new(0.0, -43.0))
+            .unwrap()
+    );
+    assert_eq!(
+        fire_info.depth_z,
+        actor_depth_z(fire_info.anchor_logical.y).unwrap()
+    );
+    let camera = h.camera_translation().expect("camera");
+    assert_vec3_matches(
+        camera,
+        logical_to_bevy_translation(hero.0.foot_logical, 0.0).expect("camera"),
+        1e-4,
+    );
+    // Page image uploaded as raw Rgba8Unorm with explicit linear sampler.
+    let image = h
+        .projectile_image(&material)
+        .expect("projectile page image");
+    assert_eq!(image.texture_descriptor.format, TextureFormat::Rgba8Unorm);
+    assert!(matches!(image.sampler, ImageSampler::Descriptor(_)));
+    // Authority: one tick advanced with no RNG or extra draw from rendering.
+    let after_cast = h.fingerprint();
+    assert_eq!(after_cast.tick, before_cast.tick + 1);
+    assert_eq!(after_cast.rng, before_cast.rng);
+    assert_eq!(after_cast.draws, before_cast.draws);
+
+    // Re-rendering the same accepted snapshot (zero virtual time) changes no
+    // authority state and keeps the identical projectile frame/handles.
+    h.update(Duration::ZERO);
+    assert_eq!(h.fingerprint(), after_cast);
+    let snaps_again = h.projectile_snaps();
+    let again = snaps_again
+        .iter()
+        .find(|(info, ..)| info.presentation_id == fire_info.presentation_id)
+        .expect("same projectile");
+    assert_eq!(again.0.frame, fire_info.frame);
+    assert_eq!(again.1, _mesh);
+    assert_eq!(again.2, material);
+
+    // Pause UI freezes authority and presentation: repeated paused updates
+    // keep the exact same accepted elapsed/frame and camera.
+    h.key(PrototypeKey::Escape, true)
+        .expect("escape enqueues pause");
+    h.update(Duration::ZERO);
+    assert_eq!(h.runtime().session_play_state_name(), "paused");
+    let paused_tick = h.runtime().session_tick();
+    let paused_fp = h.fingerprint();
+    h.update(tick_duration());
+    h.update(tick_duration());
+    assert_eq!(h.runtime().session_tick(), paused_tick);
+    assert_eq!(h.fingerprint(), paused_fp);
+    assert!(!h.live_is_error(), "{:?}", h.live_error_text());
+    let paused_snap = h
+        .projectile_snaps()
+        .into_iter()
+        .find(|(info, ..)| info.presentation_id == fire_info.presentation_id)
+        .expect("paused projectile");
+    assert_eq!(paused_snap.0.elapsed_units, fire_info.elapsed_units);
+    assert_eq!(paused_snap.0.frame, fire_info.frame);
+    assert_eq!(paused_snap.0.direction, fire_info.direction);
+    let hero_now = h.actor(ClassicLiveActorRole::Hero).expect("hero actor");
+    assert_vec3_matches(
+        h.camera_translation().unwrap(),
+        logical_to_bevy_translation(hero_now.0.foot_logical, 0.0).unwrap(),
+        1e-4,
+    );
+
+    // Resume: first accepted window keeps same elapsed/frame; next
+    // authoritative tick advances elapsed to 2000 -> Fire frame 1.
+    h.key(PrototypeKey::Escape, true)
+        .expect("escape enqueues resume");
+    h.update(Duration::ZERO);
+    assert_eq!(h.runtime().session_play_state_name(), "playing");
+    let resumed = h
+        .projectile_snaps()
+        .into_iter()
+        .find(|(info, ..)| info.presentation_id == fire_info.presentation_id)
+        .expect("resumed projectile");
+    assert_eq!(resumed.0.frame, fire_info.frame);
+    h.update(tick_duration());
+    assert!(!h.live_is_error(), "{:?}", h.live_error_text());
+    let advanced = h
+        .projectile_snaps()
+        .into_iter()
+        .find(|(info, ..)| info.presentation_id == fire_info.presentation_id)
+        .expect("advanced projectile");
+    assert_eq!(advanced.0.elapsed_units, 2_000);
+    assert_eq!(advanced.0.frame, 1);
+}
+
+#[test]
+fn real_pack_opt_in_autocast_fire_bolt_renders_real_source_page_pixels() {
+    let Some((root, provenance)) = real_pack_paths() else {
+        eprintln!(
+            "skipped real_pack_opt_in_autocast_fire_bolt_renders_real_source_page_pixels: D2S_CLASSIC_ASSETS_ROOT is not set"
+        );
+        return;
+    };
+    let prepared = prepare_classic_live_scene(&root, &provenance)
+        .expect("prepare real bounded Classic live scene");
+    assert!(prepared.has_projectile_capability());
+    let runtime = NormalRuntime::new(DEFAULT_PROTOTYPE_SEED).expect("fresh normal runtime");
+    let app = build_normal_headless_app(runtime, prepared).expect("headless real app");
+    let mut h = HeadlessHarness { app };
+    reach_playing_hud(&mut h, PrototypeKey::Digit1);
+    assert_eq!(
+        h.runtime().selected_opening_skill(),
+        Some(OpeningSkill::FireBolt)
+    );
+    let before_cast = h.fingerprint();
+    h.update(tick_duration());
+    assert!(!h.live_is_error(), "{:?}", h.live_error_text());
+    let active = h.live_active().expect("live active");
+    assert_eq!(active.projectile_count, 1);
+    let snaps = h.projectile_snaps();
+    assert_eq!(snaps.len(), 1);
+    let (info, _mesh, material, transform) = &snaps[0];
+    assert_eq!(
+        info.profile,
+        d2s_classic_assets::missiles::ClassicProjectileProfile::FireBolt
+    );
+    assert_eq!(info.frame, 0);
+    assert_eq!(info.elapsed_units, 1_000);
+    assert_eq!(info.frame_size, [116, 66]);
+    assert_eq!(info.page_size, [580, 1056]);
+    let authority_position = h
+        .bridge()
+        .entity(info.presentation_id)
+        .expect("bridge projectile entity")
+        .position();
+    assert_eq!(
+        info.anchor_logical,
+        LogicalPoint::new(authority_position.x, authority_position.y)
+    );
+    assert_vec3_matches(
+        transform.translation,
+        logical_to_bevy_translation(
+            info.anchor_logical,
+            actor_depth_z(info.anchor_logical.y).expect("depth"),
+        )
+        .expect("translation"),
+        1e-4,
+    );
+    let image = h
+        .projectile_image(material)
+        .expect("real projectile page image");
+    assert_eq!(image.texture_descriptor.format, TextureFormat::Rgba8Unorm);
+    assert_eq!(
+        (
+            image.texture_descriptor.size.width,
+            image.texture_descriptor.size.height
+        ),
+        (580, 1056)
+    );
+    let mut resolver =
+        ClassicFrameResolver::open(&root, &provenance).expect("open native resolver");
+    let native = resolver
+        .resolve_projectile_frame(
+            d2s_classic_assets::missiles::ClassicProjectileProfile::FireBolt,
+            info.direction,
+            info.frame,
+        )
+        .expect("native resolved frame");
+    assert_eq!(image.data.as_deref(), Some(native.page.rgba8.as_slice()));
+    // Rendered source page is real art, not a blank/placeholder rectangle.
+    let data = image.data.as_ref().unwrap();
+    assert!(
+        data.as_chunks::<4>()
+            .0
+            .iter()
+            .any(|pixel| pixel[3] == 255 && (pixel[0] | pixel[1] | pixel[2]) != 0)
+    );
+    let after_cast = h.fingerprint();
+    assert_eq!(after_cast.tick, before_cast.tick + 1);
+    assert_eq!(after_cast.rng, before_cast.rng);
+    assert_eq!(after_cast.draws, before_cast.draws);
 }
 
 // ---------------------------------------------------------------------------

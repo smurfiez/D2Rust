@@ -137,8 +137,8 @@ fn animation_availability_codec_round_trips_strictly_and_rejects_unknown_values(
         Err(AnimationCodecError::Truncated)
     );
     assert_eq!(
-        ClientAnimation::decode_canonical(&[3, 0]),
-        Err(AnimationCodecError::UnknownAvailabilityTag(3))
+        ClientAnimation::decode_canonical(&[4, 0]),
+        Err(AnimationCodecError::UnknownAvailabilityTag(4))
     );
     assert_eq!(
         ClientAnimation::decode_canonical(&[1, 2]),
@@ -182,8 +182,8 @@ fn animation_availability_codec_round_trips_strictly_and_rejects_unknown_values(
 }
 
 #[test]
-fn frame_schema_v4_rejects_v3_keyframe_and_delta_atomically() {
-    assert_eq!(FRAME_SCHEMA_VERSION, 4);
+fn frame_schema_v5_rejects_v4_keyframe_and_delta_atomically() {
+    assert_eq!(FRAME_SCHEMA_VERSION, 5);
     let s = session(70);
     let g = generation(1);
     let initial_entity = with_animation(0, g, 1, known(AnimSemantic::Idle, 0, 5, 0, Some(10)));
@@ -197,7 +197,7 @@ fn frame_schema_v4_rejects_v3_keyframe_and_delta_atomically() {
     let mut cursor = FrameCursor::new();
     let receipt = cursor.apply(initial.clone()).unwrap();
     assert_eq!(receipt.outcome, ApplyOutcome::KeyframeApplied);
-    assert_eq!(initial.header().schema, 4);
+    assert_eq!(initial.header().schema, 5);
 
     let before_snapshot = cursor.snapshot();
     let before_digest = cursor.digest();
@@ -207,10 +207,10 @@ fn frame_schema_v4_rejects_v3_keyframe_and_delta_atomically() {
     let before_entity = cursor.entity(initial_entity.id).unwrap().clone();
     assert!(!cursor.needs_keyframe());
 
-    let mut v3_header = keyframe_header(s, g, 2, 1);
-    v3_header.schema = 3;
-    let v3_keyframe = Frame {
-        header: v3_header,
+    let mut v4_header = keyframe_header(s, g, 2, 1);
+    v4_header.schema = 4;
+    let v4_keyframe = Frame {
+        header: v4_header,
         body: FrameBody::Keyframe(Keyframe::new(
             vec![with_animation(
                 0,
@@ -223,17 +223,17 @@ fn frame_schema_v4_rejects_v3_keyframe_and_delta_atomically() {
     }
     .seal();
     assert_eq!(
-        d2s_client_api::validate_header_shape(&v3_header, true),
+        d2s_client_api::validate_header_shape(&v4_header, true),
         Err(ProtocolError::UnsupportedFrameSchema {
-            found: 3,
-            expected: 4
+            found: 4,
+            expected: 5
         })
     );
     assert_eq!(
-        cursor.apply(v3_keyframe.clone()).unwrap_err(),
+        cursor.apply(v4_keyframe.clone()).unwrap_err(),
         CursorError::Protocol(ProtocolError::UnsupportedFrameSchema {
-            found: 3,
-            expected: 4
+            found: 4,
+            expected: 5
         })
     );
     assert!(cursor.needs_keyframe());
@@ -250,10 +250,10 @@ fn frame_schema_v4_rejects_v3_keyframe_and_delta_atomically() {
 
     let mut fresh = FrameCursor::new();
     assert_eq!(
-        fresh.apply(v3_keyframe).unwrap_err(),
+        fresh.apply(v4_keyframe).unwrap_err(),
         CursorError::Protocol(ProtocolError::UnsupportedFrameSchema {
-            found: 3,
-            expected: 4
+            found: 4,
+            expected: 5
         })
     );
     assert_eq!(fresh.active_session(), None);
@@ -268,12 +268,12 @@ fn frame_schema_v4_rejects_v3_keyframe_and_delta_atomically() {
     let delta_before_fence = delta_cursor.fence_snapshot();
     let delta_before_frame_ptr = Arc::as_ptr(delta_cursor.accepted_frame().unwrap());
     let delta_before_entity = delta_cursor.entity(initial_entity.id).unwrap().clone();
-    let mut v3_delta_header = delta_header(s, g, 2, 1, 1);
-    v3_delta_header.schema = 3;
+    let mut v4_delta_header = delta_header(s, g, 2, 1, 1);
+    v4_delta_header.schema = 4;
     let mut update = EntityUpdate::new(initial_entity.id);
     update.animation = Some(hero_unavailable());
-    let v3_delta = Frame {
-        header: v3_delta_header,
+    let v4_delta = Frame {
+        header: v4_delta_header,
         body: FrameBody::Delta(Delta {
             updates: vec![update],
             ..Delta::empty()
@@ -281,17 +281,17 @@ fn frame_schema_v4_rejects_v3_keyframe_and_delta_atomically() {
     }
     .seal();
     assert_eq!(
-        d2s_client_api::validate_header_shape(&v3_delta_header, false),
+        d2s_client_api::validate_header_shape(&v4_delta_header, false),
         Err(ProtocolError::UnsupportedFrameSchema {
-            found: 3,
-            expected: 4
+            found: 4,
+            expected: 5
         })
     );
     assert_eq!(
-        delta_cursor.apply(v3_delta).unwrap_err(),
+        delta_cursor.apply(v4_delta).unwrap_err(),
         CursorError::Protocol(ProtocolError::UnsupportedFrameSchema {
-            found: 3,
-            expected: 4
+            found: 4,
+            expected: 5
         })
     );
     assert!(delta_cursor.needs_keyframe());
@@ -1438,7 +1438,7 @@ fn timed_attack_frame_lifecycle_preserves_none_retires_and_rejects_invalid_state
             ),
         )
         .unwrap();
-    assert_eq!(first.header().schema, 4);
+    assert_eq!(first.header().schema, FRAME_SCHEMA_VERSION);
     let FrameBody::Keyframe(keyframe) = first.body() else {
         panic!("expected keyframe");
     };

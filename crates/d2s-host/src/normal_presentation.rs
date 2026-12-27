@@ -56,7 +56,7 @@
 //!   `CanonicalFirstHand` versus `PinnedOpeningSkill(_)`; it is absent when no
 //!   bounded staged world is active;
 //! - a Normal staged actor in verified `Attack` mode is published losslessly as
-//!   frame protocol v4 `ClientAnimation::TimedAttack` metadata (A1/A2, reduced
+//!   frame protocol v5 `ClientAnimation::TimedAttack` metadata (A1/A2, reduced
 //!   25 fps rational, exact source action clock at 30,000 units/second, derived
 //!   frame, frames per direction, event frame and event-fired flag). The paired
 //!   factory carries that exact metadata through keyframes/deltas without
@@ -364,7 +364,7 @@ impl NormalController {
 /// step: the sealed `Arc<PublishedFrame>` returned by
 /// `NormalController::publish_frame(&NormalAnimationFacts::new())` plus typed
 /// sidecar facts captured from the same immutable authoritative view before
-/// publication. Verified `Attack` actors carry exact frame protocol v4
+/// publication. Verified `Attack` actors carry exact frame protocol v5
 /// `ClientAnimation::TimedAttack` state (protocol/host availability only, not
 /// live Classic attack rendering acceptance).
 ///
@@ -421,7 +421,7 @@ pub fn publish_normal_presentation(
     // Publication delegates entirely to the existing public Normal controller
     // path with empty animation facts: hero animation stays the authoritative
     // typed Unavailable(HeroAnimationNotModelled), while verified Attack actors
-    // carry exact v4 TimedAttack metadata; genuine source incompatibilities fail
+    // carry exact v5 TimedAttack metadata; genuine source incompatibilities fail
     // with their exact typed error before any frame is committed.
     let frame = controller.publish_frame(&NormalAnimationFacts::new())?;
     let sealed_meta = controller.frame_meta()?;

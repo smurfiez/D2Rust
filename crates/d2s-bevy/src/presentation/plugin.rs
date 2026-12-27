@@ -105,8 +105,10 @@ pub struct PresentationAppearance(pub AppearanceView);
 /// Presentation-side semantic animation availability and playhead.
 ///
 /// `state` preserves the bridge's typed `ClientAnimationView`: a `Known`
-/// semantic state or an explicit closed `Unavailable` reason. Explicit
-/// unavailability is never converted into `Idle` or another procedural pose;
+/// semantic state, an explicit closed `Unavailable` reason, exact source-timed
+/// `TimedAttack` metadata or exact source-timed `TimedProjectile` metadata.
+/// Explicit unavailability and source-timed states are never converted into
+/// `Idle` or another procedural pose;
 /// its presentation playhead stays at zero. For known state,
 /// `playhead_seconds` advances only from presentation virtual time while
 /// unpaused; it never changes simulation state or animation sequence numbers.
@@ -404,8 +406,8 @@ mod tests {
     use crate::presentation::view::{
         AnimSemanticView, AnimStateView, AnimationUnavailableView, AppearanceView,
         CosmeticEventView, DeltaView, EntityUpdateView, GenerationId, KeyframeView, PositionView,
-        PresentationEntityView, SessionId, SnapshotId, Tick, TickDurationView, UiSnapshotView,
-        VerifiedPayloadDigest,
+        PresentationEntityView, ProjectileSkillView, SessionId, SnapshotId, Tick, TickDurationView,
+        TimedProjectileView, UiSnapshotView, VerifiedPayloadDigest,
     };
 
     const RENDER_STEP: Duration = Duration::from_millis(10);
@@ -1152,6 +1154,70 @@ mod tests {
             harness.update();
             assert_approx(harness.rendered()[&id(1, 0)].x, expected);
         }
+    }
+
+    #[test]
+    fn timed_projectile_state_is_preserved_and_never_advances_procedural_playhead() {
+        let mut harness = Harness::new();
+        let snap1 = snapshot(1, 0, 1);
+        let projectile = TimedProjectileView {
+            skill: ProjectileSkillView::ChargedBolt,
+            direction_turn: 48_723,
+            absolute_clock_units: 1_000,
+            lifetime_units: 82_320,
+            elapsed_units: 1_000,
+        };
+        let animation = ClientAnimationView::TimedProjectile(projectile);
+        harness.push(keyframe_frame(
+            snap1,
+            1,
+            vec![entity(1, 0, 10.0, 0.0, red_appearance(), animation)],
+            UiSnapshotView::screen(1, 10),
+        ));
+        harness.update();
+        let initial = harness.rendered();
+        assert_eq!(initial.len(), 1);
+        assert_eq!(initial[&id(1, 0)].animation.state, animation);
+        assert_eq!(initial[&id(1, 0)].animation.playhead_seconds, 0.0);
+        assert_approx(initial[&id(1, 0)].x, 10.0);
+
+        // Position-only update implies animation: None and preserves the exact
+        // TimedProjectile facts; the presentation playhead never advances for
+        // non-known animation availability.
+        let snap2 = snapshot(1, 0, 2);
+        harness.push(delta_frame(
+            snap2,
+            snap1,
+            2,
+            DeltaView {
+                updates: vec![
+                    EntityUpdateView::new(id(1, 0)).with_position(PositionView::new(20.0, 0.0)),
+                ],
+                ..DeltaView::empty()
+            },
+        ));
+        harness.update();
+        harness.update();
+        let updated = harness.rendered();
+        assert_eq!(updated[&id(1, 0)].animation.state, animation);
+        assert_eq!(updated[&id(1, 0)].animation.playhead_seconds, 0.0);
+        assert_eq!(updated[&id(1, 0)].entity, initial[&id(1, 0)].entity);
+
+        // Retiring the projectile slot removes the Bevy object; no old pose or
+        // animation state remains.
+        let snap3 = snapshot(1, 0, 3);
+        harness.push(delta_frame(
+            snap3,
+            snap2,
+            3,
+            DeltaView {
+                retired: vec![id(1, 0)],
+                ..DeltaView::empty()
+            },
+        ));
+        harness.update();
+        assert!(harness.rendered().is_empty());
+        assert_eq!(harness.bridge().entity_count(), 0);
     }
 
     #[test]

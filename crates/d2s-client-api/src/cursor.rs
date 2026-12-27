@@ -6,10 +6,10 @@
 //! idempotent (and a replay of an accepted keyframe also clears a latch set
 //! after that keyframe).
 //!
-//! Frame schema v4 is validated before any state change: v3 and earlier frames
+//! Frame schema v5 is validated before any state change: v4 and earlier frames
 //! and other unsupported schemas are rejected explicitly as
-//! `UnsupportedFrameSchema` (no implicit migration into known/idle or timed
-//! attack animation). Accepted entity animation is the typed
+//! `UnsupportedFrameSchema` (no implicit migration into known/idle, timed
+//! attack or timed projectile animation). Accepted entity animation is the typed
 //! [`crate::ClientAnimation`] availability contract; a missing update facet
 //! preserves the previous exact `Known`, `Unavailable` or `TimedAttack` state.
 //!

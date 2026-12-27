@@ -26,7 +26,7 @@ use d2s_bevy::{
 
 use crate::normal_runtime::{
     NormalRuntime, NormalStartupError, PROTOTYPE_WINDOW_TITLE, PrototypeKey,
-    prototype_scene_profile,
+    prototype_projectile_appearance, prototype_scene_profile,
 };
 
 /// Validated startup products produced before any Bevy app/window exists.
@@ -130,8 +130,12 @@ fn build_normal_app_with_plugins(
     profile: ClassicLiveSceneProfile,
     headless: bool,
 ) -> Result<App, NormalStartupError> {
-    let plugin =
-        ClassicLiveScenePlugin::new(prepared, profile).map_err(NormalStartupError::ClassicLive)?;
+    let plugin = ClassicLiveScenePlugin::new_with_projectiles(
+        prepared,
+        profile,
+        prototype_projectile_appearance(),
+    )
+    .map_err(NormalStartupError::ClassicLive)?;
     let frame_source = runtime
         .take_presentation_frame_source()
         .map_err(NormalStartupError::Normal)?;

@@ -21,10 +21,18 @@
 //!   identities and half-health through [`NormalActorBoundary::StagedFixture`];
 //!   hero-only movement/opening-hand flow reports
 //!   [`NormalActorBoundary::NoActiveWorld`]. Verified actor `Attack` timing is
-//!   carried as exact frame protocol v4 `ClientAnimation::TimedAttack` source
+//!   carried as exact frame protocol v5 `ClientAnimation::TimedAttack` source
 //!   metadata (presentation protocol/host availability only, not live Classic
-//!   attack rendering acceptance); projectiles and gems remain explicit
-//!   projection boundaries rather than inferred visuals;
+//!   attack rendering acceptance). Live authoritative Normal projectiles from
+//!   exact `NormalCombatWorld::view()` objects are projected as generation-scoped
+//!   `DomainEntityId::Projectile` presentation entities carrying frame protocol
+//!   v5 `ClientAnimation::TimedProjectile` (closed opening skill, exact raw
+//!   `Turn`, absolute source clock, initial rule lifetime and completed elapsed
+//!   age), closed semantic projectile appearance and exact raw position/facing;
+//!   host-side speed/damage/radius/hits/chill/timer/residuals remain read-only
+//!   observations on the staged boundary, never renderer control. Gems remain
+//!   counted only; Classic live projectile flight/impact rendering and Charged
+//!   Bolt loop/secondary effects stay explicitly unsupported;
 //! - a synthetic-mode controller is rejected with a typed wrong-mode error and
 //!   is never silently converted through the Normal flow;
 //! - resumable host saves are exported/loaded as a [`NormalSaveBundle`] pairing the
@@ -32,22 +40,41 @@
 //!   checkpoint. Legacy movement/opening-only saves keep the original loader;
 //!   bounded staged-combat saves require the verified encounter manifest through
 //!   [`NormalController::load_normal_staged_save`] or its resuming-cursor variant.
-//!   Bare bundle validation is structural; full live-key/appearance binding is
-//!   checked against the decoded authoritative view before returning a host or
-//!   mutating a cursor. This validates the hero and currently-live bounded actors.
+//!   Bare bundle validation is structural; full live-key/appearance/timing
+//!   binding is checked against the decoded authoritative view before returning
+//!   a host or mutating a cursor. This validates the hero, currently-live bounded
+//!   actors and currently-live authoritative Normal projectiles (including exact
+//!   skill appearance and pinned `TimedProjectile` position/facing/clock/
+//!   lifetime/elapsed age against the verified rule and authoritative tick).
 //!   Historical dead-actor mappings are presentation history, not authentication
 //!   that those actors were live at the checkpoint tick or that the mapping is
 //!   untampered. Resuming installs the saved snapshot/tick/UI and entity/slot
 //!   ledger only as the cursor's rejection fence and validation baseline; no
 //!   checkpoint snapshot, UI or entity is exposed as accepted cursor state until
 //!   a fresh authoritative keyframe is accepted, and dead actors do not resurrect.
-//!   Missing currently-live, unknown, wrong-kind and wrong-generation identities
-//!   fail typed. A reinserted dead-actor mapping is indistinguishable from history.
-//!   Attack-frame protocol/host metadata (including exact timed-attack state) is
-//!   preserved across save/checkpoint resume; live Classic attack rendering
-//!   remains separate unsupported work. Resumed streams continue at saved
-//!   sequence plus one with a required fresh keyframe, not a generic sequence-1
-//!   publisher.
+//!   Missing currently-live actors/projectiles, unknown/forged/retracted
+//!   projectile keys, wrong-kind, wrong-generation and inconsistent projectile
+//!   timing identities fail typed before any controller or cursor mutation. An
+//!   old snapshot that omits a currently-live projectile mapping is rejected
+//!   rather than silently substituted. A reinserted dead-actor mapping is
+//!   indistinguishable from history, but projectile ids are never reused after
+//!   retraction so a non-live projectile key is always rejected. Live projectile
+//!   presentation checkpoints are accepted only at the exact current
+//!   authoritative tick (exact raw position, checked facing and
+//!   `TimedProjectile` timing); an older live-projectile checkpoint is
+//!   explicitly unsupported typed as
+//!   [`NormalHostError::StaleLiveProjectileCheckpoint`] because no
+//!   authenticated historical position/direction evidence exists and no
+//!   trajectory reconstruction is invented. Export callers publish at the
+//!   current authoritative tick (no Game step/RNG/authority change) before
+//!   exporting; older hero/actor-only checkpoints and worlds without live
+//!   projectiles remain accepted, and an old snapshot with active projectiles
+//!   is never downgraded to a hero/actor-only legacy save. Attack/projectile
+//!   frame protocol/host metadata (exact timed attack and timed projectile state)
+//!   is preserved across save/checkpoint resume; live Classic attack/projectile
+//!   rendering remains separate unsupported work. Resumed streams continue at
+//!   saved sequence plus one with a required fresh keyframe, not a generic
+//!   sequence-1 publisher.
 //! - live logical input is bridged by a bounded, ordered
 //!   [`NormalLiveInputReceiver`]. It translates typed movement/actual offered
 //!   opening-card choices into canonical command envelopes admitted atomically
@@ -128,7 +155,8 @@ pub use crate::projectile_projection::{
     NormalProjectileAnimation, NormalProjectileAnimationUnavailable, NormalProjectileAppearance,
     NormalProjectileBoundary, NormalProjectileBoundaryItem, NormalProjectileJitterBoundary,
     NormalProjectileProjectionError, project_normal_combat_world, project_normal_game_view,
-    project_normal_world_projectiles, project_normal_world_view,
+    project_normal_world_projectiles, project_normal_world_view, timed_projectile_skill,
+    timed_projectile_state,
 };
 
 /// Crate schema version for the host projection contract.

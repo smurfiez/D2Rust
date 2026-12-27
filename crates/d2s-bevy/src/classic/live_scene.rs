@@ -148,16 +148,45 @@
 //! single bounded drain of [`PresentationFrameSource`] into
 //! [`PresentationBridge`] and never publishes state back to the host/source.
 
+#[path = "live_projectiles.rs"]
+pub mod live_projectiles;
+
+pub use live_projectiles::{
+    ClassicLiveProjectileAppearance, ClassicLiveProjectileDeferredEffects,
+    ClassicLiveProjectileError, ClassicLiveProjectileGeometry, ClassicLiveProjectileInfo,
+    ClassicLiveProjectilePlacement, ClassicLiveProjectilePreparedProfile,
+    ClassicLiveProjectileResolvedFrame, ClassicLiveProjectileVisualKey, ClassicProjectilePageKey,
+    MAX_LIVE_PROJECTILE_FRAMES, MAX_LIVE_PROJECTILE_PAGES, MAX_LIVE_PROJECTILES,
+    MAX_LIVE_RETIRED_PROJECTILES,
+};
+
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
-use bevy::camera::ScalingMode;
+use bevy::asset::AssetServer;
+use bevy::camera::{CompositingSpace, ScalingMode};
+use bevy::image::Image;
+use bevy::mesh::{Mesh, Mesh2d};
 use bevy::prelude::*;
+use bevy::render::RenderApp;
 use bevy::time::Virtual;
 
 use d2s_classic_assets::geometry::PixelSize;
+use d2s_classic_assets::missiles::ClassicProjectileProfile;
 use d2s_classic_assets::path::AssetRelPath;
 use d2s_classic_assets::{ClassicAssetError, TILE_CELL_HEIGHT, TILE_CELL_WIDTH};
+
+use super::projectile_material::{
+    CLASSIC_PROJECTILE_REQUIRED_COMPOSITING_SPACE, ClassicProjectileMaterial,
+    ClassicProjectileMaterialInitError, register_classic_projectile_material,
+};
+use live_projectiles::{
+    CachedProjectilePageAssets, ClassicLiveProjectileMaterialState,
+    ClassicLiveProjectileSceneState, ClassicProjectilePageVerifier, LiveProjectileRender,
+    compute_projectile_placement, profile_for_skill, projectile_material_component,
+    projectile_page_image, require_source_compositing_space,
+    validate_resolved_projectile_frame_with_verifier, validate_timed_projectile_view,
+};
 
 use super::placement::{
     ClassicCameraConfig, FLOOR_Z, LOGICAL_VIEWPORT_HEIGHT_F32, LOGICAL_VIEWPORT_WIDTH_F32,
@@ -171,15 +200,16 @@ use super::prepared::{
 use super::scene::{atlas_layout_from_prepared, image_from_rgba8};
 use super::visual::{
     ClassicFallen1Mode, ClassicFrameDiagnostics, ClassicHeroMode, ClassicLiveAnimationMetadata,
-    ClassicLiveClipClock, ClassicLiveProfile, ClassicLiveResolvedFrame, ClassicResolvedSurface,
-    ClassicSceneError, MAX_CACHED_FRAMES, MAX_CACHED_PAGES, PROBE_FLOOR_GRID_RADIUS,
+    ClassicLiveClipClock, ClassicLiveProfile, ClassicLiveResolvedFrame, ClassicPageImage,
+    ClassicResolvedSurface, ClassicSceneError, MAX_CACHED_FRAMES, MAX_CACHED_PAGES,
+    PROBE_FLOOR_GRID_RADIUS,
 };
 use crate::presentation::bridge::{FrameRejection, PresentationBridge};
 use crate::presentation::plugin::{MAX_FRAMES_PER_UPDATE, PresentationFrameSource};
 use crate::presentation::view::{
     AnimSemanticView, AnimStateView, AnimationUnavailableView, ClientAnimationView, GenerationId,
     PresentationEntityId, PresentationPayloadView, SessionId, SnapshotId, Tick,
-    TimedAttackModeView, TimedAttackView, UiScreenClass, UnknownUiScreenId,
+    TimedAttackModeView, TimedAttackView, TimedProjectileView, UiScreenClass, UnknownUiScreenId,
 };
 
 /// Maximum live actor sprites in the bounded staged fixture (one Sorceress and
@@ -375,6 +405,11 @@ pub enum ClassicLiveSceneError {
         role: ClassicLiveActorRole,
         got: ClientAnimationView,
     },
+    /// An accepted frame carries frame protocol v5 `TimedProjectile` metadata.
+    /// The bounded Classic live scene has no projectile actor role, flight/
+    /// impact window, missile material runtime or shader; this is explicitly
+    /// and atomically unsupported rather than presented as a neutral/fake pose.
+    UnsupportedTimedProjectile { state: TimedProjectileView },
     /// The presentation bridge rejected a frame.
     BridgeRejected { rejection: FrameRejection },
     /// The presentation bridge is latched for keyframe recovery without a
@@ -403,6 +438,8 @@ pub enum ClassicLiveSceneError {
     ProviderUnavailable { reason: &'static str },
     /// The live camera entity is missing after startup.
     MissingCamera,
+    /// Classic primary-projectile preparation/rendering failure.
+    Projectile(ClassicLiveProjectileError),
 }
 
 impl std::fmt::Display for ClassicLiveSceneError {
@@ -470,6 +507,10 @@ impl std::fmt::Display for ClassicLiveSceneError {
                 f,
                 "live scene {role:?} carries unsupported typed animation availability {got:?}"
             ),
+            Self::UnsupportedTimedProjectile { state } => write!(
+                f,
+                "live scene does not render typed projectile animation {state:?}; Classic projectile flight/impact visuals are unsupported"
+            ),
             Self::BridgeRejected { rejection } => {
                 write!(f, "presentation bridge rejected live frame: {rejection:?}")
             }
@@ -496,6 +537,7 @@ impl std::fmt::Display for ClassicLiveSceneError {
                 write!(f, "live frame provider is unavailable: {reason}")
             }
             Self::MissingCamera => f.write_str("live scene camera entity is missing"),
+            Self::Projectile(error) => write!(f, "classic live projectile failure: {error}"),
         }
     }
 }
@@ -504,7 +546,16 @@ impl std::error::Error for ClassicLiveSceneError {}
 
 impl From<ClassicSceneError> for ClassicLiveSceneError {
     fn from(error: ClassicSceneError) -> Self {
-        Self::Classic(error)
+        match error {
+            ClassicSceneError::Projectile(error) => Self::Projectile(error),
+            other => Self::Classic(other),
+        }
+    }
+}
+
+impl From<ClassicLiveProjectileError> for ClassicLiveSceneError {
+    fn from(error: ClassicLiveProjectileError) -> Self {
+        Self::Projectile(error)
     }
 }
 
@@ -780,6 +831,18 @@ pub trait ClassicLiveFrameProvider: Send + Sync {
         direction: u8,
         frame: u32,
     ) -> Result<Arc<ClassicLiveResolvedFrame>, ClassicSceneError>;
+
+    /// Lazily resolve one closed primary-projectile source frame from the
+    /// provider's validated decoded page. Providers without a projectile
+    /// capability keep this typed failure instead of fabricating a frame.
+    fn resolve_live_projectile_frame(
+        &mut self,
+        profile: ClassicProjectileProfile,
+        _direction: u8,
+        _frame: u32,
+    ) -> Result<Arc<ClassicLiveProjectileResolvedFrame>, ClassicLiveProjectileError> {
+        Err(ClassicLiveProjectileError::ProviderUnsupported { profile })
+    }
 }
 
 /// One bounded radius-8 floor grid slice reused from the existing source
@@ -1001,6 +1064,7 @@ pub struct PreparedClassicLiveScene {
     floor: ClassicLiveFloor,
     provider: Arc<Mutex<Box<dyn ClassicLiveFrameProvider>>>,
     metadata: BTreeMap<ClassicLiveProfile, ClassicLiveAnimationMetadata>,
+    projectiles: Option<BTreeMap<ClassicProjectileProfile, ClassicLiveProjectilePreparedProfile>>,
 }
 
 impl std::fmt::Debug for PreparedClassicLiveScene {
@@ -1008,6 +1072,10 @@ impl std::fmt::Debug for PreparedClassicLiveScene {
         f.debug_struct("PreparedClassicLiveScene")
             .field("floor_cells", &self.floor.sprites.len())
             .field("metadata_profiles", &self.metadata.len())
+            .field(
+                "projectile_profiles",
+                &self.projectiles.as_ref().map_or(0, BTreeMap::len),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -1015,11 +1083,69 @@ impl std::fmt::Debug for PreparedClassicLiveScene {
 impl PreparedClassicLiveScene {
     /// Construct from an owned provider, validated bounded floor and
     /// precompiled metadata for all [`CLASSIC_LIVE_PREPARED_PROFILES`].
+    ///
+    /// This legacy constructor intentionally carries **no** projectile
+    /// capability: any accepted frame containing `TimedProjectile` remains the
+    /// typed [`ClassicLiveSceneError::UnsupportedTimedProjectile`] failure.
+    /// Real native/browser live preparation uses
+    /// [`Self::new_with_projectiles`].
     pub fn new(
         provider: Box<dyn ClassicLiveFrameProvider>,
         floor: ClassicLiveFloor,
         metadata: BTreeMap<ClassicLiveProfile, ClassicLiveAnimationMetadata>,
     ) -> Result<Self, ClassicLiveSceneError> {
+        Self::validate_floor_and_metadata(&floor, &metadata)?;
+        Ok(Self {
+            floor,
+            provider: Arc::new(Mutex::new(provider)),
+            metadata,
+            projectiles: None,
+        })
+    }
+
+    /// Construct a complete live scene carrying validated primary-projectile
+    /// capability for all three closed opening skills. Every closed profile
+    /// must be present and pass full metadata/page/frame validation before
+    /// construction succeeds.
+    pub fn new_with_projectiles(
+        provider: Box<dyn ClassicLiveFrameProvider>,
+        floor: ClassicLiveFloor,
+        metadata: BTreeMap<ClassicLiveProfile, ClassicLiveAnimationMetadata>,
+        projectiles: BTreeMap<ClassicProjectileProfile, ClassicLiveProjectilePreparedProfile>,
+    ) -> Result<Self, ClassicLiveSceneError> {
+        Self::validate_floor_and_metadata(&floor, &metadata)?;
+        for profile in ClassicProjectileProfile::ALL {
+            let entry = projectiles
+                .get(&profile)
+                .ok_or(ClassicLiveProjectileError::MissingPreparedProfile { profile })
+                .map_err(ClassicLiveSceneError::Projectile)?;
+            if entry.profile != profile {
+                return Err(ClassicLiveSceneError::Projectile(
+                    ClassicLiveProjectileError::InvalidPreparedProfile {
+                        profile,
+                        reason: format!(
+                            "prepared metadata profile {:?} disagrees with map key {profile:?}",
+                            entry.profile
+                        ),
+                    },
+                ));
+            }
+            entry
+                .validate()
+                .map_err(ClassicLiveSceneError::Projectile)?;
+        }
+        Ok(Self {
+            floor,
+            provider: Arc::new(Mutex::new(provider)),
+            metadata,
+            projectiles: Some(projectiles),
+        })
+    }
+
+    fn validate_floor_and_metadata(
+        floor: &ClassicLiveFloor,
+        metadata: &BTreeMap<ClassicLiveProfile, ClassicLiveAnimationMetadata>,
+    ) -> Result<(), ClassicLiveSceneError> {
         floor.validate()?;
         for profile in CLASSIC_LIVE_PREPARED_PROFILES {
             let entry = metadata
@@ -1047,11 +1173,7 @@ impl PreparedClassicLiveScene {
                 });
             }
         }
-        Ok(Self {
-            floor,
-            provider: Arc::new(Mutex::new(provider)),
-            metadata,
-        })
+        Ok(())
     }
 
     /// Bounded prepared floor.
@@ -1072,6 +1194,28 @@ impl PreparedClassicLiveScene {
         &self.metadata
     }
 
+    /// Whether this prepared scene carries validated primary-projectile
+    /// capability for all three closed opening profiles.
+    pub fn has_projectile_capability(&self) -> bool {
+        self.projectiles.is_some()
+    }
+
+    /// Validated prepared primary-projectile metadata, if this scene carries
+    /// projectile capability.
+    pub fn projectile_metadata(
+        &self,
+    ) -> Option<&BTreeMap<ClassicProjectileProfile, ClassicLiveProjectilePreparedProfile>> {
+        self.projectiles.as_ref()
+    }
+
+    /// Validated prepared metadata for one closed projectile profile.
+    pub fn projectile_profile(
+        &self,
+        profile: ClassicProjectileProfile,
+    ) -> Option<&ClassicLiveProjectilePreparedProfile> {
+        self.projectiles.as_ref().and_then(|map| map.get(&profile))
+    }
+
     /// Resolve one live pose frame through the owned provider. This is the
     /// same path the live plugin uses; failures are typed and never fall back.
     pub fn resolve_live_frame(
@@ -1082,6 +1226,59 @@ impl PreparedClassicLiveScene {
     ) -> Result<Arc<ClassicLiveResolvedFrame>, ClassicLiveSceneError> {
         self.with_provider(|provider| provider.resolve_live_frame(profile, direction, frame))?
             .map_err(|source| ClassicLiveSceneError::Provider { profile, source })
+    }
+
+    /// Pure resolved frame lookup for one closed primary-projectile
+    /// `(profile, direction, frame)` key. Fails typed when the scene has no
+    /// projectile capability, the profile is missing, the provider has no
+    /// projectile implementation or the resolved frame disagrees with the
+    /// validated prepared metadata. No App, Game or GPU is required.
+    pub fn resolve_projectile_frame(
+        &self,
+        profile: ClassicProjectileProfile,
+        direction: u8,
+        frame: u32,
+    ) -> Result<Arc<ClassicLiveProjectileResolvedFrame>, ClassicLiveSceneError> {
+        let prepared = self
+            .projectile_profile(profile)
+            .ok_or(ClassicLiveProjectileError::MissingPreparedProfile { profile })?;
+        prepared.validate()?;
+        if u32::from(direction) >= prepared.timing.directions {
+            return Err(ClassicLiveProjectileError::ResolvedFrameMismatch {
+                profile,
+                reason: format!("direction {direction} is out of range"),
+            }
+            .into());
+        }
+        if frame >= prepared.timing.frames_per_direction {
+            return Err(ClassicLiveProjectileError::ResolvedFrameMismatch {
+                profile,
+                reason: format!("frame {frame} is out of range"),
+            }
+            .into());
+        }
+        let resolved = self
+            .with_provider(|provider| {
+                provider.resolve_live_projectile_frame(profile, direction, frame)
+            })?
+            .map_err(ClassicLiveSceneError::Projectile)?;
+        let mut verifier = ClassicProjectilePageVerifier::new();
+        let geometry = validate_resolved_projectile_frame_with_verifier(
+            prepared,
+            direction,
+            frame,
+            &resolved,
+            &mut verifier,
+        )?;
+        let expected_center = geometry.center_offset;
+        if resolved.center_offset != expected_center {
+            return Err(ClassicLiveProjectileError::ResolvedFrameMismatch {
+                profile,
+                reason: "resolved center offset disagrees with geometry".to_string(),
+            }
+            .into());
+        }
+        Ok(resolved)
     }
 
     /// Run one provider operation while holding the internal lock; a poisoned
@@ -1500,6 +1697,9 @@ pub struct ClassicLiveActiveInfo {
     pub fallen1_direction: Option<u8>,
     /// Fallen1 displayed frame, if rendered.
     pub fallen1_frame: Option<u32>,
+    /// Number of live primary-projectile presentations rendered for the
+    /// accepted snapshot (0 when none are live).
+    pub projectile_count: usize,
 }
 
 /// Explicit typed runtime status/error state for the live scene.
@@ -1648,6 +1848,9 @@ struct RecoveryCandidate {
     motion: ClassicHeroMotion,
 }
 
+#[derive(Resource, Clone, Copy)]
+struct ClassicLiveProjectileAppearanceResource(Option<ClassicLiveProjectileAppearance>);
+
 #[derive(Resource)]
 struct ClassicLiveRenderState {
     epoch_seen: Option<u64>,
@@ -1662,6 +1865,7 @@ struct ClassicLiveRenderState {
     active_sidecar: Option<MatchedSidecar>,
     recovery_candidate: Option<RecoveryCandidate>,
     request_source_keyframe: bool,
+    projectiles: ClassicLiveProjectileSceneState,
 }
 
 impl Default for ClassicLiveRenderState {
@@ -1679,6 +1883,7 @@ impl Default for ClassicLiveRenderState {
             active_sidecar: None,
             recovery_candidate: None,
             request_source_keyframe: false,
+            projectiles: ClassicLiveProjectileSceneState::default(),
         }
     }
 }
@@ -1695,12 +1900,18 @@ impl Default for ClassicLiveRenderState {
 pub struct ClassicLiveScenePlugin {
     prepared: Arc<PreparedClassicLiveScene>,
     profile: ClassicLiveSceneProfile,
+    projectile_appearance: Option<ClassicLiveProjectileAppearance>,
 }
 
 impl ClassicLiveScenePlugin {
     /// Construct the plugin from validated prepared assets and the caller's
     /// numeric semantic appearance mapping. Invalid profile/floor/metadata
     /// input is a typed error, never a partial scene.
+    ///
+    /// This default legacy constructor carries no projectile appearance
+    /// mapping: any `TimedProjectile` remains the typed
+    /// [`ClassicLiveSceneError::UnsupportedTimedProjectile`] failure (or a
+    /// typed missing-appearance failure once projectile capability exists).
     pub fn new(
         prepared: PreparedClassicLiveScene,
         profile: ClassicLiveSceneProfile,
@@ -1709,12 +1920,38 @@ impl ClassicLiveScenePlugin {
         Ok(Self {
             prepared: Arc::new(prepared),
             profile,
+            projectile_appearance: None,
+        })
+    }
+
+    /// Construct the complete live plugin with caller-supplied host visual
+    /// mappings for the three closed opening projectile skills. The
+    /// appearance mapping is validated distinct from each other and from the
+    /// bounded actor appearances; no host numeric ID is hardcoded here.
+    pub fn new_with_projectiles(
+        prepared: PreparedClassicLiveScene,
+        profile: ClassicLiveSceneProfile,
+        projectile_appearance: ClassicLiveProjectileAppearance,
+    ) -> Result<Self, ClassicLiveSceneError> {
+        profile.validate()?;
+        projectile_appearance
+            .validate_against(&profile)
+            .map_err(ClassicLiveSceneError::Projectile)?;
+        Ok(Self {
+            prepared: Arc::new(prepared),
+            profile,
+            projectile_appearance: Some(projectile_appearance),
         })
     }
 
     /// Numeric semantic appearance mapping used by this plugin.
     pub fn profile(&self) -> ClassicLiveSceneProfile {
         self.profile
+    }
+
+    /// Host projectile appearance mapping, if supplied.
+    pub fn projectile_appearance(&self) -> Option<ClassicLiveProjectileAppearance> {
+        self.projectile_appearance
     }
 }
 
@@ -1723,11 +1960,15 @@ impl Plugin for ClassicLiveScenePlugin {
         app.insert_resource(ClearColor(crate::CLEAR_COLOR))
             .insert_resource(ClassicLivePreparedResource(self.prepared.clone()))
             .insert_resource(ClassicLiveProfileResource(self.profile))
+            .insert_resource(ClassicLiveProjectileAppearanceResource(
+                self.projectile_appearance,
+            ))
             .init_resource::<PresentationBridge>()
             .init_resource::<ClassicLiveRuntimeStatus>()
             .init_resource::<ClassicLiveRenderState>()
             .init_resource::<Assets<Image>>()
             .init_resource::<Assets<TextureAtlasLayout>>()
+            .init_resource::<Assets<Mesh>>()
             .configure_sets(
                 Update,
                 (
@@ -1745,6 +1986,32 @@ impl Plugin for ClassicLiveScenePlugin {
                 Update,
                 sync_classic_live_scene_render.in_set(ClassicLiveSceneSystems::SyncRenderState),
             );
+        // Real windowed composition (AssetPlugin + RenderPlugin already ran)
+        // registers the material pipeline through the foundation helper. A
+        // headless app without AssetServer/RenderApp never calls it and only
+        // initializes inspection assets; it makes no GPU composition claim.
+        let has_asset_server = app.world().get_resource::<AssetServer>().is_some();
+        let has_render_app = app.get_sub_app(RenderApp).is_some();
+        let material_state = if has_asset_server || has_render_app {
+            // A real composition context (or a partial one missing required
+            // windowed resources) goes through the foundation registration
+            // helper; a partial context fails typed there instead of silently
+            // pretending to be headless.
+            match register_classic_projectile_material(app) {
+                Ok(()) => ClassicLiveProjectileMaterialState::Registered,
+                Err(ClassicProjectileMaterialInitError::AlreadyRegistered) => {
+                    ClassicLiveProjectileMaterialState::AlreadyRegistered
+                }
+                Err(error) => ClassicLiveProjectileMaterialState::RegistrationFailed(error),
+            }
+        } else {
+            ClassicLiveProjectileMaterialState::HeadlessInspection
+        };
+        app.init_resource::<Assets<ClassicProjectileMaterial>>();
+        app.world_mut()
+            .resource_mut::<ClassicLiveRenderState>()
+            .projectiles
+            .material_state = material_state;
     }
 }
 
@@ -1817,11 +2084,24 @@ fn spawn_classic_live_floor_and_camera(
         viewport_origin: Vec2::new(0.5, 0.5),
         ..OrthographicProjection::default_2d()
     };
+    // Explicit encoded-space compositing required by the raw-source additive
+    // projectile material policy. The same policy is revalidated before any
+    // projectile preflight (see `require_source_compositing_space`).
+    let camera_space =
+        match require_source_compositing_space(Some(CLASSIC_PROJECTILE_REQUIRED_COMPOSITING_SPACE))
+        {
+            Ok(space) => space,
+            Err(error) => {
+                status.latch_error(error.into());
+                return;
+            }
+        };
     let camera = commands
         .spawn((
             Camera2d,
             Projection::Orthographic(projection),
             Transform::default(),
+            camera_space,
         ))
         .id();
     state.camera = Some(camera);
@@ -1961,6 +2241,7 @@ fn clear_live_actor_sprites(state: &mut ClassicLiveRenderState, commands: &mut C
     for (_, render) in actors {
         commands.entity(render.entity).despawn();
     }
+    state.projectiles.clear_sprites(commands);
     state.clips.clear();
 }
 
@@ -1968,6 +2249,8 @@ fn clear_live_visual_caches(
     state: &mut ClassicLiveRenderState,
     images: &mut Assets<Image>,
     atlases: &mut Assets<TextureAtlasLayout>,
+    materials: &mut Assets<ClassicProjectileMaterial>,
+    meshes: &mut Assets<Mesh>,
 ) {
     let visual_assets = core::mem::take(&mut state.visual_assets);
     for (_, asset) in visual_assets {
@@ -1982,6 +2265,7 @@ fn clear_live_visual_caches(
     for (_, handle) in page_handles {
         images.remove(handle.id());
     }
+    state.projectiles.clear_assets(images, materials, meshes);
     state.visual_cache = super::visual::BoundedLruCache::new(MAX_LIVE_CACHED_FRAMES);
     state.page_cache = super::visual::BoundedLruCache::new(MAX_LIVE_CACHED_PAGES);
     state.page_refs.clear();
@@ -2176,9 +2460,13 @@ fn ensure_live_visual_asset(
 /// * Fallen1 is not handled here: `Unavailable` selects the bounded `NU` loop
 ///   and validated `TimedAttack` selects real `A1`/`A2` frames directly (see
 ///   `collect_desired_actors`). Any other accepted animation is rejected typed.
-/// * Frame protocol v4 `TimedAttack` is explicitly rejected for the hero here
+/// * Frame protocol v4+ `TimedAttack` is explicitly rejected for the hero here
 ///   (typed `AnimationAvailability`), never mapped to NU/idle or rendered as an
 ///   invented attack.
+/// * Frame protocol v5 `TimedProjectile` is explicitly unsupported for every
+///   bounded fixture entity (`UnsupportedTimedProjectile`), checked atomically
+///   before any render-state mutation; it is never a neutral pose, fake shader
+///   or ColorMaterial substitute.
 fn bounded_fixture_animation_compatible(
     role: ClassicLiveActorRole,
     animation: ClientAnimationView,
@@ -2194,7 +2482,7 @@ fn bounded_fixture_animation_compatible(
                 AnimationUnavailableView::ActorModeDoesNotDistinguishIdleWalkOrStand,
             ) => false,
             ClientAnimationView::Known(state) => hero_known_state_compatible(state, hero_mode),
-            ClientAnimationView::TimedAttack(_) => false,
+            ClientAnimationView::TimedAttack(_) | ClientAnimationView::TimedProjectile(_) => false,
         },
         ClassicLiveActorRole::Fallen1 => {
             matches!(
@@ -2369,30 +2657,265 @@ struct DesiredActor {
     translation: [f32; 3],
     animation: ClientAnimationView,
     source_size: [u32; 2],
-    visual: VisualAssetHandles,
+    resolved: Arc<ClassicLiveResolvedFrame>,
 }
 
-struct LiveRenderAssets<'a> {
-    images: &'a mut Assets<Image>,
-    atlases: &'a mut Assets<TextureAtlasLayout>,
+struct DesiredProjectile {
+    presentation_id: PresentationEntityId,
+    profile: ClassicProjectileProfile,
+    visual_key: ClassicLiveProjectileVisualKey,
+    direction_turn: u16,
+    direction: u8,
+    frame: u32,
+    elapsed_units: u64,
+    absolute_clock_units: i64,
+    lifetime_units: i64,
+    placement: ClassicLiveProjectilePlacement,
+    geometry: ClassicLiveProjectileGeometry,
+    page_key: ClassicProjectilePageKey,
+    page: Arc<ClassicPageImage>,
+    animation: ClientAnimationView,
+    deferred_effects: ClassicLiveProjectileDeferredEffects,
+    frame_size: [u32; 2],
+}
+
+struct PreparedLiveRender {
+    actors: Vec<DesiredActor>,
+    projectiles: Vec<DesiredProjectile>,
+    clips: BTreeMap<PresentationEntityId, ClassicLiveClipState>,
+    hero_foot: LogicalPoint,
+    active: ClassicLiveActiveInfo,
+    staged_pages: BTreeMap<ClassicProjectilePageKey, Image>,
+    page_verifier: ClassicProjectilePageVerifier,
+}
+
+/// Pure validation of the visual asset preconditions for one resolved actor
+/// frame before any Bevy asset allocation occurs. Mirrors the exact checks of
+/// `image_from_rgba8` and packed-page bounds so an invalid frame fails during
+/// preflight without mutating caches or sprites.
+fn validate_actor_visual_preconditions(
+    resolved: &ClassicLiveResolvedFrame,
+) -> Result<(), ClassicLiveSceneError> {
+    let invalid = |reason: String| {
+        ClassicLiveSceneError::Classic(ClassicSceneError::InvalidPreparedScene { reason })
+    };
+    match &resolved.surface {
+        ClassicResolvedSurface::TightImage {
+            width,
+            height,
+            rgba8,
+        } => {
+            if *width == 0 || *height == 0 {
+                return Err(invalid(
+                    "image width and height must be non-zero".to_string(),
+                ));
+            }
+            let expected = u64::from(*width)
+                .checked_mul(u64::from(*height))
+                .and_then(|pixels| pixels.checked_mul(4))
+                .ok_or_else(|| invalid("image byte size overflowed".to_string()))?;
+            if expected != rgba8.len() as u64 {
+                return Err(invalid(format!(
+                    "image buffer is {} bytes, expected {expected} for {width}x{height} RGBA8",
+                    rgba8.len()
+                )));
+            }
+        }
+        ClassicResolvedSurface::PageRegion { page, source } => {
+            if page.width == 0 || page.height == 0 {
+                return Err(invalid(
+                    "image width and height must be non-zero".to_string(),
+                ));
+            }
+            let expected = u64::from(page.width)
+                .checked_mul(u64::from(page.height))
+                .and_then(|pixels| pixels.checked_mul(4))
+                .ok_or_else(|| invalid("image byte size overflowed".to_string()))?;
+            if expected != page.rgba8.len() as u64 {
+                return Err(invalid(format!(
+                    "image buffer is {} bytes, expected {expected} for {}x{} RGBA8",
+                    page.rgba8.len(),
+                    page.width,
+                    page.height
+                )));
+            }
+            if source.width == 0
+                || source.height == 0
+                || u64::from(source.x)
+                    .checked_add(u64::from(source.width))
+                    .is_none_or(|right| right > u64::from(page.width))
+                || u64::from(source.y)
+                    .checked_add(u64::from(source.height))
+                    .is_none_or(|bottom| bottom > u64::from(page.height))
+            {
+                return Err(ClassicLiveSceneError::InvalidPreparedScene {
+                    reason: "live packed frame source rect is outside its decoded page".to_string(),
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
-fn collect_desired_actors(
+fn preflight_live_render(
     prepared: &PreparedClassicLiveScene,
     profile: ClassicLiveSceneProfile,
+    projectile_appearance: Option<ClassicLiveProjectileAppearance>,
     bridge: &PresentationBridge,
     sidecar: ClassicHeroMotion,
     elapsed_seconds: f64,
-    state: &mut ClassicLiveRenderState,
-    assets: &mut LiveRenderAssets<'_>,
-) -> Result<Vec<DesiredActor>, ClassicLiveSceneError> {
-    let mut desired = Vec::new();
+    state: &ClassicLiveRenderState,
+) -> Result<PreparedLiveRender, ClassicLiveSceneError> {
+    // Phase A: pure validation/resolution. All state that would normally be
+    // mutated (clip playheads, page/material/mesh/visual caches, sprites,
+    // camera, queues) is staged or untouched here, so an invalid frame leaves
+    // the prior renderer/caches completely unchanged until the existing
+    // sticky-error handler clears them.
+    let mut staged_clips = state.clips.clone();
+    let mut staged_page_verifier = state.projectiles.page_verifier.clone();
+    let mut desired_actors = Vec::new();
+    let mut desired_projectiles = Vec::new();
+    let mut staged_pages: BTreeMap<ClassicProjectilePageKey, Image> = BTreeMap::new();
     let mut seen_hero: Option<PresentationEntityId> = None;
     let mut seen_fallen: Option<PresentationEntityId> = None;
+
     for entity in bridge.entities() {
         let id = entity.id();
+        if state.projectiles.retired.contains(&id) {
+            return Err(ClassicLiveProjectileError::ResurrectedPresentationId { id }.into());
+        }
         let appearance = entity.appearance();
+        let animation = entity.animation();
+        if let ClientAnimationView::TimedProjectile(view) = animation {
+            // Legacy no-capability prepared scenes preserve the established
+            // atomic unsupported rejection before any appearance/asset check.
+            let Some(prepared_profiles) = prepared.projectile_metadata() else {
+                return Err(ClassicLiveSceneError::UnsupportedTimedProjectile { state: view });
+            };
+            let projectile_profile = profile_for_skill(view.skill);
+            let Some(mapping) = projectile_appearance else {
+                return Err(ClassicLiveProjectileError::MissingAppearanceMapping {
+                    profile: projectile_profile,
+                }
+                .into());
+            };
+            let prepared_profile = prepared_profiles.get(&projectile_profile).ok_or(
+                ClassicLiveProjectileError::MissingPreparedProfile {
+                    profile: projectile_profile,
+                },
+            )?;
+            prepared_profile.validate()?;
+            let expected_appearance = mapping.appearance_for(projectile_profile);
+            if appearance.visual.0 != expected_appearance.visual
+                || appearance.variant != expected_appearance.variant
+            {
+                return Err(ClassicLiveProjectileError::AppearanceMismatch {
+                    profile: Some(projectile_profile),
+                    reason: format!(
+                        "skill {:?} requires visual {} variant {}, got visual {} variant {}",
+                        view.skill,
+                        expected_appearance.visual,
+                        expected_appearance.variant,
+                        appearance.visual.0,
+                        appearance.variant
+                    ),
+                }
+                .into());
+            }
+            let validated = validate_timed_projectile_view(view)?;
+            if validated.profile != projectile_profile {
+                return Err(ClassicLiveProjectileError::InvalidCanonicalState {
+                    reason: "validated projectile profile disagrees with the view skill"
+                        .to_string(),
+                }
+                .into());
+            }
+            let frame = prepared_profile.frame_index_for_elapsed(validated.elapsed_units)?;
+            let resolved = prepared
+                .with_provider(|provider| {
+                    provider.resolve_live_projectile_frame(
+                        projectile_profile,
+                        validated.direction,
+                        frame,
+                    )
+                })?
+                .map_err(ClassicLiveSceneError::Projectile)?;
+            let geometry = validate_resolved_projectile_frame_with_verifier(
+                prepared_profile,
+                validated.direction,
+                frame,
+                &resolved,
+                &mut staged_page_verifier,
+            )?;
+            let position = entity.position();
+            let placement = compute_projectile_placement(
+                LogicalPoint::new(position.x, position.y),
+                geometry.center_offset,
+            )?;
+            state.projectiles.require_material_available()?;
+            if desired_projectiles.len() >= MAX_LIVE_PROJECTILES {
+                return Err(ClassicLiveProjectileError::TooManyLiveProjectiles {
+                    count: desired_projectiles.len() + 1,
+                    max: MAX_LIVE_PROJECTILES,
+                }
+                .into());
+            }
+            if !state.projectiles.pages.contains_key(&resolved.page_key)
+                && !staged_pages.contains_key(&resolved.page_key)
+            {
+                if state.projectiles.pages.len() + staged_pages.len() >= MAX_LIVE_PROJECTILE_PAGES {
+                    return Err(ClassicLiveProjectileError::TooManyProjectilePages {
+                        count: state.projectiles.pages.len() + staged_pages.len() + 1,
+                        max: MAX_LIVE_PROJECTILE_PAGES,
+                    }
+                    .into());
+                }
+                let image = projectile_page_image(&resolved.page)?;
+                staged_pages.insert(resolved.page_key.clone(), image);
+            }
+            desired_projectiles.push(DesiredProjectile {
+                presentation_id: id,
+                profile: projectile_profile,
+                visual_key: ClassicLiveProjectileVisualKey::new(
+                    projectile_profile,
+                    validated.direction,
+                    frame,
+                ),
+                direction_turn: validated.direction_turn,
+                direction: validated.direction,
+                frame,
+                elapsed_units: validated.elapsed_units,
+                absolute_clock_units: validated.absolute_clock_units,
+                lifetime_units: validated.lifetime_units,
+                placement,
+                geometry,
+                page_key: resolved.page_key.clone(),
+                page: resolved.page.clone(),
+                animation,
+                deferred_effects: prepared_profile.deferred_effects.clone(),
+                frame_size: [
+                    resolved.source.frame_box.width,
+                    resolved.source.frame_box.height,
+                ],
+            });
+            continue;
+        }
+        // A projectile-mapped appearance used without TimedProjectile is a
+        // typed appearance/kind mismatch, never silently treated as an actor.
+        if let Some(mapping) = projectile_appearance
+            && let Some(projectile_profile) =
+                mapping.resolve(appearance.visual.0, appearance.variant)
+        {
+            return Err(ClassicLiveProjectileError::AppearanceMismatch {
+                profile: Some(projectile_profile),
+                reason: format!(
+                    "appearance visual {} variant {} is mapped to projectile {:?} but carries non-projectile animation {animation:?}",
+                    appearance.visual.0, appearance.variant, projectile_profile
+                ),
+            }
+            .into());
+        }
         let role = profile
             .resolve_actor(appearance.visual.0, appearance.variant)
             .ok_or(ClassicLiveSceneError::UnsupportedLiveActor {
@@ -2411,7 +2934,6 @@ fn collect_desired_actors(
                 }
             }
         }
-        let animation = entity.animation();
         let mut timed_attack: Option<TimedAttackView> = None;
         let (live_profile, frame) = match role {
             ClassicLiveActorRole::Hero => {
@@ -2433,7 +2955,7 @@ fn collect_desired_actors(
                     },
                 )?;
                 let sequence = animation.sequence();
-                let clip = state.clips.entry(id).or_default();
+                let clip = staged_clips.entry(id).or_default();
                 let frame = clip.update(metadata, sequence, elapsed_seconds)?;
                 (live_profile, frame)
             }
@@ -2456,7 +2978,7 @@ fn collect_desired_actors(
                             },
                         )?;
                         let sequence = animation.sequence();
-                        let clip = state.clips.entry(id).or_default();
+                        let clip = staged_clips.entry(id).or_default();
                         let frame = clip.update(metadata, sequence, elapsed_seconds)?;
                         (live_profile, frame)
                     }
@@ -2477,7 +2999,7 @@ fn collect_desired_actors(
                         // frames; the presentation clip kernel is never
                         // selected, advanced or reset for them. Drop any
                         // stale idle playhead so a later idle resumes cleanly.
-                        state.clips.remove(&id);
+                        staged_clips.remove(&id);
                         timed_attack = Some(view);
                         (live_profile, view.frame)
                     }
@@ -2542,11 +3064,11 @@ fn collect_desired_actors(
                 metadata,
             )?;
         }
-        let visual = ensure_live_visual_asset(&resolved, state, assets.images, assets.atlases)?;
+        validate_actor_visual_preconditions(&resolved)?;
         let logical_center = foot.checked_add(resolved.center_offset)?;
         let depth_z = actor_depth_z(foot.y)?;
         let translation = sprite_bevy_translation(foot, resolved.center_offset, depth_z)?;
-        desired.push(DesiredActor {
+        desired_actors.push(DesiredActor {
             presentation_id: id,
             role,
             profile: live_profile,
@@ -2560,35 +3082,154 @@ fn collect_desired_actors(
             translation,
             animation,
             source_size: [resolved.width, resolved.height],
-            visual,
+            resolved,
         });
     }
-    if seen_hero.is_none() {
+    let Some(hero_index) = desired_actors
+        .iter()
+        .position(|actor| actor.role == ClassicLiveActorRole::Hero)
+    else {
         return Err(ClassicLiveSceneError::MissingHeroActor);
-    }
-    Ok(desired)
+    };
+    let hero_foot = desired_actors[hero_index].foot;
+    let hero_profile = desired_actors[hero_index].profile;
+    let hero_direction = desired_actors[hero_index].direction;
+    let hero_frame = desired_actors[hero_index].frame;
+    let fallen = desired_actors
+        .iter()
+        .find(|actor| actor.role == ClassicLiveActorRole::Fallen1);
+    let fallen1_profile = fallen.map(|actor| actor.profile);
+    let fallen1_direction = fallen.map(|actor| actor.direction);
+    let fallen1_frame = fallen.map(|actor| actor.frame);
+    let active = ClassicLiveActiveInfo {
+        snapshot: bridge
+            .accepted_snapshot()
+            .ok_or(ClassicLiveSceneError::MissingCamera)?,
+        render_epoch: bridge.render_epoch(),
+        actor_count: desired_actors.len(),
+        hero_profile,
+        hero_direction,
+        hero_frame,
+        fallen1_profile,
+        fallen1_direction,
+        fallen1_frame,
+        projectile_count: desired_projectiles.len(),
+    };
+    Ok(PreparedLiveRender {
+        actors: desired_actors,
+        projectiles: desired_projectiles,
+        clips: staged_clips,
+        hero_foot,
+        active,
+        staged_pages,
+        page_verifier: staged_page_verifier,
+    })
 }
 
-fn commit_desired_actors(
-    desired: Vec<DesiredActor>,
+#[allow(clippy::too_many_arguments)]
+fn commit_live_render(
+    plan: PreparedLiveRender,
     state: &mut ClassicLiveRenderState,
     commands: &mut Commands,
-) {
-    let desired_ids: BTreeSet<PresentationEntityId> =
-        desired.iter().map(|actor| actor.presentation_id).collect();
-    let stale_ids: Vec<PresentationEntityId> = state
+    images: &mut Assets<Image>,
+    atlases: &mut Assets<TextureAtlasLayout>,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<ClassicProjectileMaterial>,
+) -> Result<(), ClassicLiveSceneError> {
+    // Phase B: commit after every preflight validation succeeded. Asset
+    // allocation happens first so a (defensive) error cannot leave a
+    // half-updated clip map or partial entity set.
+    let PreparedLiveRender {
+        actors,
+        projectiles,
+        clips,
+        hero_foot: _,
+        active: _,
+        mut staged_pages,
+        page_verifier,
+    } = plan;
+    // Projectile assets are strictly scoped to the currently accepted
+    // projectile set: drop any cached page/material/mesh no longer referenced
+    // before allocating replacements, so stale or retired projectile assets
+    // never remain resident and the bounded cache caps hold.
+    let desired_page_keys: BTreeSet<ClassicProjectilePageKey> = projectiles
+        .iter()
+        .map(|projectile| projectile.page_key.clone())
+        .collect();
+    let desired_page_digests: BTreeSet<[u8; 32]> = desired_page_keys
+        .iter()
+        .map(|key| key.rgba8_sha256)
+        .collect();
+    let desired_visual_keys: BTreeSet<ClassicLiveProjectileVisualKey> = projectiles
+        .iter()
+        .map(|projectile| projectile.visual_key)
+        .collect();
+    let stale_page_keys: Vec<ClassicProjectilePageKey> = state
+        .projectiles
+        .pages
+        .keys()
+        .filter(|key| !desired_page_keys.contains(*key))
+        .cloned()
+        .collect();
+    for key in stale_page_keys {
+        if let Some(assets) = state.projectiles.pages.remove(&key) {
+            images.remove(assets.image.id());
+            materials.remove(assets.material.id());
+        }
+    }
+    for handle in state.projectiles.frames.retain_only(&desired_visual_keys) {
+        meshes.remove(handle.id());
+    }
+    let mut actor_visuals: Vec<VisualAssetHandles> = Vec::with_capacity(actors.len());
+    for actor in &actors {
+        actor_visuals.push(ensure_live_visual_asset(
+            &actor.resolved,
+            state,
+            images,
+            atlases,
+        )?);
+    }
+    let mut projectile_assets: Vec<(CachedProjectilePageAssets, Handle<Mesh>)> =
+        Vec::with_capacity(projectiles.len());
+    for projectile in &projectiles {
+        let page_assets = state.projectiles.ensure_page_assets(
+            &projectile.page_key,
+            &projectile.page,
+            &mut staged_pages,
+            images,
+            materials,
+        )?;
+        let mesh = state.projectiles.ensure_frame_mesh(
+            projectile.visual_key,
+            &projectile.geometry,
+            meshes,
+        )?;
+        projectile_assets.push((page_assets, mesh));
+    }
+    // All allocation succeeded: adopt the staged page verification cache
+    // (strong Arc identities for pages whose actual bytes were just
+    // validated against the pinned digest), releasing any retired page that
+    // is no longer referenced by an active projectile.
+    let mut page_verifier = page_verifier;
+    page_verifier.retain_page_digests(&desired_page_digests);
+    state.projectiles.page_verifier = page_verifier;
+    // Actor commit: clip map swap, stale actor retirement, spawn/update.
+    state.clips = clips;
+    let desired_actor_ids: BTreeSet<PresentationEntityId> =
+        actors.iter().map(|actor| actor.presentation_id).collect();
+    let stale_actor_ids: Vec<PresentationEntityId> = state
         .actors
         .keys()
         .copied()
-        .filter(|id| !desired_ids.contains(id))
+        .filter(|id| !desired_actor_ids.contains(id))
         .collect();
-    for id in stale_ids {
+    for id in stale_actor_ids {
         if let Some(render) = state.actors.remove(&id) {
             commands.entity(render.entity).despawn();
         }
     }
-    state.clips.retain(|id, _| desired_ids.contains(id));
-    for actor in desired {
+    state.clips.retain(|id, _| desired_actor_ids.contains(id));
+    for (actor, visual) in actors.into_iter().zip(actor_visuals) {
         let info = ClassicLiveActorInfo {
             presentation_id: actor.presentation_id,
             role: actor.role,
@@ -2603,15 +3244,15 @@ fn commit_desired_actors(
             source_size: actor.source_size,
             animation: actor.animation,
         };
-        let mut sprite = match &actor.visual.atlas {
+        let mut sprite = match &visual.atlas {
             Some(layout) => Sprite::from_atlas_image(
-                actor.visual.image.clone(),
+                visual.image.clone(),
                 TextureAtlas {
                     layout: layout.clone(),
                     index: 0,
                 },
             ),
-            None => Sprite::from_image(actor.visual.image.clone()),
+            None => Sprite::from_image(visual.image.clone()),
         };
         sprite.color = Color::WHITE;
         let transform = Transform::from_xyz(
@@ -2633,6 +3274,89 @@ fn commit_desired_actors(
             }
         }
     }
+    // Projectile commit: stale retirement (recorded for defense-in-depth
+    // same-epoch resurrection checks), then spawn/update mesh entities.
+    let desired_projectile_ids: BTreeSet<PresentationEntityId> =
+        projectiles.iter().map(|p| p.presentation_id).collect();
+    let stale_projectile_ids: Vec<PresentationEntityId> = state
+        .projectiles
+        .projectiles
+        .keys()
+        .copied()
+        .filter(|id| !desired_projectile_ids.contains(id))
+        .collect();
+    for id in stale_projectile_ids {
+        if let Some(render) = state.projectiles.projectiles.remove(&id) {
+            commands.entity(render.entity).despawn();
+            state.projectiles.note_retired(id);
+        }
+    }
+    for (projectile, (page_assets, mesh)) in projectiles.into_iter().zip(projectile_assets) {
+        let info = ClassicLiveProjectileInfo {
+            presentation_id: projectile.presentation_id,
+            profile: projectile.profile,
+            direction_turn: projectile.direction_turn,
+            direction: projectile.direction,
+            frame: projectile.frame,
+            elapsed_units: projectile.elapsed_units,
+            absolute_clock_units: projectile.absolute_clock_units,
+            lifetime_units: projectile.lifetime_units,
+            anchor_logical: projectile.placement.anchor,
+            center_offset: projectile.placement.center_offset,
+            logical_center: projectile.placement.logical_center,
+            depth_z: projectile.placement.depth_z,
+            frame_size: projectile.frame_size,
+            page_size: [projectile.page_key.width, projectile.page_key.height],
+            page_key: projectile.page_key.clone(),
+            visual_key: projectile.visual_key,
+            animation: projectile.animation,
+            deferred_effects: projectile.deferred_effects,
+        };
+        let translation = projectile.placement.anchor_translation;
+        let transform = Transform::from_xyz(translation[0], translation[1], translation[2]);
+        let mesh_component = Mesh2d(mesh);
+        let material_component = projectile_material_component(&page_assets);
+        match state
+            .projectiles
+            .projectiles
+            .get_mut(&projectile.presentation_id)
+        {
+            Some(render) => {
+                render.profile = projectile.profile;
+                render.direction = projectile.direction;
+                render.frame = projectile.frame;
+                render.visual_key = projectile.visual_key;
+                commands.entity(render.entity).insert((
+                    mesh_component,
+                    material_component,
+                    transform,
+                    info,
+                ));
+            }
+            None => {
+                let entity = commands
+                    .spawn((
+                        mesh_component,
+                        material_component,
+                        transform,
+                        info,
+                        Visibility::default(),
+                    ))
+                    .id();
+                state.projectiles.projectiles.insert(
+                    projectile.presentation_id,
+                    LiveProjectileRender {
+                        entity,
+                        profile: projectile.profile,
+                        direction: projectile.direction,
+                        frame: projectile.frame,
+                        visual_key: projectile.visual_key,
+                    },
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 fn update_live_camera(
@@ -2654,10 +3378,14 @@ fn render_live_scene_with_sidecar(
     time: &Time<Virtual>,
     prepared: &ClassicLivePreparedResource,
     profile: &ClassicLiveProfileResource,
+    projectile_appearance: &ClassicLiveProjectileAppearanceResource,
     state: &mut ClassicLiveRenderState,
     images: &mut Assets<Image>,
     atlases: &mut Assets<TextureAtlasLayout>,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<ClassicProjectileMaterial>,
     camera_query: &mut Query<&mut Transform, With<Camera2d>>,
+    camera_space_query: &Query<&CompositingSpace, With<Camera2d>>,
     accepted: SnapshotId,
     epoch: u64,
     sidecar: ClassicHeroMotion,
@@ -2670,42 +3398,38 @@ fn render_live_scene_with_sidecar(
     } else {
         time.delta_secs_f64()
     };
-    let mut assets = LiveRenderAssets {
-        images: &mut *images,
-        atlases: &mut *atlases,
+    // Require exactly one live camera with explicit source-encoded
+    // compositing before any preflight or mutation.
+    let mut space_iter = camera_space_query.iter();
+    let Some(space) = space_iter.next() else {
+        return Err(ClassicLiveSceneError::MissingCamera);
     };
-    let desired = collect_desired_actors(
+    if space_iter.next().is_some() {
+        return Err(ClassicLiveSceneError::MissingCamera);
+    }
+    let _ = require_source_compositing_space(Some(*space))?;
+    let plan = preflight_live_render(
         prepared.0.as_ref(),
         profile.0,
+        projectile_appearance.0,
         bridge,
         sidecar,
         elapsed_seconds,
         state,
-        &mut assets,
     )?;
-    let Some(hero) = desired
-        .iter()
-        .find(|actor| actor.role == ClassicLiveActorRole::Hero)
-    else {
-        return Err(ClassicLiveSceneError::MissingHeroActor);
-    };
-    update_live_camera(camera_query, hero.foot)?;
-    prepared.0.floor().require_viewport_coverage(hero.foot)?;
-    let fallen = desired
-        .iter()
-        .find(|actor| actor.role == ClassicLiveActorRole::Fallen1);
-    let active = ClassicLiveActiveInfo {
-        snapshot: accepted,
-        render_epoch: epoch,
-        actor_count: desired.len(),
-        hero_profile: hero.profile,
-        hero_direction: hero.direction,
-        hero_frame: hero.frame,
-        fallen1_profile: fallen.map(|actor| actor.profile),
-        fallen1_direction: fallen.map(|actor| actor.direction),
-        fallen1_frame: fallen.map(|actor| actor.frame),
-    };
-    commit_desired_actors(desired, state, commands);
+    if plan.active.snapshot != accepted || plan.active.render_epoch != epoch {
+        return Err(ClassicLiveSceneError::MissingCamera);
+    }
+    // Existing documented floor-coverage contract: the camera still follows
+    // the accepted hero foot exactly even when the bounded floor grid cannot
+    // cover the viewport, while actors/projectiles/caches are never committed.
+    if let Err(error) = prepared.0.floor().require_viewport_coverage(plan.hero_foot) {
+        let _ = update_live_camera(camera_query, plan.hero_foot);
+        return Err(error);
+    }
+    update_live_camera(camera_query, plan.hero_foot)?;
+    let active = plan.active;
+    commit_live_render(plan, state, commands, images, atlases, meshes, materials)?;
     Ok(active)
 }
 
@@ -2716,17 +3440,28 @@ fn sync_classic_live_scene_render(
     time: Res<Time<Virtual>>,
     prepared: Res<ClassicLivePreparedResource>,
     profile: Res<ClassicLiveProfileResource>,
+    projectile_appearance: Res<ClassicLiveProjectileAppearanceResource>,
     mut status: ResMut<ClassicLiveRuntimeStatus>,
     mut state: ResMut<ClassicLiveRenderState>,
     mut images: ResMut<Assets<Image>>,
     mut atlases: ResMut<Assets<TextureAtlasLayout>>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<ClassicProjectileMaterial>>,
     mut camera_query: Query<&mut Transform, With<Camera2d>>,
+    camera_space_query: Query<&CompositingSpace, With<Camera2d>>,
 ) {
     let epoch = bridge.render_epoch();
     let accepted_now = bridge.accepted_snapshot();
     if state.epoch_seen != Some(epoch) {
         clear_live_actor_sprites(&mut state, &mut commands);
-        clear_live_visual_caches(&mut state, &mut images, &mut atlases);
+        clear_live_visual_caches(
+            &mut state,
+            &mut images,
+            &mut atlases,
+            &mut materials,
+            &mut meshes,
+        );
+        state.projectiles.clear_retired_history();
         state.epoch_seen = Some(epoch);
         if state
             .active_sidecar
@@ -2764,7 +3499,13 @@ fn sync_classic_live_scene_render(
         state.recovery_candidate = None;
         state.active_sidecar = None;
         clear_live_actor_sprites(&mut state, &mut commands);
-        clear_live_visual_caches(&mut state, &mut images, &mut atlases);
+        clear_live_visual_caches(
+            &mut state,
+            &mut images,
+            &mut atlases,
+            &mut materials,
+            &mut meshes,
+        );
         // The bridge's own keyframe request is forwarded once by the drain
         // stage; no duplicate renderer request is queued here.
         state.request_source_keyframe = false;
@@ -2774,15 +3515,26 @@ fn sync_classic_live_scene_render(
         // Sticky error: drop any stale rendering context and require a
         // complete keyframe accepted after the error with matching sidecar,
         // epoch, snapshot and tick before rendering again.
-        if !state.actors.is_empty() || !state.clips.is_empty() {
+        if !state.actors.is_empty()
+            || !state.clips.is_empty()
+            || !state.projectiles.projectiles.is_empty()
+        {
             clear_live_actor_sprites(&mut state, &mut commands);
         }
         if !state.visual_assets.is_empty()
             || !state.page_handles.is_empty()
             || !state.visual_cache.is_empty()
             || !state.page_cache.is_empty()
+            || !state.projectiles.pages.is_empty()
+            || !state.projectiles.frames.is_empty()
         {
-            clear_live_visual_caches(&mut state, &mut images, &mut atlases);
+            clear_live_visual_caches(
+                &mut state,
+                &mut images,
+                &mut atlases,
+                &mut materials,
+                &mut meshes,
+            );
         }
         state.active_sidecar = None;
         let Some(candidate) = state.recovery_candidate.take() else {
@@ -2810,10 +3562,14 @@ fn sync_classic_live_scene_render(
             &time,
             &prepared,
             &profile,
+            &projectile_appearance,
             &mut state,
             &mut images,
             &mut atlases,
+            &mut meshes,
+            &mut materials,
             &mut camera_query,
+            &camera_space_query,
             accepted,
             epoch,
             candidate.motion,
@@ -2830,7 +3586,13 @@ fn sync_classic_live_scene_render(
             Err(error) => {
                 let _ = status.latch_error(error);
                 clear_live_actor_sprites(&mut state, &mut commands);
-                clear_live_visual_caches(&mut state, &mut images, &mut atlases);
+                clear_live_visual_caches(
+                    &mut state,
+                    &mut images,
+                    &mut atlases,
+                    &mut materials,
+                    &mut meshes,
+                );
                 state.active_sidecar = None;
             }
         }
@@ -2861,7 +3623,13 @@ fn sync_classic_live_scene_render(
         state.active_sidecar = None;
         state.request_source_keyframe = newly;
         clear_live_actor_sprites(&mut state, &mut commands);
-        clear_live_visual_caches(&mut state, &mut images, &mut atlases);
+        clear_live_visual_caches(
+            &mut state,
+            &mut images,
+            &mut atlases,
+            &mut materials,
+            &mut meshes,
+        );
         return;
     };
     if let Err(error) = matched.motion.validate_for_frame(accepted, tick) {
@@ -2869,7 +3637,13 @@ fn sync_classic_live_scene_render(
         state.active_sidecar = None;
         state.request_source_keyframe = newly;
         clear_live_actor_sprites(&mut state, &mut commands);
-        clear_live_visual_caches(&mut state, &mut images, &mut atlases);
+        clear_live_visual_caches(
+            &mut state,
+            &mut images,
+            &mut atlases,
+            &mut materials,
+            &mut meshes,
+        );
         return;
     }
     match render_live_scene_with_sidecar(
@@ -2878,10 +3652,14 @@ fn sync_classic_live_scene_render(
         &time,
         &prepared,
         &profile,
+        &projectile_appearance,
         &mut state,
         &mut images,
         &mut atlases,
+        &mut meshes,
+        &mut materials,
         &mut camera_query,
+        &camera_space_query,
         accepted,
         epoch,
         matched.motion,
@@ -2890,7 +3668,13 @@ fn sync_classic_live_scene_render(
         Err(error) => {
             let newly = status.latch_error(error);
             clear_live_actor_sprites(&mut state, &mut commands);
-            clear_live_visual_caches(&mut state, &mut images, &mut atlases);
+            clear_live_visual_caches(
+                &mut state,
+                &mut images,
+                &mut atlases,
+                &mut materials,
+                &mut meshes,
+            );
             state.active_sidecar = None;
             state.request_source_keyframe = newly;
         }

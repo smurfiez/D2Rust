@@ -34,11 +34,12 @@ pub use plugin::{
     PresentationFrameSource, PresentationPlugin, PresentationSystems,
 };
 pub use view::{
-    AnimSemanticView, AnimStateView, AppearanceView, CardOfferView, CosmeticEventKind,
-    CosmeticEventPayloadView, CosmeticEventView, DeltaView, EntityUpdateView, FacingView,
-    FrameHeaderView, GenerationId, HudUiView, KeyframeView, PRESENTATION_VIEW_SCHEMA_VERSION,
-    PositionView, PresentationEntityId, PresentationEntityView, PresentationFrameView,
-    PresentationPayloadView, SessionId, SnapshotId, Tick, TickDurationView,
+    AnimSemanticView, AnimStateView, AnimationUnavailableView, AppearanceView, CardOfferView,
+    ClientAnimationView, CosmeticEventKind, CosmeticEventPayloadView, CosmeticEventView, DeltaView,
+    EntityUpdateView, FacingView, FrameHeaderView, GenerationId, HudUiView, KeyframeView,
+    PRESENTATION_VIEW_SCHEMA_VERSION, PositionView, PresentationEntityId, PresentationEntityView,
+    PresentationFrameView, PresentationPayloadView, ProjectileSkillView, SessionId, SnapshotId,
+    Tick, TickDurationView, TimedAttackModeView, TimedAttackView, TimedProjectileView,
     UI_SEMANTIC_VIEW_VERSION, UiScreenClass, UiScreenSemanticView, UiScreenView, UiSnapshotView,
     UiTextIdView, UnknownUiScreenId, VerifiedPayloadDigest, VisualIdView,
 };

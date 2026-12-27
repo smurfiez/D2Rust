@@ -32,9 +32,9 @@ use d2s_bevy::classic::visual::{
 use d2s_bevy::presentation::view::{
     AnimSemanticView, AnimStateView, AnimationUnavailableView, AppearanceView, ClientAnimationView,
     DeltaView, EntityUpdateView, FacingView, GenerationId, KeyframeView, PositionView,
-    PresentationEntityId, PresentationEntityView, PresentationFrameView, SessionId, SnapshotId,
-    Tick, TickDurationView, TimedAttackModeView, TimedAttackView, UiSnapshotView,
-    VerifiedPayloadDigest,
+    PresentationEntityId, PresentationEntityView, PresentationFrameView, ProjectileSkillView,
+    SessionId, SnapshotId, Tick, TickDurationView, TimedAttackModeView, TimedAttackView,
+    TimedProjectileView, UiSnapshotView, VerifiedPayloadDigest,
 };
 use d2s_bevy::{
     CLASSIC_LIVE_FLOOR_CELLS, CLASSIC_LIVE_PREPARED_PROFILES, ClassicDepthKey, ClassicFloorReport,
@@ -4962,4 +4962,220 @@ fn real_classic_live_scene_timed_attack_opt_in() {
     eprintln!(
         "real classic live timed attack verified: A1 10f/event7 and A2 15f/event8 at 25/1 fps across all 8 directions and every source row"
     );
+}
+
+#[test]
+fn timed_projectile_animation_is_typed_atomically_unsupported_never_a_fake_pose() {
+    let generation = GenerationId(0);
+    let projectile_view = TimedProjectileView {
+        skill: ProjectileSkillView::ChargedBolt,
+        direction_turn: 48_723,
+        absolute_clock_units: 1_000,
+        lifetime_units: 82_320,
+        elapsed_units: 1_000,
+    };
+    let projectile_animation = ClientAnimationView::TimedProjectile(projectile_view);
+
+    // A valid generic frame whose animation includes TimedProjectile is
+    // accepted by the generic bridge (typed propagation) but explicitly,
+    // atomically rejected by the bounded Classic live renderer: no actor from
+    // that frame is committed and no pose/shader is fabricated.
+    let mut h = LiveHarness::stub();
+    let snap1 = snapshot(1, 0, 1);
+    h.push_pair(
+        keyframe_frame(
+            snap1,
+            1,
+            vec![
+                hero_entity(
+                    1,
+                    generation,
+                    0.0,
+                    0.0,
+                    FacingView::new(0.0, 1.0),
+                    hero_unavailable(),
+                ),
+                fallen_entity(
+                    2,
+                    generation,
+                    140.0,
+                    40.0,
+                    FacingView::new(0.0, 1.0),
+                    fallen_unavailable(),
+                ),
+                hero_entity(
+                    3,
+                    generation,
+                    5.0,
+                    5.0,
+                    FacingView::new(1.0, 0.0),
+                    projectile_animation,
+                ),
+            ],
+            UiSnapshotView::none(),
+        ),
+        staged_sidecar(snap1, ClassicHeroMode::Neutral, ClassicFallen1Mode::Nu),
+    );
+    h.update(ZERO);
+    assert!(h.status().is_error());
+    match h.status().error() {
+        Some(ClassicLiveSceneError::UnsupportedTimedProjectile { state }) => {
+            assert_eq!(*state, projectile_view)
+        }
+        other => panic!("expected typed UnsupportedTimedProjectile, got {other:?}"),
+    }
+    assert_eq!(
+        h.actor_snaps().len(),
+        0,
+        "no partial actor or neutral/fake pose is rendered"
+    );
+    assert_eq!(h.image_count(), 1, "only the floor image remains");
+    assert_eq!(
+        h.atlas_count(),
+        1,
+        "no projectile shader/material or atlas added"
+    );
+    assert_eq!(h.bridge().accepted_snapshot(), Some(snap1));
+    assert!(!h.bridge().needs_keyframe());
+    assert_eq!(h.bridge().entity_count(), 3);
+
+    // A fresh complete valid keyframe recovers the live scene exactly; the
+    // unsupported projectile entity is simply absent from the valid frame.
+    let snap2 = snapshot(1, 0, 2);
+    h.push_pair(
+        keyframe_frame(
+            snap2,
+            2,
+            vec![
+                hero_entity(
+                    1,
+                    generation,
+                    0.0,
+                    0.0,
+                    FacingView::new(0.0, 1.0),
+                    hero_unavailable(),
+                ),
+                fallen_entity(
+                    2,
+                    generation,
+                    140.0,
+                    40.0,
+                    FacingView::new(0.0, 1.0),
+                    fallen_unavailable(),
+                ),
+            ],
+            UiSnapshotView::none(),
+        ),
+        staged_sidecar(snap2, ClassicHeroMode::Neutral, ClassicFallen1Mode::Nu),
+    );
+    h.update(ZERO);
+    assert!(h.status().is_active());
+    assert!(h.status().error().is_none());
+    assert_eq!(h.actor_snaps().len(), 2);
+
+    // A delta that changes an existing hero to TimedProjectile fails typed with
+    // zero rendered actors; the old pose is not left as a stale fallback.
+    let snap3 = snapshot(1, 0, 3);
+    h.push_pair(
+        delta_frame(
+            snap3,
+            snap2,
+            3,
+            DeltaView {
+                updates: vec![
+                    EntityUpdateView::new(PresentationEntityId {
+                        slot: 1,
+                        generation,
+                    })
+                    .with_animation(projectile_animation),
+                ],
+                ..DeltaView::empty()
+            },
+        ),
+        staged_sidecar(snap3, ClassicHeroMode::Neutral, ClassicFallen1Mode::Nu),
+    );
+    h.update(ZERO);
+    assert!(matches!(
+        h.status().error(),
+        Some(ClassicLiveSceneError::UnsupportedTimedProjectile { state })
+            if *state == projectile_view
+    ));
+    assert_eq!(h.actor_snaps().len(), 0);
+    assert_eq!(h.bridge().accepted_snapshot(), Some(snap3));
+
+    // A generic projectile appearance id is not in the bounded harness actor
+    // profile: even without TimedProjectile it is explicitly unsupported and
+    // never faked as a hero/fallen monster pose.
+    let mut projectile_appearance = hero_entity(
+        3,
+        generation,
+        5.0,
+        5.0,
+        FacingView::new(1.0, 0.0),
+        hero_unavailable(),
+    );
+    projectile_appearance.appearance =
+        AppearanceView::placeholder_with_variant(0x0301, 1, [0.2, 0.4, 0.6], [16.0, 16.0]);
+    let mut h2 = LiveHarness::stub();
+    let snap_a = snapshot(1, 0, 1);
+    h2.push_pair(
+        keyframe_frame(
+            snap_a,
+            1,
+            vec![
+                hero_entity(
+                    1,
+                    generation,
+                    0.0,
+                    0.0,
+                    FacingView::new(0.0, 1.0),
+                    hero_unavailable(),
+                ),
+                projectile_appearance.clone(),
+            ],
+            UiSnapshotView::none(),
+        ),
+        staged_sidecar(snap_a, ClassicHeroMode::Neutral, ClassicFallen1Mode::Nu),
+    );
+    h2.update(ZERO);
+    assert!(matches!(
+        h2.status().error(),
+        Some(ClassicLiveSceneError::UnsupportedLiveActor {
+            visual: 0x0301,
+            variant: 1,
+        })
+    ));
+    assert_eq!(h2.actor_snaps().len(), 0);
+
+    // Same projectile appearance plus TimedProjectile reports the explicit
+    // projectile-unsupported variant first (preflight) with zero actors.
+    let mut h3 = LiveHarness::stub();
+    let mut timed = projectile_appearance;
+    timed.animation = projectile_animation;
+    h3.push_pair(
+        keyframe_frame(
+            snap_a,
+            1,
+            vec![
+                hero_entity(
+                    1,
+                    generation,
+                    0.0,
+                    0.0,
+                    FacingView::new(0.0, 1.0),
+                    hero_unavailable(),
+                ),
+                timed,
+            ],
+            UiSnapshotView::none(),
+        ),
+        staged_sidecar(snap_a, ClassicHeroMode::Neutral, ClassicFallen1Mode::Nu),
+    );
+    h3.update(ZERO);
+    assert!(matches!(
+        h3.status().error(),
+        Some(ClassicLiveSceneError::UnsupportedTimedProjectile { state })
+            if *state == projectile_view
+    ));
+    assert_eq!(h3.actor_snaps().len(), 0);
 }

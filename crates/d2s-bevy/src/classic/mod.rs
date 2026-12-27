@@ -49,6 +49,7 @@ pub mod live_scene;
 pub mod missiles;
 pub mod placement;
 pub mod prepared;
+pub mod projectile_material;
 pub mod scene;
 pub mod visual;
 

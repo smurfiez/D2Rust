@@ -12,7 +12,10 @@
 //! There is no command, authoritative input or simulation reference in this
 //! module. Renderer state is presentation-only and never written back.
 
-use d2s_client_api::{ClientTimedAttackState, TimedAttackFrameRate, TimedAttackMode};
+use d2s_client_api::{
+    ClientTimedAttackState, ClientTimedProjectileState, TimedAttackFrameRate, TimedAttackMode,
+    TimedProjectileSkill,
+};
 
 /// Version checked by [`super::PresentationBridge`] for this stable view.
 ///
@@ -381,23 +384,93 @@ impl TimedAttackView {
     }
 }
 
+/// Closed opening projectile skill carried by [`TimedProjectileView`].
+///
+/// Mirrors the three authoritative `SkillKind` variants one-to-one
+/// (`FireBolt`, `ChargedBolt`, `IceBolt`); it is not a missile/monster kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ProjectileSkillView {
+    /// Fire Bolt.
+    FireBolt,
+    /// Charged Bolt.
+    ChargedBolt,
+    /// Ice Bolt.
+    IceBolt,
+}
+
+/// Exact source-timed projectile metadata transcribed verbatim from validated
+/// frame protocol v5 [`ClientAnimationView::TimedProjectile`].
+///
+/// This is validated protocol/host presentation metadata, not unconditional live
+/// Classic rendering acceptance. Legacy construction without a primary-projectile
+/// capability binding still rejects `TimedProjectile` rather than fabricating an
+/// image or pose. `ClassicLiveScenePlugin::new_with_projectiles` supplies the
+/// bounded Fire/Charged/Ice primary-body renderer for these states; secondary
+/// effects remain deferred. No trajectory/jitter/RNG, interpolation or wall clock
+/// is present: the closed skill, raw `Turn` and absolute/lifetime/elapsed clocks
+/// are sufficient for the supported primary-frame presentation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TimedProjectileView {
+    /// Closed authoritative opening projectile skill.
+    pub skill: ProjectileSkillView,
+    /// Exact authoritative raw `Turn` direction in `0..=65_535`.
+    pub direction_turn: u16,
+    /// Exact absolute authoritative source clock (30,000 units/second).
+    pub absolute_clock_units: i64,
+    /// Exact initial/source lifetime in integer time units.
+    pub lifetime_units: i64,
+    /// Exact completed post-spawn-tick elapsed age in integer time units.
+    pub elapsed_units: i64,
+}
+
+impl TimedProjectileView {
+    /// Convert back to the canonical client-api state so the bridge validates
+    /// the exact same strict rules (closed skill, positive lifetime, positive
+    /// elapsed below lifetime, bounded non-negative absolute clock not before
+    /// elapsed, widened checked remaining arithmetic) instead of duplicating or
+    /// weakening that policy locally.
+    pub(crate) fn to_client_state(self) -> Option<ClientTimedProjectileState> {
+        let state = ClientTimedProjectileState {
+            skill: match self.skill {
+                ProjectileSkillView::FireBolt => TimedProjectileSkill::FireBolt,
+                ProjectileSkillView::ChargedBolt => TimedProjectileSkill::ChargedBolt,
+                ProjectileSkillView::IceBolt => TimedProjectileSkill::IceBolt,
+            },
+            direction_turn: self.direction_turn,
+            absolute_clock_units: self.absolute_clock_units,
+            lifetime_units: self.lifetime_units,
+            elapsed_units: self.elapsed_units,
+        };
+        state.validate().ok()?;
+        Some(state)
+    }
+
+    pub(crate) fn is_valid(self) -> bool {
+        self.to_client_state().is_some()
+    }
+}
+
 /// Typed semantic animation availability carried by the presentation view.
 ///
 /// `Known` carries a complete semantic [`AnimStateView`]; `Unavailable` carries
 /// an explicit closed [`AnimationUnavailableView`] reason; `TimedAttack`
-/// carries exact source-timed attack metadata ([`TimedAttackView`]) that is not
-/// rounded into fake `AnimStateView` ticks. Optional update facets use
-/// `Option<ClientAnimationView>` where `None` means the animation facet is
-/// unchanged (preserving the previous exact `Known`, `Unavailable` or
-/// `TimedAttack` state), never unavailability.
+/// carries exact source-timed attack metadata ([`TimedAttackView`]);
+/// `TimedProjectile` carries exact source-timed projectile metadata
+/// ([`TimedProjectileView`]). No variant is rounded into fake `AnimStateView`
+/// ticks. Optional update facets use `Option<ClientAnimationView>` where `None`
+/// means the animation facet is unchanged (preserving the previous exact
+/// `Known`, `Unavailable`, `TimedAttack` or `TimedProjectile` state), never
+/// unavailability.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ClientAnimationView {
     /// Authoritative known semantic animation state.
     Known(AnimStateView),
     /// Explicit typed unavailability; never a default or fallback pose.
     Unavailable(AnimationUnavailableView),
-    /// Exact source-timed attack metadata carried by frame protocol v4.
+    /// Exact source-timed attack metadata carried by frame protocol v4+.
     TimedAttack(TimedAttackView),
+    /// Exact source-timed projectile metadata carried by frame protocol v5.
+    TimedProjectile(TimedProjectileView),
 }
 
 impl ClientAnimationView {
@@ -416,18 +489,23 @@ impl ClientAnimationView {
         Self::TimedAttack(state)
     }
 
+    /// Constructs a source-timed projectile animation view.
+    pub const fn timed_projectile(state: TimedProjectileView) -> Self {
+        Self::TimedProjectile(state)
+    }
+
     /// Known semantic state, if any.
     pub const fn known_state(self) -> Option<AnimStateView> {
         match self {
             Self::Known(state) => Some(state),
-            Self::Unavailable(_) | Self::TimedAttack(_) => None,
+            Self::Unavailable(_) | Self::TimedAttack(_) | Self::TimedProjectile(_) => None,
         }
     }
 
     /// Explicit unavailable reason, if any.
     pub const fn unavailable_reason(self) -> Option<AnimationUnavailableView> {
         match self {
-            Self::Known(_) | Self::TimedAttack(_) => None,
+            Self::Known(_) | Self::TimedAttack(_) | Self::TimedProjectile(_) => None,
             Self::Unavailable(reason) => Some(reason),
         }
     }
@@ -436,18 +514,26 @@ impl ClientAnimationView {
     pub const fn timed_attack_state(self) -> Option<TimedAttackView> {
         match self {
             Self::TimedAttack(state) => Some(state),
-            Self::Known(_) | Self::Unavailable(_) => None,
+            Self::Known(_) | Self::Unavailable(_) | Self::TimedProjectile(_) => None,
+        }
+    }
+
+    /// Exact source-timed projectile metadata, if any.
+    pub const fn timed_projectile_state(self) -> Option<TimedProjectileView> {
+        match self {
+            Self::TimedProjectile(state) => Some(state),
+            Self::Known(_) | Self::Unavailable(_) | Self::TimedAttack(_) => None,
         }
     }
 
     /// Known presentation sequence number used to reset interpolation/playhead
     /// on semantic sequence changes. Explicit unavailability and source-timed
-    /// attack metadata have no sequence (the presented absolute frame/clock is
-    /// sufficient; no attack-start serial is invented).
+    /// attack/projectile metadata have no sequence (the presented absolute
+    /// clock/frame is sufficient; no start serial is invented).
     pub const fn sequence(self) -> Option<u32> {
         match self {
             Self::Known(state) => Some(state.sequence),
-            Self::Unavailable(_) | Self::TimedAttack(_) => None,
+            Self::Unavailable(_) | Self::TimedAttack(_) | Self::TimedProjectile(_) => None,
         }
     }
 
@@ -456,6 +542,7 @@ impl ClientAnimationView {
             Self::Known(state) => state.is_valid(),
             Self::Unavailable(_) => true,
             Self::TimedAttack(state) => state.is_valid(),
+            Self::TimedProjectile(state) => state.is_valid(),
         }
     }
 }
@@ -513,9 +600,10 @@ pub struct EntityUpdateView {
     /// Optional replacement facing.
     pub facing: Option<FacingView>,
     /// Optional replacement animation availability; `None` keeps the previous
-    /// exact `Known`, `Unavailable` or `TimedAttack` state. Known sequence
-    /// changes reset interpolation; explicit unavailability and source-timed
-    /// attack metadata are real typed changes, never conflated with `None`.
+    /// exact `Known`, `Unavailable`, `TimedAttack` or `TimedProjectile` state.
+    /// Known sequence changes reset interpolation; explicit unavailability and
+    /// source-timed attack/projectile metadata are real typed changes, never
+    /// conflated with `None`.
     pub animation: Option<ClientAnimationView>,
     /// Optional replacement appearance.
     pub appearance: Option<AppearanceView>,
@@ -1127,7 +1215,10 @@ impl PresentationFrameView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use d2s_client_api::{MAX_TIMED_ATTACK_CLOCK_UNITS, TimedAttackError};
+    use d2s_client_api::{
+        MAX_TIMED_ATTACK_CLOCK_UNITS, MAX_TIMED_PROJECTILE_CLOCK_UNITS, TimedAttackError,
+        TimedProjectileError,
+    };
 
     fn a1(clock: i64, frame: u32, event_fired: bool) -> TimedAttackView {
         TimedAttackView {
@@ -1279,5 +1370,171 @@ mod tests {
         let mut frame_out_of_range = a1(0, 10, false);
         frame_out_of_range.frames_per_direction = 10;
         assert_matches_canonical(frame_out_of_range, false);
+    }
+
+    fn projectile(
+        skill: ProjectileSkillView,
+        turn: u16,
+        clock: i64,
+        lifetime: i64,
+        elapsed: i64,
+    ) -> TimedProjectileView {
+        TimedProjectileView {
+            skill,
+            direction_turn: turn,
+            absolute_clock_units: clock,
+            lifetime_units: lifetime,
+            elapsed_units: elapsed,
+        }
+    }
+
+    fn canonical_projectile(view: TimedProjectileView) -> ClientTimedProjectileState {
+        ClientTimedProjectileState {
+            skill: match view.skill {
+                ProjectileSkillView::FireBolt => TimedProjectileSkill::FireBolt,
+                ProjectileSkillView::ChargedBolt => TimedProjectileSkill::ChargedBolt,
+                ProjectileSkillView::IceBolt => TimedProjectileSkill::IceBolt,
+            },
+            direction_turn: view.direction_turn,
+            absolute_clock_units: view.absolute_clock_units,
+            lifetime_units: view.lifetime_units,
+            elapsed_units: view.elapsed_units,
+        }
+    }
+
+    fn assert_projectile_matches_canonical(view: TimedProjectileView, expected_valid: bool) {
+        let state = canonical_projectile(view);
+        let canonical_valid = state.validate().is_ok();
+        assert_eq!(
+            canonical_valid,
+            expected_valid,
+            "canonical expectation mismatch for {view:?}: {:?}",
+            state.validate()
+        );
+        assert_eq!(view.is_valid(), canonical_valid);
+        assert_eq!(
+            view.to_client_state(),
+            if canonical_valid { Some(state) } else { None }
+        );
+    }
+
+    #[test]
+    fn timed_projectile_view_validation_matches_canonical_protocol_exactly() {
+        for view in [
+            projectile(ProjectileSkillView::FireBolt, 0, 1_000, 150_000, 1_000),
+            projectile(
+                ProjectileSkillView::ChargedBolt,
+                48_723,
+                4_000,
+                82_320,
+                4_000,
+            ),
+            // Positive sub-tick remaining lifetime (320 < 1,000) is valid; no
+            // whole-tick multiple is required by the protocol contract.
+            projectile(
+                ProjectileSkillView::ChargedBolt,
+                48_723,
+                82_000,
+                82_320,
+                82_000,
+            ),
+            projectile(
+                ProjectileSkillView::ChargedBolt,
+                65_535,
+                82_319,
+                82_320,
+                82_319,
+            ),
+            projectile(
+                ProjectileSkillView::IceBolt,
+                65_535,
+                150_000,
+                150_000,
+                149_000,
+            ),
+            projectile(
+                ProjectileSkillView::IceBolt,
+                12_345,
+                MAX_TIMED_PROJECTILE_CLOCK_UNITS,
+                MAX_TIMED_PROJECTILE_CLOCK_UNITS,
+                1_000,
+            ),
+        ] {
+            assert_projectile_matches_canonical(view, true);
+            let animation = ClientAnimationView::timed_projectile(view);
+            assert!(animation.is_valid());
+            assert_eq!(animation.sequence(), None);
+            assert_eq!(animation.known_state(), None);
+            assert_eq!(animation.unavailable_reason(), None);
+            assert_eq!(animation.timed_attack_state(), None);
+            assert_eq!(animation.timed_projectile_state(), Some(view));
+        }
+
+        for view in [
+            projectile(ProjectileSkillView::FireBolt, 0, 1_000, 150_000, 0),
+            projectile(ProjectileSkillView::FireBolt, 0, 1_000, 0, 1_000),
+            projectile(ProjectileSkillView::FireBolt, 0, 2_000, 2_000, 2_000),
+            projectile(
+                ProjectileSkillView::ChargedBolt,
+                48_723,
+                82_320,
+                82_320,
+                82_320,
+            ),
+            projectile(
+                ProjectileSkillView::ChargedBolt,
+                48_723,
+                82_321,
+                82_320,
+                82_321,
+            ),
+            projectile(ProjectileSkillView::FireBolt, 0, 1_000, 1_000, 2_000),
+            projectile(ProjectileSkillView::FireBolt, 0, 500, 150_000, 1_000),
+            projectile(ProjectileSkillView::FireBolt, 0, -1, 150_000, 1_000),
+            projectile(
+                ProjectileSkillView::FireBolt,
+                0,
+                MAX_TIMED_PROJECTILE_CLOCK_UNITS + 1,
+                150_000,
+                1_000,
+            ),
+            projectile(
+                ProjectileSkillView::FireBolt,
+                0,
+                1_000,
+                MAX_TIMED_PROJECTILE_CLOCK_UNITS + 1,
+                1_000,
+            ),
+        ] {
+            assert_projectile_matches_canonical(view, false);
+            assert!(!ClientAnimationView::timed_projectile(view).is_valid());
+        }
+        assert_eq!(
+            canonical_projectile(projectile(
+                ProjectileSkillView::FireBolt,
+                0,
+                1_000,
+                1_000,
+                1_000
+            ))
+            .validate()
+            .unwrap_err(),
+            TimedProjectileError::ElapsedNotBeforeLifetime {
+                elapsed: 1_000,
+                lifetime: 1_000
+            }
+        );
+        assert_eq!(
+            canonical_projectile(projectile(
+                ProjectileSkillView::FireBolt,
+                0,
+                1_000,
+                150_000,
+                0
+            ))
+            .validate()
+            .unwrap_err(),
+            TimedProjectileError::ZeroElapsed { units: 0 }
+        );
     }
 }

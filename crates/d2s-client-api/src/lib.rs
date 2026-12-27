@@ -106,32 +106,38 @@
 //!    cannot change authoritative generation; a stale generation/session
 //!    keyframe cannot restore through that path.
 //!
-//! # Animation availability (frame protocol v4)
+//! # Animation availability (frame protocol v5)
 //!
 //! Every authoritative animation facet (`PresentationEntity::animation`,
 //! `ProjectedEntity::animation` and the optional `EntityUpdate::animation`
 //! facet) uses [`ClientAnimation`]: [`ClientAnimation::Known`] with a complete
 //! semantic [`AnimState`], [`ClientAnimation::Unavailable`] with an explicit
-//! typed [`AnimationUnavailable`] reason, or [`ClientAnimation::TimedAttack`]
-//! with exact source-timed attack metadata ([`ClientTimedAttackState`]): A1/A2
-//! mode, reduced non-zero fps rational, exact action clock in the explicit
-//! 30,000-units-per-second clock domain, derived frame, frames per direction,
-//! event frame and event-fired flag. Unavailability is first-class stable data,
-//! never an incidental UI error and never a fabricated idle pose/frame/sequence.
-//! Optional update facets use `None` only to mean "unchanged", preserving the
-//! exact prior `Known`, `Unavailable` or `TimedAttack` state. This is
-//! presentation metadata only (not damage logic) and protocol availability,
-//! not live Classic attack rendering acceptance.
+//! typed [`AnimationUnavailable`] reason, [`ClientAnimation::TimedAttack`]
+//! with exact source-timed attack metadata ([`ClientTimedAttackState`]) or
+//! [`ClientAnimation::TimedProjectile`] with exact source-timed projectile
+//! metadata ([`ClientTimedProjectileState`]): closed opening skill
+//! (`FireBolt`/`ChargedBolt`/`IceBolt`), exact raw authoritative `Turn`, exact
+//! absolute source clock, initial lifetime and completed elapsed age in the
+//! explicit 30,000-units-per-second clock domain. Unavailability is
+//! first-class stable data, never an incidental UI error and never a fabricated
+//! idle pose/frame/sequence. Optional update facets use `None` only to mean
+//! "unchanged", preserving the exact prior `Known`, `Unavailable`,
+//! `TimedAttack` or `TimedProjectile` state. This is presentation metadata only
+//! (not damage, trajectory or hit logic) and protocol availability, not live
+//! Classic attack or projectile rendering acceptance.
 //!
-//! [`FRAME_SCHEMA_VERSION`] is `4`. Version 3 and earlier frames are explicitly
-//! rejected as unsupported (no implicit migration to known/idle or guessed
-//! attack timing) and every v4 frame payload digest intentionally covers the
-//! complete availability tag/payload as well as the schema version. Strict
-//! canonical decoding ([`ClientAnimation::decode_canonical`]) rejects unknown
-//! availability tags, semantic/attack-mode discriminants, clock-domain tags,
-//! event-flag bytes, duration tags, invalid timed attack states and unavailable
-//! reasons rather than defaulting. This is a new client protocol, not a legacy
-//! replay compatibility claim.
+//! [`FRAME_SCHEMA_VERSION`] is `5`. Version 4 and earlier frames are explicitly
+//! rejected as unsupported (no implicit migration to known/idle, guessed attack
+//! timing or projectile timing) and every v5 frame payload digest intentionally
+//! covers the complete availability tag/payload as well as the schema version.
+//! Strict canonical decoding ([`ClientAnimation::decode_canonical`]) rejects
+//! unknown availability tags, semantic/attack-mode/projectile-skill
+//! discriminants, clock-domain tags, event-flag bytes, duration tags, invalid
+//! timed attack/projectile states and unavailable reasons rather than
+//! defaulting. Known/unavailable/timed-attack tag values and canonical payloads
+//! are preserved from v4; only the frame schema version and the appended
+//! projectile variant change the digest. This is a new client protocol, not a
+//! legacy replay compatibility claim.
 //!
 //! # Geometry/digest portability
 //!
@@ -160,10 +166,11 @@ pub use cursor::{ApplyOutcome, ApplyReceipt, CursorError, FrameCursor, ResumeBou
 pub use digest::PayloadDigest;
 pub use entity::{
     AnimError, AnimSemantic, AnimState, AnimationCodecError, AnimationUnavailable, Appearance,
-    ClientAnimation, ClientTimedAttackState, CosmeticEventError, EntityUpdate, EntityUpdateError,
-    FloatingTextId, MAX_TIMED_ATTACK_CLOCK_UNITS, PresentationEntity, PresentationEvent, SoundId,
-    TIMED_ATTACK_CLOCK_UNITS_PER_SECOND, TimedAttackError, TimedAttackFrameRate, TimedAttackMode,
-    VisualId,
+    ClientAnimation, ClientTimedAttackState, ClientTimedProjectileState, CosmeticEventError,
+    EntityUpdate, EntityUpdateError, FloatingTextId, MAX_TIMED_ATTACK_CLOCK_UNITS,
+    MAX_TIMED_PROJECTILE_CLOCK_UNITS, PresentationEntity, PresentationEvent, SoundId,
+    TIMED_ATTACK_CLOCK_UNITS_PER_SECOND, TIMED_PROJECTILE_CLOCK_UNITS_PER_SECOND, TimedAttackError,
+    TimedAttackFrameRate, TimedAttackMode, TimedProjectileError, TimedProjectileSkill, VisualId,
 };
 pub use frame::{
     Delta, FRAME_SCHEMA_VERSION, Frame, FrameBody, FrameHeader, Keyframe, ProtocolError,

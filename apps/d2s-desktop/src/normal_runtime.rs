@@ -41,6 +41,7 @@ use bevy::prelude::Resource;
 #[cfg(test)]
 use d2s_bevy::AdapterStatus;
 use d2s_bevy::canonical_ui_text_id;
+use d2s_bevy::classic::live_scene::ClassicLiveProjectileAppearance;
 use d2s_bevy::classic::visual::{ClassicFallen1Mode, ClassicHeroMode};
 use d2s_bevy::{
     AdapterShared, BoundedSealedFrameQueue, CardOfferView, ClassicHeroMotion,
@@ -124,6 +125,20 @@ pub const fn prototype_scene_profile() -> ClassicLiveSceneProfile {
             variant: d2s_host::NORMAL_ACTOR_VARIANT,
         },
     }
+}
+
+/// Numeric semantic appearance mapping for the three closed primary opening
+/// projectile skills, built from the host's own exported visual constants.
+/// No numeric projectile ID or asset path is hardcoded in `d2s-bevy`.
+pub const fn prototype_projectile_appearance() -> ClassicLiveProjectileAppearance {
+    ClassicLiveProjectileAppearance::new(
+        d2s_host::FIRE_BOLT_PROJECTILE_VISUAL_ID.get(),
+        d2s_host::NORMAL_PROJECTILE_VARIANT,
+        d2s_host::CHARGED_BOLT_PROJECTILE_VISUAL_ID.get(),
+        d2s_host::NORMAL_PROJECTILE_VARIANT,
+        d2s_host::ICE_BOLT_PROJECTILE_VISUAL_ID.get(),
+        d2s_host::NORMAL_PROJECTILE_VARIANT,
+    )
 }
 
 /// Semantic keyboard key handled by the prototype input mapper.
@@ -2137,13 +2152,20 @@ fn semantic_supports_ready(
     }
 }
 
+/// Whether paired opening-choice/offer/card counts can represent a real
+/// displayed opening hand. Empty/nil hands never match vacuously.
+const fn opening_hand_counts_valid(choice_count: usize, counterpart_count: usize) -> bool {
+    choice_count > 0 && counterpart_count > 0 && choice_count == counterpart_count
+}
+
 /// Whether paired opening choices exactly match the authoritative LevelUp
-/// cards (actual displayed order, index, skill and level).
+/// cards (actual displayed order, index, skill and level). Empty hands or
+/// empty authoritative card lists never match.
 fn opening_choices_match_level(
     choices: &NormalOpeningChoiceFacts,
     cards: &[d2s_sim::opening::Card],
 ) -> bool {
-    if choices.len() != cards.len() {
+    if !opening_hand_counts_valid(choices.len(), cards.len()) {
         return false;
     }
     choices
@@ -2164,7 +2186,7 @@ pub fn opening_choices_match_offers(
     choices: &NormalOpeningChoiceFacts,
     offers: &[CardOfferView],
 ) -> bool {
-    if choices.len() != offers.len() {
+    if !opening_hand_counts_valid(choices.len(), offers.len()) {
         return false;
     }
     choices.choices().iter().enumerate().all(|(index, choice)| {
@@ -2172,6 +2194,154 @@ pub fn opening_choices_match_offers(
             offer.title == canonical_ui_text_id(opening_skill_title_text_id(choice.skill()))
         })
     })
+}
+
+/// Synthetic test-only stub projectile metadata + synthetic page pattern used
+/// by the bounded headless Normal-app harness. These are test stub bytes
+/// (parallel to the existing stub hero/fallen frames), never real source
+/// assets and never used by any production preparation path.
+#[cfg(test)]
+pub(crate) fn stub_projectile_prepared_profiles() -> BTreeMap<
+    d2s_classic_assets::missiles::ClassicProjectileProfile,
+    d2s_bevy::classic::live_scene::ClassicLiveProjectilePreparedProfile,
+> {
+    let mut out = BTreeMap::new();
+    for profile in d2s_classic_assets::missiles::ClassicProjectileProfile::ALL {
+        let layout = profile.primary_source_layout();
+        let page = stub_projectile_page(profile);
+        let page_key = stub_projectile_page_key(profile, &page);
+        let timing = d2s_classic_assets::missiles::ClassicProjectileAssetTiming {
+            asset_path: page.path.clone(),
+            directions: layout.directions,
+            frames_per_direction: layout.frames_per_direction,
+            frame_box: layout.frame_box,
+            fps: d2s_classic_assets::missiles::ExactProjectileSourceFps::new(25, 1)
+                .expect("exact stub projectile fps"),
+            loop_range: Some(layout.loop_range),
+            events: d2s_classic_assets::missiles::ProjectileEventPolicy::Absent,
+        };
+        let prepared = d2s_bevy::classic::live_scene::ClassicLiveProjectilePreparedProfile {
+            profile,
+            token: profile.asset_token().to_string(),
+            timing,
+            policy: layout.policy,
+            blend: d2s_classic_assets::missiles::ProjectileBlend::Add,
+            page_key,
+            deferred_effects:
+                d2s_bevy::classic::live_scene::live_projectiles::expected_primary_deferred_effects(
+                    profile,
+                ),
+        };
+        prepared
+            .validate()
+            .expect("stub projectile metadata validates");
+        out.insert(profile, prepared);
+    }
+    out
+}
+
+#[cfg(test)]
+fn stub_projectile_page(
+    profile: d2s_classic_assets::missiles::ClassicProjectileProfile,
+) -> std::sync::Arc<d2s_bevy::ClassicPageImage> {
+    use std::sync::OnceLock;
+    static PAGES: OnceLock<
+        BTreeMap<
+            d2s_classic_assets::missiles::ClassicProjectileProfile,
+            std::sync::Arc<d2s_bevy::ClassicPageImage>,
+        >,
+    > = OnceLock::new();
+    let pages = PAGES.get_or_init(|| {
+        let mut map = BTreeMap::new();
+        for profile in d2s_classic_assets::missiles::ClassicProjectileProfile::ALL {
+            let size = d2s_bevy::classic::live_scene::live_projectiles::expected_primary_page_size(
+                profile,
+            )
+            .expect("stub projectile page size");
+            let mut rgba8 = vec![0u8; (size.width as usize) * (size.height as usize) * 4];
+            for (index, chunk) in rgba8.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                chunk[0] = (index & 0xff) as u8;
+                chunk[1] = (index >> 8) as u8;
+                chunk[2] = profile.asset_token().len() as u8;
+                chunk[3] = 255;
+            }
+            map.insert(
+                profile,
+                std::sync::Arc::new(d2s_bevy::ClassicPageImage {
+                    path: d2s_classic_assets::AssetRelPath::parse(profile.asset_path())
+                        .expect("stub projectile path"),
+                    width: size.width,
+                    height: size.height,
+                    rgba8,
+                }),
+            );
+        }
+        map
+    });
+    pages.get(&profile).expect("stub page").clone()
+}
+
+#[cfg(test)]
+fn stub_projectile_page_key(
+    profile: d2s_classic_assets::missiles::ClassicProjectileProfile,
+    page: &d2s_bevy::ClassicPageImage,
+) -> d2s_bevy::classic::live_scene::ClassicProjectilePageKey {
+    d2s_bevy::classic::live_scene::ClassicProjectilePageKey {
+        profile,
+        asset_path: page.path.clone(),
+        png_sha256: [0u8; 32],
+        rgba8_sha256: d2s_classic_assets::sha256_bytes(&page.rgba8),
+        width: page.width,
+        height: page.height,
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn stub_projectile_resolved_frame(
+    profile: d2s_classic_assets::missiles::ClassicProjectileProfile,
+    direction: u8,
+    frame: u32,
+) -> Result<
+    std::sync::Arc<d2s_bevy::classic::live_scene::ClassicLiveProjectileResolvedFrame>,
+    d2s_bevy::classic::live_scene::ClassicLiveProjectileError,
+> {
+    let layout = profile.primary_source_layout();
+    let timing = d2s_classic_assets::missiles::ClassicProjectileAssetTiming {
+        asset_path: d2s_classic_assets::AssetRelPath::parse(profile.asset_path()).map_err(
+            |error| {
+                d2s_bevy::classic::live_scene::ClassicLiveProjectileError::ClassicAsset(
+                    error.into(),
+                )
+            },
+        )?,
+        directions: layout.directions,
+        frames_per_direction: layout.frames_per_direction,
+        frame_box: layout.frame_box,
+        fps: d2s_classic_assets::missiles::ExactProjectileSourceFps::new(25, 1)
+            .map_err(d2s_bevy::classic::live_scene::ClassicLiveProjectileError::Asset)?,
+        loop_range: Some(layout.loop_range),
+        events: d2s_classic_assets::missiles::ProjectileEventPolicy::Absent,
+    };
+    let source = d2s_bevy::classic::live_scene::live_projectiles::expected_primary_source_ref(
+        &timing,
+        u32::from(direction),
+        frame,
+    )?;
+    let page = stub_projectile_page(profile);
+    let page_key = stub_projectile_page_key(profile, &page);
+    let center_offset = d2s_bevy::packed_frame_center(source.trim, source.frame_box)
+        .map_err(d2s_bevy::classic::live_scene::ClassicLiveProjectileError::Placement)?;
+    Ok(std::sync::Arc::new(
+        d2s_bevy::classic::live_scene::ClassicLiveProjectileResolvedFrame {
+            profile,
+            direction,
+            frame,
+            source,
+            page_key,
+            page,
+            center_offset,
+        },
+    ))
 }
 
 #[cfg(test)]
@@ -2398,11 +2568,24 @@ mod tests {
                 )),
             })
             .collect();
-        let semantic = UiScreenSemanticView::LevelUp { offers };
+        let semantic = UiScreenSemanticView::LevelUp {
+            offers: offers.clone(),
+        };
         assert!(semantic_supports_ready(
             &semantic,
             Some(step.opening_offer())
         ));
+        // Bounded nonempty opening-hand guard: an empty/empty paired hand can
+        // never match vacuously; the real canonical three-card hand does.
+        assert!(!opening_hand_counts_valid(0, 0));
+        assert!(!opening_hand_counts_valid(0, 3));
+        assert!(!opening_hand_counts_valid(3, 0));
+        assert!(!opening_hand_counts_valid(3, 2));
+        assert!(opening_hand_counts_valid(3, 3));
+        assert_eq!(choices.len(), 3);
+        assert!(opening_choices_match_offers(&choices, &offers));
+        assert!(!opening_choices_match_offers(&choices, &[]));
+        assert!(!opening_choices_match_level(&choices, &[]));
         let view = runtime.session.view();
         let d2s_sim::game::PlayState::LevelUp(level) = view.state() else {
             panic!("opening tick must be LevelUp");

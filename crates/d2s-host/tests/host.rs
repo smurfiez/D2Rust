@@ -422,6 +422,19 @@ fn staged_live_actor_binding_roundtrips_save_and_resume_with_continuation() {
         api::validate_delta_shape(delta.header(), delta_body),
         Ok(())
     );
+    // The authoritative pinned Fire Bolt cast during tick 1 is projected as a
+    // typed TimedProjectile spawn in the same delta (alongside hero motion).
+    let projectile_entity = delta_body
+        .spawns
+        .iter()
+        .find(|entity| entity.appearance.visual == api::VisualId::new(0x0301))
+        .unwrap_or_else(|| {
+            panic!(
+                "expected Fire Bolt projectile spawn, got {:?}",
+                delta_body.spawns
+            )
+        });
+    let projectile_slot = projectile_entity.id;
     let receipt = cursor.apply(delta).unwrap();
     assert_eq!(receipt.outcome, api::ApplyOutcome::DeltaApplied);
     assert_eq!(cursor.snapshot().unwrap().seq, 3);
@@ -470,7 +483,7 @@ fn staged_live_actor_binding_roundtrips_save_and_resume_with_continuation() {
         Ok(())
     );
     assert!(retire_body.spawns.is_empty());
-    assert_eq!(retire_body.retired, vec![fallen_id]);
+    assert_eq!(retire_body.retired, vec![fallen_id, projectile_slot]);
     assert!(
         retire_body
             .updates
@@ -517,9 +530,10 @@ fn staged_live_actor_binding_roundtrips_save_and_resume_with_continuation() {
         vec![(hkey, hero_id), (key2, zombie_id)],
         "dead actor is no longer live; live zombie keeps its slot"
     );
-    assert_eq!(after_checkpoint.publisher.used_slots, vec![0, 1, 2]);
-    assert_eq!(after_checkpoint.publisher.max_used_slot, Some(2));
-    assert_eq!(after_checkpoint.projection.next_slot, 3);
+    // Slot 3 was the retired live projectile (tombstoned, never reused).
+    assert_eq!(after_checkpoint.publisher.used_slots, vec![0, 1, 2, 3]);
+    assert_eq!(after_checkpoint.publisher.max_used_slot, Some(3));
+    assert_eq!(after_checkpoint.projection.next_slot, 4);
     assert_eq!(after_checkpoint.publisher.snapshot.seq, 5);
     assert_eq!(loaded.view().rng_snapshots(), source.view().rng_snapshots());
 
@@ -530,13 +544,13 @@ fn staged_live_actor_binding_roundtrips_save_and_resume_with_continuation() {
     assert_same_save(second_bundle.save(), &saved_after);
     assert_eq!(
         second_bundle.presentation().publisher.used_slots,
-        vec![0, 1, 2]
+        vec![0, 1, 2, 3]
     );
     assert_eq!(
         second_bundle.presentation().publisher.max_used_slot,
-        Some(2)
+        Some(3)
     );
-    assert_eq!(second_bundle.presentation().projection.next_slot, 3);
+    assert_eq!(second_bundle.presentation().projection.next_slot, 4);
     let mut cursor2 = api::FrameCursor::new();
     let mut loaded2 = NormalController::load_normal_staged_save_resuming_cursor(
         second_bundle,
@@ -567,9 +581,9 @@ fn staged_live_actor_binding_roundtrips_save_and_resume_with_continuation() {
     assert_eq!(receipt.outcome, api::ApplyOutcome::KeyframeApplied);
     assert_eq!(cursor2.entity_count(), 2);
     let checkpoint2 = loaded2.export_presentation_checkpoint().unwrap();
-    assert_eq!(checkpoint2.publisher.used_slots, vec![0, 1, 2]);
-    assert_eq!(checkpoint2.publisher.max_used_slot, Some(2));
-    assert_eq!(checkpoint2.projection.next_slot, 3);
+    assert_eq!(checkpoint2.publisher.used_slots, vec![0, 1, 2, 3]);
+    assert_eq!(checkpoint2.publisher.max_used_slot, Some(3));
+    assert_eq!(checkpoint2.projection.next_slot, 4);
     assert_same_save(&loaded2.export_save().unwrap(), &saved_after);
 }
 
@@ -1674,7 +1688,7 @@ fn attacking_actor_projection_maps_timed_state_and_resumes_from_save_bundle() {
     // projection path mutates authoritative save, RNG, tick, UI or commands.
     let published = host.publish_frame(&empty).unwrap();
     assert_eq!(published.header().schema, api::FRAME_SCHEMA_VERSION);
-    assert_eq!(published.header().schema, 4);
+    assert_eq!(published.header().schema, 5);
     assert!(published.is_keyframe());
     let api::FrameBody::Keyframe(keyframe) = published.body() else {
         panic!("first staged publication is a keyframe");

@@ -54,6 +54,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use bevy::prelude::Resource;
+use d2s_bevy::classic::live_scene::ClassicLiveProjectileAppearance;
 use d2s_bevy::classic::visual::{ClassicFallen1Mode, ClassicHeroMode};
 use d2s_bevy::{
     AdapterShared, BoundedSealedFrameQueue, CardOfferView, ClassicHeroMotion,
@@ -975,6 +976,19 @@ pub fn normal_staged_fixture() -> Result<NormalStagedFixture, NormalRuntimeError
         WorldFacing::WEST,
     );
     Ok(NormalStagedFixture::canonical_first_hand(vec![spawn]))
+}
+
+/// Numeric semantic appearance mapping for the three closed primary opening
+/// projectile skills, built from the host's own exported visual constants.
+pub const fn normal_projectile_appearance() -> ClassicLiveProjectileAppearance {
+    ClassicLiveProjectileAppearance::new(
+        d2s_host::FIRE_BOLT_PROJECTILE_VISUAL_ID.get(),
+        d2s_host::NORMAL_PROJECTILE_VARIANT,
+        d2s_host::CHARGED_BOLT_PROJECTILE_VISUAL_ID.get(),
+        d2s_host::NORMAL_PROJECTILE_VARIANT,
+        d2s_host::ICE_BOLT_PROJECTILE_VISUAL_ID.get(),
+        d2s_host::NORMAL_PROJECTILE_VARIANT,
+    )
 }
 
 /// Numeric semantic appearance mapping from the host IDs to the bounded live

@@ -50,6 +50,9 @@ use std::sync::Arc;
 use d2s_classic_assets::LocalClassicPack;
 use d2s_classic_assets::direction::DirectionLut;
 use d2s_classic_assets::geometry::PixelSize;
+use d2s_classic_assets::missiles::{
+    ClassicProjectileProfile, MISSILES_MANIFEST_PATH, MissileManifest, MissileSheet,
+};
 use d2s_classic_assets::{
     AssetRelPath, ClassicAssetError, ClassicPackReader, GearBinLimits, GearBounds,
     GearClassManifest, GearClassProfile, GearComposeLimits, GearCompositionPass, GearEquipment,
@@ -58,9 +61,15 @@ use d2s_classic_assets::{
     TerrainManifest, TimingsDocument, compose_resolved_gear_frame, decode_png_rgba8,
     gear_bin_asset_path, load_resolved_gear_sheets_with_stats, read_png_dimensions,
     resolve_gear_animation, resolve_idle_gear_animation, sha256_bytes, to_hex,
-    validate_packed_sheet_totals,
+    validate_grid_sheet_page, validate_packed_sheet_totals,
 };
 
+use super::live_scene::live_projectiles::{
+    ClassicLiveProjectileError, ClassicLiveProjectilePreparedProfile,
+    ClassicLiveProjectileResolvedFrame, ClassicLiveProjectileVisualKey, ClassicProjectilePageKey,
+    ClassicProjectilePageVerifier, expected_primary_page_size, expected_primary_source_ref,
+    validate_resolved_projectile_frame_with_verifier,
+};
 use super::live_scene::{
     CLASSIC_LIVE_PREPARED_PROFILES, ClassicLiveFloor, ClassicLiveFrameProvider,
     ClassicLiveSceneError, PreparedClassicLiveScene,
@@ -84,6 +93,13 @@ use super::visual::{
     PROBE_FLOOR_GRID_RADIUS, PROBE_TERRAIN_AREA, SORCERESS_GEAR_MANIFEST_PATH,
     TERRAIN_MANIFEST_PATH,
 };
+
+/// Prepared actor metadata map plus closed primary-projectile prepared
+/// profiles produced by one preflight pass.
+pub type PreparedLiveSceneBundle = (
+    BTreeMap<ClassicLiveProfile, ClassicLiveAnimationMetadata>,
+    BTreeMap<ClassicProjectileProfile, ClassicLiveProjectilePreparedProfile>,
+);
 
 /// Stats snapshot of the lazily bounded resolver caches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -165,6 +181,29 @@ pub type ClassicDefaultPackReader = MemoryClassicPack;
 /// `MemoryClassicPack` through [`ClassicBrowserPackPlan`]. Loading/caching
 /// behavior is identical for every reader; no filesystem, network, clock or
 /// simulation state is touched here.
+struct ProjectileResolverState {
+    sheet: MissileSheet,
+    prepared: ClassicLiveProjectilePreparedProfile,
+    page: Arc<ClassicPageImage>,
+    page_key: ClassicProjectilePageKey,
+}
+
+struct ClassicResolverSeed {
+    gear: BTreeMap<ClassicHeroMode, GearState>,
+    fallen: BTreeMap<ClassicFallen1Mode, FallenState>,
+    terrain: Option<TerrainManifest>,
+    frame_cache: BoundedLruCache<ResolvedFrameCacheKey, CachedResolvedFrame>,
+    page_cache: BoundedLruCache<AssetRelPath, Arc<ClassicPageImage>>,
+    projectile_manifest: Option<MissileManifest>,
+    projectile_states: BTreeMap<ClassicProjectileProfile, ProjectileResolverState>,
+    projectile_frames:
+        BoundedLruCache<ClassicLiveProjectileVisualKey, Arc<ClassicLiveProjectileResolvedFrame>>,
+    projectile_page_verifier: ClassicProjectilePageVerifier,
+}
+
+/// Maximum cached resolved primary-projectile frames in the resolver.
+const MAX_CACHED_PROJECTILE_FRAMES: usize = 64;
+
 pub struct ClassicFrameResolver<P: ClassicPackReader = ClassicDefaultPackReader> {
     pack: P,
     gear: BTreeMap<ClassicHeroMode, GearState>,
@@ -173,6 +212,11 @@ pub struct ClassicFrameResolver<P: ClassicPackReader = ClassicDefaultPackReader>
     frame_cache: BoundedLruCache<ResolvedFrameCacheKey, CachedResolvedFrame>,
     page_cache: BoundedLruCache<AssetRelPath, Arc<ClassicPageImage>>,
     stats: ClassicResolverStats,
+    projectile_manifest: Option<MissileManifest>,
+    projectile_states: BTreeMap<ClassicProjectileProfile, ProjectileResolverState>,
+    projectile_frames:
+        BoundedLruCache<ClassicLiveProjectileVisualKey, Arc<ClassicLiveProjectileResolvedFrame>>,
+    projectile_page_verifier: ClassicProjectilePageVerifier,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -200,6 +244,48 @@ impl<P: ClassicPackReader> ClassicFrameResolver<P> {
                 page_cache_capacity: MAX_CACHED_PAGES,
                 ..Default::default()
             },
+            projectile_manifest: None,
+            projectile_states: BTreeMap::new(),
+            projectile_frames: BoundedLruCache::new(MAX_CACHED_PROJECTILE_FRAMES),
+            projectile_page_verifier: ClassicProjectilePageVerifier::new(),
+        }
+    }
+
+    /// Construct a resolver over a newly owned pack (for example the sealed
+    /// `MemoryClassicPack`) carrying the already-decoded pages, metadata and
+    /// caches from the unsealed preflight resolver so the first live frame
+    /// never re-decodes a full source page.
+    fn from_pack_with_seed(pack: P, seed: ClassicResolverSeed) -> Self {
+        Self {
+            pack,
+            gear: seed.gear,
+            fallen: seed.fallen,
+            terrain: seed.terrain,
+            frame_cache: seed.frame_cache,
+            page_cache: seed.page_cache,
+            stats: ClassicResolverStats {
+                frame_cache_capacity: MAX_CACHED_FRAMES,
+                page_cache_capacity: MAX_CACHED_PAGES,
+                ..Default::default()
+            },
+            projectile_manifest: seed.projectile_manifest,
+            projectile_states: seed.projectile_states,
+            projectile_frames: seed.projectile_frames,
+            projectile_page_verifier: seed.projectile_page_verifier,
+        }
+    }
+
+    fn into_seed(self) -> ClassicResolverSeed {
+        ClassicResolverSeed {
+            gear: self.gear,
+            fallen: self.fallen,
+            terrain: self.terrain,
+            frame_cache: self.frame_cache,
+            page_cache: self.page_cache,
+            projectile_manifest: self.projectile_manifest,
+            projectile_states: self.projectile_states,
+            projectile_frames: self.projectile_frames,
+            projectile_page_verifier: self.projectile_page_verifier,
         }
     }
 
@@ -321,6 +407,227 @@ impl<P: ClassicPackReader> ClassicFrameResolver<P> {
         frame: u32,
     ) -> Result<Arc<ClassicLiveResolvedFrame>, ClassicSceneError> {
         self.resolve_live_frame(ClassicLiveProfile::Fallen1 { mode }, direction, frame)
+    }
+
+    /// Strictly parse and verify `missiles.json` once for this resolver.
+    fn ensure_projectile_manifest(&mut self) -> Result<(), ClassicLiveProjectileError> {
+        if self.projectile_manifest.is_some() {
+            return Ok(());
+        }
+        let rel = AssetRelPath::parse(MISSILES_MANIFEST_PATH)
+            .map_err(|error| ClassicLiveProjectileError::ClassicAsset(error.into()))?;
+        let bytes = self
+            .pack
+            .read_verified_manifest(&rel, SLICE_MAX_FILE_BYTES)
+            .map_err(ClassicLiveProjectileError::ClassicAsset)?;
+        let value =
+            d2s_classic_assets::terrain::parse_strict_json_bytes(&bytes, MISSILES_MANIFEST_PATH)
+                .map_err(|error| ClassicLiveProjectileError::ManifestStrictJson {
+                    reason: error.to_string(),
+                })?;
+        let manifest = MissileManifest::from_value(&value)?;
+        self.projectile_manifest = Some(manifest);
+        Ok(())
+    }
+
+    /// Load, decode and validate one closed primary projectile profile.
+    /// Reads the exact retained PNG once, verifies the grid page size, binds
+    /// both PNG and decoded RGBA8 digests and validates every source frame.
+    fn load_projectile_profile(
+        &mut self,
+        profile: ClassicProjectileProfile,
+    ) -> Result<(), ClassicLiveProjectileError> {
+        if self.projectile_states.contains_key(&profile) {
+            return Ok(());
+        }
+        self.ensure_projectile_manifest()?;
+        let sheet = self
+            .projectile_manifest
+            .as_ref()
+            .and_then(|manifest| manifest.sheet(profile.asset_token()))
+            .cloned()
+            .ok_or_else(|| ClassicLiveProjectileError::ManifestProfile {
+                profile,
+                reason: format!(
+                    "missiles.json lacks exact closed token {}",
+                    profile.asset_token()
+                ),
+            })?;
+        if sheet.file().as_str() != profile.asset_path() {
+            return Err(ClassicLiveProjectileError::ManifestProfile {
+                profile,
+                reason: format!(
+                    "missiles.json token {} declares path {}, expected {}",
+                    profile.asset_token(),
+                    sheet.file().as_str(),
+                    profile.asset_path()
+                ),
+            });
+        }
+        let page_path = AssetRelPath::parse(profile.asset_path())
+            .map_err(|error| ClassicLiveProjectileError::ClassicAsset(error.into()))?;
+        let bytes = self
+            .pack
+            .read_retained_file(&page_path, SLICE_MAX_FILE_BYTES)
+            .map_err(ClassicLiveProjectileError::ClassicAsset)?;
+        let png_sha256 = sha256_bytes(&bytes);
+        let decoded = decode_png_rgba8(&bytes, PngDecodeLimits::default())
+            .map_err(ClassicLiveProjectileError::ClassicAsset)?;
+        let page_size = validate_grid_sheet_page(sheet.sheet(), decoded.image.size())
+            .map_err(ClassicLiveProjectileError::ClassicAsset)?;
+        let rgba8 = decoded.image.pixels().to_vec();
+        let rgba8_sha256 = sha256_bytes(&rgba8);
+        let page = Arc::new(ClassicPageImage {
+            path: page_path.clone(),
+            width: page_size.width,
+            height: page_size.height,
+            rgba8,
+        });
+        let page_key = ClassicProjectilePageKey {
+            profile,
+            asset_path: page_path,
+            png_sha256,
+            rgba8_sha256,
+            width: page_size.width,
+            height: page_size.height,
+        };
+        let prepared =
+            ClassicLiveProjectilePreparedProfile::from_sheet(profile, &sheet, page_key.clone())?;
+        // Validate every direction/frame source and anchored quad geometry
+        // against the decoded page before the profile becomes usable.
+        for direction in 0..prepared.timing.directions {
+            for frame in 0..prepared.timing.frames_per_direction {
+                let source = sheet.frame_source(direction, frame)?;
+                let expected = expected_primary_source_ref(&prepared.timing, direction, frame)?;
+                if source != expected {
+                    return Err(ClassicLiveProjectileError::ResolvedFrameMismatch {
+                        profile,
+                        reason: format!(
+                            "sheet source frame {direction}/{frame} disagrees with closed grid formula"
+                        ),
+                    });
+                }
+                let direction_u8 = u8::try_from(direction).map_err(|_| {
+                    ClassicLiveProjectileError::ResolvedFrameMismatch {
+                        profile,
+                        reason: "direction exceeds u8".to_string(),
+                    }
+                })?;
+                let center_offset = packed_frame_center(source.trim, source.frame_box)
+                    .map_err(ClassicLiveProjectileError::Placement)?;
+                let resolved = ClassicLiveProjectileResolvedFrame {
+                    profile,
+                    direction: direction_u8,
+                    frame,
+                    source,
+                    page_key: page_key.clone(),
+                    page: page.clone(),
+                    center_offset,
+                };
+                let _ = validate_resolved_projectile_frame_with_verifier(
+                    &prepared,
+                    direction_u8,
+                    frame,
+                    &resolved,
+                    &mut self.projectile_page_verifier,
+                )?;
+            }
+        }
+        self.projectile_states.insert(
+            profile,
+            ProjectileResolverState {
+                sheet,
+                prepared,
+                page,
+                page_key,
+            },
+        );
+        Ok(())
+    }
+
+    /// Eagerly validate, decode and precompile the three closed
+    /// primary-projectile profiles and resolve one representative frame for
+    /// each. Called before sealing the memory pack.
+    pub fn preflight_live_projectiles(
+        &mut self,
+    ) -> Result<
+        BTreeMap<ClassicProjectileProfile, ClassicLiveProjectilePreparedProfile>,
+        ClassicLiveProjectileError,
+    > {
+        let mut prepared = BTreeMap::new();
+        for profile in ClassicProjectileProfile::ALL {
+            self.load_projectile_profile(profile)?;
+            let state = self
+                .projectile_states
+                .get(&profile)
+                .ok_or(ClassicLiveProjectileError::MissingPreparedProfile { profile })?;
+            prepared.insert(profile, state.prepared.clone());
+        }
+        for profile in ClassicProjectileProfile::ALL {
+            let _ = self.resolve_projectile_frame(
+                profile,
+                CLASSIC_PROBE_DOWN_DIRECTION,
+                CLASSIC_PROBE_FRAME,
+            )?;
+        }
+        Ok(prepared)
+    }
+
+    /// Lazily resolve one closed primary-projectile source frame, bounded by
+    /// the resolver's deterministic projectile frame cache. The decoded page
+    /// is shared (`Arc`) across every frame of the profile; no full-page PNG
+    /// decode or read happens per frame after the profile is loaded.
+    pub fn resolve_projectile_frame(
+        &mut self,
+        profile: ClassicProjectileProfile,
+        direction: u8,
+        frame: u32,
+    ) -> Result<Arc<ClassicLiveProjectileResolvedFrame>, ClassicLiveProjectileError> {
+        self.load_projectile_profile(profile)?;
+        let key = ClassicLiveProjectileVisualKey::new(profile, direction, frame);
+        if let Some(cached) = self.projectile_frames.get(&key) {
+            return Ok(cached.clone());
+        }
+        let resolved = {
+            let state = self
+                .projectile_states
+                .get(&profile)
+                .ok_or(ClassicLiveProjectileError::MissingPreparedProfile { profile })?;
+            if u32::from(direction) >= state.prepared.timing.directions {
+                return Err(ClassicLiveProjectileError::ResolvedFrameMismatch {
+                    profile,
+                    reason: format!("direction {direction} is out of range"),
+                });
+            }
+            if frame >= state.prepared.timing.frames_per_direction {
+                return Err(ClassicLiveProjectileError::ResolvedFrameMismatch {
+                    profile,
+                    reason: format!("frame {frame} is out of range"),
+                });
+            }
+            let source = state.sheet.frame_source(u32::from(direction), frame)?;
+            let center_offset = packed_frame_center(source.trim, source.frame_box)
+                .map_err(ClassicLiveProjectileError::Placement)?;
+            let resolved = ClassicLiveProjectileResolvedFrame {
+                profile,
+                direction,
+                frame,
+                source,
+                page_key: state.page_key.clone(),
+                page: state.page.clone(),
+                center_offset,
+            };
+            let _ = validate_resolved_projectile_frame_with_verifier(
+                &state.prepared,
+                direction,
+                frame,
+                &resolved,
+                &mut self.projectile_page_verifier,
+            )?;
+            Arc::new(resolved)
+        };
+        self.projectile_frames.insert(key, resolved.clone());
+        Ok(resolved)
     }
 
     /// Load/validate one accepted live profile and return its grounded source
@@ -1166,6 +1473,15 @@ impl<P: ClassicPackReader> ClassicFrameResolver<P> {
     pub fn preflight_live_scene(
         &mut self,
     ) -> Result<BTreeMap<ClassicLiveProfile, ClassicLiveAnimationMetadata>, ClassicSceneError> {
+        let (metadata, _projectiles) = self.preflight_live_scene_bundle()?;
+        Ok(metadata)
+    }
+
+    /// Eagerly preflight the closed actor profiles plus the three closed
+    /// primary-projectile profiles/pages before the memory pack is sealed.
+    pub fn preflight_live_scene_bundle(
+        &mut self,
+    ) -> Result<PreparedLiveSceneBundle, ClassicSceneError> {
         let mut metadata = BTreeMap::new();
         for profile in CLASSIC_LIVE_PREPARED_PROFILES {
             let entry = self.live_animation_metadata(profile)?;
@@ -1201,7 +1517,8 @@ impl<P: ClassicPackReader> ClassicFrameResolver<P> {
                 CLASSIC_PROBE_FRAME,
             )?;
         }
-        Ok(metadata)
+        let projectiles = self.preflight_live_projectiles()?;
+        Ok((metadata, projectiles))
     }
 }
 
@@ -1220,6 +1537,15 @@ impl<P: ClassicPackReader + Send + Sync> ClassicLiveFrameProvider for ClassicFra
         frame: u32,
     ) -> Result<Arc<ClassicLiveResolvedFrame>, ClassicSceneError> {
         ClassicFrameResolver::<P>::resolve_live_frame(self, profile, direction, frame)
+    }
+
+    fn resolve_live_projectile_frame(
+        &mut self,
+        profile: ClassicProjectileProfile,
+        direction: u8,
+        frame: u32,
+    ) -> Result<Arc<ClassicLiveProjectileResolvedFrame>, ClassicLiveProjectileError> {
+        ClassicFrameResolver::<P>::resolve_projectile_frame(self, profile, direction, frame)
     }
 }
 
@@ -1299,8 +1625,9 @@ fn live_gear_metadata(
 /// its previous value so the host can recover by supplying the correct bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClassicBrowserPackPhase {
-    /// The four provenance-hashed top-level manifests (`gear.json`,
-    /// `monsters.json`, `tiles.json`, `timings.json`) are pending/supplied.
+    /// The provenance-hashed top-level manifests are pending/supplied:
+    /// `gear.json`, `monsters.json`, `tiles.json`, `timings.json` and (for
+    /// the live scope only) `missiles.json`.
     TopLevelManifests,
     /// Retained root files derived from the top-level manifests
     /// (`gear/sorceress.json`, `sprites/monsters/fallen1.json` and the Blood
@@ -1316,41 +1643,6 @@ pub enum ClassicBrowserPackPhase {
     Ready,
 }
 
-/// Rust-driven staged asset plan for the bounded Classic probe scene on WASM
-/// or any host that wants to supply pack bytes without filesystem reads.
-///
-/// The host only ever sees typed [`PackRequest`] values derived by Rust:
-///
-/// 1. [`from_provenance_bytes`](Self::from_provenance_bytes) parses provenance
-///    and requests the four hashed top-level manifests.
-/// 2. Repeatedly call [`pending_requests`](Self::pending_requests); for every
-///    returned request fetch/read that exact relative path and call
-///    [`stage_file`](Self::stage_file) once with the bytes. After the current
-///    phase is fully staged the next `pending_requests` call parses the
-///    already-verified manifests strictly and derives the next retained
-///    requests (never a path supplied by JavaScript, never file enumeration
-///    and never a guessed tree). Stage/parse errors propagate as typed
-///    [`ClassicSceneError`] values with no placeholder fallback.
-/// 3. When `pending_requests` returns an empty list,
-///    [`finish`](Self::finish) validates the complete build from the staged
-///    bytes through a requested-path reader, and only then calls
-///    `MemoryClassicPack::seal()` and returns the [`PreparedClassicScene`].
-///    A failed `finish` (missing request, decode/gear/scene error) propagates
-///    the original typed error, returns no scene/pixels, leaves the plan
-///    unsealed (phase `Ready`, staged bytes and state unchanged for inspection
-///    and repeated failure) so the host can correct the upstream source and
-///    perform an explicit full [`reset`](Self::reset); re-supplying an
-///    already-staged path in place remains `DuplicateSource`. A supply/request
-///    after a successful seal is the typed `SourceAfterSeal` failure, and the
-///    resolver rejects any newly needed path with `SourceAfterSeal` instead of
-///    requesting ambient bytes.
-///
-/// The default budgets are [`MemoryPackLimits::default()`]: 4 MiB per file
-/// (`DEFAULT_MEMORY_MAX_FILE_BYTES`) and 16 MiB total
-/// (`DEFAULT_MEMORY_MAX_TOTAL_BYTES`) for this bounded probe scene. They are
-/// deliberately not a whole-game pack budget. The driver performs no network,
-/// filesystem, clock or simulation access; it holds only the immutable
-/// `MemoryClassicPack` plus resolved metadata.
 /// Scope of a [`ClassicBrowserPackPlan`].
 ///
 /// The probe scope preserves the reviewed static-probe request derivation
@@ -1366,6 +1658,33 @@ pub enum ClassicBrowserPackScope {
     Live,
 }
 
+/// Rust-driven staged asset plan for the bounded Classic scene on WASM or any
+/// host that supplies pack bytes without filesystem reads. The host only ever
+/// sees typed [`PackRequest`] values derived by Rust:
+///
+/// 1. [`ClassicBrowserPackPlan::from_provenance_bytes`] parses provenance and
+///    requests the hashed top-level manifests (four for the probe, plus
+///    `missiles.json` for the live scope).
+/// 2. Repeatedly call [`ClassicBrowserPackPlan::pending_requests`]; fetch or
+///    read every returned relative path exactly, then call
+///    [`ClassicBrowserPackPlan::stage_file`] once with its bytes. After the
+///    current phase is fully staged, the next request pass validates the
+///    already-supplied manifests and derives the next retained requests.
+///    Paths never come from JavaScript, enumeration or a guessed tree.
+///    Stage/parse errors return typed [`ClassicSceneError`] without fallback.
+/// 3. Once requests are exhausted, [`ClassicBrowserPackPlan::finish`] validates
+///    the bounded probe from the staged bytes, seals the memory pack and
+///    returns [`PreparedClassicScene`]. The bounded live-scene counterpart is
+///    [`ClassicBrowserPackPlan::finish_live`]. A failed finish propagates its
+///    error without returning pixels, leaves the staged state inspectable and
+///    requires [`ClassicBrowserPackPlan::reset`] before a corrected full retry.
+///    Re-supplying a staged path or changing source bytes is rejected; no
+///    ambient reads are introduced after a successful seal.
+///
+/// Default budgets come from [`MemoryPackLimits::default()`]: 4 MiB per file
+/// and 16 MiB total, not a whole-game budget. The staged pack holds only
+/// verified, immutable bytes and resolved metadata; no filesystem, network,
+/// clock or simulation access occurs here.
 pub struct ClassicBrowserPackPlan {
     pack: MemoryClassicPack,
     phase: ClassicBrowserPackPhase,
@@ -1382,8 +1701,9 @@ impl ClassicBrowserPackPlan {
     ///
     /// Equivalent to `from_provenance_bytes_with_limits(bytes,
     /// MemoryPackLimits::default())`; fails typed (`UnverifiedPack`, or
-    /// `MissingHash` when any of the four scene manifests is not hashed by
-    /// provenance).
+    /// `MissingHash` when any required scene manifest (the four probe
+    /// manifests for the probe scope, plus `missiles.json` for live) is not
+    /// hashed by provenance).
     pub fn from_provenance_bytes(provenance_bytes: &[u8]) -> Result<Self, ClassicSceneError> {
         Self::from_provenance_bytes_with_limits(provenance_bytes, MemoryPackLimits::default())
     }
@@ -1432,12 +1752,16 @@ impl ClassicBrowserPackPlan {
     ) -> Result<Self, ClassicSceneError> {
         let mut pack =
             MemoryClassicPack::from_provenance_bytes_with_limits(provenance_bytes, limits)?;
-        for path in [
+        let mut manifests = vec![
             GEAR_METADATA_PATH,
             MONSTERS_MANIFEST_PATH,
             TERRAIN_MANIFEST_PATH,
             TIMINGS_MANIFEST_PATH,
-        ] {
+        ];
+        if scope == ClassicBrowserPackScope::Live {
+            manifests.push(MISSILES_MANIFEST_PATH);
+        }
+        for path in manifests {
             let rel = AssetRelPath::parse(path)?;
             pack.require_manifest(&rel)?;
         }
@@ -1613,7 +1937,7 @@ impl ClassicBrowserPackPlan {
                 },
             )));
         }
-        let (metadata, floor) = {
+        let (metadata, floor, projectiles, seed) = {
             let requested: BTreeSet<AssetRelPath> = self
                 .pack
                 .requests()
@@ -1625,13 +1949,19 @@ impl ClassicBrowserPackPlan {
                 requested,
             };
             let mut resolver = ClassicFrameResolver::from_pack(reader);
-            let metadata = resolver.preflight_live_scene()?;
+            let (metadata, projectiles) = resolver.preflight_live_scene_bundle()?;
             let floor = resolver.build_live_floor()?;
-            (metadata, floor)
+            let seed = resolver.into_seed();
+            (metadata, floor, projectiles, seed)
         };
         self.pack.seal()?;
-        let provider = ClassicFrameResolver::from_pack(self.pack);
-        PreparedClassicLiveScene::new(Box::new(provider), floor, metadata)
+        let provider = ClassicFrameResolver::from_pack_with_seed(self.pack, seed);
+        PreparedClassicLiveScene::new_with_projectiles(
+            Box::new(provider),
+            floor,
+            metadata,
+            projectiles,
+        )
     }
 
     /// Explicitly discard the entire current plan and start over from
@@ -1647,7 +1977,8 @@ impl ClassicBrowserPackPlan {
     /// On any validation or provenance-mismatch error the active plan is left
     /// completely untouched and the typed error is returned. On success the
     /// plan is `TopLevelManifests`, unsealed, holds zero staged bytes and
-    /// requests exactly the four hashed top-level manifests again; previously
+    /// requests exactly the scope's hashed top-level manifests again
+    /// (four for probe, five including `missiles.json` for live); previously
     /// retained-only paths must be rediscovered through the normal
     /// manifest -> retained -> leaf sequence before they can be staged, and no
     /// prior image/scene state survives. Valid reset is idempotent.
@@ -1902,6 +2233,44 @@ impl ClassicBrowserPackPlan {
             }
         }
 
+        // Closed primary opening projectile bodies: strict `missiles.json`
+        // parsing, exact token/path/layout/fps/blend/policy validation and
+        // exact retained page request derivation (never a JS-supplied path).
+        let missiles_bytes = self.read_manifest(MISSILES_MANIFEST_PATH)?;
+        let missiles_value = d2s_classic_assets::terrain::parse_strict_json_bytes(
+            &missiles_bytes,
+            MISSILES_MANIFEST_PATH,
+        )?;
+        let missiles = MissileManifest::from_value(&missiles_value)
+            .map_err(ClassicLiveProjectileError::from)?;
+        for profile in ClassicProjectileProfile::ALL {
+            let sheet = missiles.sheet(profile.asset_token()).ok_or_else(|| {
+                ClassicLiveProjectileError::ManifestProfile {
+                    profile,
+                    reason: format!(
+                        "missiles.json lacks exact closed token {}",
+                        profile.asset_token()
+                    ),
+                }
+            })?;
+            let page_size = expected_primary_page_size(profile)?;
+            let page_path = AssetRelPath::parse(profile.asset_path())?;
+            let placeholder_key = ClassicProjectilePageKey {
+                profile,
+                asset_path: page_path.clone(),
+                png_sha256: [0u8; 32],
+                rgba8_sha256: [0u8; 32],
+                width: page_size.width,
+                height: page_size.height,
+            };
+            // Validates exact token/path, pinned layout/loop/fps/additive
+            // blend, empty events, no class-restricted alias, no unknown
+            // fields and the pinned deferred-effect metadata before seal.
+            let _prepared =
+                ClassicLiveProjectilePreparedProfile::from_sheet(profile, sheet, placeholder_key)?;
+            paths.insert(page_path);
+        }
+
         for path in &paths {
             self.pack.provenance().ensure_retained(path)?;
         }
@@ -2080,9 +2449,9 @@ where
     P: ClassicPackReader + Send + Sync + 'static,
 {
     let mut resolver = ClassicFrameResolver::from_pack(pack);
-    let metadata = resolver.preflight_live_scene()?;
+    let (metadata, projectiles) = resolver.preflight_live_scene_bundle()?;
     let floor = resolver.build_live_floor()?;
-    PreparedClassicLiveScene::new(Box::new(resolver), floor, metadata)
+    PreparedClassicLiveScene::new_with_projectiles(Box::new(resolver), floor, metadata, projectiles)
 }
 
 // WASM compile-time contract: the explicit memory reader and browser plan are

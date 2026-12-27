@@ -11,7 +11,7 @@
 //! grounded projection are rejected typed and never become Normal actors.
 //!
 //! Animation is transported as the typed client [`ClientAnimation`] availability
-//! contract (frame protocol v4):
+//! contract (frame protocol v5):
 //! - the hero has no authoritative animation timeline and reports
 //!   `ProjectionField::Unavailable(AnimationStateNotModelled)`, mapped honestly to
 //!   `ClientAnimation::Unavailable(AnimationUnavailable::HeroAnimationNotModelled)`;
@@ -32,6 +32,19 @@
 //!   applied and no attack-start serial is invented. Genuine source/timing
 //!   incompatibilities remain typed errors rather than fabricated visuals.
 //!
+//! Live authoritative Normal-world projectiles are mapped through the shared
+//! read-only [`crate::projectile_projection`] datum boundary from exact
+//! `NormalCombatWorld::view()` objects (raw position/facing, closed semantic
+//! appearance and `DomainEntityId::Projectile` key) into presentation entities
+//! carrying `ClientAnimation::TimedProjectile(ClientTimedProjectileState)`:
+//! closed opening skill, exact raw `Turn` direction, exact absolute source
+//! clock (authoritative tick times 1,000 units at 30,000 units/second), initial
+//! rule lifetime and completed post-tick elapsed age. Projectiles are never
+//! inferred from counts, never aliased with a `FoeId`, and never given a
+//! fabricated monster/hero appearance or animation clip. Speed/damage/radius/
+//! hits/chill/timer/residuals stay host-side read-only observations on the
+//! staged boundary, not renderer control.
+//!
 //! Caller-supplied legitimate typed semantic clip facts keyed by the exact
 //! authoritative hero [`DomainEntityKey`] become `ClientAnimation::Known(...)`
 //! only after their fields are validated. Actor animation is authoritative-derived
@@ -45,9 +58,10 @@
 //! zero half health) and are cloned into the actor boundary, but they are not
 //! emitted as live presentation entities: the client adapter retires their key
 //! (tombstoning the presentation slot, never reusing it) with no invented death
-//! animation. Projectiles and gems present in the authoritative world are counted
-//! in the actor boundary but are not projected yet; this is an explicitly staged
-//! fixture boundary, not a complete world visual pipeline.
+//! animation. Live projectiles are projected as typed `TimedProjectile`
+//! entities; gems present in the authoritative world remain counted only in the
+//! actor boundary. This is an explicitly staged fixture boundary, not a complete
+//! world visual pipeline or Classic projectile renderer claim.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -55,9 +69,9 @@ use std::fmt;
 use d2s_client_api::{
     AnimState, AnimationUnavailable, Appearance, CANONICAL_TICK_DURATION, CardOfferUi,
     ClientAnimation, ClientTimedAttackState, Facing, FacingError, FixedCoord, GenerationId, HudUi,
-    LevelUpUi, Position, ProjectedEntity, ReadOnlyProjectionView, SessionId, Tick, TickDuration,
-    TimedAttackError, TimedAttackFrameRate, TimedAttackMode, UiSchemaError, UiScreen, UiSnapshot,
-    UiTextId, VisualId,
+    LevelUpUi, MAX_TIMED_PROJECTILE_CLOCK_UNITS, Position, ProjectedEntity, ReadOnlyProjectionView,
+    SessionId, Tick, TickDuration, TimedAttackError, TimedAttackFrameRate, TimedAttackMode,
+    TimedProjectileError, UiSchemaError, UiScreen, UiSnapshot, UiTextId, VisualId,
 };
 use d2s_sim::game::{
     GameModeKind, NormalFixtureOpening, NormalProfileIdentity, NormalUnsupportedMechanism,
@@ -74,6 +88,12 @@ use d2s_sim::projection::{
 use d2s_sim::{
     AnimationProjection, DomainEntityId, DomainEntityKey, EntityProjectionInput,
     FoeProjectionInput, GameView, OpeningSkill, ProjectionField, ProjectionUnavailable,
+    TIME_UNITS_PER_TICK,
+};
+
+use crate::projectile_projection::{
+    NormalProjectileBoundary, NormalProjectileBoundaryItem, NormalProjectileProjectionError,
+    project_normal_world_view, timed_projectile_state,
 };
 
 /// Human-readable scope statement carried by [`NormalInspection`]. This is a
@@ -244,6 +264,24 @@ pub enum NormalProjectionError {
         reason: ProjectionUnavailable,
     },
     UiSchema(UiSchemaError),
+    /// The shared read-only Normal projectile datum mapping rejected an
+    /// authoritative projectile view (identity/element/lifetime/facing/etc.).
+    ProjectileProjection(NormalProjectileProjectionError),
+    /// The staged fixture's authoritative view snapshot and the exact
+    /// `NormalCombatWorld::view()` projectile set disagree; no actor/projectile
+    /// view matching is weakened to counts.
+    ProjectileViewMismatch,
+    /// A mapped authoritative projectile's exact timing could not be
+    /// represented by the strict client timed-projectile contract.
+    InvalidProjectileAnimation {
+        key: DomainEntityKey,
+        error: TimedProjectileError,
+    },
+    /// The authoritative absolute clock (tick times 1,000 units) overflows the
+    /// bounded safe clock domain; no clock is clamped or invented.
+    ProjectileClockOutOfRange {
+        tick: u64,
+    },
 }
 
 impl fmt::Display for NormalProjectionError {
@@ -332,11 +370,29 @@ impl fmt::Display for NormalProjectionError {
                 write!(f, "UI field `{field}` unavailable: {reason}")
             }
             Self::UiSchema(error) => write!(f, "{error}"),
+            Self::ProjectileProjection(error) => write!(f, "{error}"),
+            Self::ProjectileViewMismatch => f.write_str(
+                "staged fixture projectile snapshot disagrees with exact NormalCombatWorld::view() projectiles",
+            ),
+            Self::InvalidProjectileAnimation { key, error } => write!(
+                f,
+                "authoritative projectile {key:?} timing is not representable: {error}"
+            ),
+            Self::ProjectileClockOutOfRange { tick } => write!(
+                f,
+                "authoritative tick {tick} absolute clock exceeds the bounded projectile clock domain"
+            ),
         }
     }
 }
 
 impl std::error::Error for NormalProjectionError {}
+
+impl From<NormalProjectileProjectionError> for NormalProjectionError {
+    fn from(error: NormalProjectileProjectionError) -> Self {
+        Self::ProjectileProjection(error)
+    }
+}
 
 /// Exact preserved authoritative attack timing for one Normal actor in verified
 /// `Attack` mode. `frame`/`frames_per_direction`/`event_fired`/`attack` mirror
@@ -344,7 +400,7 @@ impl std::error::Error for NormalProjectionError {}
 /// and action clock come from the public read-only `MonsterDefinition` timing
 /// and `NormalWorldActorView` at this tick (source time is 30,000 units per
 /// second). These are the same exact facts carried losslessly by frame protocol
-/// v4 `ClientAnimation::TimedAttack`; this sidecar boundary remains available
+/// v5 `ClientAnimation::TimedAttack`; this sidecar boundary remains available
 /// for host inspection and is never a rounded `AnimState`. Protocol/host
 /// presentation availability only — not live Classic attack rendering
 /// acceptance.
@@ -406,18 +462,25 @@ pub struct NormalActorBoundaryActor {
 
 /// Grounded boundary for an active bounded Normal staged-fixture world. Actors
 /// are cloned in authoritative ascending `MonsterId` order with the explicit
-/// fixture marker. Authoritative projectiles and gems are counted so their
-/// presence is not hidden, but they are intentionally NOT projected by this
-/// actor-only host stage: this is not a claim of a complete world visual
-/// pipeline.
+/// fixture marker. Authoritative live projectiles are cloned through the shared
+/// read-only projectile datum boundary in ascending generation-scoped
+/// `DomainEntityId::Projectile` key order and projected as typed
+/// `TimedProjectile` presentation entities; gems remain counted only. This is
+/// an explicit staged fixture boundary, not a complete world visual pipeline.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NormalStagedActorBoundary {
     pub scenario: NormalWorldScenarioKind,
     pub staged_fixture: bool,
     pub opening: NormalFixtureOpening,
     pub actors: Vec<NormalActorBoundaryActor>,
+    /// Live authoritative projectiles mapped from exact
+    /// `NormalCombatWorld::view()` objects in ascending generation-scoped
+    /// domain key order. Each entry carries its exact raw position/facing,
+    /// closed semantic appearance, timing datum and read-only host-side
+    /// speed/damage/radius/hits/chill/timer/residual observations.
+    pub projectiles: Vec<NormalProjectileBoundaryItem>,
     /// Authoritative live projectile count in the world view at this tick;
-    /// projectiles are not yet projected as presentation entities.
+    /// equals `projectiles.len()`.
     pub world_projectile_count: usize,
     /// Authoritative live XP gem count in the world view at this tick; gems are
     /// not yet projected as presentation entities.
@@ -611,6 +674,7 @@ pub fn inspect_view(view: &GameView<'_>) -> Result<NormalInspection, NormalProje
             .iter()
             .filter(|actor| actor.alive)
             .map(|actor| actor.key)
+            .chain(staged.projectiles.iter().map(|projectile| projectile.key))
             .collect(),
     };
     for (key, _) in &entity_views {
@@ -717,6 +781,15 @@ impl<'a> NormalProjectionView<'a> {
         self.actors.clone()
     }
 
+    /// Mapped live authoritative projectiles in ascending generation-scoped
+    /// domain key order, or an empty slice when no bounded world is active.
+    pub fn projectiles(&self) -> &[NormalProjectileBoundaryItem] {
+        match &self.actors {
+            NormalActorBoundary::NoActiveWorld => &[],
+            NormalActorBoundary::StagedFixture(staged) => &staged.projectiles,
+        }
+    }
+
     /// The authoritative read-only source view this projection borrows from.
     pub fn source_view(&self) -> &GameView<'_> {
         &self.view
@@ -740,6 +813,44 @@ impl ReadOnlyProjectionView for NormalProjectionView<'_> {
     // default empty repeatable visitor is intentional (no invented events).
 }
 
+/// Exact authoritative absolute source clock for one tick in the explicit
+/// 30,000 units/second domain (`tick * 1,000`), rejected rather than clamped if
+/// it exceeds the bounded safe integer clock domain.
+pub(crate) fn absolute_clock_units_for_tick(tick_raw: u64) -> Result<i64, NormalProjectionError> {
+    let ticks = i64::try_from(tick_raw)
+        .map_err(|_| NormalProjectionError::ProjectileClockOutOfRange { tick: tick_raw })?;
+    let units = ticks
+        .checked_mul(TIME_UNITS_PER_TICK)
+        .ok_or(NormalProjectionError::ProjectileClockOutOfRange { tick: tick_raw })?;
+    if !(0..=MAX_TIMED_PROJECTILE_CLOCK_UNITS).contains(&units) {
+        return Err(NormalProjectionError::ProjectileClockOutOfRange { tick: tick_raw });
+    }
+    Ok(units)
+}
+
+/// Build the canonical projected entity for one authoritative mapped projectile
+/// at `tick`: exact raw position/facing, closed semantic projectile appearance
+/// (never hero/monster) and strict frame protocol v5 `TimedProjectile` timing.
+pub(crate) fn projectile_projected_entity(
+    item: &NormalProjectileBoundaryItem,
+    tick: d2s_sim::Tick,
+) -> Result<ProjectedEntity, NormalProjectionError> {
+    let absolute_clock_units = absolute_clock_units_for_tick(tick.get())?;
+    let state = timed_projectile_state(item, absolute_clock_units).map_err(|error| {
+        NormalProjectionError::InvalidProjectileAnimation {
+            key: item.key,
+            error,
+        }
+    })?;
+    Ok(ProjectedEntity {
+        visual: item.appearance.semantic_visual_id(),
+        variant: item.appearance.variant(),
+        position: item.position,
+        facing: item.facing,
+        animation: ClientAnimation::TimedProjectile(state),
+    })
+}
+
 fn collect_entity_views(
     view: &GameView<'_>,
     facts: Option<&NormalAnimationFacts>,
@@ -758,9 +869,11 @@ fn collect_entity_views(
     }
     let fixture = view.normal_staged_fixture();
     let combat_world = view.normal_world();
+    let sim_generation = view.generation_id();
+    let tick = view.tick();
     let mut raw_inputs = Vec::new();
     view.visit_entity_projections(&mut |key, input| raw_inputs.push((key, input)));
-    let expected_generation = view.generation_id().get();
+    let expected_generation = sim_generation.get();
     let mut entities: BTreeMap<DomainEntityKey, NormalEntityView> = BTreeMap::new();
     let mut seen_keys: BTreeSet<DomainEntityKey> = BTreeSet::new();
     let mut actor_entries: Vec<NormalActorBoundaryActor> = Vec::new();
@@ -803,6 +916,52 @@ fn collect_entity_views(
             }
         }
     }
+    // Exact authoritative projectile projection from `NormalCombatWorld::view()`
+    // objects through the shared read-only datum boundary. The staged fixture
+    // snapshot must agree with the exact combat-world projectile view; counts
+    // alone are never accepted in place of exact identity/values.
+    let mut projectile_items: Vec<NormalProjectileBoundaryItem> = Vec::new();
+    match combat_world {
+        Some(world) => {
+            let world_view = world.view();
+            if let Some(fixture) = &fixture
+                && fixture.world.projectiles != world_view.projectiles
+            {
+                return Err(NormalProjectionError::ProjectileViewMismatch);
+            }
+            let boundary = project_normal_world_view(sim_generation, world.rules(), &world_view)
+                .map_err(NormalProjectionError::ProjectileProjection)?;
+            projectile_items = match boundary {
+                NormalProjectileBoundary::Active(active) => active.projectiles,
+                NormalProjectileBoundary::NoActiveWorld => Vec::new(),
+            };
+        }
+        None => {
+            if fixture.is_some() {
+                return Err(NormalProjectionError::ProjectileViewMismatch);
+            }
+        }
+    }
+    let mut projectile_keys: BTreeSet<DomainEntityKey> = BTreeSet::new();
+    for item in &projectile_items {
+        let expected_key =
+            DomainEntityKey::new(sim_generation, DomainEntityId::Projectile(item.id));
+        if item.key != expected_key || item.key.generation() != sim_generation {
+            return Err(NormalProjectionError::EntityKeyMismatch { key: item.key });
+        }
+        if !seen_keys.insert(item.key) || !projectile_keys.insert(item.key) {
+            return Err(NormalProjectionError::DuplicateEntityKey { key: item.key });
+        }
+        let projected = projectile_projected_entity(item, tick)?;
+        let entity = NormalEntityView {
+            key: item.key,
+            position: projected.position,
+            facing: projected.facing,
+            appearance: d2s_client_api::Appearance::new(projected.visual, projected.variant),
+            animation: projected.animation,
+        };
+        entities.insert(item.key, entity);
+    }
     let actors = match fixture {
         Some(fixture) => {
             if actor_entries.len() != fixture.world.actors.len() {
@@ -820,12 +979,14 @@ fn collect_entity_views(
                     });
                 }
             }
+            let world_projectile_count = projectile_items.len();
             NormalActorBoundary::StagedFixture(NormalStagedActorBoundary {
                 scenario: fixture.scenario,
                 staged_fixture: fixture.staged_fixture,
                 opening: fixture.opening,
                 actors: actor_entries,
-                world_projectile_count: fixture.world.projectiles.len(),
+                projectiles: projectile_items,
+                world_projectile_count,
                 world_gem_count: fixture.world.gems.len(),
             })
         }
@@ -838,7 +999,9 @@ fn collect_entity_views(
     };
     if let Some(facts) = facts {
         for &key in facts.states.keys() {
-            if key.domain() != DomainEntityId::Hero && seen_keys.contains(&key) {
+            if key.domain() != DomainEntityId::Hero
+                && (seen_keys.contains(&key) || projectile_keys.contains(&key))
+            {
                 return Err(NormalProjectionError::AnimationFactsForActor { key });
             }
             if !entities.contains_key(&key) {
@@ -943,7 +1106,7 @@ fn convert_actor(
             }
             // Preserve the exact verified source timing (definition fps/event
             // frame and read-only world action clock) and carry it losslessly as
-            // the frame protocol v4 source-timed attack variant.
+            // the frame protocol v5 source-timed attack variant.
             let timing = actor_attack_timing(
                 combat_world,
                 key,
@@ -1031,7 +1194,7 @@ fn actor_attack_timing(
 }
 
 /// Map exact preserved authoritative attack timing into the strictly validated
-/// client frame protocol v4 timed-attack state. No timing is rounded, clamped
+/// client frame protocol v5 timed-attack state. No timing is rounded, clamped
 /// or inferred: genuine incompatibilities are typed errors.
 fn map_actor_attack_animation(
     key: DomainEntityKey,

@@ -33,7 +33,10 @@ use d2s_bevy::{
     ClassicLiveSceneProfile, ClassicLiveSceneSystems, PreparedClassicLiveScene,
 };
 
-use crate::normal_runtime::{NormalInputQueue, NormalRuntime, NormalRuntimeError, NormalUiModel};
+use crate::normal_runtime::{
+    NormalInputQueue, NormalRuntime, NormalRuntimeError, NormalUiModel,
+    normal_projectile_appearance,
+};
 
 /// Named ordered system sets for the browser Normal app pipeline.
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -168,8 +171,12 @@ fn build_normal_app_with_plugins(
     input_queue: NormalInputQueue,
     headless: bool,
 ) -> Result<App, NormalStartupError> {
-    let plugin =
-        ClassicLiveScenePlugin::new(prepared, profile).map_err(NormalStartupError::ClassicLive)?;
+    let plugin = ClassicLiveScenePlugin::new_with_projectiles(
+        prepared,
+        profile,
+        normal_projectile_appearance(),
+    )
+    .map_err(NormalStartupError::ClassicLive)?;
     let frame_source = runtime
         .take_presentation_frame_source()
         .map_err(NormalStartupError::Normal)?;
@@ -386,10 +393,17 @@ mod tests {
             }
         }
         assert_eq!(batches, 3);
-        let manifests: Vec<&str> = requests.iter().take(4).map(String::as_str).collect();
+        assert_eq!(requests.len(), 30);
+        let manifests: Vec<&str> = requests.iter().take(5).map(String::as_str).collect();
         assert_eq!(
             manifests,
-            vec!["gear.json", "monsters.json", "tiles.json", "timings.json"]
+            vec![
+                "gear.json",
+                "missiles.json",
+                "monsters.json",
+                "tiles.json",
+                "timings.json"
+            ]
         );
         assert!(
             requests
@@ -401,6 +415,16 @@ mod tests {
                 .iter()
                 .any(|path| path == "sprites/monsters/fallen1-A2.png")
         );
+        for page in [
+            "sprites/missiles/firebolt.png",
+            "sprites/missiles/chargedbolt.png",
+            "sprites/missiles/icebolt.png",
+        ] {
+            assert!(
+                requests.iter().any(|path| path == page),
+                "live plan requests closed projectile page {page}"
+            );
+        }
         let nu_bins = requests
             .iter()
             .filter(|path| {
@@ -640,6 +664,7 @@ mod tests {
         let full = shape_provenance(
             &[
                 ("gear.json", b"{}"),
+                ("missiles.json", b"{}"),
                 ("monsters.json", b"{}"),
                 ("tiles.json", b"{}"),
                 ("timings.json", b"{}"),
@@ -677,7 +702,7 @@ mod tests {
         let mut plan = ClassicBrowserPackPlan::from_live_provenance_bytes(&full)
             .expect("valid-shape live plan initializes");
         let pending = plan.pending_requests().expect("initial manifest requests");
-        assert_eq!(pending.len(), 4);
+        assert_eq!(pending.len(), 5);
         assert!(pending.iter().all(|r| matches!(
             crate::protocol::expected_mime_for_asset_path(r.path.as_str()),
             Ok(crate::protocol::ExpectedMime::Json)
