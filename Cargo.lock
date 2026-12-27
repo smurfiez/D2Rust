@@ -2426,7 +2426,13 @@ dependencies = [
 name = "d2s-desktop"
 version = "0.0.0"
 dependencies = [
+ "bevy",
  "d2s-bevy",
+ "d2s-classic-assets",
+ "d2s-client-api",
+ "d2s-content",
+ "d2s-host",
+ "d2s-sim",
 ]
 
 [[package]]
