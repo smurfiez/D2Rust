@@ -6,10 +6,18 @@ gate for the D2Rust Classic WASM shell:
 - `build.sh` — builds `d2s-web` for `wasm32-unknown-unknown`, runs pinned
   `wasm-bindgen`, runs pinned `wasm-opt -Oz` **after** bindgen, and publishes a
   separate, fixed static directory at `artifacts/pages/` (ignored by git).
+- `publish.mjs` — bundle-atomic publication with rollback: validates the
+  complete staged bundle, swaps the complete directory into `artifacts/pages`,
+  re-runs the full gate on the published directory, installs the size report
+  atomically, and restores the previous pages and report on any failure before
+  commit.
 - `check-size.mjs` — fail-closed static-file budget and entry-point checker
-  for that directory (Node built-ins only, no dependencies).
+  for that directory (Node built-ins only, no dependencies), with
+  identity-revalidated / descriptor-relative traversal and bounded executable
+  import/wasm-reference extraction.
 - `check-size.test.mjs`, `build.test.mjs` — `node:test` suites covering the
-  budget gate, negative safety controls and the build script's publish logic.
+  budget gate, entry-reference validation, traversal/root-swap regressions,
+  publication/report rollback and negative safety controls.
 
 ## Scope and non-goals
 
@@ -101,17 +109,60 @@ arrays (no `eval`, no string-split command construction). It performs:
    failure aborts the build with the previously published output untouched.
 7. **Staged allowlist and gate:** staged entries must be top-level regular
    files from `{index.html, d2s_web.js, d2s_web_bg.wasm, d2s_web.d.ts,
-   d2s_web_bg.wasm.d.ts}` with the three core files non-empty.
-   `check-size.mjs` runs on the stage before anything is published.
-8. **Atomic publish:** each staged file is moved with `rename(2)` (same
-   `artifacts/` filesystem) into `artifacts/pages/`. There is no `rm -rf` of
-   `artifacts/`, `artifacts/pages/` or any arbitrary directory. An unexpected
-   leftover in `artifacts/pages/` (for example a stale file or symlink) makes
-   the build fail and asks for manual removal; the build never purges it.
-9. **Final gate and diagnostic report:** `check-size.mjs` re-runs on
-   `artifacts/pages/` and atomically writes
-   `artifacts/cloudflare-pages-size-report.json` (outside the scanned root,
-   ignored, never committed; contains relative paths and hashes only).
+   d2s_web_bg.wasm.d.ts}` with the three core files non-empty (staging
+   directory mode set to 0755). `check-size.mjs` runs on the stage before
+   anything is published; `publish.mjs` validates the complete staged bundle
+   again before publication.
+8. **Bundle-atomic publish with rollback (`publish.mjs`):** the complete
+   previous `artifacts/pages` directory (if any) is renamed to an owned backup
+   `.pages-prev.<pid>-<rand>`, then the complete staged directory is renamed
+   into `artifacts/pages` (same `artifacts/` filesystem). There is no per-file
+   publication into `artifacts/pages` and no `rm -rf` of `artifacts/`,
+   `artifacts/pages/` or any arbitrary directory. An unexpected leftover in
+   `artifacts/pages/` (for example a stale file, symlink or non-regular entry)
+   makes the build fail and asks for manual removal; the build never purges
+   it.
+9. **Final gate and diagnostic report:** the full checker re-runs on the
+   published `artifacts/pages/` directory. Only after that gate passes is the
+   report JSON written to an owned temp file in `artifacts/` and atomically
+   renamed to `artifacts/cloudflare-pages-size-report.json` (outside the
+   scanned root, ignored, never committed). The previous report (if any) is
+   moved to an owned backup before the rename and restored on failure. Any
+   error before commit (stage/final gate failure, report destination
+   symlink/directory/race rejection, report write/rename/verification
+   failure, or injected late failure) rolls back both `artifacts/pages` and
+   the report to the previous complete state (or to previous absence on a
+   first build). After commit, owned old-page/report backups are removed with
+   guarded, allowlist-only deletion.
+
+### Publication and rollback semantics
+
+- The prior published directory and report are never modified before the
+  staged bundle is fully validated and the report destination is checked.
+- A report destination that is a symlink or non-regular entry is rejected
+  before any `artifacts/pages` rename, so a changed new bundle cannot disturb
+  the prior publication or the symlink target.
+- After the new complete directory is renamed into `artifacts/pages`, the
+  final gate re-hashes the published files and produces the final report
+  content. If anything later fails (including installing/verifying the report
+  or an error raised immediately after report installation), the installed
+  report is removed by recorded identity, the old report is restored from its
+  backup, the failed new bundle is moved back to its owned stage path (or an
+  owned rollback directory if that path is occupied), and the old pages
+  directory is renamed back to `artifacts/pages`. On a first build the failed
+  publication is rolled back to absence.
+- Report precheck and late hooks are re-validated before installing the
+  report; `rename(2)` never follows a final-component symlink, so a symlink
+  swapped in at the last instant cannot redirect report bytes outside
+  `artifacts/`; the target is verified after install by identity/content hash.
+- Rename swap requires `artifacts/` and the stage/backup paths to remain on
+  one filesystem (they are subdirectories of `<repo>/artifacts/`). There is a
+  short window between the old-pages rename and the new-pages rename where
+  `artifacts/pages` does not exist; this is not a sync-free atomic commit of
+  both directory and report across crashes. A hard kill/power loss in that
+  window can leave owned `.pages-stage.*`/`.pages-prev.*` directories (never
+  mixed file contents); recovery is manual/rerun, not journaled. See the
+  concurrency notes below for the stable-tree assumption.
 
 ### Validation integration point (parent-owned)
 
@@ -154,33 +205,64 @@ node tools/cloudflare-pages/check-size.mjs \
   is recursively counted, including unknown extensions, nested files and
   declarative `.d.ts` output. Nothing in the intended output is skipped.
 - **Fail-closed filesystem handling:** `--root` must exist, be a real
-  directory (not a symlink) and not be a filesystem root. Entries are read
-  with `readdir(..., withFileTypes: true, encoding: "buffer")` and `lstat`.
-  Symbolic links (file or directory, including escapes outside the root) are
-  rejected, never followed. Non-regular entries (FIFO, socket, device),
-  unreadable directories/files, entries whose name contains a path separator
-  or NUL, directory cycles and nesting deeper than 64 levels are rejected.
-  Files are opened with `O_NOFOLLOW` and re-verified with `fstat`. Oversized
-  files are rejected from `fstat` alone and never read (safe for sparse files).
-  Any failure exits non-zero with a typed error code, the relative filename
-  (JSON-quoted/escaped for human output; raw-byte non-UTF8 names are rendered
-  with `\xNN` escapes and counted in `nonUtf8FileNameCount`) and exact bytes
-  where one exists. Filesystem error messages are reduced to error codes so
-  absolute host paths are not echoed.
-- **Entry-point content checks (not just names):**
-  - `index.html` must be a non-empty regular file at the root containing the
-    normal static glue reference `./d2s_web.js`.
-  - `d2s_web.js` must be a non-empty regular file at the root and must
-    reference a corresponding `*_bg.wasm` module; every referenced module
-    name must exist at the root and be non-empty.
+  directory (not a symlink) and not be a filesystem root; its device:inode
+  identity is recorded by `validateRoot`. `checkStaticDirectory` revalidates
+  that identity before scanning, opens the root with
+  `O_RDONLY|O_DIRECTORY|O_NOFOLLOW`, compares the opened descriptor identity
+  with the recorded identity, and revalidates the original root pathname
+  identity again after scanning. A root renamed/replaced by a symlink or a
+  different real directory between validation and scanning, or during
+  scanning, fails with `ERR_ROOT_CHANGED` and never reports outside files as
+  within the limit. Entries are read with `readdir(..., withFileTypes: true,
+  encoding: "buffer")` and `lstat`. Symbolic links (file or directory,
+  including escapes outside the root) are rejected, never followed.
+  Non-regular entries (FIFO, socket, device), unreadable directories/files,
+  entries whose name contains a path separator or NUL, directory cycles and
+  nesting deeper than 64 levels are rejected. Files are opened with
+  `O_NOFOLLOW`, the opened descriptor identity is compared with the directory
+  entry identity, and the descriptor's identity/size/mtimeNs/ctimeNs is
+  checked again after hashing; an observed change fails with
+  `ERR_FILE_CHANGED` and discards the hash. Oversized files are rejected from
+  `fstat` alone and never read (safe for sparse files). Any failure exits
+  non-zero with a typed error code, the relative filename (JSON-quoted/escaped
+  for human output; raw-byte non-UTF8 names are rendered with `\xNN` escapes
+  and counted in `nonUtf8FileNameCount`) and exact bytes where one exists.
+  Filesystem error messages are reduced to error codes so absolute host paths
+  are not echoed.
+- **Entry-point content checks (not just names or substrings):**
+  - `index.html` must be a non-empty regular file at the root. A bounded
+    tokenizer validates executable script elements only: HTML comments are
+    removed; every `<script>` must have an allowed executable JS/module type
+    and no `src` (or exactly `./d2s_web.js`); inline scripts are tokenized
+    (comments/strings/template literals/regex literals distinguished) and all
+    module specifiers (static import, side-effect import, export-from,
+    dynamic literal import) must be exactly `./d2s_web.js`. A
+    `./d2s_web.js` occurrence only in an HTML/JS comment or unrelated string
+    is not an executable import and fails; non-literal dynamic imports are
+    rejected as unverifiable; at least one executable entry reference is
+    required.
+  - `d2s_web.js` must be a non-empty regular file at the root. The same
+    bounded tokenizer collects executable string/template literals containing
+    `.wasm` (comments and regex literals are ignored). Every such literal must
+    be a plain relative/root specifier resolving to exactly root
+    `d2s_web_bg.wasm`; subdirectories (`sub/d2s_web_bg.wasm`), decoys
+    (`decoy_bg.wasm`), conflicting multiple references, `..`, query/hash,
+    percent-encoding, backslashes and foreign origins are rejected. At least
+    one executable `new URL("d2s_web_bg.wasm", import.meta.url)` (or
+    `./`/root-slash equivalent resolving to the same root path) is required;
+    a string mention alone or a decoy module does not satisfy it.
   - `d2s_web_bg.wasm` must be a non-empty regular file whose first 8 bytes are
     the WebAssembly magic and version `00 61 73 6d 01 00 00 00`. Every
-    `.wasm` file in the output (including any future split static module) is
-    checked for the same real header, so a text file renamed to `.wasm` fails.
+    `.wasm` file in the output (including any additional static wasm module)
+    is checked for the same real header, so a text file renamed to `.wasm`
+    fails.
   - A directory with a required entry's name is rejected as missing.
+  - This is a bounded static structure audit for the pinned static entry
+    shape, not a general HTML/JavaScript parser or interpreter.
 - **No code execution:** the checker never executes, imports or
   JavaScript-evaluates downloaded/scanned HTML, JS or wasm. It only reads
-  bytes and hashes them.
+  bytes, hashes them and statically tokenizes the entry HTML/JS references
+  described below with its bounded lexer.
 - **Exit codes:** `0` all checks passed; `1` scan/budget/entry violation
   (report may still be written with `withinLimit: false`); `2` invalid
   arguments, missing/unsafe root or invalid/unwritable `--json` destination.
@@ -188,8 +270,11 @@ node tools/cloudflare-pages/check-size.mjs \
   parent + `rename(2)`) and must be outside the scanned root; an existing
   symlink/directory target is rejected. Schema:
   `schema`, `limitBytes`, `maxFileCount`, `budgetBasis: "uncompressed_file_bytes"`,
-  `withinLimit` (true only when every check actually passed),
-  `fileCount`, `nonUtf8FileNameCount`, `totalBytes`, `largestFile`,
+  `withinLimit` (true only when every check actually passed and the root
+  identity was revalidated at the end), `traversalMode`
+  (`"descriptor-relative"` or `"revalidated-path"`),
+  `rootIdentityRevalidated`, `fileCount`, `nonUtf8FileNameCount`,
+  `totalBytes`, `largestFile`,
   `files: [{relativePath, bytes, sha256}]` sorted by relative name,
   `entryPoints`, `wasmOptVersion` (optional diagnostic string supplied by the
   build; no timestamp, no effect on RNG/simulation), `violations`, `warnings`.
@@ -197,6 +282,53 @@ node tools/cloudflare-pages/check-size.mjs \
   limit/version constants — no absolute workspace paths, hostname, cwd,
   environment values or private pack provenance strings. Human output prints
   every file's sorted relative name, exact byte count and SHA-256.
+
+## Concurrency and traversal assumptions
+
+- **Descriptor-relative traversal where available:** after opening the root
+  descriptor, the checker probes `/proc/self/fd/<fd>` (Linux) and then
+  `/dev/fd/<fd>` by comparing the probe path's stat identity with the opened
+  fd and listing it with `readdir`. If the probe succeeds, every directory
+  listing, child `lstat`, directory open and file open is performed through
+  that descriptor path with `O_NOFOLLOW` on the final component, and child
+  directories are opened with `O_DIRECTORY|O_NOFOLLOW` relative to the parent
+  descriptor and identity-checked with `fstat` before descent.
+- **Explicit fallback when unsupported:** on this macOS/Darwin host neither
+  `/proc/self/fd/<fd>` nor `/dev/fd/<fd>` supports the required subpath
+  directory operations in Node (observed `ENOTDIR`/`ENOENT` in the runtime
+  probe), so the probe explicitly rejects descriptor-relative traversal and
+  the walker uses `traversalMode: "revalidated-path"`, recorded in the report.
+  This is a documented, probe-gated fallback, not a silent assumption. The
+  Linux `/proc/self/fd` descriptor branch was implemented and is probe-gated
+  but was **not executed on a Linux runner** in this correction; if a host
+  cannot satisfy the probe, it falls back rather than bypassing the check.
+- **Revalidated-path fallback:** for every directory the path's `lstat`
+  identity (dev:ino) is compared before `readdir`, after `readdir` before any
+  entry is processed, when the directory is popped from the walk stack, and
+  for the root again after the whole scan. Symlinks at any visited component
+  fail closed. In descriptor-relative mode the descriptor anchors directory
+  operations; the original root pathname is still revalidated at the end.
+- **Residual stable-tree / concurrency limits (not claimed race-proof):**
+  neither Node on macOS nor this tool provides a filesystem snapshot or
+  file-tree lock. With the macOS path-revalidated fallback, a hostile
+  concurrent actor that swaps a directory away and back between the identity
+  check and the immediately following `readdir`/open inside one filesystem
+  operation could theoretically evade that checkpoint; persistent swaps,
+  swaps at any checkpoint, root swaps before/after `readdir`, and directory
+  swaps before entry processing are detected by the regression tests. Files
+  are hashed from an already-open descriptor and fstat-verified before and
+  after reading; a same-size in-place write that changes descriptor
+  size/mtimeNs/ctimeNs between those checkpoints is rejected, but a writer
+  able to restore all descriptor metadata between the two fstat calls (or
+  write through an already-open descriptor without observable metadata change)
+  is not detectable by portable Node APIs. Concurrent writers that mutate
+  unrelated files of the tree while a scan runs are assumed absent (stable
+  tree during a scan); observed mutations fail the scan, but a scan is not an
+  atomic snapshot of a concurrently edited tree. Publication assumes a single
+  writer of `artifacts/` and no concurrent process inserting entries into
+  `artifacts/pages/`, stage/backup paths or the report path between its
+  checks and renames; report rename never follows a final symlink, so an
+  outside symlink target is never written even in that race.
 
 ## Platform limits and deployment caveats
 
@@ -236,24 +368,49 @@ node --test tools/cloudflare-pages/check-size.test.mjs \
             tools/cloudflare-pages/build.test.mjs
 ```
 
-The `node:test` suites cover: valid report exactness and sha256; exact-cap
-acceptance (headroom 0); cap+1 rejection with typed error/relative name/exact
-bytes; sparse huge file rejection without reading; symlinked file and
-directory escapes; symlinked root; missing root/file-as-root/filesystem root;
-literal `/blockedprivate/` non-creation; missing/empty/malformed required
-entries; text-renamed `.wasm`; missing JS wasm reference; FIFO non-regular
-entry; unreadable file; >20,000-file count gate; control-character and
-non-UTF8 filename records; invalid arguments including `--json` inside the
-root, missing parent, symlink target and `/blockedprivate/`; lower-only
-warning threshold; invocation from inside and outside the repository without
-unintended writes; build-script rejection of arguments and symlinked
-`artifacts`/`artifacts/pages`; missing/empty/mismatched pinned tools failing
-before compilation; workspace-local precedence with no PATH fallback; fake
-successful build publishing an allowlisted atomic bundle and deterministic
-report; leftover unexpected/non-regular/symlink entries not purged; compiler,
-optimizer, missing-bindgen-output, unexpected-file and over-cap failures
-leaving prior published output untouched; and shell-metacharacter optimizer
-paths passed as argument arrays.
+The `node:test` suites cover the original 23 tests (17 checker, 6 build
+script) plus correction regressions:
+
+- Checker original controls: valid report exactness and sha256; exact-cap
+  acceptance (headroom 0); cap+1 rejection with typed error/relative name/exact
+  bytes; sparse huge file rejection without reading; symlinked file and
+  directory escapes; symlinked root; missing root/file-as-root/filesystem root;
+  literal `/blockedprivate/` non-creation; missing/empty/malformed required
+  entries; text-renamed `.wasm`; missing JS wasm reference; FIFO non-regular
+  entry; unreadable file; >20,000-file count gate; control-character and
+  non-UTF8 filename records; invalid arguments including `--json` inside the
+  root, missing parent, symlink target and `/blockedprivate/`; lower-only
+  warning threshold; invocation from inside and outside the repository without
+  unintended writes.
+- Checker correction regressions: root replaced by a symlink after
+  `validateRoot` (outside files never reported as within limit); root replaced
+  by a different real directory after `validateRoot`; root swapped to a
+  symlink or a real directory before/after root `readdir` during scanning;
+  subdirectory symlink replacement during scanning; same-size in-place mutation
+  during hashing detected via post-read fstat; HTML comment-only/string-only
+  decoys vs actual executable import; pinned tracked `index.html` positive
+  control; JS wasm subdirectory, decoy-only, required-plus-decoy, query-string,
+  parent traversal, wrong base, unrelated-string and comment-decoy cases;
+  real generated `d2s_web.js` positive control when ignored build output is
+  present.
+- Build/publisher original controls: build-script rejection of arguments and
+  symlinked `artifacts`/`artifacts/pages`; missing/empty/mismatched pinned
+  tools failing before compilation; workspace-local precedence with no PATH
+  fallback; fake successful build publishing an allowlisted bundle and
+  deterministic report; leftover unexpected/non-regular/symlink entries not
+  purged; compiler, optimizer, missing-bindgen-output, unexpected-file and
+  over-cap failures leaving prior published output untouched;
+  shell-metacharacter optimizer paths passed as argument arrays.
+- Publisher correction regressions: whole-directory swap replacing stale
+  optional files and cleaning owned backups; report symlink with a changed new
+  bundle preserving old pages and outside target; report path as directory;
+  missing prior bundle with report symlink; rollback on every injected late
+  failure (before new pages rename, after pages swap, before report rename,
+  report rename failure, after report rename) preserving old pages/report
+  byte-for-byte and cleaning owned backups; late report-target symlink hook;
+  final-gate failure on a mutated published bundle rolling back to old
+  pages/report; missing prior bundle rolling back to absence; pages-only prior
+  state rolling back with report absent; symlinked stage path refusal.
 
 ## Observed evidence (this worktree, local only)
 
@@ -270,10 +427,15 @@ Measured on macOS 26.6.2 arm64 (Darwin), using this worktree at base commit
   `D2S_WASM_OPT=/Users/smurf/games/D2Rust/target/tooling/wasm-opt/bin/wasm-opt tools/cloudflare-pages/build.sh`
   (first run: 4m 14s compiling the full dependency graph into this fresh
   worktree's `target/`; second run: 0.85s incremental compile plus wasm-opt).
-- **Optimizer result:** raw `target/wasm32-unknown-unknown/release/d2s_web.wasm`
-  = **53,477,650 bytes**; `wasm-opt -Oz` output `artifacts/pages/d2s_web_bg.wasm`
-  = **23,610,806 bytes** (delta **29,866,844 bytes**, 55.85% reduction).
-  Headroom under the 26,214,400-byte cap = **2,603,594 bytes**.
+- **Optimizer result (corrected labels):** Cargo raw
+  `target/wasm32-unknown-unknown/release/d2s_web.wasm` = **52,202,885 bytes**;
+  post-wasm-bindgen `d2s_web_bg.wasm` before optimization = **53,477,650
+  bytes**; `wasm-opt -Oz` output `artifacts/pages/d2s_web_bg.wasm` =
+  **23,610,806 bytes** (post-bindgen-to-optimized delta **29,866,844 bytes**,
+  55.85% reduction; cargo-raw-to-optimized delta 28,592,079 bytes, 54.77%).
+  Headroom under the 26,214,400-byte cap = **2,603,594 bytes**. The earlier
+  review record mislabeled 53,477,650 as Cargo raw; the build now prints
+  cargo raw, post-bindgen and post-optimizer sizes on separate lines.
 - **Published static inventory (5 files, 23,758,024 bytes total, all within
   the cap, `withinLimit: true`):**
 
@@ -288,7 +450,9 @@ Measured on macOS 26.6.2 arm64 (Darwin), using this worktree at base commit
   The emitted diagnostic report (`artifacts/cloudflare-pages-size-report.json`,
   ignored) was checked to contain no absolute workspace paths, hostname,
   environment values or pack provenance strings; it holds relative names,
-  bytes, SHA-256 and fixed limit/version constants only. `__blocked.html`,
+  bytes, SHA-256, fixed limit/version constants, `traversalMode` and
+  `rootIdentityRevalidated` only (in this run:
+  `traversalMode: "revalidated-path"`, `rootIdentityRevalidated: true`). `__blocked.html`,
   `.local/imports` media, packs, server files and archives are not present in
   `artifacts/pages/`.
 - **Repeat build (measured, same host and pinned toolchain):** a second
@@ -324,14 +488,28 @@ Measured on macOS 26.6.2 arm64 (Darwin), using this worktree at base commit
     `missing-network.json`. No fake fallback is served.
   - Browser session and both localhost servers were closed/stopped after the
     run; no leftover processes remained.
+- **Post-correction real build/publication run** (`build-4.log`, ignored):
+  cargo raw 52,202,885 / post-bindgen 53,477,650 / optimized 23,610,806;
+  publisher printed `final gate passed` with the same 5 files and hashes,
+  `traversalMode: "revalidated-path"`, `rootIdentityRevalidated: true`,
+  `withinLimit: true`; `artifacts/pages` mode 0755; artifacts contained only
+  `pages/` and the report file (no `.pages-prev.*`, `.pages-stage.*` or
+  `.pages-report.*` leftovers). Browser smoke was re-run against this final
+  published directory with the same positive/negative results above.
 - **Tests/checks run:** `node --test tools/cloudflare-pages/check-size.test.mjs
-  tools/cloudflare-pages/build.test.mjs` — 23/23 pass (17 checker, 6 build
-  script); `node tools/asset-check/check-assets.mjs` — `asset-policy OK (189
-  tracked files inspected)`; `cargo fmt --all -- --check` pass;
-  `git diff --check` pass; `cargo test -p d2s-web --locked --offline` — 9 tests
-  passed, 0 failed (doc-tests: 0); `Cargo.lock` unchanged. Real-repo negative
-  controls: `D2S_WASM_OPT=/definitely/not/a/wasm-opt` exits 1 before compile
-  and leaves `artifacts/pages` unchanged; passing any argument exits 2.
+  tools/cloudflare-pages/build.test.mjs` — **42/42 pass** in this worktree
+  (26 checker, 16 build; the optional generated-glue checker test runs here
+  because ignored `artifacts/pages/d2s_web.js` exists, and skips in a clean
+  checkout without generated output); all original 23 tests remain and pass.
+  `node tools/asset-check/check-assets.mjs` — `asset-policy OK (196 tracked
+  files inspected)` (195 before intent-to-add of the new `publish.mjs`).
+  `cargo fmt --all -- --check` pass; `git diff --check` pass;
+  `cargo test -p d2s-web --locked --offline` — 9 tests passed, 0 failed
+  (doc-tests: 0); `Cargo.lock` unchanged. Real-repo negative controls:
+  `D2S_WASM_OPT=/definitely/not/a/wasm-opt` exits 1 before compile and leaves
+  `artifacts/pages` unchanged; passing any argument exits 2. Report-symlink and
+  late-failure rollback regressions are exercised against isolated temporary
+  fake repositories so the real published artifacts are not mutated.
 
 This evidence covers the bounded Gate 1 Classic presentation smoke on a local
 localhost host only. It is **not** a Cloudflare deployment, account test, full

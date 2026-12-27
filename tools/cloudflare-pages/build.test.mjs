@@ -14,10 +14,12 @@ import {
   chmodSync,
   copyFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -26,10 +28,13 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { publishBundle } from './publish.mjs';
+
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REAL_REPO = resolve(HERE, '..', '..');
 const REAL_BUILD = join(HERE, 'build.sh');
 const REAL_CHECK = join(HERE, 'check-size.mjs');
+const REAL_PUBLISH = join(HERE, 'publish.mjs');
 const REAL_INDEX = join(REAL_REPO, 'apps', 'd2s-web', 'web', 'index.html');
 const SKIP = process.platform === 'win32';
 const WASM_MAGIC = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
@@ -138,6 +143,7 @@ function makeFakeRepo(t, prefix) {
   mkdirSync(join(repo, 'apps', 'd2s-web', 'web'), { recursive: true });
   copyFileSync(REAL_BUILD, join(toolsDir, 'build.sh'));
   copyFileSync(REAL_CHECK, join(toolsDir, 'check-size.mjs'));
+  copyFileSync(REAL_PUBLISH, join(toolsDir, 'publish.mjs'));
   chmodSync(join(toolsDir, 'build.sh'), 0o755);
   writeFileSync(join(repo, 'Cargo.toml'), '# fake repo root for build.sh tests\n');
   copyFileSync(REAL_INDEX, join(repo, 'apps', 'd2s-web', 'web', 'index.html'));
@@ -480,4 +486,328 @@ test('paths with spaces and shell metacharacters are passed as arguments, not ev
   assert.equal(existsSync(join(ctx.elsewhere, 'SHOULD_NOT_EXIST')), false);
   assert.equal(existsSync(join(ctx.root, 'SHOULD_NOT_EXIST')), false);
   assert.equal(readFileSync(join(ctx.pages, 'd2s_web_bg.wasm')).length, 32);
+});
+
+
+function makeManualStage(ctx, { size = 32, name = '.pages-stage.manual', html = null } = {}) {
+  mkdirSync(ctx.artifacts, { recursive: true });
+  const stage = join(ctx.artifacts, name);
+  mkdirSync(stage);
+  writeFileSync(
+    join(stage, 'index.html'),
+    html === null ? readFileSync(REAL_INDEX) : Buffer.from(html),
+  );
+  writeFileSync(
+    join(stage, 'd2s_web.js'),
+    'const wasmUrl = new URL("d2s_web_bg.wasm", import.meta.url);\nexport default wasmUrl;\n',
+  );
+  const wasm = Buffer.alloc(size);
+  for (let index = 0; index < WASM_MAGIC.length; index += 1) wasm[index] = WASM_MAGIC[index];
+  writeFileSync(join(stage, 'd2s_web_bg.wasm'), wasm);
+  writeFileSync(join(stage, 'd2s_web.d.ts'), '// optional declarative output\n');
+  writeFileSync(join(stage, 'd2s_web_bg.wasm.d.ts'), 'export {};\n');
+  return stage;
+}
+
+function artifactsEntries(ctx) {
+  if (!existsSync(ctx.artifacts)) return [];
+  return readdirSync(ctx.artifacts).sort();
+}
+
+function ownedLeftovers(ctx) {
+  return artifactsEntries(ctx).filter(
+    (name) =>
+      name.startsWith('.pages-prev.') ||
+      name.startsWith('.pages-rollback.') ||
+      name.startsWith('.pages-report.') ||
+      name.startsWith('.pages-report-prev.'),
+  );
+}
+
+function makePriorPublication(t, prefix) {
+  const ctx = makeFakeRepo(t, prefix);
+  const stage = makeManualStage(ctx, { size: 32, name: '.pages-stage.initial' });
+  publishBundle({
+    repoRoot: ctx.repo,
+    stageDir: stage,
+    wasmOptVersion: 'wasm-opt version 133 (version_133)',
+  });
+  return ctx;
+}
+
+test('publishBundle swaps the complete static directory and removes owned backups', { skip: SKIP }, (t) => {
+  const ctx = makeFakeRepo(t, 'whole-bundle');
+  const stage1 = makeManualStage(ctx, { size: 32, name: '.pages-stage.first' });
+  const first = publishBundle({
+    repoRoot: ctx.repo,
+    stageDir: stage1,
+    wasmOptVersion: 'wasm-opt version 133 (version_133)',
+  });
+  assert.equal(first.report.withinLimit, true);
+  assert.equal(first.report.traversalMode !== undefined, true);
+  const inodeBefore = lstatSync(ctx.pages).ino;
+  assert.deepEqual(artifactsEntries(ctx), ['cloudflare-pages-size-report.json', 'pages']);
+  assert.deepEqual(readdirSync(ctx.pages).sort(), [
+    'd2s_web.d.ts',
+    'd2s_web.js',
+    'd2s_web_bg.wasm',
+    'd2s_web_bg.wasm.d.ts',
+    'index.html',
+  ]);
+
+  // Second staged bundle intentionally omits the optional .d.ts files: a
+  // whole-directory replacement must remove them instead of merging per-file.
+  const stage2 = join(ctx.artifacts, '.pages-stage.second');
+  mkdirSync(stage2);
+  writeFileSync(join(stage2, 'index.html'), readFileSync(REAL_INDEX));
+  writeFileSync(
+    join(stage2, 'd2s_web.js'),
+    'const wasmUrl = new URL("d2s_web_bg.wasm", import.meta.url);\nexport default wasmUrl;\n',
+  );
+  const wasm2 = Buffer.alloc(40);
+  for (let index = 0; index < WASM_MAGIC.length; index += 1) wasm2[index] = WASM_MAGIC[index];
+  writeFileSync(join(stage2, 'd2s_web_bg.wasm'), wasm2);
+  const second = publishBundle({
+    repoRoot: ctx.repo,
+    stageDir: stage2,
+    wasmOptVersion: 'wasm-opt version 133 (version_133)',
+  });
+  assert.equal(second.report.withinLimit, true);
+  const inodeAfter = lstatSync(ctx.pages).ino;
+  assert.notEqual(inodeAfter, inodeBefore, 'pages directory should be replaced as a whole');
+  assert.deepEqual(readdirSync(ctx.pages).sort(), ['d2s_web.js', 'd2s_web_bg.wasm', 'index.html']);
+  assert.deepEqual(ownedLeftovers(ctx), []);
+  const report = JSON.parse(readFileSync(ctx.report, 'utf8'));
+  assert.equal(report.fileCount, 3);
+  assert.equal(
+    report.files.find((entry) => entry.relativePath === 'd2s_web_bg.wasm').sha256,
+    sha256File(join(ctx.pages, 'd2s_web_bg.wasm')),
+  );
+});
+
+test('report symlink for a changed new bundle fails before publication and preserves old assets/report target', { skip: SKIP }, (t) => {
+  const ctx = makeFakeRepo(t, 'report-symlink');
+  const first = runBuild(ctx); // fake wasm size default 32
+  assert.equal(first.status, 0, `${first.stdout}\n${first.stderr}`);
+  const oldPages = snapshotPages(ctx.pages);
+  const outsideDir = join(ctx.root, 'outside-report');
+  mkdirSync(outsideDir);
+  const outsideTarget = join(outsideDir, 'old-report-target.json');
+  writeFileSync(outsideTarget, '{"outside":"untouched"}\n');
+  rmSync(ctx.report);
+  symlinkSync(outsideTarget, ctx.report);
+
+  const second = runBuild(ctx, [], { env: { FAKE_OPT_SIZE: '40' } });
+  assert.equal(second.status, 1);
+  assert.match(second.stderr, /\[ERR_JSON_PATH\]/);
+  assert.deepEqual(snapshotPages(ctx.pages), oldPages);
+  assert.equal(readFileSync(outsideTarget, 'utf8'), '{"outside":"untouched"}\n');
+  assert.equal(lstatSync(ctx.report).isSymbolicLink(), true);
+  assert.equal(existsSync(join(ctx.pages, 'd2s_web.d.ts')), true);
+  assert.ok(!artifactsEntries(ctx).some((name) => name.startsWith('.pages-')));
+  assert.deepEqual(readdirSync(outsideDir), ['old-report-target.json']);
+});
+
+test('report path as a directory fails before publication and preserves old assets', { skip: SKIP }, (t) => {
+  const ctx = makeFakeRepo(t, 'report-dir');
+  const first = runBuild(ctx);
+  assert.equal(first.status, 0, first.stderr);
+  const oldPages = snapshotPages(ctx.pages);
+  rmSync(ctx.report);
+  mkdirSync(ctx.report);
+  writeFileSync(join(ctx.report, 'keep.txt'), 'keep');
+  const second = runBuild(ctx, [], { env: { FAKE_OPT_SIZE: '40' } });
+  assert.equal(second.status, 1);
+  assert.match(second.stderr, /\[ERR_JSON_PATH\]/);
+  assert.deepEqual(snapshotPages(ctx.pages), oldPages);
+  assert.equal(readFileSync(join(ctx.report, 'keep.txt'), 'utf8'), 'keep');
+  assert.ok(!artifactsEntries(ctx).some((name) => name.startsWith('.pages-')));
+});
+
+test('missing prior bundle with a report symlink fails without leaving partial assets', { skip: SKIP }, (t) => {
+  const ctx = makeFakeRepo(t, 'missing-prior');
+  mkdirSync(ctx.artifacts);
+  const outsideDir = join(ctx.root, 'outside-report');
+  mkdirSync(outsideDir);
+  const outsideTarget = join(outsideDir, 'outside.json');
+  writeFileSync(outsideTarget, '{"outside":"untouched"}\n');
+  symlinkSync(outsideTarget, ctx.report);
+  const result = runBuild(ctx);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /\[ERR_JSON_PATH\]/);
+  assert.equal(existsSync(ctx.pages), false);
+  assert.equal(readFileSync(outsideTarget, 'utf8'), '{"outside":"untouched"}\n');
+  assert.equal(lstatSync(ctx.report).isSymbolicLink(), true);
+  assert.deepEqual(artifactsEntries(ctx), ['cloudflare-pages-size-report.json']);
+});
+
+test('publishBundle rolls back pages and report on every injected late failure', { skip: SKIP }, (t) => {
+  const cases = [
+    { name: 'fail-before-new-pages-rename', hooks: () => ({ failNewPagesRename: true }) },
+    { name: 'throw-after-pages-swap', hooks: () => ({ afterPagesSwap: () => { throw new Error('injected after pages swap'); } }) },
+    { name: 'throw-before-report-rename', hooks: () => ({ beforeReportRename: () => { throw new Error('injected before report rename'); } }) },
+    { name: 'fail-report-rename', hooks: () => ({ failReportRename: true }) },
+    { name: 'throw-after-report-rename', hooks: () => ({ afterReportRename: () => { throw new Error('injected after report rename'); } }) },
+  ];
+  for (const testCase of cases) {
+    const ctx = makePriorPublication(t, `rollback-${testCase.name}`);
+    const oldPages = snapshotPages(ctx.pages);
+    const oldReportText = readFileSync(ctx.report, 'utf8');
+    const oldReportHash = sha256File(ctx.report);
+    const stage = makeManualStage(ctx, { size: 48, name: '.pages-stage.new' });
+
+    assert.throws(
+      () =>
+        publishBundle({
+          repoRoot: ctx.repo,
+          stageDir: stage,
+          wasmOptVersion: 'wasm-opt version 133 (version_133)',
+          hooks: testCase.hooks(),
+        }),
+      /injected|failed|preparing/,
+      testCase.name,
+    );
+
+    assert.deepEqual(snapshotPages(ctx.pages), oldPages, `${testCase.name}: old pages must be restored byte-for-byte`);
+    assert.equal(readFileSync(ctx.report, 'utf8'), oldReportText, `${testCase.name}: old report must be restored`);
+    assert.equal(sha256File(ctx.report), oldReportHash, testCase.name);
+    assert.deepEqual(ownedLeftovers(ctx), [], `${testCase.name}: owned temp/backup paths must be cleaned`);
+    // The failed new bundle is restored to its stage path for the build trap
+    // to remove, never left mixed into artifacts/pages.
+    assert.equal(existsSync(stage), true, `${testCase.name}: stage restored for cleanup`);
+    assert.equal(readFileSync(join(stage, 'd2s_web_bg.wasm')).length, 48);
+    // Cleanup owned stage between cases.
+    rmSync(stage, { recursive: true, force: true });
+  }
+});
+
+test('publishBundle restores old report and pages when a hook makes the report target a symlink late', { skip: SKIP }, (t) => {
+  const ctx = makePriorPublication(t, 'late-report-symlink');
+  const oldPages = snapshotPages(ctx.pages);
+  const outsideDir = join(ctx.root, 'late-outside');
+  mkdirSync(outsideDir);
+  const outsideTarget = join(outsideDir, 'target.json');
+  writeFileSync(outsideTarget, '{"outside":"untouched"}\n');
+  const stage = makeManualStage(ctx, { size: 48, name: '.pages-stage.late-report' });
+  let oldReportText = null;
+  const originalBeforeReportRename = () => {
+    // The hook replaces the report with a symlink after the early prechecks;
+    // publishBundle must reject before installing and roll back pages. The
+    // old report file was displaced by this adversarial hook itself.
+    oldReportText = readFileSync(ctx.report, 'utf8');
+    rmSync(ctx.report);
+    symlinkSync(outsideTarget, ctx.report);
+  };
+  assert.throws(
+    () =>
+      publishBundle({
+        repoRoot: ctx.repo,
+        stageDir: stage,
+        wasmOptVersion: 'wasm-opt version 133 (version_133)',
+        hooks: { beforeReportRename: originalBeforeReportRename },
+      }),
+    /must not be a symlink or non-regular entry/,
+  );
+  assert.ok(oldReportText !== null);
+  assert.deepEqual(snapshotPages(ctx.pages), oldPages);
+  assert.equal(readFileSync(outsideTarget, 'utf8'), '{"outside":"untouched"}\n');
+  assert.equal(lstatSync(ctx.report).isSymbolicLink(), true);
+  assert.deepEqual(ownedLeftovers(ctx), []);
+  rmSync(stage, { recursive: true, force: true });
+});
+
+test('publishBundle final-gate failure on a mutated published bundle rolls back to old pages and report', { skip: SKIP }, (t) => {
+  const ctx = makePriorPublication(t, 'final-gate-rollback');
+  const oldPages = snapshotPages(ctx.pages);
+  const oldReportText = readFileSync(ctx.report, 'utf8');
+  const stage = makeManualStage(ctx, { size: 48, name: '.pages-stage.mutated' });
+  assert.throws(
+    () =>
+      publishBundle({
+        repoRoot: ctx.repo,
+        stageDir: stage,
+        wasmOptVersion: 'wasm-opt version 133 (version_133)',
+        hooks: {
+          afterPagesSwap: () => {
+            // Tamper with the just-published bundle before the final gate.
+            writeFileSync(join(ctx.pages, 'd2s_web.js'), Buffer.from('broken()'));
+          },
+        },
+      }),
+    /ERR_PUBLISH_FINAL_GATE|failed the per-file budget\/entry gate/,
+  );
+  assert.deepEqual(snapshotPages(ctx.pages), oldPages);
+  assert.equal(readFileSync(ctx.report, 'utf8'), oldReportText);
+  assert.deepEqual(ownedLeftovers(ctx), []);
+  // The failed staged bundle (including the tampered file) was moved back to
+  // the stage path, not merged into the restored old publication.
+  assert.equal(readFileSync(join(stage, 'd2s_web.js'), 'utf8'), 'broken()');
+  rmSync(stage, { recursive: true, force: true });
+});
+
+test('missing prior bundle rolls back to absence when a late report error occurs', { skip: SKIP }, (t) => {
+  const ctx = makeFakeRepo(t, 'missing-rollback');
+  const stage = makeManualStage(ctx, { size: 32, name: '.pages-stage.first' });
+  assert.throws(
+    () =>
+      publishBundle({
+        repoRoot: ctx.repo,
+        stageDir: stage,
+        wasmOptVersion: 'wasm-opt version 133 (version_133)',
+        hooks: { afterReportRename: () => { throw new Error('injected after report rename'); } },
+      }),
+    /injected after report rename/,
+  );
+  assert.equal(existsSync(ctx.pages), false);
+  assert.equal(existsSync(ctx.report), false);
+  assert.deepEqual(artifactsEntries(ctx), ['.pages-stage.first']);
+  assert.equal(existsSync(stage), true);
+  rmSync(stage, { recursive: true, force: true });
+  assert.deepEqual(artifactsEntries(ctx), []);
+});
+
+test('existing pages with no prior report roll back to pages-only state on late failure', { skip: SKIP }, (t) => {
+  const ctx = makePriorPublication(t, 'pages-no-report');
+  rmSync(ctx.report);
+  const oldPages = snapshotPages(ctx.pages);
+  assert.deepEqual(artifactsEntries(ctx), ['pages']);
+  const stage = makeManualStage(ctx, { size: 48, name: '.pages-stage.reportless' });
+  assert.throws(
+    () =>
+      publishBundle({
+        repoRoot: ctx.repo,
+        stageDir: stage,
+        wasmOptVersion: 'wasm-opt version 133 (version_133)',
+        hooks: { afterReportRename: () => { throw new Error('injected late failure'); } },
+      }),
+    /injected late failure/,
+  );
+  assert.deepEqual(snapshotPages(ctx.pages), oldPages);
+  assert.equal(existsSync(ctx.report), false);
+  assert.deepEqual(artifactsEntries(ctx), ['.pages-stage.reportless', 'pages']);
+  rmSync(stage, { recursive: true, force: true });
+});
+
+test('publishBundle refuses a symlinked stage path without touching the prior publication', { skip: SKIP }, (t) => {
+  const ctx = makePriorPublication(t, 'stage-symlink');
+  const oldPages = snapshotPages(ctx.pages);
+  const oldReport = readFileSync(ctx.report, 'utf8');
+  const outsideStage = join(ctx.root, 'outside-stage');
+  const realStage = makeManualStage(ctx, { size: 48, name: '.pages-stage.real' });
+  renameSync(realStage, outsideStage);
+  const linkStage = join(ctx.artifacts, '.pages-stage.link');
+  symlinkSync(outsideStage, linkStage);
+  assert.throws(
+    () =>
+      publishBundle({
+        repoRoot: ctx.repo,
+        stageDir: linkStage,
+        wasmOptVersion: 'wasm-opt version 133 (version_133)',
+      }),
+    /ERR_PUBLISH_PATH|stage|staged/,
+  );
+  assert.deepEqual(snapshotPages(ctx.pages), oldPages);
+  assert.equal(readFileSync(ctx.report, 'utf8'), oldReport);
+  assert.deepEqual(ownedLeftovers(ctx), []);
+  assert.equal(lstatSync(linkStage).isSymbolicLink(), true);
 });

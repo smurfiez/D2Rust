@@ -9,7 +9,9 @@ tracked `index.html`, and publishes only those static files into the ignored
 
 `artifacts/pages/` is a static-asset folder only: no Pages Functions, no
 Worker, no server configuration, no account/token, and no D2/D2R media or
-`.local/imports` pack content is copied into it. The local
+`.local/imports` pack content is copied into it. Publication uses a complete
+directory swap with rollback (`tools/cloudflare-pages/publish.mjs`), not
+per-file replacement of the live directory. The local
 `web-host/serve.mjs` host and its optional `--pack-root`/`--pack-provenance`
 mounts are development/test tools and are not part of the published static
 output.

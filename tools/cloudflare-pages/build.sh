@@ -13,19 +13,25 @@
 #      published as host-ready.
 #   4. Runs `wasm-bindgen --target web --out-name d2s_web` and then
 #      `wasm-opt -Oz` AFTER bindgen, replacing the staged wasm atomically only
-#      on optimizer success. Before/after uncompressed byte counts are printed.
-#   5. Copies the tracked `apps/d2s-web/web/index.html` and publishes ONLY the
-#      generated static files into the fixed, ignored output directory
-#      `artifacts/pages` using atomic per-file rename. It never purges
-#      `artifacts/` or an arbitrary directory; symlinks, non-regular entries,
-#      unexpected leftovers and paths escaping the repository artifacts folder
-#      are refused. No `.local/imports` media, packs, archives, server files,
-#      Worker code or Cloudflare configuration is included.
-#   6. Runs the fail-closed per-file budget checker (hard 25 MiB =
-#      26,214,400 uncompressed bytes per file, 20,000-file count gate) on the
-#      staged output and again on the published output, writing a diagnostic
-#      JSON report outside the static root at
-#      `artifacts/cloudflare-pages-size-report.json` (ignored, never committed).
+#      on optimizer success. Cargo raw, post-bindgen and post-optimizer
+#      uncompressed byte counts are printed separately.
+#   5. Copies the tracked `apps/d2s-web/web/index.html` into the fresh staged
+#      bundle and validates the complete staged bundle (allowlist, required
+#      entries, entry references, per-file cap, count gate).
+#   6. Publishes through `tools/cloudflare-pages/publish.mjs`: the previous
+#      `artifacts/pages` is kept as an owned backup, the complete staged
+#      directory is renamed into place, the full checker re-runs on the
+#      published directory, and only then is the diagnostic report atomically
+#      installed at `artifacts/cloudflare-pages-size-report.json` (ignored,
+#      never committed). Any failure before commit rolls back both
+#      `artifacts/pages` and the report to the previous complete publication
+#      (or leaves them absent on a first build). No per-file publication into
+#      `artifacts/pages` occurs, so a late error cannot leave a mixed bundle.
+#      It never purges `artifacts/` or an arbitrary directory; symlinks,
+#      non-regular entries, unexpected leftovers and paths escaping the
+#      repository artifacts folder are refused. No `.local/imports` media,
+#      packs, archives, server files, Worker code or Cloudflare configuration
+#      is included.
 #
 # This is static packaging and size instrumentation only. It performs no
 # deployment, uses no Cloudflare account/token/config and makes no claim that
@@ -85,6 +91,8 @@ REPO_ROOT="$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd -P)" || die "cannot resolv
 [[ -f "$REPO_ROOT/apps/d2s-web/web/index.html" ]] || die "tracked page apps/d2s-web/web/index.html is missing"
 CHECKER="$SCRIPT_DIR/check-size.mjs"
 [[ -f "$CHECKER" && ! -L "$CHECKER" ]] || die "size checker tools/cloudflare-pages/check-size.mjs is missing"
+PUBLISHER="$SCRIPT_DIR/publish.mjs"
+[[ -f "$PUBLISHER" && ! -L "$PUBLISHER" ]] || die "publisher tools/cloudflare-pages/publish.mjs is missing"
 
 ARTIFACTS="$REPO_ROOT/artifacts"
 PAGES="$ARTIFACTS/pages"
@@ -209,6 +217,8 @@ cargo_args=( build -p d2s-web --target wasm32-unknown-unknown --release --locked
 RAW_WASM="$REPO_ROOT/target/wasm32-unknown-unknown/release/d2s_web.wasm"
 [[ -f "$RAW_WASM" && ! -L "$RAW_WASM" ]] || die "cargo build did not produce a regular target/wasm32-unknown-unknown/release/d2s_web.wasm"
 [[ -s "$RAW_WASM" ]] || die "cargo build produced an empty d2s_web.wasm"
+RAW_CARGO_BYTES="$(wc -c < "$RAW_WASM" | tr -d ' ')"
+printf 'cloudflare-pages build: cargo raw wasm: %s bytes\n' "$RAW_CARGO_BYTES"
 
 # Dedicated staging directory inside the ignored artifacts folder. Never uses
 # an arbitrary path or reuses/deletes the published directory.
@@ -218,6 +228,9 @@ case "$STAGE" in
   *) die "unexpected staging directory location" ;;
 esac
 [[ ! -L "$STAGE" && -d "$STAGE" ]] || die "staging directory is not a real directory"
+# mktemp -d creates mode 0700; the published static directory should have the
+# normal readable directory mode like a regular artifacts/pages directory.
+chmod 0755 "$STAGE" || die "could not set staging directory permissions"
 
 # 2. Bindgen web glue + wasm into the fresh staging directory.
 BINDGEN_ARGS=( --target web --out-dir "$STAGE" --out-name d2s_web "$RAW_WASM" )
@@ -232,6 +245,7 @@ STAGE_WASM="$STAGE/d2s_web_bg.wasm"
 # 4. wasm-opt -Oz AFTER bindgen, to a temporary file, replacing the intended
 # filename atomically only on optimizer success.
 WASM_BEFORE_BYTES="$(wc -c < "$STAGE_WASM" | tr -d ' ')"
+printf 'cloudflare-pages build: post-bindgen wasm before wasm-opt: %s bytes\n' "$WASM_BEFORE_BYTES"
 OPT_TMP="$STAGE/.d2s_web_bg.wasm.wasm-opt.tmp"
 WASM_OPT_ARGS=( -Oz "$STAGE_WASM" -o "$OPT_TMP" )
 if ! "$WASM_OPT_BIN" "${WASM_OPT_ARGS[@]}"; then
@@ -241,7 +255,7 @@ fi
 [[ -s "$OPT_TMP" ]] || die "wasm-opt produced an empty wasm file"
 WASM_AFTER_BYTES="$(wc -c < "$OPT_TMP" | tr -d ' ')"
 mv -f -- "$OPT_TMP" "$STAGE_WASM" || die "could not atomically replace staged wasm with optimized output"
-printf 'cloudflare-pages build: wasm-opt -Oz: before=%s bytes after=%s bytes delta=%s bytes\n' \
+printf 'cloudflare-pages build: wasm-opt -Oz: before=%s bytes after=%s bytes delta=%s bytes (before is post-bindgen, not cargo raw)\n' \
   "$WASM_BEFORE_BYTES" "$WASM_AFTER_BYTES" "$((WASM_BEFORE_BYTES - WASM_AFTER_BYTES))"
 
 # 5. Validate the staged output shape and contents before publishing anything.
@@ -275,26 +289,17 @@ if ! "$NODE_BIN" "$CHECKER" "${CHECK_ARGS[@]}" >/dev/null; then
   die "staged static asset bundle failed the per-file budget/entry gate; artifacts/pages was not modified"
 fi
 
-# 6. Publish with atomic per-file rename from staging into artifacts/pages.
-if [[ ! -e "$PAGES" ]]; then
-  mkdir -- "$PAGES" || die "could not create artifacts/pages"
+# 6. Bundle-atomic publication with rollback (see publish.mjs): validates the
+# complete staged bundle, swaps the complete directory into artifacts/pages,
+# re-runs the full gate on the published directory, installs the size report
+# atomically, and rolls back pages + report on any failure before commit.
+PUBLISH_ARGS=( "$STAGE" "$WASM_OPT_VERSION_OUTPUT" )
+if ! "$NODE_BIN" "$PUBLISHER" "${PUBLISH_ARGS[@]}"; then
+  die "publication failed; previous artifacts/pages and size report were preserved (rollback) where possible"
 fi
-assert_real_dir "$PAGES" "$ARTIFACTS_REAL/pages" "artifacts/pages"
-check_existing_page_entries "$PAGES"
-for name in d2s_web_bg.wasm d2s_web.js d2s_web.d.ts d2s_web_bg.wasm.d.ts index.html; do
-  if [[ -e "$STAGE/$name" ]]; then
-    mv -f -- "$STAGE/$name" "$PAGES/$name" || die "could not atomically publish $name into artifacts/pages"
-  fi
-done
+# The staged directory was renamed into artifacts/pages; nothing left to stage.
+STAGE=""
 
-# 7. Final gate on the published directory; report stays outside the root.
-REPORT_PATH="$ARTIFACTS_REAL/cloudflare-pages-size-report.json"
-FINAL_ARGS=( --root "$PAGES" --json "$REPORT_PATH" --wasm-opt-version "$WASM_OPT_VERSION_OUTPUT" )
-if ! "$NODE_BIN" "$CHECKER" "${FINAL_ARGS[@]}"; then
-  die "published static asset bundle failed the per-file budget/entry gate"
-fi
-[[ -f "$REPORT_PATH" && ! -L "$REPORT_PATH" ]] || die "size report was not written as a regular file"
-
-printf 'cloudflare-pages build: published %s static files to artifacts/pages\n' "$STAGE_FILE_COUNT"
+printf 'cloudflare-pages build: published %s static files to artifacts/pages (whole-bundle swap)\n' "$STAGE_FILE_COUNT"
 printf 'cloudflare-pages build: size report (ignored artifact): %s\n' "$REPORT_REL"
 printf 'cloudflare-pages build: per-file 25 MiB gate passed on uncompressed bytes; no deployment, account or Cloudflare configuration was used\n'

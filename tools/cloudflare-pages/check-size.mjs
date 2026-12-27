@@ -7,15 +7,37 @@
 // It reads every regular file under `--root` recursively, fails on symlinks,
 // non-regular entries and unreadable files, enforces an immutable hard
 // per-file cap of 25 MiB (26,214,400 uncompressed on-disk bytes) and a
-// 20,000-file deployment count gate, and validates that the required static
-// entry points actually exist, are non-empty and have matching content
-// (HTML -> ./d2s_web.js, JS glue -> matching *_bg.wasm, real wasm magic).
+// 20,000-file deployment count gate, and validates the executable static entry
+// references (HTML module import -> ./d2s_web.js, JS module URL -> root
+// d2s_web_bg.wasm, real wasm magic) with a small bounded tokenizer.
 //
 // There is deliberately no environment override, no ignore list, no
 // compression-ratio accounting and no "best effort" mode. `--warn-bytes` can
 // only lower an advisory warning threshold below the hard cap; it cannot raise
 // or bypass the cap. A failure exits non-zero with a typed error code naming
 // the relative file and its exact byte count where one exists.
+//
+// Traversal integrity:
+//   - The root directory is opened with O_RDONLY|O_DIRECTORY|O_NOFOLLOW and its
+//     fstat identity (dev:ino) is compared with the identity recorded by
+//     validateRoot. The original root path is revalidated before scanning and
+//     again after scanning; any replacement (including by a symlink) fails.
+//   - Directory-relative descriptor paths are used when the runtime supports
+//     them: `/proc/self/fd/<fd>` (Linux) or `/dev/fd/<fd>` is probed by
+//     comparing its stat identity with the opened fd and listing it. Where the
+//     probe succeeds every directory read/lstat/open is performed through that
+//     descriptor path with O_NOFOLLOW on the final component. Where it fails
+//     (observed on macOS/Darwin, where neither /proc/self/fd nor /dev/fd
+//     supports subpath directory operations) the walker revalidates the
+//     dev:ino identity of every directory path before and after listing and
+//     at entry time, rejects symlinks at every component it visits, and
+//     revalidates the root identity at the end.
+//   - Every regular file is opened with O_NOFOLLOW, its fstat identity is
+//     compared with the lstat identity, and fstat (identity, size, mtimeNs,
+//     ctimeNs) is checked again after hashing; an observed change discards the
+//     hash and fails. See README "Concurrency and traversal assumptions" for
+//     the residual limits that remain without snapshot/lock filesystem
+//     primitives.
 //
 // Usage:
 //   node tools/cloudflare-pages/check-size.mjs --root <dir>
@@ -55,8 +77,11 @@ export const REQUIRED_ENTRIES = Object.freeze({
   js: 'd2s_web.js',
   wasm: 'd2s_web_bg.wasm',
 });
+/** Exact executable HTML module reference accepted for the glue entry. */
+export const REQUIRED_GLUE_SPECIFIER = './d2s_web.js';
 
 const MAX_DEPTH = 64;
+const MAX_TOKEN_DEPTH = 64;
 const READ_CHUNK_BYTES = 1024 * 1024;
 const WASM_HEADER = Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
 const SLASH = Buffer.from('/');
@@ -64,6 +89,9 @@ const DOT = Buffer.from('.');
 const DOTDOT = Buffer.from('..');
 const WASM_OPT_VERSION_PATTERN = /^[A-Za-z0-9 .()_+:-]{1,96}$/;
 const utf8Fatal = new TextDecoder('utf-8', { fatal: true });
+const DIR_OPEN_FLAGS =
+  fsConstants.O_RDONLY | (fsConstants.O_DIRECTORY ?? 0) | (fsConstants.O_NOFOLLOW ?? 0);
+const FILE_OPEN_FLAGS = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
 
 /** Typed failure for argument/path problems (exit code 2). */
 export class CheckError extends Error {
@@ -87,6 +115,18 @@ function fsFailureCode(error) {
   return error && typeof error === 'object' && typeof error.code === 'string'
     ? error.code
     : 'IO error';
+}
+
+function statIdentity(info) {
+  return `${info.dev}:${info.ino}`;
+}
+
+function sizeToNumber(bigSize) {
+  try {
+    return Number(bigSize);
+  } catch {
+    return 0;
+  }
 }
 
 function parseNonNegativeInteger(text, flag) {
@@ -161,9 +201,10 @@ export function parseCliArgs(argv) {
 
 /**
  * Validates the scanned root: it must exist, be a real directory (not a
- * symlink itself) and must not resolve to a filesystem root. The returned
- * `real` path has ancestor symlinks resolved (for example /tmp on macOS) and
- * is used for all containment decisions.
+ * symlink itself), must not resolve to a filesystem root, and records its
+ * device:inode identity. The returned `real` path has ancestor symlinks
+ * resolved (for example /tmp on macOS) and is revalidated again by
+ * `checkStaticDirectory` before and after scanning.
  */
 export function validateRoot(rootArg, cwd) {
   if (typeof rootArg !== 'string' || rootArg.length === 0 || rootArg.includes('\0')) {
@@ -172,7 +213,7 @@ export function validateRoot(rootArg, cwd) {
   const resolved = resolve(cwd, rootArg);
   let info;
   try {
-    info = lstatSync(resolved);
+    info = lstatSync(resolved, { bigint: true });
   } catch {
     throw new CheckError('ERR_ROOT_MISSING', '--root directory does not exist or cannot be inspected');
   }
@@ -190,18 +231,18 @@ export function validateRoot(rootArg, cwd) {
   }
   let realInfo;
   try {
-    realInfo = statSync(real);
+    realInfo = lstatSync(real, { bigint: true });
   } catch {
     throw new CheckError('ERR_ROOT_MISSING', '--root directory could not be inspected');
   }
-  if (!realInfo.isDirectory()) {
+  if (realInfo.isSymbolicLink() || !realInfo.isDirectory()) {
     throw new CheckError('ERR_ROOT_NOT_DIR', '--root must resolve to a regular directory');
   }
   const rootOfFs = resolve(real, sep);
   if (real === rootOfFs || resolve(real, '..') === real) {
     throw new CheckError('ERR_ROOT_UNSAFE', '--root must not be a filesystem root');
   }
-  return { resolved, real };
+  return { resolved, real, identity: statIdentity(realInfo) };
 }
 
 /**
@@ -246,11 +287,26 @@ function isWasmRelativePath(relBuf) {
  * The recorded byte count comes from reading the bytes that were hashed and
  * is cross-checked against `fstat`; the hard cap is checked first so an
  * oversized (possibly sparse) file is never read or hashed.
+ *
+ * The descriptor identity is compared with the lstat identity observed in the
+ * directory listing, and after hashing the descriptor is fstat'ed again
+ * (dev/ino/size/mtimeNs/ctimeNs). A same-size in-place mutation observed
+ * between those checkpoints discards the hash and fails closed.
  */
-function measureRegularFile(absBuf, relativePath, nonUtf8, lstatSize, wantText, isWasm) {
+function measureRegularFile(
+  pathBuf,
+  relativePath,
+  nonUtf8,
+  expectedIdentity,
+  lstatSizeBig,
+  wantText,
+  isWasm,
+  hooks,
+) {
+  const initialSize = sizeToNumber(lstatSizeBig);
   const entry = {
     relativePath,
-    bytes: lstatSize,
+    bytes: initialSize,
     sha256: null,
     nonUtf8,
     isWasm,
@@ -260,13 +316,12 @@ function measureRegularFile(absBuf, relativePath, nonUtf8, lstatSize, wantText, 
   const violations = [];
   let fd;
   try {
-    const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
-    fd = openSync(absBuf, flags);
+    fd = openSync(pathBuf, FILE_OPEN_FLAGS);
   } catch (error) {
     violations.push({
       code: 'ERR_UNREADABLE_FILE',
       relativePath,
-      bytes: lstatSize,
+      bytes: initialSize,
       message: `file could not be opened for reading (${fsFailureCode(error)})`,
     });
     return { entry, violations };
@@ -274,12 +329,12 @@ function measureRegularFile(absBuf, relativePath, nonUtf8, lstatSize, wantText, 
   try {
     let fdInfo;
     try {
-      fdInfo = fstatSync(fd);
+      fdInfo = fstatSync(fd, { bigint: true });
     } catch (error) {
       violations.push({
         code: 'ERR_UNREADABLE_FILE',
         relativePath,
-        bytes: lstatSize,
+        bytes: initialSize,
         message: `file metadata could not be read from the open descriptor (${fsFailureCode(error)})`,
       });
       return { entry, violations };
@@ -288,14 +343,24 @@ function measureRegularFile(absBuf, relativePath, nonUtf8, lstatSize, wantText, 
       violations.push({
         code: 'ERR_NON_REGULAR',
         relativePath,
-        bytes: lstatSize,
+        bytes: initialSize,
         message: 'entry is not a regular file',
       });
       return { entry, violations };
     }
-    const size = fdInfo.size;
+    const sizeBig = fdInfo.size;
+    const size = sizeToNumber(sizeBig);
     entry.bytes = size;
-    if (size > HARD_CAP_BYTES) {
+    if (statIdentity(fdInfo) !== expectedIdentity) {
+      violations.push({
+        code: 'ERR_FILE_CHANGED',
+        relativePath,
+        bytes: size,
+        message: 'opened file identity does not match the directory entry identity',
+      });
+      return { entry, violations };
+    }
+    if (sizeBig > BigInt(HARD_CAP_BYTES)) {
       violations.push({
         code: 'ERR_FILE_TOO_LARGE',
         relativePath,
@@ -303,6 +368,10 @@ function measureRegularFile(absBuf, relativePath, nonUtf8, lstatSize, wantText, 
         message: `uncompressed file is ${size} bytes, exceeding the ${HARD_CAP_BYTES}-byte per-file limit by ${size - HARD_CAP_BYTES} bytes`,
       });
       return { entry, violations };
+    }
+    const beforeSnapshot = fileSnapshot(fdInfo);
+    if (typeof hooks.onBeforeFileRead === 'function') {
+      hooks.onBeforeFileRead({ relativePath });
     }
     const hash = createHash('sha256');
     const buffer = Buffer.allocUnsafe(READ_CHUNK_BYTES);
@@ -342,6 +411,33 @@ function measureRegularFile(absBuf, relativePath, nonUtf8, lstatSize, wantText, 
       });
       readFailed = true;
     }
+    if (!readFailed && typeof hooks.onAfterFileRead === 'function') {
+      hooks.onAfterFileRead({ relativePath });
+    }
+    let afterInfo = null;
+    if (!readFailed) {
+      try {
+        afterInfo = fstatSync(fd, { bigint: true });
+      } catch (error) {
+        violations.push({
+          code: 'ERR_FILE_CHANGED',
+          relativePath,
+          bytes: total,
+          message: `file metadata could not be re-read after hashing (${fsFailureCode(error)})`,
+        });
+        readFailed = true;
+      }
+    }
+    if (!readFailed && fileSnapshot(afterInfo) !== beforeSnapshot) {
+      violations.push({
+        code: 'ERR_FILE_CHANGED',
+        relativePath,
+        bytes: total,
+        message:
+          'file changed while being read/hashed (descriptor size, mtime, ctime or identity changed)',
+      });
+      readFailed = true;
+    }
     if (!readFailed && total !== size) {
       violations.push({
         code: 'ERR_FILE_CHANGED',
@@ -354,6 +450,8 @@ function measureRegularFile(absBuf, relativePath, nonUtf8, lstatSize, wantText, 
     if (readFailed) {
       entry.bytes = total;
       entry.sha256 = null;
+      entry.textContent = null;
+      entry.wasmHead = null;
       return { entry, violations };
     }
     entry.bytes = total;
@@ -370,6 +468,15 @@ function measureRegularFile(absBuf, relativePath, nonUtf8, lstatSize, wantText, 
   }
 }
 
+function fileSnapshot(info) {
+  return [
+    statIdentity(info),
+    info.size.toString(),
+    info.mtimeNs.toString(),
+    info.ctimeNs.toString(),
+  ].join('|');
+}
+
 function violationSort(left, right) {
   const a = left.relativePath ?? '';
   const b = right.relativePath ?? '';
@@ -378,184 +485,1219 @@ function violationSort(left, right) {
   return 0;
 }
 
+// ---------------------------------------------------------------------------
+// Bounded static JS tokenizer and entry-reference validation.
+//
+// This is NOT a JavaScript interpreter or HTML parser. It tokenizes comments,
+// string/template literals, regex literals, identifiers and punctuation so
+// that entry references are extracted from executable code rather than from
+// substring matches (comments or unrelated strings). It never evaluates code.
+// ---------------------------------------------------------------------------
+
+const REGEX_PREFIX_KEYWORDS = new Set([
+  'return', 'throw', 'case', 'delete', 'void', 'typeof', 'instanceof', 'in',
+  'of', 'new', 'yield', 'await', 'else', 'do', 'try', 'finally',
+]);
+const ALLOWED_SCRIPT_TYPES = new Set([
+  '', 'module', 'text/javascript', 'application/javascript', 'text/ecmascript',
+  'application/ecmascript',
+]);
+const SCRIPT_TAG_PATTERN = /<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi;
+const STATIC_BASE_URL = 'https://d2s.invalid/d2s_web.js';
+
+function tokenizeJs(source) {
+  const tokens = [];
+  let i = 0;
+  let prev = null;
+  let malformed = false;
+  let tokenDepth = 0;
+
+  const emit = (token) => {
+    tokens.push(token);
+    prev = token;
+    return token;
+  };
+
+  const regexAllowed = () => {
+    if (prev === null) return true;
+    if (prev.type === 'ident') return REGEX_PREFIX_KEYWORDS.has(prev.value);
+    if (prev.type === 'punct') return !(prev.value === ')' || prev.value === ']' || prev.value === '}');
+    return false;
+  };
+
+  const readEscape = () => {
+    // source[i] === '\\'
+    if (i + 1 >= source.length) {
+      malformed = true;
+      i = source.length;
+      return '';
+    }
+    const esc = source[i + 1];
+    i += 2;
+    switch (esc) {
+      case 'n': return '\n';
+      case 'r': return '\r';
+      case 't': return '\t';
+      case 'b': return '\b';
+      case 'f': return '\f';
+      case 'v': return '\v';
+      case '0': return '\0';
+      case 'x': {
+        const hex = source.slice(i, i + 2);
+        if (/^[0-9a-fA-F]{2}$/.test(hex)) {
+          i += 2;
+          return String.fromCharCode(parseInt(hex, 16));
+        }
+        return 'x';
+      }
+      case 'u': {
+        if (source[i] === '{') {
+          const close = source.indexOf('}', i + 1);
+          if (close > i + 1) {
+            const hex = source.slice(i + 1, close);
+            if (/^[0-9a-fA-F]{1,6}$/.test(hex)) {
+              const value = parseInt(hex, 16);
+              if (value <= 0x10ffff) {
+                i = close + 1;
+                return String.fromCodePoint(value);
+              }
+            }
+          }
+          return 'u';
+        }
+        const hex = source.slice(i, i + 4);
+        if (/^[0-9a-fA-F]{4}$/.test(hex)) {
+          i += 4;
+          return String.fromCharCode(parseInt(hex, 16));
+        }
+        return 'u';
+      }
+      case '\r':
+        if (source[i] === '\n') i += 1;
+        return '';
+      case '\n':
+        return '';
+      default:
+        return esc;
+    }
+  };
+
+  const skipSpaceComments = () => {
+    while (i < source.length) {
+      const ch = source[i];
+      if (/\s/.test(ch)) {
+        i += 1;
+        continue;
+      }
+      if (ch === '/' && source[i + 1] === '/') {
+        i += 2;
+        while (i < source.length && source[i] !== '\n' && source[i] !== '\r') i += 1;
+        continue;
+      }
+      if (ch === '/' && source[i + 1] === '*') {
+        const end = source.indexOf('*/', i + 2);
+        if (end === -1) {
+          malformed = true;
+          i = source.length;
+          return;
+        }
+        i = end + 2;
+        continue;
+      }
+      break;
+    }
+  };
+
+  const scanBracedExpression = () => {
+    if (tokenDepth >= MAX_TOKEN_DEPTH) {
+      malformed = true;
+      return false;
+    }
+    tokenDepth += 1;
+    let depth = 1;
+    try {
+      while (i < source.length) {
+        skipSpaceComments();
+        if (i >= source.length) return false;
+        const ch = source[i];
+        if (ch === '}') {
+          i += 1;
+          depth -= 1;
+          if (depth === 0) return true;
+          emit({ type: 'punct', value: '}' });
+          continue;
+        }
+        if (ch === '{') {
+          i += 1;
+          depth += 1;
+          emit({ type: 'punct', value: '{' });
+          continue;
+        }
+        scanOneToken();
+        if (malformed) return false;
+      }
+      return false;
+    } finally {
+      tokenDepth -= 1;
+    }
+  };
+
+  const scanTemplate = () => {
+    // source[i] === '`'
+    i += 1;
+    let text = '';
+    let dynamic = false;
+    while (i < source.length) {
+      const ch = source[i];
+      if (ch === '`') {
+        i += 1;
+        return { text, dynamic };
+      }
+      if (ch === '\\') {
+        text += readEscape();
+        continue;
+      }
+      if (ch === '$' && source[i + 1] === '{') {
+        dynamic = true;
+        i += 2;
+        if (!scanBracedExpression()) {
+          malformed = true;
+          return { text, dynamic };
+        }
+        continue;
+      }
+      text += ch;
+      i += 1;
+    }
+    malformed = true;
+    return { text, dynamic };
+  };
+
+  const scanString = (quote) => {
+    i += 1;
+    let value = '';
+    let terminated = false;
+    while (i < source.length) {
+      const ch = source[i];
+      if (ch === quote) {
+        i += 1;
+        terminated = true;
+        break;
+      }
+      if (ch === '\\') {
+        value += readEscape();
+        continue;
+      }
+      if (ch === '\n' || ch === '\r') break;
+      value += ch;
+      i += 1;
+    }
+    if (!terminated) {
+      malformed = true;
+      return null;
+    }
+    return value;
+  };
+
+  const scanRegex = () => {
+    i += 1;
+    let inClass = false;
+    let terminated = false;
+    while (i < source.length) {
+      const ch = source[i];
+      if (ch === '\\') {
+        if (i + 1 >= source.length) break;
+        i += 2;
+        continue;
+      }
+      if (ch === '\n' || ch === '\r') break;
+      if (ch === '[') inClass = true;
+      else if (ch === ']') inClass = false;
+      else if (ch === '/' && !inClass) {
+        i += 1;
+        terminated = true;
+        break;
+      }
+      i += 1;
+    }
+    if (!terminated) {
+      malformed = true;
+      return;
+    }
+    while (i < source.length && /[A-Za-z]/.test(source[i])) i += 1;
+    emit({ type: 'regex' });
+  };
+
+  function scanOneToken() {
+    skipSpaceComments();
+    if (i >= source.length || malformed) return false;
+    const ch = source[i];
+    if (ch === '\'' || ch === '"') {
+      const value = scanString(ch);
+      if (value !== null) emit({ type: 'string', value });
+      return true;
+    }
+    if (ch === '`') {
+      const result = scanTemplate();
+      emit(
+        result.dynamic
+          ? { type: 'template-dynamic', value: result.text }
+          : { type: 'template', value: result.text },
+      );
+      return true;
+    }
+    if (ch === '/') {
+      const next = source[i + 1];
+      if (next === '/') {
+        skipSpaceComments();
+        return true;
+      }
+      if (next === '*') {
+        skipSpaceComments();
+        return true;
+      }
+      if (regexAllowed()) {
+        scanRegex();
+        return true;
+      }
+      if (next === '=') {
+        i += 2;
+        emit({ type: 'punct', value: '/=' });
+      } else {
+        i += 1;
+        emit({ type: 'punct', value: '/' });
+      }
+      return true;
+    }
+    if (/[A-Za-z_$]/.test(ch)) {
+      let end = i + 1;
+      while (end < source.length && /[A-Za-z0-9_$]/.test(source[end])) end += 1;
+      const word = source.slice(i, end);
+      i = end;
+      emit({ type: 'ident', value: word });
+      return true;
+    }
+    if (/[0-9]/.test(ch) || (ch === '.' && /[0-9]/.test(source[i + 1] ?? ''))) {
+      let end = i + 1;
+      while (end < source.length && /[0-9A-Za-z_.]/.test(source[end])) end += 1;
+      i = end;
+      emit({ type: 'number' });
+      return true;
+    }
+    i += 1;
+    emit({ type: 'punct', value: ch });
+    return true;
+  }
+
+  while (i < source.length && !malformed) {
+    if (!scanOneToken()) break;
+  }
+  return { tokens, malformed };
+}
+
+function collectModuleSpecifiers(tokens) {
+  const specifiers = [];
+  const problems = [];
+  for (let index = 0; index < tokens.length; index += 1) {
+    const token = tokens[index];
+    if (token.type === 'ident' && token.value === 'import') {
+      const previous = tokens[index - 1];
+      if (previous && previous.type === 'punct' && previous.value === '.') continue;
+      const next = tokens[index + 1];
+      if (!next) continue;
+      if (next.type === 'punct' && next.value === '.') continue; // import.meta
+      if (next.type === 'punct' && next.value === '(') {
+        const arg = tokens[index + 2];
+        const after = tokens[index + 3];
+        if (
+          arg &&
+          arg.type === 'string' &&
+          after &&
+          after.type === 'punct' &&
+          (after.value === ')' || after.value === ',')
+        ) {
+          specifiers.push({ specifier: arg.value, kind: 'dynamic', index });
+        } else {
+          problems.push(
+            'dynamic import() argument is not a static string literal; entry reference cannot be verified',
+          );
+        }
+        continue;
+      }
+      if (next.type === 'string') {
+        specifiers.push({ specifier: next.value, kind: 'side-effect', index });
+        continue;
+      }
+      for (let cursor = index + 1; cursor < tokens.length && cursor < index + 200; cursor += 1) {
+        const item = tokens[cursor];
+        if (item.type === 'punct' && (item.value === ';' || item.value === '(')) break;
+        if (
+          item.type === 'ident' &&
+          item.value === 'from' &&
+          tokens[cursor + 1] &&
+          tokens[cursor + 1].type === 'string'
+        ) {
+          specifiers.push({ specifier: tokens[cursor + 1].value, kind: 'static', index });
+          break;
+        }
+      }
+      continue;
+    }
+    if (token.type === 'ident' && token.value === 'export') {
+      const next = tokens[index + 1];
+      if (!next) continue;
+      if (
+        next.type === 'ident' &&
+        ['default', 'const', 'let', 'var', 'function', 'class', 'async'].includes(next.value)
+      ) {
+        continue;
+      }
+      for (let cursor = index + 1; cursor < tokens.length && cursor < index + 200; cursor += 1) {
+        const item = tokens[cursor];
+        if (item.type === 'punct' && item.value === ';') break;
+        if (
+          item.type === 'ident' &&
+          item.value === 'from' &&
+          tokens[cursor + 1] &&
+          tokens[cursor + 1].type === 'string'
+        ) {
+          specifiers.push({ specifier: tokens[cursor + 1].value, kind: 'export-from', index });
+          break;
+        }
+        if (
+          item.type === 'ident' &&
+          (item.value === 'export' || item.value === 'import') &&
+          cursor !== index
+        ) {
+          break;
+        }
+      }
+    }
+  }
+  return { specifiers, problems };
+}
+
+function getHtmlAttr(attrs, name) {
+  const pattern = new RegExp(
+    `(?:^|\\s)${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'=<>` + '`' + `]+))`,
+    'i',
+  );
+  const match = pattern.exec(attrs);
+  if (match === null) return null;
+  return match[1] ?? match[2] ?? match[3] ?? '';
+}
+
+/**
+ * Bounded validation of the page HTML entry:
+ *   - HTML comments are removed before looking for executable script elements;
+ *   - every `<script>` element must have an allowed JS type and an `src` that
+ *     is either absent or exactly `./d2s_web.js`;
+ *   - executable inline scripts are tokenized (comments, strings, templates
+ *     and regex literals are distinguished), and every module load specifier
+ *     (static import, side-effect import, export-from, dynamic import with a
+ *     literal) must be exactly `./d2s_web.js`; non-literal dynamic imports are
+ *     rejected as unverifiable;
+ *   - at least one executable entry reference to `./d2s_web.js` is required.
+ * A `./d2s_web.js` occurrence that exists only in an HTML/JS comment or in an
+ * unrelated string is not an executable reference and fails.
+ */
+function validateHtmlEntry(text) {
+  const violations = [];
+  const withoutComments = text.replace(/<!--[\s\S]*?-->/g, '');
+  const scriptTagCount = (withoutComments.match(/<script\b/gi) ?? []).length;
+  const matches = [...withoutComments.matchAll(SCRIPT_TAG_PATTERN)];
+  if (scriptTagCount !== matches.length) {
+    violations.push({
+      code: 'ERR_HTML_JS_REF',
+      message: 'HTML contains an unclosed or malformed <script> element',
+    });
+    return { violations };
+  }
+  let entryReferences = 0;
+  for (const match of matches) {
+    const attrs = match[1];
+    const body = match[2];
+    const src = getHtmlAttr(attrs, 'src');
+    const type = (getHtmlAttr(attrs, 'type') ?? '').trim().toLowerCase();
+    if (!ALLOWED_SCRIPT_TYPES.has(type)) {
+      violations.push({
+        code: 'ERR_HTML_JS_REF',
+        message: `HTML script has unsupported type ${safeDisplay(type)}; only executable JavaScript/module scripts are allowed`,
+      });
+      continue;
+    }
+    if (src !== null) {
+      if (src === REQUIRED_GLUE_SPECIFIER) {
+        entryReferences += 1;
+      } else {
+        violations.push({
+          code: 'ERR_HTML_JS_REF',
+          message: `HTML script src ${safeDisplay(src)} is not the required static glue path ${REQUIRED_GLUE_SPECIFIER}`,
+        });
+      }
+      continue;
+    }
+    if (body.trim() === '') continue;
+    const { tokens, malformed } = tokenizeJs(body);
+    if (malformed) {
+      violations.push({
+        code: 'ERR_HTML_JS_REF',
+        message: 'HTML inline script could not be tokenized safely (malformed or unsupported syntax)',
+      });
+      continue;
+    }
+    const { specifiers, problems } = collectModuleSpecifiers(tokens);
+    for (const problem of problems) {
+      violations.push({ code: 'ERR_HTML_JS_REF', message: `HTML inline script ${problem}` });
+    }
+    for (const { specifier } of specifiers) {
+      if (specifier === REQUIRED_GLUE_SPECIFIER) {
+        entryReferences += 1;
+      } else {
+        violations.push({
+          code: 'ERR_HTML_JS_REF',
+          message: `HTML inline script imports ${safeDisplay(specifier)}; only the static glue path ${REQUIRED_GLUE_SPECIFIER} is allowed`,
+        });
+      }
+    }
+  }
+  if (entryReferences === 0) {
+    violations.push({
+      code: 'ERR_HTML_JS_REF',
+      message: `HTML entry has no executable import of the normal static glue path ${REQUIRED_GLUE_SPECIFIER}`,
+    });
+  }
+  const seen = new Set();
+  return {
+    violations: violations.filter((violation) => {
+      const key = `${violation.code}|${violation.message}`;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    }),
+  };
+}
+
+function resolveRootAssetSpecifier(specifier) {
+  if (typeof specifier !== 'string' || specifier.length === 0 || specifier.length > 512) {
+    return null;
+  }
+  if (
+    specifier.includes('\\') ||
+    specifier.includes('\0') ||
+    specifier.includes('%') ||
+    specifier.includes('?') ||
+    specifier.includes('#')
+  ) {
+    return null;
+  }
+  if (specifier.split('/').includes('..')) return null;
+  let url;
+  try {
+    url = new URL(specifier, STATIC_BASE_URL);
+  } catch {
+    return null;
+  }
+  if (url.origin !== 'https://d2s.invalid' || url.search !== '' || url.hash !== '') return null;
+  if (!url.pathname.startsWith('/') || url.pathname === '/') return null;
+  return url.pathname.slice(1);
+}
+
+function isWasmLikeLiteral(value) {
+  return typeof value === 'string' && value.toLowerCase().includes('.wasm');
+}
+
+/**
+ * Bounded validation of the generated JavaScript glue:
+ *   - executable string/template literals containing `.wasm` are collected
+ *     (comments, strings and regex literals are distinguished by the
+ *     tokenizer, so a commented decoy is ignored);
+ *   - every such literal must be a plain relative/root specifier resolving to
+ *     exactly root `d2s_web_bg.wasm` (no subdirectory, `..`, query, hash,
+ *     percent-encoding, backslash or foreign origin), otherwise the bundle is
+ *     rejected (conflicting/ambiguous references are never last-wins);
+ *   - at least one executable `new URL("<wasm>", import.meta.url)` expression
+ *     resolving to the required root `d2s_web_bg.wasm` is required; an
+ *     unrelated string mention or a decoy module does not satisfy it.
+ * This is a static structure audit for static-asset integrity, not a general
+ * JavaScript interpreter.
+ */
+function validateJsEntry(text) {
+  const violations = [];
+  const { tokens, malformed } = tokenizeJs(text);
+  if (malformed) {
+    violations.push({
+      code: 'ERR_JS_WASM_REF',
+      message: 'JavaScript glue could not be tokenized safely (malformed or unsupported syntax)',
+    });
+    return { violations };
+  }
+  const wasmLiterals = [];
+  for (const token of tokens) {
+    if (
+      (token.type === 'string' || token.type === 'template' || token.type === 'template-dynamic') &&
+      isWasmLikeLiteral(token.value)
+    ) {
+      wasmLiterals.push(token.value);
+    }
+  }
+  const urlCalls = [];
+  for (let index = 0; index < tokens.length; index += 1) {
+    const token = tokens[index];
+    if (token.type !== 'ident' || token.value !== 'new') continue;
+    const urlToken = tokens[index + 1];
+    const open = tokens[index + 2];
+    if (
+      !urlToken ||
+      urlToken.type !== 'ident' ||
+      urlToken.value !== 'URL' ||
+      !open ||
+      open.type !== 'punct' ||
+      open.value !== '('
+    ) {
+      continue;
+    }
+    const arg = tokens[index + 3];
+    if (!arg) continue;
+    if (
+      (arg.type === 'string' || arg.type === 'template') &&
+      isWasmLikeLiteral(arg.value)
+    ) {
+      const second = tokens[index + 4];
+      const importToken = tokens[index + 5];
+      const dotMeta = tokens[index + 6];
+      const metaToken = tokens[index + 7];
+      const dotUrl = tokens[index + 8];
+      const urlName = tokens[index + 9];
+      const close = tokens[index + 10];
+      const hasImportMetaUrl =
+        second &&
+        second.type === 'punct' &&
+        second.value === ',' &&
+        importToken &&
+        importToken.type === 'ident' &&
+        importToken.value === 'import' &&
+        dotMeta &&
+        dotMeta.type === 'punct' &&
+        dotMeta.value === '.' &&
+        metaToken &&
+        metaToken.type === 'ident' &&
+        metaToken.value === 'meta' &&
+        dotUrl &&
+        dotUrl.type === 'punct' &&
+        dotUrl.value === '.' &&
+        urlName &&
+        urlName.type === 'ident' &&
+        urlName.value === 'url' &&
+        close &&
+        close.type === 'punct' &&
+        close.value === ')';
+      urlCalls.push({ specifier: arg.value, hasImportMetaUrl });
+    }
+  }
+  let validModuleUrlReferences = 0;
+  for (const literal of wasmLiterals) {
+    const resolved = resolveRootAssetSpecifier(literal);
+    if (resolved !== REQUIRED_ENTRIES.wasm) {
+      violations.push({
+        code: 'ERR_JS_WASM_REF',
+        message: `JavaScript glue references wasm specifier ${safeDisplay(literal)} that does not resolve to the required root module ${REQUIRED_ENTRIES.wasm}`,
+      });
+    }
+  }
+  for (const call of urlCalls) {
+    const resolved = resolveRootAssetSpecifier(call.specifier);
+    if (resolved === REQUIRED_ENTRIES.wasm && call.hasImportMetaUrl) {
+      validModuleUrlReferences += 1;
+    } else if (resolved === REQUIRED_ENTRIES.wasm && !call.hasImportMetaUrl) {
+      violations.push({
+        code: 'ERR_JS_WASM_REF',
+        message: `JavaScript glue new URL for ${safeDisplay(call.specifier)} is not resolved against import.meta.url`,
+      });
+    }
+  }
+  if (validModuleUrlReferences === 0) {
+    violations.push({
+      code: 'ERR_JS_WASM_REF',
+      message: `JavaScript glue has no executable new URL("${REQUIRED_ENTRIES.wasm}", import.meta.url) module reference`,
+    });
+  }
+  const seen = new Set();
+  return {
+    violations: violations.filter((violation) => {
+      const key = `${violation.code}|${violation.message}`;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    }),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Directory walker with root/directory identity revalidation and optional
+// descriptor-relative path operations (see header comment).
+// ---------------------------------------------------------------------------
+
+function descriptorBaseFor(fd, expectedIdentity) {
+  const candidates = [`/proc/self/fd/${fd}`, `/dev/fd/${fd}`];
+  for (const candidate of candidates) {
+    try {
+      const baseBuf = Buffer.from(candidate, 'utf8');
+      const info = statSync(baseBuf, { bigint: true });
+      if (!info.isDirectory() || statIdentity(info) !== expectedIdentity) continue;
+      readdirSync(baseBuf, { withFileTypes: true, encoding: 'buffer' });
+      return baseBuf;
+    } catch {
+      // Try the next candidate; no descriptor route if none works.
+    }
+  }
+  return null;
+}
+
+function revalidateDirectoryPath(pathBuf, expectedIdentity, options) {
+  const { root, relativePath } = options;
+  let info;
+  try {
+    info = lstatSync(pathBuf, { bigint: true });
+  } catch (error) {
+    return {
+      ok: false,
+      code: root ? 'ERR_ROOT_CHANGED' : 'ERR_DIR_CHANGED',
+      relativePath,
+      bytes: null,
+      message: `directory could not be revalidated (${fsFailureCode(error)})`,
+    };
+  }
+  if (info.isSymbolicLink()) {
+    return {
+      ok: false,
+      code: root ? 'ERR_ROOT_CHANGED' : 'ERR_DIR_CHANGED',
+      relativePath,
+      bytes: null,
+      message: root
+        ? 'root directory was replaced by a symbolic link during the scan'
+        : 'directory was replaced by a symbolic link during the scan',
+    };
+  }
+  if (!info.isDirectory()) {
+    return {
+      ok: false,
+      code: root ? 'ERR_ROOT_CHANGED' : 'ERR_DIR_CHANGED',
+      relativePath,
+      bytes: null,
+      message: root
+        ? 'root path no longer names a directory during the scan'
+        : 'directory path no longer names a directory during the scan',
+    };
+  }
+  if (statIdentity(info) !== expectedIdentity) {
+    return {
+      ok: false,
+      code: root ? 'ERR_ROOT_CHANGED' : 'ERR_DIR_CHANGED',
+      relativePath,
+      bytes: null,
+      message: root
+        ? 'root directory identity changed during the scan'
+        : 'directory identity changed during the scan',
+    };
+  }
+  return { ok: true, info };
+}
+
 /**
  * Scans a root directory fail-closed and returns the complete report object
  * plus violations. Exported for tests; the CLI wrapper is below.
+ *
+ * `rootInfo` must come from `validateRoot` and carries the recorded root
+ * identity. The root path is revalidated again at the start and at the end;
+ * a directory swap between validation and scanning or during scanning fails.
  */
 export function checkStaticDirectory(rootInfo, options = {}) {
-  const { warnBytes = null, wasmOptVersion = null } = options;
+  const { warnBytes = null, wasmOptVersion = null, hooks = {} } = options;
+  if (
+    rootInfo === null ||
+    typeof rootInfo !== 'object' ||
+    typeof rootInfo.real !== 'string' ||
+    typeof rootInfo.identity !== 'string'
+  ) {
+    throw new CheckError('ERR_ROOT', 'rootInfo must be produced by validateRoot()');
+  }
+  const hook = (name, payload) => {
+    if (typeof hooks[name] === 'function') hooks[name](payload);
+  };
   const rootReal = rootInfo.real;
+  const rootRealBuf = Buffer.from(rootReal, 'utf8');
+  const rootIdentity = rootInfo.identity;
   const filesInternal = [];
   const violations = [];
   const warnings = [];
   const seenDirectoryKeys = new Set();
   let aborted = false;
   let nonUtf8FileNameCount = 0;
+  let traversalMode = 'revalidated-path';
+  let rootIdentityRevalidated = false;
+  let rootFd = null;
 
   const addViolation = (violation) => {
     violations.push(violation);
   };
 
-  const stack = [
-    { absBuf: Buffer.from(rootReal, 'utf8'), relBuf: Buffer.alloc(0), depth: 0 },
-  ];
+  const rootDisplay = { relativePath: '.', nonUtf8: false };
 
-  while (stack.length > 0 && !aborted) {
-    const dir = stack.pop();
-    let dirents;
+  // 1. Revalidate the root path identity recorded by validateRoot and open it
+  // with O_DIRECTORY|O_NOFOLLOW, then compare fstat identity with rootInfo.
+  const rootPathCheck = revalidateDirectoryPath(rootRealBuf, rootIdentity, {
+    root: true,
+    relativePath: rootDisplay.relativePath,
+  });
+  if (!rootPathCheck.ok) {
+    addViolation(rootPathCheck);
+  } else {
+    hook('onRootValidated', { mode: 'pre-open' });
     try {
-      dirents = readdirSync(dir.absBuf, { withFileTypes: true, encoding: 'buffer' });
+      rootFd = openSync(rootRealBuf, DIR_OPEN_FLAGS);
     } catch (error) {
-      const formatted = dir.relBuf.length === 0 ? { relativePath: '.', nonUtf8: false } : formatRelativePath(dir.relBuf);
       addViolation({
-        code: 'ERR_UNREADABLE_DIR',
-        relativePath: formatted.relativePath,
+        code: 'ERR_ROOT_CHANGED',
+        relativePath: rootDisplay.relativePath,
         bytes: null,
-        message: `directory could not be read (${fsFailureCode(error)})`,
+        message: `root directory could not be opened without following links (${fsFailureCode(error)})`,
       });
-      continue;
     }
-    // Deterministic order independent of filesystem enumeration order.
-    dirents.sort((left, right) => Buffer.compare(left.name, right.name));
-    const childDirs = [];
-    for (const dirent of dirents) {
-      if (aborted) break;
-      const nameBuf = dirent.name;
-      if (!Buffer.isBuffer(nameBuf)) {
+  }
+  if (rootFd !== null) {
+    let rootFdInfo;
+    try {
+      rootFdInfo = fstatSync(rootFd, { bigint: true });
+    } catch (error) {
+      addViolation({
+        code: 'ERR_ROOT_CHANGED',
+        relativePath: rootDisplay.relativePath,
+        bytes: null,
+        message: `root descriptor could not be inspected (${fsFailureCode(error)})`,
+      });
+    }
+    if (rootFdInfo !== undefined) {
+      if (!rootFdInfo.isDirectory() || statIdentity(rootFdInfo) !== rootIdentity) {
         addViolation({
-          code: 'ERR_UNSAFE_NAME',
-          relativePath: null,
+          code: 'ERR_ROOT_CHANGED',
+          relativePath: rootDisplay.relativePath,
           bytes: null,
-          message: 'filesystem returned a non-binary directory-entry name',
+          message: 'root directory identity from validateRoot no longer matches the opened root directory',
         });
-        continue;
-      }
-      const relBuf = dir.relBuf.length === 0
-        ? nameBuf
-        : Buffer.concat([dir.relBuf, SLASH, nameBuf]);
-      const nameIsUnsafe =
-        nameBuf.length === 0 ||
-        nameBuf.includes(0x00) ||
-        nameBuf.includes(0x2f) ||
-        nameBuf.includes(0x5c) ||
-        nameBuf.equals(DOT) ||
-        nameBuf.equals(DOTDOT);
-      if (nameIsUnsafe) {
-        const formatted = formatRelativePath(relBuf);
-        addViolation({
-          code: 'ERR_UNSAFE_NAME',
-          relativePath: formatted.relativePath,
-          bytes: null,
-          message: 'directory-entry name contains a path separator, NUL or dot-segment',
-        });
-        continue;
-      }
-      const absBuf = Buffer.concat([dir.absBuf, Buffer.from(sep, 'utf8'), nameBuf]);
-      const formatted = formatRelativePath(relBuf);
-      if (formatted.nonUtf8) nonUtf8FileNameCount += 1;
+      } else {
+        const descriptorBase = descriptorBaseFor(rootFd, rootIdentity);
+        if (descriptorBase !== null) {
+          traversalMode = 'descriptor-relative';
+        } else {
+          traversalMode = 'revalidated-path';
+        }
+        hook('onRootOpened', { mode: traversalMode });
+        const rootStackItem =
+          traversalMode === 'descriptor-relative'
+            ? {
+                relBuf: Buffer.alloc(0),
+                depth: 0,
+                isRoot: true,
+                identity: rootIdentity,
+                baseBuf: descriptorBase,
+                fd: rootFd,
+              }
+            : {
+                relBuf: Buffer.alloc(0),
+                depth: 0,
+                isRoot: true,
+                identity: rootIdentity,
+                absBuf: rootRealBuf,
+                fd: null,
+              };
+        const stack = [rootStackItem];
 
-      let info;
-      try {
-        info = lstatSync(absBuf);
-      } catch (error) {
-        addViolation({
-          code: 'ERR_UNREADABLE_ENTRY',
-          relativePath: formatted.relativePath,
-          bytes: null,
-          message: `entry metadata could not be read (${fsFailureCode(error)})`,
-        });
-        continue;
-      }
-      if (dirent.isSymbolicLink() || info.isSymbolicLink()) {
-        addViolation({
-          code: 'ERR_SYMLINK',
-          relativePath: formatted.relativePath,
-          bytes: null,
-          message: 'symbolic links are not followed and are not allowed in the static output',
-        });
-        continue;
-      }
-      if (info.isDirectory()) {
-        if (dirent.isSymbolicLink()) {
-          // Already handled above; kept for clarity.
-          continue;
+        // 2. Walk every directory. Stack entries are processed in ascending
+        // name order (child directories are pushed in reverse).
+        while (stack.length > 0 && !aborted) {
+          const dir = stack.pop();
+          const dirDisplay =
+            dir.relBuf.length === 0 ? rootDisplay : formatRelativePath(dir.relBuf);
+          let dirTrusted = true;
+          let dirInfo = null;
+
+          if (traversalMode === 'revalidated-path') {
+            const check = revalidateDirectoryPath(dir.absBuf, dir.identity, {
+              root: dir.isRoot,
+              relativePath: dirDisplay.relativePath,
+            });
+            if (!check.ok) {
+              addViolation(check);
+              dirTrusted = false;
+            } else {
+              dirInfo = check.info;
+            }
+          } else {
+            try {
+              dirInfo = fstatSync(dir.fd, { bigint: true });
+            } catch (error) {
+              addViolation({
+                code: dir.isRoot ? 'ERR_ROOT_CHANGED' : 'ERR_DIR_CHANGED',
+                relativePath: dirDisplay.relativePath,
+                bytes: null,
+                message: `directory descriptor could not be inspected (${fsFailureCode(error)})`,
+              });
+              dirTrusted = false;
+            }
+            if (dirTrusted && (!dirInfo.isDirectory() || statIdentity(dirInfo) !== dir.identity)) {
+              addViolation({
+                code: dir.isRoot ? 'ERR_ROOT_CHANGED' : 'ERR_DIR_CHANGED',
+                relativePath: dirDisplay.relativePath,
+                bytes: null,
+                message: 'directory descriptor identity changed during the scan',
+              });
+              dirTrusted = false;
+            }
+          }
+          if (!dirTrusted) {
+            if (dir.fd !== null) {
+              try {
+                closeSync(dir.fd);
+              } catch {
+                // ignore
+              }
+              dir.fd = null;
+              if (dir.isRoot) rootFd = null;
+            }
+            continue;
+          }
+
+          const readBaseBuf = traversalMode === 'descriptor-relative' ? dir.baseBuf : dir.absBuf;
+          hook('onBeforeReadDirectory', { relativePath: dirDisplay.relativePath, mode: traversalMode });
+          let dirents;
+          try {
+            dirents = readdirSync(readBaseBuf, { withFileTypes: true, encoding: 'buffer' });
+          } catch (error) {
+            addViolation({
+              code: 'ERR_UNREADABLE_DIR',
+              relativePath: dirDisplay.relativePath,
+              bytes: null,
+              message: `directory could not be read (${fsFailureCode(error)})`,
+            });
+            if (dir.fd !== null) {
+              try {
+                closeSync(dir.fd);
+              } catch {
+                // ignore
+              }
+              dir.fd = null;
+              if (dir.isRoot) rootFd = null;
+            }
+            continue;
+          }
+          hook('onAfterReadDirectory', { relativePath: dirDisplay.relativePath, mode: traversalMode });
+
+          if (traversalMode === 'revalidated-path') {
+            const afterReaddir = revalidateDirectoryPath(dir.absBuf, dir.identity, {
+              root: dir.isRoot,
+              relativePath: dirDisplay.relativePath,
+            });
+            if (!afterReaddir.ok) {
+              addViolation(afterReaddir);
+              dirTrusted = false;
+            }
+          }
+          if (!dirTrusted) {
+            if (dir.fd !== null) {
+              try {
+                closeSync(dir.fd);
+              } catch {
+                // ignore
+              }
+              dir.fd = null;
+              if (dir.isRoot) rootFd = null;
+            }
+            continue;
+          }
+
+          // Deterministic order independent of filesystem enumeration order.
+          dirents.sort((left, right) => Buffer.compare(left.name, right.name));
+          const childDirs = [];
+          for (const dirent of dirents) {
+            if (aborted) break;
+            const nameBuf = dirent.name;
+            if (!Buffer.isBuffer(nameBuf)) {
+              addViolation({
+                code: 'ERR_UNSAFE_NAME',
+                relativePath: null,
+                bytes: null,
+                message: 'filesystem returned a non-binary directory-entry name',
+              });
+              continue;
+            }
+            const relBuf = dir.relBuf.length === 0
+              ? nameBuf
+              : Buffer.concat([dir.relBuf, SLASH, nameBuf]);
+            const nameIsUnsafe =
+              nameBuf.length === 0 ||
+              nameBuf.includes(0x00) ||
+              nameBuf.includes(0x2f) ||
+              nameBuf.includes(0x5c) ||
+              nameBuf.equals(DOT) ||
+              nameBuf.equals(DOTDOT);
+            if (nameIsUnsafe) {
+              const formatted = formatRelativePath(relBuf);
+              addViolation({
+                code: 'ERR_UNSAFE_NAME',
+                relativePath: formatted.relativePath,
+                bytes: null,
+                message: 'directory-entry name contains a path separator, NUL or dot-segment',
+              });
+              continue;
+            }
+            // In descriptor mode the parent component of every child path is
+            // the open descriptor path; in fallback mode it is the revalidated
+            // canonical path.
+            const opBaseBuf = traversalMode === 'descriptor-relative' ? dir.baseBuf : dir.absBuf;
+            const childOpBuf = Buffer.concat([
+              opBaseBuf,
+              traversalMode === 'descriptor-relative' ? SLASH : Buffer.from(sep, 'utf8'),
+              nameBuf,
+            ]);
+            const formatted = formatRelativePath(relBuf);
+            if (formatted.nonUtf8) nonUtf8FileNameCount += 1;
+
+            let info;
+            try {
+              info = lstatSync(childOpBuf, { bigint: true });
+            } catch (error) {
+              addViolation({
+                code: 'ERR_UNREADABLE_ENTRY',
+                relativePath: formatted.relativePath,
+                bytes: null,
+                message: `entry metadata could not be read (${fsFailureCode(error)})`,
+              });
+              continue;
+            }
+            if (dirent.isSymbolicLink() || info.isSymbolicLink()) {
+              addViolation({
+                code: 'ERR_SYMLINK',
+                relativePath: formatted.relativePath,
+                bytes: null,
+                message: 'symbolic links are not followed and are not allowed in the static output',
+              });
+              continue;
+            }
+            if (info.isDirectory()) {
+              if (dir.depth + 1 > MAX_DEPTH) {
+                addViolation({
+                  code: 'ERR_DIR_DEPTH',
+                  relativePath: formatted.relativePath,
+                  bytes: null,
+                  message: `directory nesting exceeds the ${MAX_DEPTH}-level limit`,
+                });
+                continue;
+              }
+              const key = statIdentity(info);
+              if (seenDirectoryKeys.has(key)) {
+                addViolation({
+                  code: 'ERR_DIR_CYCLE',
+                  relativePath: formatted.relativePath,
+                  bytes: null,
+                  message: 'directory cycle detected',
+                });
+                continue;
+              }
+              seenDirectoryKeys.add(key);
+              if (traversalMode === 'descriptor-relative') {
+                let childFd;
+                try {
+                  childFd = openSync(childOpBuf, DIR_OPEN_FLAGS);
+                } catch (error) {
+                  addViolation({
+                    code: 'ERR_DIR_CHANGED',
+                    relativePath: formatted.relativePath,
+                    bytes: null,
+                    message: `child directory could not be opened relative to its parent descriptor (${fsFailureCode(error)})`,
+                  });
+                  continue;
+                }
+                let childInfo;
+                try {
+                  childInfo = fstatSync(childFd, { bigint: true });
+                } catch {
+                  childInfo = null;
+                }
+                if (
+                  childInfo === null ||
+                  !childInfo.isDirectory() ||
+                  statIdentity(childInfo) !== key
+                ) {
+                  try {
+                    closeSync(childFd);
+                  } catch {
+                    // ignore
+                  }
+                  addViolation({
+                    code: 'ERR_DIR_CHANGED',
+                    relativePath: formatted.relativePath,
+                    bytes: null,
+                    message: 'child directory identity changed between listing and descriptor-relative open',
+                  });
+                  continue;
+                }
+                let childBaseBuf = Buffer.from(`/proc/self/fd/${childFd}`, 'utf8');
+                let childBaseStat = null;
+                try {
+                  childBaseStat = statSync(childBaseBuf, { bigint: true });
+                } catch {
+                  childBaseStat = null;
+                }
+                if (
+                  childBaseStat === null ||
+                  !childBaseStat.isDirectory() ||
+                  statIdentity(childBaseStat) !== key
+                ) {
+                  try {
+                    closeSync(childFd);
+                  } catch {
+                    // ignore
+                  }
+                  addViolation({
+                    code: 'ERR_DIR_CHANGED',
+                    relativePath: formatted.relativePath,
+                    bytes: null,
+                    message: 'child directory descriptor path is not usable for descriptor-relative traversal',
+                  });
+                  continue;
+                }
+                childDirs.push({
+                  relBuf,
+                  depth: dir.depth + 1,
+                  isRoot: false,
+                  identity: key,
+                  baseBuf: childBaseBuf,
+                  fd: childFd,
+                });
+              } else {
+                childDirs.push({
+                  relBuf,
+                  depth: dir.depth + 1,
+                  isRoot: false,
+                  identity: key,
+                  absBuf: childOpBuf,
+                  fd: null,
+                });
+              }
+              continue;
+            }
+            if (!info.isFile()) {
+              addViolation({
+                code: 'ERR_NON_REGULAR',
+                relativePath: formatted.relativePath,
+                bytes: sizeToNumber(info.size),
+                message: 'entry is not a regular file or directory (FIFO, socket or device)',
+              });
+              continue;
+            }
+            if (filesInternal.length >= MAX_FILE_COUNT) {
+              addViolation({
+                code: 'ERR_TOO_MANY_FILES',
+                relativePath: formatted.relativePath,
+                bytes: sizeToNumber(info.size),
+                message: `more than ${MAX_FILE_COUNT} regular files found; enumeration stopped`,
+              });
+              aborted = true;
+              break;
+            }
+            const isTopLevel = dir.relBuf.length === 0;
+            const nameString = nameBuf.toString('latin1');
+            const wantText =
+              isTopLevel && (nameString === REQUIRED_ENTRIES.html || nameString === REQUIRED_ENTRIES.js);
+            const isWasm = isWasmRelativePath(relBuf);
+            const { entry, violations: fileViolations } = measureRegularFile(
+              childOpBuf,
+              formatted.relativePath,
+              formatted.nonUtf8,
+              statIdentity(info),
+              info.size,
+              wantText,
+              isWasm,
+              hooks,
+            );
+            filesInternal.push(entry);
+            for (const violation of fileViolations) addViolation(violation);
+            if (warnBytes !== null && entry.bytes > warnBytes) {
+              warnings.push({
+                code: 'WARN_FILE_OVER_WARN_THRESHOLD',
+                relativePath: entry.relativePath,
+                bytes: entry.bytes,
+                message: `file is ${entry.bytes} bytes, above the advisory ${warnBytes}-byte warning threshold (hard cap ${HARD_CAP_BYTES} is unchanged)`,
+              });
+            }
+          }
+
+          if (traversalMode === 'revalidated-path') {
+            const afterEntries = revalidateDirectoryPath(dir.absBuf, dir.identity, {
+              root: dir.isRoot,
+              relativePath: dirDisplay.relativePath,
+            });
+            if (!afterEntries.ok) addViolation(afterEntries);
+          }
+          if (dir.fd !== null) {
+            try {
+              closeSync(dir.fd);
+            } catch {
+              // ignore
+            }
+            dir.fd = null;
+            if (dir.isRoot) rootFd = null;
+          }
+          // Push child directories in reverse sorted order so the LIFO stack
+          // visits them in ascending name order.
+          if (!aborted) {
+            for (let index = childDirs.length - 1; index >= 0; index -= 1) {
+              stack.push(childDirs[index]);
+            }
+          }
         }
-        if (dir.depth + 1 > MAX_DEPTH) {
-          addViolation({
-            code: 'ERR_DIR_DEPTH',
-            relativePath: formatted.relativePath,
-            bytes: null,
-            message: `directory nesting exceeds the ${MAX_DEPTH}-level limit`,
-          });
-          continue;
+        // Close any child descriptors left on the stack after an abort.
+        for (const leftover of stack) {
+          if (leftover.fd !== null && leftover.fd !== undefined) {
+            try {
+              closeSync(leftover.fd);
+            } catch {
+              // ignore
+            }
+            leftover.fd = null;
+          }
         }
-        // Guard against cycles through hard-linked directory structures that
-        // are not symlinks (some platforms); track (dev, ino).
-        const key = `${info.dev}:${info.ino}`;
-        if (seenDirectoryKeys.has(key)) {
-          addViolation({
-            code: 'ERR_DIR_CYCLE',
-            relativePath: formatted.relativePath,
-            bytes: null,
-            message: 'directory cycle detected',
-          });
-          continue;
-        }
-        seenDirectoryKeys.add(key);
-        childDirs.push({ absBuf, relBuf, depth: dir.depth + 1 });
-        continue;
-      }
-      if (!info.isFile()) {
-        addViolation({
-          code: 'ERR_NON_REGULAR',
-          relativePath: formatted.relativePath,
-          bytes: info.size,
-          message: 'entry is not a regular file or directory (FIFO, socket or device)',
-        });
-        continue;
-      }
-      if (filesInternal.length >= MAX_FILE_COUNT) {
-        addViolation({
-          code: 'ERR_TOO_MANY_FILES',
-          relativePath: formatted.relativePath,
-          bytes: info.size,
-          message: `more than ${MAX_FILE_COUNT} regular files found; enumeration stopped`,
-        });
-        aborted = true;
-        break;
-      }
-      const isTopLevel = dir.relBuf.length === 0;
-      const nameString = nameBuf.toString('latin1');
-      const wantText =
-        isTopLevel && (nameString === REQUIRED_ENTRIES.html || nameString === REQUIRED_ENTRIES.js);
-      const isWasm = isWasmRelativePath(relBuf);
-      const { entry, violations: fileViolations } = measureRegularFile(
-        absBuf,
-        formatted.relativePath,
-        formatted.nonUtf8,
-        info.size,
-        wantText,
-        isWasm,
-      );
-      filesInternal.push(entry);
-      for (const violation of fileViolations) addViolation(violation);
-      if (warnBytes !== null && entry.bytes > warnBytes) {
-        warnings.push({
-          code: 'WARN_FILE_OVER_WARN_THRESHOLD',
-          relativePath: entry.relativePath,
-          bytes: entry.bytes,
-          message: `file is ${entry.bytes} bytes, above the advisory ${warnBytes}-byte warning threshold (hard cap ${HARD_CAP_BYTES} is unchanged)`,
-        });
-      }
-    }
-    // Push child directories in reverse sorted order so the LIFO stack visits
-    // them in ascending name order.
-    if (!aborted) {
-      for (let index = childDirs.length - 1; index >= 0; index -= 1) {
-        stack.push(childDirs[index]);
       }
     }
   }
+
+  // Close any root descriptor left after aborts/early failures.
+  if (rootFd !== null) {
+    try {
+      closeSync(rootFd);
+    } catch {
+      // ignore
+    }
+    rootFd = null;
+  }
+
+  // 3. Revalidate the original root pathname after scanning. A persistent
+  // root swap is always detected, even in descriptor-relative mode.
+  hook('onBeforeRootFinalRevalidation', { mode: traversalMode });
+  const finalRootCheck = revalidateDirectoryPath(rootRealBuf, rootIdentity, {
+    root: true,
+    relativePath: rootDisplay.relativePath,
+  });
+  if (finalRootCheck.ok) {
+    rootIdentityRevalidated = true;
+  } else {
+    addViolation(finalRootCheck);
+  }
+  hook('onAfterRootFinalRevalidation', {
+    mode: traversalMode,
+    rootIdentityRevalidated,
+  });
 
   filesInternal.sort((left, right) => {
     if (left.relativePath !== right.relativePath) {
@@ -567,10 +1709,10 @@ export function checkStaticDirectory(rootInfo, options = {}) {
   const byPath = new Map(filesInternal.map((file) => [file.relativePath, file]));
 
   // Validate real WebAssembly headers on every `.wasm` file (including any
-  // future split static modules): magic + version must be present.
+  // additional static wasm modules): magic + version must be present.
   for (const file of filesInternal) {
     if (!file.isWasm) continue;
-    if (file.sha256 === null) continue; // unreadable/oversized already failed
+    if (file.sha256 === null) continue; // unreadable/oversized/changed already failed
     if (file.bytes === 0) {
       if (file.relativePath !== REQUIRED_ENTRIES.wasm) {
         addViolation({
@@ -608,7 +1750,7 @@ export function checkStaticDirectory(rootInfo, options = {}) {
       });
       return null;
     }
-    if (file.sha256 === null) return null; // read/oversize violation already recorded
+    if (file.sha256 === null) return null; // read/changed/oversize violation already recorded
     if (file.bytes === 0) {
       addViolation({
         code: 'ERR_EMPTY_ENTRY',
@@ -624,12 +1766,12 @@ export function checkStaticDirectory(rootInfo, options = {}) {
   const html = requireEntry(REQUIRED_ENTRIES.html, 'HTML');
   if (html !== null && html.bytes > 0) {
     const text = html.textContent ? html.textContent.toString('utf8') : '';
-    if (!text.includes('./d2s_web.js')) {
+    for (const violation of validateHtmlEntry(text).violations) {
       addViolation({
-        code: 'ERR_HTML_JS_REF',
+        code: violation.code,
         relativePath: html.relativePath,
         bytes: html.bytes,
-        message: 'HTML entry does not reference the normal static glue path ./d2s_web.js',
+        message: violation.message,
       });
     }
   }
@@ -637,36 +1779,13 @@ export function checkStaticDirectory(rootInfo, options = {}) {
   const js = requireEntry(REQUIRED_ENTRIES.js, 'JavaScript');
   if (js !== null && js.bytes > 0) {
     const text = js.textContent ? js.textContent.toString('utf8') : '';
-    const referenced = new Set();
-    const referencePattern = /([A-Za-z0-9_.-]+_bg\.wasm)/g;
-    for (const match of text.matchAll(referencePattern)) {
-      referenced.add(match[1]);
-    }
-    if (referenced.size === 0) {
+    for (const violation of validateJsEntry(text).violations) {
       addViolation({
-        code: 'ERR_JS_WASM_REF',
+        code: violation.code,
         relativePath: js.relativePath,
         bytes: js.bytes,
-        message: 'JavaScript glue does not reference a matching *_bg.wasm module',
+        message: violation.message,
       });
-    }
-    for (const wasmName of [...referenced].sort()) {
-      const target = byPath.get(wasmName);
-      if (target === undefined) {
-        addViolation({
-          code: 'ERR_JS_WASM_REF_MISSING',
-          relativePath: wasmName,
-          bytes: null,
-          message: `JavaScript glue references ${wasmName}, but that static module is absent from the output root`,
-        });
-      } else if (target.sha256 !== null && target.bytes === 0) {
-        addViolation({
-          code: 'ERR_EMPTY_ENTRY',
-          relativePath: wasmName,
-          bytes: 0,
-          message: 'JavaScript glue references an empty wasm module',
-        });
-      }
     }
   }
 
@@ -687,13 +1806,16 @@ export function checkStaticDirectory(rootInfo, options = {}) {
       largestFile = { relativePath: file.relativePath, bytes: file.bytes };
     }
   }
-  const withinLimit = violations.length === 0 && !aborted;
+  const withinLimit =
+    violations.length === 0 && !aborted && rootIdentityRevalidated;
   const report = {
     schema: REPORT_SCHEMA,
     limitBytes: HARD_CAP_BYTES,
     maxFileCount: MAX_FILE_COUNT,
     budgetBasis: 'uncompressed_file_bytes',
     withinLimit,
+    traversalMode,
+    rootIdentityRevalidated,
     fileCount: files.length,
     nonUtf8FileNameCount,
     totalBytes,
@@ -752,6 +1874,8 @@ function printHumanListing(report) {
   if (report.wasmOptVersion !== null) {
     lines.push(`wasmOptVersion: ${report.wasmOptVersion}`);
   }
+  lines.push(`traversalMode: ${report.traversalMode}`);
+  lines.push(`rootIdentityRevalidated: ${report.rootIdentityRevalidated}`);
   lines.push(`withinLimit: ${report.withinLimit}`);
   process.stdout.write(`${lines.join('\n')}\n`);
 }
@@ -760,8 +1884,7 @@ function printViolations(stream, label, items) {
   for (const item of items) {
     const location = item.relativePath === null ? '- ' : safeDisplay(item.relativePath);
     const bytes = item.bytes === null || item.bytes === undefined ? 'n/a' : String(item.bytes);
-    const code = item.code ?? item.code;
-    stream.write(`check-size: ${label} [${code}] ${location} bytes=${bytes}: ${item.message}\n`);
+    stream.write(`check-size: ${label} [${item.code}] ${location} bytes=${bytes}: ${item.message}\n`);
   }
 }
 
@@ -805,7 +1928,6 @@ export function main(argv, options = {}) {
   }
   if (args.json !== null) {
     try {
-      // Re-check the path (target could have changed between precheck and write).
       writeJsonReport(args.json, cwd, rootInfo.real, result.report);
     } catch (error) {
       process.stderr.write(`check-size: [${error.code ?? 'ERR_JSON_PATH'}] ${error.message}\n`);
@@ -871,7 +1993,6 @@ function checkJsonDestination(jsonArg, cwd, rootReal) {
   }
   return realTarget;
 }
-
 
 function invokedDirectly() {
   try {

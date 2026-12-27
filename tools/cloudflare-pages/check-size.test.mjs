@@ -19,6 +19,7 @@ import {
   openSync,
   readFileSync,
   readdirSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -28,9 +29,11 @@ import { dirname, join, parse, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import {
+  checkStaticDirectory,
   HARD_CAP_BYTES,
   MAX_FILE_COUNT,
   REQUIRED_ENTRIES,
+  validateRoot,
 } from './check-size.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -137,6 +140,11 @@ test('valid bundle passes, report names bytes and sha256 exactly', (t) => {
   assert.equal(report.largestFile.bytes, expectedLargest.bytes);
   assert.equal(report.nonUtf8FileNameCount, 0);
   assert.equal(report.wasmOptVersion, null);
+  assert.ok(['descriptor-relative', 'revalidated-path'].includes(report.traversalMode));
+  if (process.platform === 'darwin') {
+    assert.equal(report.traversalMode, 'revalidated-path');
+  }
+  assert.equal(report.rootIdentityRevalidated, true);
   // Human output lists every file with exact bytes and sha256.
   for (const entry of report.files) {
     assert.ok(result.stdout.includes(`"${entry.relativePath}" ${entry.bytes} bytes sha256=${entry.sha256}`));
@@ -376,7 +384,7 @@ test('missing roots/files and empty or malformed required entries fail closed', 
   });
   const missingRefResult = runCli(['--root', missingRef]);
   assert.equal(missingRefResult.status, 1);
-  assert.match(missingRefResult.stderr, /\[ERR_JS_WASM_REF_MISSING\] "other_bg\.wasm"/);
+  assert.match(missingRefResult.stderr, /\[ERR_JS_WASM_REF\] "d2s_web\.js".*other_bg\.wasm/);
 
   // A directory named like a required entry is not a file.
   const dirEntry = join(rootDir, 'dir-entry');
@@ -621,4 +629,325 @@ test('invocation from inside and outside the repository writes nothing unintende
     [...outsideBefore, 'size-report.json'].sort(),
   );
   assert.deepEqual(readdirSync(rootDir), ['pages']);
+});
+
+
+test('root replacement after validateRoot is detected and outside files are never scanned', (t) => {
+  const rootDir = tempDir(t, 'root-swap');
+  const pages = join(rootDir, 'pages');
+  const outside = join(rootDir, 'outside');
+  writeValidPages(pages);
+  // Outside directory has its own required entries plus a marker file that
+  // would pass an unsuspecting scanner if the symlink were followed.
+  writeValidPages(outside, {
+    'outside-only.txt': Buffer.from('outside-only-content'),
+  });
+  const rootInfo = validateRoot(pages, rootDir);
+  assert.equal(typeof rootInfo.identity, 'string');
+  renameSync(pages, join(rootDir, 'original-pages'));
+  symlinkSync(outside, pages);
+
+  const result = checkStaticDirectory(rootInfo, { wasmOptVersion: 'wasm-opt version 133 (version_133)' });
+  assert.equal(result.withinLimit, false);
+  assert.equal(result.report.withinLimit, false);
+  assert.equal(result.report.rootIdentityRevalidated, false);
+  assert.ok(
+    result.violations.some((violation) => violation.code === 'ERR_ROOT_CHANGED'),
+    JSON.stringify(result.violations),
+  );
+  assert.ok(!result.report.files.some((file) => file.relativePath === 'outside-only.txt'));
+  assert.equal(result.report.fileCount, 0);
+});
+
+test('root replacement by a different real directory after validateRoot is detected by identity', (t) => {
+  const rootDir = tempDir(t, 'root-real-swap');
+  const pages = join(rootDir, 'pages');
+  const outside = join(rootDir, 'outside');
+  writeValidPages(pages);
+  writeValidPages(outside, { 'outside-only.txt': Buffer.from('outside') });
+  const rootInfo = validateRoot(pages, rootDir);
+  renameSync(pages, join(rootDir, 'original-pages'));
+  renameSync(outside, pages);
+  const result = checkStaticDirectory(rootInfo, {});
+  assert.equal(result.withinLimit, false);
+  assert.equal(result.report.rootIdentityRevalidated, false);
+  assert.ok(result.violations.some((violation) => violation.code === 'ERR_ROOT_CHANGED'));
+  assert.ok(!result.report.files.some((file) => file.relativePath === 'outside-only.txt'));
+  assert.equal(result.report.fileCount, 0);
+});
+
+test('root swap during scan (symlink or real directory, before/after directory read) is detected without scanning outside files', (t) => {
+  for (const hookName of ['onBeforeReadDirectory', 'onAfterReadDirectory']) {
+    for (const replacementKind of ['symlink', 'real-directory']) {
+      const rootDir = tempDir(t, `root-swap-${hookName}-${replacementKind}`);
+      const pages = join(rootDir, 'pages');
+      const outside = join(rootDir, 'outside');
+      writeValidPages(pages);
+      writeValidPages(outside, {
+        'outside-only.txt': Buffer.from('outside-only-content'),
+      });
+      const rootInfo = validateRoot(pages, rootDir);
+      const original = join(rootDir, 'original-pages');
+      let swapped = false;
+      const result = checkStaticDirectory(rootInfo, {
+        hooks: {
+          [hookName]: ({ relativePath }) => {
+            if (relativePath === '.' && !swapped) {
+              swapped = true;
+              if (replacementKind === 'symlink') {
+                renameSync(pages, original);
+                symlinkSync(outside, pages);
+              } else {
+                // Replace the root pathname with a different real directory:
+                // identity revalidation, not just symlink rejection, must catch it.
+                renameSync(pages, original);
+                renameSync(outside, pages);
+              }
+            }
+          },
+        },
+      });
+      assert.equal(swapped, true);
+      assert.equal(result.withinLimit, false, `${hookName}/${replacementKind}`);
+      assert.equal(result.report.withinLimit, false, `${hookName}/${replacementKind}`);
+      assert.equal(result.report.rootIdentityRevalidated, false, `${hookName}/${replacementKind}`);
+      assert.ok(
+        result.violations.some((violation) => violation.code === 'ERR_ROOT_CHANGED'),
+        `${hookName}/${replacementKind}: ${JSON.stringify(result.violations)}`,
+      );
+      assert.ok(!result.report.files.some((file) => file.relativePath === 'outside-only.txt'));
+      assert.ok(!result.report.files.some((file) => file.relativePath.includes('outside-only')));
+    }
+  }
+});
+
+test('directory replacement during scan is detected', (t) => {
+  const rootDir = tempDir(t, 'dir-swap');
+  const pages = join(rootDir, 'pages');
+  writeValidPages(pages, { 'sub/keep.bin': Buffer.from('keep') });
+  const outside = join(rootDir, 'outside-dir');
+  mkdirSync(outside);
+  writeFileSync(join(outside, 'outside-only.txt'), Buffer.from('outside-secret'));
+  const rootInfo = validateRoot(pages, rootDir);
+  let swapped = false;
+  const result = checkStaticDirectory(rootInfo, {
+    hooks: {
+      onBeforeReadDirectory: ({ relativePath }) => {
+        if (relativePath === 'sub' && !swapped) {
+          swapped = true;
+          renameSync(join(pages, 'sub'), join(rootDir, 'original-sub'));
+          symlinkSync(outside, join(pages, 'sub'));
+        }
+      },
+    },
+  });
+  assert.equal(swapped, true);
+  assert.equal(result.withinLimit, false);
+  assert.ok(
+    result.violations.some(
+      (violation) =>
+        violation.code === 'ERR_DIR_CHANGED' && violation.relativePath === 'sub',
+    ),
+    JSON.stringify(result.violations),
+  );
+  assert.ok(!result.report.files.some((file) => file.relativePath.includes('outside-only')));
+});
+
+test('same-size in-place mutation during hashing is detected', (t) => {
+  const rootDir = tempDir(t, 'mutate');
+  const pages = join(rootDir, 'pages');
+  const original = Buffer.alloc(64, 0x41);
+  writeValidPages(pages, { 'payload.bin': original });
+  const rootInfo = validateRoot(pages, rootDir);
+  let mutated = false;
+  const result = checkStaticDirectory(rootInfo, {
+    hooks: {
+      onBeforeFileRead: ({ relativePath }) => {
+        if (relativePath === 'payload.bin' && !mutated) {
+          mutated = true;
+          // Same length, different bytes: without the post-read fstat
+          // identity/size/mtime/ctime check a hash of either version could be
+          // reported as final.
+          writeFileSync(join(pages, 'payload.bin'), Buffer.alloc(64, 0x42));
+        }
+      },
+    },
+  });
+  assert.equal(mutated, true);
+  assert.equal(result.withinLimit, false);
+  assert.ok(
+    result.violations.some(
+      (violation) =>
+        violation.code === 'ERR_FILE_CHANGED' && violation.relativePath === 'payload.bin',
+    ),
+    JSON.stringify(result.violations),
+  );
+  const payload = result.report.files.find((file) => file.relativePath === 'payload.bin');
+  assert.equal(payload.bytes, 64);
+  assert.equal(payload.sha256, null);
+});
+
+test('HTML entry validation checks executable imports, not comments or strings', (t) => {
+  const rootDir = tempDir(t, 'html-refs');
+  const cases = [
+    {
+      name: 'comment-only-import',
+      html: '<!-- import("./d2s_web.js") --><script type="module">await import("./not_the_glue.js");</script>',
+      expect: /not_the_glue\.js/,
+    },
+    {
+      name: 'js-comment-decoy',
+      html: '<script type="module">// import("./d2s_web.js")\nawait import("./not_the_glue.js");</script>',
+      expect: /ERR_HTML_JS_REF/,
+    },
+    {
+      name: 'string-only-decoy',
+      html: '<script type="module">const s = "./d2s_web.js"; await import("./not_the_glue.js");</script>',
+      expect: /ERR_HTML_JS_REF/,
+    },
+    {
+      name: 'no-import-at-all',
+      html: '<script type="module">console.log("./d2s_web.js")</script>',
+      expect: /no executable import/,
+    },
+    {
+      name: 'block-comment-only',
+      html: '<script type="module">/* import("./d2s_web.js") */ console.log(1);</script>',
+      expect: /no executable import/,
+    },
+    {
+      name: 'dynamic-nonliteral-import',
+      html: '<script type="module">await import("./d2s_web.js"); await import(someName);</script>',
+      expect: /not a static string literal/,
+    },
+    {
+      name: 'extra-static-import',
+      html: '<script type="module">import "./d2s_web.js"; import "./other_module.js";</script>',
+      expect: /other_module\.js/,
+    },
+    {
+      name: 'confirming-src',
+      html: '<script src="./not_the_glue.js"></script>',
+      expect: /not_the_glue\.js/,
+    },
+    {
+      name: 'importmap',
+      html: '<script type="importmap">{"imports":{"./d2s_web.js":"./not_the_glue.js"}}</script><script type="module">await import("./d2s_web.js");</script>',
+      expect: /unsupported type/,
+    },
+    {
+      name: 'unclosed-script',
+      html: '<script type="module">await import("./d2s_web.js");',
+      expect: /unclosed or malformed/,
+    },
+  ];
+  for (const testCase of cases) {
+    const pages = join(rootDir, testCase.name);
+    writeValidPages(pages, { 'index.html': Buffer.from(testCase.html) });
+    const result = runCli(['--root', pages]);
+    assert.equal(result.status, 1, `${testCase.name}: ${result.stdout}\n${result.stderr}`);
+    assert.match(result.stderr, /\[ERR_HTML_JS_REF\] "index\.html"/, testCase.name);
+    assert.match(result.stderr, testCase.expect, testCase.name);
+  }
+});
+
+test('pinned tracked index.html is accepted as the positive HTML entry control', (t) => {
+  const rootDir = tempDir(t, 'pinned-html');
+  const pages = join(rootDir, 'pages');
+  writeValidPages(pages, {
+    'index.html': readFileSync(join(REPO_ROOT, 'apps', 'd2s-web', 'web', 'index.html')),
+  });
+  const reportPath = join(rootDir, 'pinned-html-report.json');
+  const result = runCli(['--root', pages, '--json', reportPath]);
+  assert.equal(result.status, 0, result.stderr);
+  const report = JSON.parse(readFileSync(reportPath, 'utf8'));
+  assert.equal(report.withinLimit, true);
+  assert.equal(report.violations.length, 0);
+});
+
+test('JS wasm reference must resolve to the required root module, not a subdir or decoy', (t) => {
+  const rootDir = tempDir(t, 'js-refs');
+  const cases = [
+    {
+      name: 'subdir',
+      js: 'const u = new URL("sub/d2s_web_bg.wasm", import.meta.url);\n',
+      expect: /sub\/d2s_web_bg\.wasm/,
+    },
+    {
+      name: 'decoy-only',
+      js: 'const u = new URL("decoy_bg.wasm", import.meta.url);\n',
+      expect: /decoy_bg\.wasm/,
+    },
+    {
+      name: 'required-and-decoy',
+      js: 'const a = new URL("d2s_web_bg.wasm", import.meta.url);\nconst b = new URL("decoy_bg.wasm", import.meta.url);\n',
+      expect: /decoy_bg\.wasm/,
+    },
+    {
+      name: 'query-string',
+      js: 'const u = new URL("d2s_web_bg.wasm?v=1", import.meta.url);\n',
+      expect: /d2s_web_bg\.wasm\?v=1/,
+    },
+    {
+      name: 'parent-traversal',
+      js: 'const u = new URL("../d2s_web_bg.wasm", import.meta.url);\n',
+      expect: /ERR_JS_WASM_REF/,
+    },
+    {
+      name: 'other-base',
+      js: 'const u = new URL("d2s_web_bg.wasm", location.href);\n',
+      expect: /not resolved against import\.meta\.url/,
+    },
+    {
+      name: 'unrelated-string-only',
+      js: 'console.log("d2s_web_bg.wasm");\n',
+      expect: /no executable new URL/,
+    },
+    {
+      name: 'same-size-decoy-string',
+      js: 'const u = new URL("d2s_web_bg.wasm", import.meta.url); const extra = "decoy_bg.wasm";\n',
+      expect: /decoy_bg\.wasm/,
+    },
+  ];
+  for (const testCase of cases) {
+    const pages = join(rootDir, testCase.name);
+    writeValidPages(pages, { 'd2s_web.js': Buffer.from(testCase.js) });
+    const result = runCli(['--root', pages]);
+    assert.equal(result.status, 1, `${testCase.name}: ${result.stdout}\n${result.stderr}`);
+    assert.match(result.stderr, /\[ERR_JS_WASM_REF\] "d2s_web\.js"/, testCase.name);
+    assert.match(result.stderr, testCase.expect, testCase.name);
+  }
+
+  // Positive controls: generated-style reference and a comment-only decoy.
+  const positiveCases = {
+    'comment-decoy-with-valid-url':
+      '// new URL("decoy_bg.wasm", import.meta.url)\nconst u = new URL("d2s_web_bg.wasm", import.meta.url);\n',
+    'dot-slash-valid': 'const u = new URL("./d2s_web_bg.wasm", import.meta.url);\n',
+    'root-slash-valid': 'const u = new URL("/d2s_web_bg.wasm", import.meta.url);\n',
+  };
+  for (const [name, js] of Object.entries(positiveCases)) {
+    const pages = join(rootDir, name);
+    writeValidPages(pages, { 'd2s_web.js': Buffer.from(js) });
+    const result = runCli(['--root', pages]);
+    assert.equal(result.status, 0, `${name}: ${result.stdout}\n${result.stderr}`);
+  }
+});
+
+test('generated real d2s_web.js from a valid build passes the JS entry control', (t) => {
+  // Real generated glue may not be present in a clean checkout; when it is
+  // available in ignored build output, validate it without touching it.
+  const candidates = [
+    join(REPO_ROOT, 'artifacts', 'pages', 'd2s_web.js'),
+    join(REPO_ROOT, 'artifacts', 'web', 'd2s_web.js'),
+  ];
+  const realJs = candidates.find((candidate) => existsSync(candidate));
+  if (realJs === undefined) {
+    t.skip('ignored generated d2s_web.js is not present in this checkout');
+    return;
+  }
+  const rootDir = tempDir(t, 'real-glue');
+  const pages = join(rootDir, 'pages');
+  writeValidPages(pages, { 'd2s_web.js': readFileSync(realJs) });
+  const result = runCli(['--root', pages]);
+  assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
 });
