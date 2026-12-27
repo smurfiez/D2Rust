@@ -1,0 +1,300 @@
+#!/usr/bin/env bash
+# Reproducible Cloudflare Pages static-asset build for the D2Rust Classic
+# WASM shell.
+#
+# What this does:
+#   1. Compiles `d2s-web` for wasm32-unknown-unknown in release mode with the
+#      workspace's unchanged Cargo profiles (`--locked`).
+#   2. Verifies the pinned wasm-bindgen CLI version (0.2.130).
+#   3. Locates the pinned wasm-opt CLI (binaryen version 133, cargo crate
+#      wasm-opt 0.133.0) from D2S_WASM_OPT, the workspace-local ignored tool
+#      directory, or PATH. A missing or mismatched optimizer is a hard error;
+#      optimization is never skipped and an unoptimized bundle is never
+#      published as host-ready.
+#   4. Runs `wasm-bindgen --target web --out-name d2s_web` and then
+#      `wasm-opt -Oz` AFTER bindgen, replacing the staged wasm atomically only
+#      on optimizer success. Before/after uncompressed byte counts are printed.
+#   5. Copies the tracked `apps/d2s-web/web/index.html` and publishes ONLY the
+#      generated static files into the fixed, ignored output directory
+#      `artifacts/pages` using atomic per-file rename. It never purges
+#      `artifacts/` or an arbitrary directory; symlinks, non-regular entries,
+#      unexpected leftovers and paths escaping the repository artifacts folder
+#      are refused. No `.local/imports` media, packs, archives, server files,
+#      Worker code or Cloudflare configuration is included.
+#   6. Runs the fail-closed per-file budget checker (hard 25 MiB =
+#      26,214,400 uncompressed bytes per file, 20,000-file count gate) on the
+#      staged output and again on the published output, writing a diagnostic
+#      JSON report outside the static root at
+#      `artifacts/cloudflare-pages-size-report.json` (ignored, never committed).
+#
+# This is static packaging and size instrumentation only. It performs no
+# deployment, uses no Cloudflare account/token/config and makes no claim that
+# the optimizer preserves every simulation/replay outcome or that a deployment
+# would succeed.
+#
+# Usage: tools/cloudflare-pages/build.sh   (no arguments; safe from any cwd)
+# Optional environment:
+#   D2S_WASM_OPT  explicit wasm-opt executable path (must report version 133)
+#
+# Provision the pinned optimizer locally (ignored tool folder, no global
+# install) if it is missing:
+#   cargo install wasm-opt --version 0.133.0 --locked \
+#     --root target/tooling/wasm-opt
+
+set -euo pipefail
+
+EXPECTED_BINDGEN_VERSION="wasm-bindgen 0.2.130"
+EXPECTED_WASM_OPT_VERSION="wasm-opt version 133 (version_133)"
+ALLOWED_PAGE_FILES=" index.html d2s_web.js d2s_web_bg.wasm d2s_web.d.ts d2s_web_bg.wasm.d.ts "
+REPORT_REL="artifacts/cloudflare-pages-size-report.json"
+
+STAGE=""
+ARTIFACTS_REAL=""
+
+die() {
+  printf 'cloudflare-pages build: error: %s\n' "$*" >&2
+  exit 1
+}
+
+usage_error() {
+  printf 'cloudflare-pages build: usage error: %s\n' "$*" >&2
+  exit 2
+}
+
+cleanup() {
+  local status=$?
+  if [[ -n "${STAGE:-}" && -d "$STAGE" && ! -L "$STAGE" && -n "${ARTIFACTS_REAL:-}" ]]; then
+    case "$STAGE" in
+      "$ARTIFACTS_REAL"/.pages-stage.*)
+        rm -rf -- "$STAGE"
+        ;;
+    esac
+  fi
+  exit "$status"
+}
+
+trap cleanup EXIT
+
+if [[ $# -ne 0 ]]; then
+  usage_error "tools/cloudflare-pages/build.sh takes no arguments (the output directory artifacts/pages is fixed)"
+fi
+
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)" || die "cannot resolve script directory"
+REPO_ROOT="$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd -P)" || die "cannot resolve repository root"
+[[ -f "$REPO_ROOT/Cargo.toml" ]] || die "repository root does not contain Cargo.toml"
+[[ -f "$REPO_ROOT/apps/d2s-web/web/index.html" ]] || die "tracked page apps/d2s-web/web/index.html is missing"
+CHECKER="$SCRIPT_DIR/check-size.mjs"
+[[ -f "$CHECKER" && ! -L "$CHECKER" ]] || die "size checker tools/cloudflare-pages/check-size.mjs is missing"
+
+ARTIFACTS="$REPO_ROOT/artifacts"
+PAGES="$ARTIFACTS/pages"
+
+# Canonical safety check for an existing directory below the repo root.
+assert_real_dir() {
+  local path="$1" expected="$2" label="$3" real
+  [[ ! -L "$path" ]] || die "refusing symlink at $label (output paths must stay inside repository artifacts)"
+  [[ -d "$path" ]] || die "$label is not a directory"
+  real="$(CDPATH= cd -- "$path" && pwd -P)" || die "$label could not be resolved"
+  [[ "$real" == "$expected" ]] || die "$label resolves outside repository artifacts"
+}
+
+check_existing_page_entries() {
+  local pages_dir="$1" entry name
+  local existing=()
+  local saved_nullglob saved_dotglob
+  saved_nullglob="$(shopt -p nullglob || true)"
+  saved_dotglob="$(shopt -p dotglob || true)"
+  shopt -s nullglob dotglob
+  existing=( "$pages_dir"/* )
+  eval "$saved_nullglob"
+  eval "$saved_dotglob"
+  if [[ "${#existing[@]}" -eq 0 ]]; then
+    return 0
+  fi
+  for entry in "${existing[@]}"; do
+    name="${entry##*/}"
+    if [[ -L "$entry" || ! -f "$entry" ]]; then
+      die "refusing to replace non-regular existing entry in artifacts/pages: $(printf '%q' "$name")"
+    fi
+    case " $ALLOWED_PAGE_FILES " in
+      *" $name "*) ;;
+      *) die "refusing to purge unexpected existing entry in artifacts/pages: $(printf '%q' "$name") (remove it manually)" ;;
+    esac
+  done
+}
+
+# Precheck output paths BEFORE resolving tools or compiling, so symlink escapes
+# and unexpected stale entries fail fast without writing anything.
+if [[ -L "$ARTIFACTS" ]]; then
+  die "refusing symlink at artifacts (output root must be a real directory inside the repository)"
+fi
+if [[ -e "$ARTIFACTS" ]]; then
+  assert_real_dir "$ARTIFACTS" "$REPO_ROOT/artifacts" "artifacts"
+fi
+if [[ -L "$PAGES" ]]; then
+  die "refusing symlink at artifacts/pages (output root must be a real directory inside the repository)"
+fi
+if [[ -e "$PAGES" ]]; then
+  [[ -d "$PAGES" ]] || die "artifacts/pages exists but is not a directory"
+  assert_real_dir "$PAGES" "$ARTIFACTS/pages" "artifacts/pages"
+  check_existing_page_entries "$PAGES"
+fi
+
+# Resolve and verify tools before creating any output.
+CARGO_BIN="$(command -v cargo 2>/dev/null || true)"
+[[ -n "$CARGO_BIN" ]] || die "cargo is required on PATH"
+NODE_BIN="$(command -v node 2>/dev/null || true)"
+[[ -n "$NODE_BIN" ]] || die "node is required on PATH"
+BINDGEN_BIN="$(command -v wasm-bindgen 2>/dev/null || true)"
+[[ -n "$BINDGEN_BIN" ]] || die "wasm-bindgen CLI is required (expected $EXPECTED_BINDGEN_VERSION)"
+BINDGEN_OUTPUT="$("$BINDGEN_BIN" --version 2>&1)" || die "wasm-bindgen --version failed"
+BINDGEN_OUTPUT="${BINDGEN_OUTPUT%%$'\n'*}"
+BINDGEN_OUTPUT="${BINDGEN_OUTPUT%$'\r'}"
+if [[ "$BINDGEN_OUTPUT" != "$EXPECTED_BINDGEN_VERSION" ]]; then
+  die "wasm-bindgen version mismatch: expected '$EXPECTED_BINDGEN_VERSION', got '$BINDGEN_OUTPUT'"
+fi
+
+WASM_OPT_BIN=""
+WASM_OPT_SOURCE=""
+WASM_OPT_VERSION_OUTPUT=""
+check_wasm_opt() {
+  local candidate="$1" source_label="$2" output
+  [[ -n "$candidate" ]] || die "wasm-opt candidate from $source_label is empty"
+  [[ -f "$candidate" ]] || die "wasm-opt candidate from $source_label is missing or not a regular file (expected $EXPECTED_WASM_OPT_VERSION; cargo crate wasm-opt 0.133.0)"
+  [[ -x "$candidate" ]] || die "wasm-opt candidate from $source_label is not executable"
+  output="$("$candidate" --version 2>&1)" || die "wasm-opt candidate from $source_label failed --version"
+  output="${output%%$'\n'*}"
+  output="${output%$'\r'}"
+  if [[ "$output" != "$EXPECTED_WASM_OPT_VERSION" ]]; then
+    die "wasm-opt version mismatch from $source_label: expected '$EXPECTED_WASM_OPT_VERSION' (cargo crate wasm-opt 0.133.0 / binaryen version 133), got '$output'"
+  fi
+  WASM_OPT_VERSION_OUTPUT="$output"
+}
+
+if [[ -n "${D2S_WASM_OPT+x}" ]]; then
+  [[ -n "${D2S_WASM_OPT}" ]] || die "D2S_WASM_OPT is set but empty (expected an explicit wasm-opt executable path)"
+  WASM_OPT_BIN="$D2S_WASM_OPT"
+  WASM_OPT_SOURCE="D2S_WASM_OPT"
+  check_wasm_opt "$WASM_OPT_BIN" "$WASM_OPT_SOURCE"
+elif [[ -e "$REPO_ROOT/target/tooling/wasm-opt/bin/wasm-opt" || -L "$REPO_ROOT/target/tooling/wasm-opt/bin/wasm-opt" ]]; then
+  WASM_OPT_BIN="$REPO_ROOT/target/tooling/wasm-opt/bin/wasm-opt"
+  WASM_OPT_SOURCE="workspace-local target/tooling/wasm-opt/bin/wasm-opt"
+  check_wasm_opt "$WASM_OPT_BIN" "$WASM_OPT_SOURCE"
+else
+  WASM_OPT_BIN="$(command -v wasm-opt 2>/dev/null || true)"
+  if [[ -z "$WASM_OPT_BIN" ]]; then
+    die "wasm-opt is required but was not found. Install the pinned optimizer into the ignored workspace tool folder: cargo install wasm-opt --version 0.133.0 --locked --root target/tooling/wasm-opt (or set D2S_WASM_OPT to a binary reporting '$EXPECTED_WASM_OPT_VERSION')"
+  fi
+  WASM_OPT_SOURCE="PATH"
+  check_wasm_opt "$WASM_OPT_BIN" "$WASM_OPT_SOURCE"
+fi
+
+# Now create/validate output directories. All paths stay inside artifacts.
+mkdir -p -- "$ARTIFACTS" || die "could not create repository artifacts directory"
+assert_real_dir "$ARTIFACTS" "$REPO_ROOT/artifacts" "artifacts"
+ARTIFACTS_REAL="$ARTIFACTS"
+
+NODE_VERSION="$("$NODE_BIN" --version 2>&1)" || die "node --version failed"
+CARGO_VERSION="$("$CARGO_BIN" --version 2>&1)" || die "cargo --version failed"
+printf 'cloudflare-pages build: cargo: %s\n' "$CARGO_VERSION"
+printf 'cloudflare-pages build: node: %s\n' "$NODE_VERSION"
+printf 'cloudflare-pages build: wasm-bindgen: %s\n' "$BINDGEN_OUTPUT"
+printf 'cloudflare-pages build: wasm-opt (%s): %s\n' "$WASM_OPT_SOURCE" "$WASM_OPT_VERSION_OUTPUT"
+
+cd "$REPO_ROOT"
+
+# 1. Workspace-pinned release build (root profiles unchanged).
+cargo_args=( build -p d2s-web --target wasm32-unknown-unknown --release --locked )
+"$CARGO_BIN" "${cargo_args[@]}" || die "cargo build -p d2s-web --target wasm32-unknown-unknown --release --locked failed"
+RAW_WASM="$REPO_ROOT/target/wasm32-unknown-unknown/release/d2s_web.wasm"
+[[ -f "$RAW_WASM" && ! -L "$RAW_WASM" ]] || die "cargo build did not produce a regular target/wasm32-unknown-unknown/release/d2s_web.wasm"
+[[ -s "$RAW_WASM" ]] || die "cargo build produced an empty d2s_web.wasm"
+
+# Dedicated staging directory inside the ignored artifacts folder. Never uses
+# an arbitrary path or reuses/deletes the published directory.
+STAGE="$(mktemp -d "$ARTIFACTS_REAL/.pages-stage.XXXXXX")" || die "could not create staging directory"
+case "$STAGE" in
+  "$ARTIFACTS_REAL"/.pages-stage.*) ;;
+  *) die "unexpected staging directory location" ;;
+esac
+[[ ! -L "$STAGE" && -d "$STAGE" ]] || die "staging directory is not a real directory"
+
+# 2. Bindgen web glue + wasm into the fresh staging directory.
+BINDGEN_ARGS=( --target web --out-dir "$STAGE" --out-name d2s_web "$RAW_WASM" )
+"$BINDGEN_BIN" "${BINDGEN_ARGS[@]}" || die "wasm-bindgen --target web failed"
+
+# 3. Copy the existing tracked static page HTML (no server config, no media).
+cp -- "$REPO_ROOT/apps/d2s-web/web/index.html" "$STAGE/index.html" || die "could not copy apps/d2s-web/web/index.html"
+
+STAGE_WASM="$STAGE/d2s_web_bg.wasm"
+[[ -f "$STAGE_WASM" && ! -L "$STAGE_WASM" ]] || die "wasm-bindgen did not produce d2s_web_bg.wasm"
+
+# 4. wasm-opt -Oz AFTER bindgen, to a temporary file, replacing the intended
+# filename atomically only on optimizer success.
+WASM_BEFORE_BYTES="$(wc -c < "$STAGE_WASM" | tr -d ' ')"
+OPT_TMP="$STAGE/.d2s_web_bg.wasm.wasm-opt.tmp"
+WASM_OPT_ARGS=( -Oz "$STAGE_WASM" -o "$OPT_TMP" )
+if ! "$WASM_OPT_BIN" "${WASM_OPT_ARGS[@]}"; then
+  die "wasm-opt -Oz failed; refusing to publish an unoptimized bundle"
+fi
+[[ -f "$OPT_TMP" && ! -L "$OPT_TMP" ]] || die "wasm-opt did not produce its regular output file"
+[[ -s "$OPT_TMP" ]] || die "wasm-opt produced an empty wasm file"
+WASM_AFTER_BYTES="$(wc -c < "$OPT_TMP" | tr -d ' ')"
+mv -f -- "$OPT_TMP" "$STAGE_WASM" || die "could not atomically replace staged wasm with optimized output"
+printf 'cloudflare-pages build: wasm-opt -Oz: before=%s bytes after=%s bytes delta=%s bytes\n' \
+  "$WASM_BEFORE_BYTES" "$WASM_AFTER_BYTES" "$((WASM_BEFORE_BYTES - WASM_AFTER_BYTES))"
+
+# 5. Validate the staged output shape and contents before publishing anything.
+STAGE_ENTRIES=()
+saved_nullglob="$(shopt -p nullglob || true)"
+saved_dotglob="$(shopt -p dotglob || true)"
+shopt -s nullglob dotglob
+STAGE_ENTRIES=( "$STAGE"/* )
+eval "$saved_nullglob"
+eval "$saved_dotglob"
+[[ "${#STAGE_ENTRIES[@]}" -gt 0 ]] || die "staged output is empty"
+for entry in "${STAGE_ENTRIES[@]}"; do
+  name="${entry##*/}"
+  if [[ -L "$entry" || ! -f "$entry" ]]; then
+    die "staged output contains a non-regular or unexpected entry: $(printf '%q' "$name")"
+  fi
+  case " $ALLOWED_PAGE_FILES " in
+    *" $name "*) ;;
+    *) die "staged output contains an unexpected file: $(printf '%q' "$name")" ;;
+  esac
+done
+for required in index.html d2s_web.js d2s_web_bg.wasm; do
+  [[ -f "$STAGE/$required" && ! -L "$STAGE/$required" && -s "$STAGE/$required" ]] || die "staged output is missing required non-empty file: $required"
+done
+STAGE_FILE_COUNT="${#STAGE_ENTRIES[@]}"
+
+# Stage gate: fail before touching artifacts/pages if the optimized bundle is
+# over budget, malformed or missing a required entry reference.
+CHECK_ARGS=( --root "$STAGE" --wasm-opt-version "$WASM_OPT_VERSION_OUTPUT" )
+if ! "$NODE_BIN" "$CHECKER" "${CHECK_ARGS[@]}" >/dev/null; then
+  die "staged static asset bundle failed the per-file budget/entry gate; artifacts/pages was not modified"
+fi
+
+# 6. Publish with atomic per-file rename from staging into artifacts/pages.
+if [[ ! -e "$PAGES" ]]; then
+  mkdir -- "$PAGES" || die "could not create artifacts/pages"
+fi
+assert_real_dir "$PAGES" "$ARTIFACTS_REAL/pages" "artifacts/pages"
+check_existing_page_entries "$PAGES"
+for name in d2s_web_bg.wasm d2s_web.js d2s_web.d.ts d2s_web_bg.wasm.d.ts index.html; do
+  if [[ -e "$STAGE/$name" ]]; then
+    mv -f -- "$STAGE/$name" "$PAGES/$name" || die "could not atomically publish $name into artifacts/pages"
+  fi
+done
+
+# 7. Final gate on the published directory; report stays outside the root.
+REPORT_PATH="$ARTIFACTS_REAL/cloudflare-pages-size-report.json"
+FINAL_ARGS=( --root "$PAGES" --json "$REPORT_PATH" --wasm-opt-version "$WASM_OPT_VERSION_OUTPUT" )
+if ! "$NODE_BIN" "$CHECKER" "${FINAL_ARGS[@]}"; then
+  die "published static asset bundle failed the per-file budget/entry gate"
+fi
+[[ -f "$REPORT_PATH" && ! -L "$REPORT_PATH" ]] || die "size report was not written as a regular file"
+
+printf 'cloudflare-pages build: published %s static files to artifacts/pages\n' "$STAGE_FILE_COUNT"
+printf 'cloudflare-pages build: size report (ignored artifact): %s\n' "$REPORT_REL"
+printf 'cloudflare-pages build: per-file 25 MiB gate passed on uncompressed bytes; no deployment, account or Cloudflare configuration was used\n'
