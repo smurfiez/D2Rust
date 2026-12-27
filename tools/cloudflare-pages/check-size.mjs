@@ -17,7 +17,8 @@
 // symlinks, non-regular entries and unreadable files, enforces an immutable
 // hard per-file cap of 25 MiB (26,214,400 uncompressed on-disk bytes) and a
 // 20,000-file deployment count gate, and validates executable static entry
-// references with bounded HTML/JS tokenizers:
+// references with maintained parsers (parse5 HTML5 tree construction and
+// acorn ECMAScript AST) under a bounded pinned-shape policy:
 //   - HTML: real script elements (comments, attributes, rawtext/RCDATA
 //     elements and template inertness handled) must execute exactly the
 //     normal glue import ./d2s_web.js;
@@ -710,7 +711,6 @@ function validateModuleAst(moduleAst, mode, outViolations) {
     ['', ': ', ''],
   ];
   const HTML_DYNAMIC_CONCAT_STATIC_PIECES = [
-    [],
     ['='],
     ['<redacted-path>'],
     ['=', '<redacted-path>'],
@@ -718,7 +718,6 @@ function validateModuleAst(moduleAst, mode, outViolations) {
     [' ... '],
   ];
   const GLUE_DYNAMIC_CONCAT_STATIC_PIECES = [
-    [],
     ['['],
     ['[', ']'],
     ['Object('],
@@ -829,40 +828,230 @@ function validateModuleAst(moduleAst, mode, outViolations) {
     }
   }
 
-  // Transitive global-object and Reflect alias closure via bounded queue.
-  const buildAliasClosure = (seedNames) => {
-    const aliases = new Set(seedNames);
-    const dependents = new Map();
-    for (const [name, inits] of declarators) {
-      for (const init of inits) {
-        if (init?.type === 'Identifier') {
-          if (!dependents.has(init.name)) dependents.set(init.name, []);
-          dependents.get(init.name).push(name);
-        }
-      }
+  // Flow-tolerant alias analysis for global-object and Reflect aliases.
+  // Events are collected per lexical function/program scope with source order;
+  // unconditional plain assignments overwrite, assignments inside conditional
+  // constructs merge (union) conservatively, and parameters/unknown writes
+  // poison the binding. This is bounded syntactic analysis, not execution.
+  const aliasEventsByScope = new WeakMap();
+  const aliasScopeParent = new WeakMap();
+  const addAliasEvent = (scope, name, event) => {
+    let byName = aliasEventsByScope.get(scope);
+    if (!byName) {
+      byName = new Map();
+      aliasEventsByScope.set(scope, byName);
     }
-    const queue = [...aliases];
-    let processed = 0;
-    while (queue.length > 0) {
-      const name = queue.shift();
-      processed += 1;
-      if (processed > MAX_BINDING_NODES || aliases.size > 10_000) {
-        throw new Error('alias closure bound exceeded');
-      }
-      for (const target of dependents.get(name) ?? []) {
-        if (!aliases.has(target)) {
-          aliases.add(target);
-          queue.push(target);
-        }
-      }
-    }
-    return aliases;
+    if (!byName.has(name)) byName.set(name, []);
+    byName.get(name).push(event);
   };
-  const globalAliases = buildAliasClosure(GLOBAL_OBJECT_NAMES);
-  const reflectAliases = buildAliasClosure(new Set(['Reflect']));
+  const CONTROL_NODES = new Set([
+    'IfStatement', 'ForStatement', 'ForInStatement', 'ForOfStatement', 'WhileStatement',
+    'DoWhileStatement', 'SwitchStatement', 'SwitchCase', 'TryStatement', 'CatchClause',
+    'ConditionalExpression', 'LogicalExpression',
+  ]);
+  const aliasParamEvent = (name) => ({ pos: -1, expr: null, unknown: true, unconditional: true });
+  const recordAliasEvents = (node, scope, conditionalDepth) => {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) {
+      for (const item of node) recordAliasEvents(item, scope, conditionalDepth);
+      return;
+    }
+    if (typeof node.type !== 'string') return;
+    switch (node.type) {
+      case 'FunctionDeclaration':
+      case 'FunctionExpression':
+      case 'ArrowFunctionExpression': {
+        const childScope = node;
+        aliasScopeParent.set(childScope, scope);
+        if (node.type === 'FunctionDeclaration' && node.id?.type === 'Identifier') {
+          addAliasEvent(scope, node.id.name, { pos: node.start, expr: null, unknown: true, unconditional: true });
+        }
+        if (node.id?.type === 'Identifier' && node.type !== 'FunctionDeclaration') {
+          addAliasEvent(childScope, node.id.name, aliasParamEvent(node.id.name));
+        }
+        for (const param of node.params ?? []) {
+          if (param?.type === 'Identifier') {
+            addAliasEvent(childScope, param.name, { pos: -1, expr: null, unknown: true, unconditional: true });
+          } else if (param?.type === 'AssignmentPattern' && param.left?.type === 'Identifier') {
+            addAliasEvent(childScope, param.left.name, { pos: -1, expr: null, unknown: true, unconditional: true });
+            recordAliasEvents(param.right, childScope, 0);
+          } else {
+            // Destructured/default parameters are conservatively unknown; walk defaults.
+            recordAliasEvents(param, childScope, 0);
+          }
+        }
+        if (node.body) recordAliasEvents(node.body, childScope, 0);
+        return;
+      }
+      case 'VariableDeclarator': {
+        if (node.id?.type === 'Identifier') {
+          addAliasEvent(scope, node.id.name, {
+            pos: node.start,
+            expr: node.init ?? null,
+            unknown: node.init == null,
+            unconditional: conditionalDepth === 0,
+          });
+        }
+        if (node.init) recordAliasEvents(node.init, scope, conditionalDepth);
+        return;
+      }
+      case 'AssignmentExpression': {
+        if (node.left?.type === 'Identifier') {
+          addAliasEvent(scope, node.left.name, {
+            pos: node.start,
+            expr: node.operator === '=' ? node.right : null,
+            unknown: node.operator !== '=',
+            unconditional: conditionalDepth === 0,
+          });
+        } else {
+          recordAliasEvents(node.left, scope, conditionalDepth);
+        }
+        recordAliasEvents(node.right, scope, conditionalDepth);
+        return;
+      }
+      case 'UpdateExpression': {
+        if (node.argument?.type === 'Identifier') {
+          addAliasEvent(scope, node.argument.name, {
+            pos: node.start,
+            expr: null,
+            unknown: true,
+            unconditional: conditionalDepth === 0,
+          });
+        } else {
+          recordAliasEvents(node.argument, scope, conditionalDepth);
+        }
+        return;
+      }
+      case 'CatchClause': {
+        if (node.param?.type === 'Identifier') {
+          addAliasEvent(scope, node.param.name, { pos: -1, expr: null, unknown: true, unconditional: true });
+        }
+        recordAliasEvents(node.body, scope, conditionalDepth + 1);
+        return;
+      }
+      case 'ClassDeclaration':
+      case 'ClassExpression': {
+        if (node.id?.type === 'Identifier' && node.type === 'ClassDeclaration') {
+          addAliasEvent(scope, node.id.name, { pos: node.start, expr: null, unknown: true, unconditional: conditionalDepth === 0 });
+        }
+        recordAliasEvents(node.body, scope, conditionalDepth);
+        return;
+      }
+      default: {
+        const nextDepth = CONTROL_NODES.has(node.type) ? conditionalDepth + 1 : conditionalDepth;
+        for (const key of Object.keys(node)) {
+          if (key === 'type' || key === 'start' || key === 'end') continue;
+          const value = node[key];
+          if (Array.isArray(value)) {
+            for (const item of value) recordAliasEvents(item, scope, nextDepth);
+          } else if (value && typeof value === 'object' && typeof value.type === 'string') {
+            recordAliasEvents(value, scope, nextDepth);
+          }
+        }
+        return;
+      }
+    }
+  };
+  aliasScopeParent.set(moduleAst, null);
+  recordAliasEvents(moduleAst, moduleAst, 0);
 
-  const isGlobalObjectAliasName = (name) =>
-    typeof name === 'string' && globalAliases.has(name) && !GLOBAL_OBJECT_NAMES.has(name);
+  const ALIAS_BUILTINS = new Map([[ 'Reflect', 'reflect' ]]);
+  for (const name of GLOBAL_OBJECT_NAMES) ALIAS_BUILTINS.set(name, 'global');
+
+  const resolveAliasSet = (name, atPos, scope, depth) => {
+    if (ALIAS_BUILTINS.has(name)) return new Set([ALIAS_BUILTINS.get(name)]);
+    if (depth > 256) return new Set(['unknown']);
+    const byName = aliasEventsByScope.get(scope);
+    const events = byName?.get(name);
+    if (events !== undefined) {
+      const ordered = events.filter((event) => event.pos < atPos).sort((a, b) => a.pos - b.pos);
+      if (ordered.length > 0) {
+        let state = new Set(['unknown']);
+        for (const event of ordered) {
+          let valueSet;
+          if (event.unknown || event.expr === null || event.expr === undefined) {
+            valueSet = new Set(['unknown']);
+          } else {
+            valueSet = evaluateAliasExpr(event.expr, scope, depth + 1);
+          }
+          if (event.unconditional) {
+            state = valueSet;
+          } else {
+            state = new Set([...state, ...valueSet]);
+          }
+        }
+        return state;
+      }
+    }
+    const parentScope = aliasScopeParent.get(scope);
+    if (parentScope && parentScope !== scope) {
+      return resolveAliasSet(name, atPos, parentScope, depth + 1);
+    }
+    return new Set(['other']);
+  };
+  const evaluateAliasExpr = (expr, scope, depth) => {
+    if (!expr || typeof expr !== 'object') return new Set(['unknown']);
+    if (depth > 256) return new Set(['unknown']);
+    if (expr.type === 'SequenceExpression' && expr.expressions.length > 0) {
+      return evaluateAliasExpr(expr.expressions[expr.expressions.length - 1], scope, depth + 1);
+    }
+    if (expr.type === 'AssignmentExpression') {
+      return evaluateAliasExpr(expr.right, scope, depth + 1);
+    }
+    if (expr.type === 'Identifier') {
+      return resolveAliasSet(expr.name, expr.start, scope, depth + 1);
+    }
+    if (expr.type === 'ChainExpression') {
+      return evaluateAliasExpr(expr.expression, scope, depth + 1);
+    }
+    if (expr.type === 'MemberExpression') {
+      const prop = memberStaticPropName(expr);
+      if (prop === 'Reflect' && isAliasGlobalExpr(expr.object, scope, depth + 1)) {
+        return new Set(['reflect']);
+      }
+      const globalProps = new Set(GLOBAL_OBJECT_NAMES);
+      globalProps.add('globalThis');
+      if (prop !== null && globalProps.has(prop) && isAliasGlobalExpr(expr.object, scope, depth + 1)) {
+        return new Set(['global']);
+      }
+      return new Set(['other']);
+    }
+    return new Set(['other']);
+  };
+  function isAliasGlobalExpr(expr, scope, depth) {
+    return evaluateAliasExpr(expr, scope, depth).has('global');
+  }
+  const currentAliasScope = (ancestors) => {
+    for (let index = ancestors.length - 1; index >= 0; index -= 1) {
+      if (isFunctionNode(ancestors[index]) || ancestors[index] === moduleAst) return ancestors[index];
+    }
+    return moduleAst;
+  };
+  const aliasKindAtIdentifier = (identifierNode, ancestors) => {
+    const scope = currentAliasScope(ancestors);
+    return resolveAliasSet(identifierNode.name, identifierNode.start, scope, 0);
+  };
+  const isReflectAliasExpr = (expr, ancestors) => {
+    if (!expr) return false;
+    if (expr.type === 'Identifier') return aliasKindAtIdentifier(expr, ancestors).has('reflect');
+    if (expr.type === 'MemberExpression') {
+      const scope = currentAliasScope(ancestors);
+      return evaluateAliasExpr(expr, scope, 0).has('reflect');
+    }
+    return false;
+  };
+  const isGlobalAliasExpr = (expr, ancestors) => {
+    if (!expr) return false;
+    if (expr.type === 'ThisExpression') return true;
+    if (expr.type === 'Identifier') {
+      return aliasKindAtIdentifier(expr, ancestors).has('global') || GLOBAL_OBJECT_NAMES.has(expr.name);
+    }
+    if (expr.type === 'MemberExpression') {
+      return isGlobalAliasExpr(expr.object, ancestors);
+    }
+    if (expr.type === 'ChainExpression') return isGlobalAliasExpr(expr.expression, ancestors);
+    return false;
+  };
 
   const isNumericExpr = (node, env) => {
     if (!node || typeof node !== 'object') return false;
@@ -895,6 +1084,15 @@ function validateModuleAst(moduleAst, mode, outViolations) {
     ) {
       // Pinned generated code reads numeric length/written/byteLength fields
       // for address/index arithmetic.
+      return true;
+    }
+    if (
+      node.type === 'CallExpression' &&
+      node.callee?.type === 'MemberExpression' &&
+      !node.callee.computed &&
+      node.callee.property?.type === 'Identifier' &&
+      ['indexOf', 'charCodeAt', 'codePointAt', 'search'].includes(node.callee.property.name)
+    ) {
       return true;
     }
     // Parenthesized expressions are transparent in acorn unless preserveParens.
@@ -1097,25 +1295,25 @@ function validateModuleAst(moduleAst, mode, outViolations) {
     for (const name of numericSafeNames) {
       if (!local.declared.has(name)) env.add(name);
     }
+    if (fn.id?.type === 'Identifier') {
+      const fname = fn.id.name;
+      if (
+        /^getArray(?:F32|I16|I32|I8|U16|U32|U8)FromWasm0$/.test(fname) ||
+        fname === 'getStringFromWasm0'
+      ) {
+        env.add('ptr');
+        env.add('len');
+      } else if (fname === 'passStringToWasm0') {
+        env.add('ptr');
+        env.add('len');
+        env.add('offset');
+      }
+    }
     return env;
   };
 
-  const isGlobalObjectRooted = (node) => {
-    let current = node;
-    for (let depth = 0; depth < 256 && current; depth += 1) {
-      if (current.type === 'ThisExpression') return true;
-      if (current.type === 'Identifier') return globalAliases.has(current.name);
-      if (current.type === 'MemberExpression') {
-        current = current.object;
-        continue;
-      }
-      if (current.type === 'ChainExpression') {
-        current = current.expression;
-        continue;
-      }
-      return false;
-    }
-    return false;
+  const isGlobalObjectRooted = (node, ancestors) => {
+    return isGlobalAliasExpr(node, ancestors);
   };
 
   const enumArrayDeclarators = new Set();
@@ -1200,6 +1398,140 @@ function validateModuleAst(moduleAst, mode, outViolations) {
     }
   };
 
+  const isGeneratedForwarderName = (name) =>
+    name === '__wbg_get' ||
+    name === '__wbg_has' ||
+    name === '__wbg_set' ||
+    name === '__wbg_getOwnPropertyDescriptor' ||
+    /^__wbg_(?:get|has|set|getOwnPropertyDescriptor)_[0-9a-f]{16}$/.test(name);
+  const nearestFunctionFromAncestors = (ancestors) => {
+    for (let index = ancestors.length - 1; index >= 0; index -= 1) {
+      if (isFunctionNode(ancestors[index])) return { fn: ancestors[index], index };
+    }
+    return { fn: null, index: -1 };
+  };
+  const isAllowedForwarderFunctionLocation = (fn, fnIndex, ancestors) => {
+    if (fn.type === 'FunctionDeclaration') {
+      return fn.id?.type === 'Identifier' && isGeneratedForwarderName(fn.id.name);
+    }
+    if (fn.type === 'FunctionExpression') {
+      // Prior test positive: function expression directly used as generated
+      // import-table property value.
+      const parent = fnIndex > 0 ? ancestors[fnIndex - 1] : null;
+      if (parent?.type === 'Property' && parent.value === fn) {
+        const key = parent.key?.type === 'Identifier'
+          ? parent.key.name
+          : parent.key?.type === 'Literal' && typeof parent.key.value === 'string'
+            ? parent.key.value
+            : null;
+        return key !== null && isGeneratedForwarderName(key);
+      }
+      // Actual generated glue shape: inner handler passed as first argument
+      // to handleError(...), returned from an outer function expression stored
+      // under a generated __wbg_* property of the import0 object.
+      if (
+        parent?.type === 'CallExpression' &&
+        parent.arguments?.[0] === fn &&
+        parent.arguments?.[1]?.type === 'Identifier' &&
+        parent.arguments[1].name === 'arguments' &&
+        parent.callee?.type === 'Identifier' &&
+        parent.callee.name === 'handleError'
+      ) {
+        const ret = fnIndex >= 2 ? ancestors[fnIndex - 2] : null;
+        const body = fnIndex >= 3 ? ancestors[fnIndex - 3] : null;
+        const outerFn = fnIndex >= 4 ? ancestors[fnIndex - 4] : null;
+        const prop = fnIndex >= 5 ? ancestors[fnIndex - 5] : null;
+        const objectExpr = fnIndex >= 6 ? ancestors[fnIndex - 6] : null;
+        const declarator = fnIndex >= 7 ? ancestors[fnIndex - 7] : null;
+        if (
+          ret?.type !== 'ReturnStatement' ||
+          ret.argument !== parent ||
+          body?.type !== 'BlockStatement' ||
+          body.body?.length !== 1 ||
+          body.body[0] !== ret ||
+          outerFn?.type !== 'FunctionExpression' ||
+          outerFn.body !== body ||
+          outerFn.params?.length !== 0 ||
+          prop?.type !== 'Property' ||
+          prop.value !== outerFn ||
+          objectExpr?.type !== 'ObjectExpression' ||
+          declarator?.type !== 'VariableDeclarator' ||
+          declarator.init !== objectExpr ||
+          declarator.id?.type !== 'Identifier' ||
+          declarator.id.name !== 'import0'
+        ) {
+          return false;
+        }
+        const key = prop.key?.type === 'Identifier'
+          ? prop.key.name
+          : prop.key?.type === 'Literal' && typeof prop.key.value === 'string'
+            ? prop.key.value
+            : null;
+        return key !== null && isGeneratedForwarderName(key);
+      }
+      return false;
+    }
+    return false;
+  };
+  const exactForwarderCall = (callNode, ancestors, expectedObject, method, arity) => {
+    const { fn, index } = nearestFunctionFromAncestors(ancestors);
+    if (fn === null || !isAllowedForwarderFunctionLocation(fn, index, ancestors)) return false;
+    const params = fn.params ?? [];
+    if (params.length !== arity) return false;
+    const expectedParams = arity === 3 ? ['arg0', 'arg1', 'arg2'] : ['arg0', 'arg1'];
+    for (let i = 0; i < arity; i += 1) {
+      if (params[i]?.type !== 'Identifier' || params[i].name !== expectedParams[i]) return false;
+    }
+    const bodyStatements = fn.body?.type === 'BlockStatement' ? fn.body.body : null;
+    if (bodyStatements === null || (bodyStatements.length !== 1 && bodyStatements.length !== 2)) return false;
+    let exactCall = null;
+    if (bodyStatements.length === 1) {
+      const stmt = bodyStatements[0];
+      if (stmt.type !== 'ReturnStatement') return false;
+      exactCall = stmt.argument;
+    } else {
+      const stmt0 = bodyStatements[0];
+      const stmt1 = bodyStatements[1];
+      if (stmt0.type !== 'VariableDeclaration' || stmt0.declarations.length !== 1) return false;
+      const decl = stmt0.declarations[0];
+      if (decl.id?.type !== 'Identifier' || decl.id.name !== 'ret') return false;
+      if (stmt1.type !== 'ReturnStatement' || stmt1.argument?.type !== 'Identifier' || stmt1.argument.name !== 'ret') return false;
+      exactCall = decl.init;
+    }
+    if (exactCall !== callNode) return false;
+    const callee = callNode.callee;
+    if (callee?.type !== 'MemberExpression' || callee.computed) return false;
+    if (callee.object?.type !== 'Identifier' || callee.object.name !== expectedObject) return false;
+    if (callee.property?.type !== 'Identifier' || callee.property.name !== method) return false;
+    if (callNode.arguments.length !== arity || callNode.arguments.some((arg) => arg?.type === 'SpreadElement')) return false;
+    for (let i = 0; i < arity; i += 1) {
+      if (callNode.arguments[i]?.type !== 'Identifier' || callNode.arguments[i].name !== expectedParams[i]) return false;
+    }
+    return true;
+  };
+  const isPinnedHtmlRedactionConcat = (leafNodes, ancestors) => {
+    if (isGlue) return false;
+    const { fn } = nearestFunctionFromAncestors(ancestors);
+    if (fn?.id?.type !== 'Identifier' || fn.id.name !== 'redactPathLikeTokens') return false;
+    const allowedNames = new Set(['quote', 'content', 'redacted']);
+    if (!leafNodes.some((node) => node.type === 'Identifier' && node.name === 'quote')) return false;
+    return leafNodes.every((node) => node.type === 'Identifier' && allowedNames.has(node.name));
+  };
+  const isHandleErrorApplyCall = (callNode, ancestors) => {
+    if (callNode.callee?.type !== 'MemberExpression' || callNode.callee.computed) return false;
+    if (callNode.callee.object?.type !== 'Identifier' || callNode.callee.object.name !== 'f') return false;
+    if (callNode.callee.property?.type !== 'Identifier' || callNode.callee.property.name !== 'apply') return false;
+    const args = callNode.arguments;
+    if (args.length !== 2) return false;
+    if (args[0]?.type !== 'ThisExpression' || args[1]?.type !== 'Identifier' || args[1].name !== 'args') return false;
+    const { fn } = nearestFunctionFromAncestors(ancestors);
+    // Actual generated glue wraps the forwarding apply in function handleError.
+    if (fn?.type !== 'FunctionDeclaration' || fn.id?.type !== 'Identifier' || fn.id.name !== 'handleError') return false;
+    return Array.isArray(fn.params) && fn.params.length === 2 &&
+      fn.params[0]?.type === 'Identifier' && fn.params[0].name === 'f' &&
+      fn.params[1]?.type === 'Identifier' && fn.params[1].name === 'args';
+  };
+
   const ancestors = [];
   const visit = (node, parent, key) => {
     if (!node || typeof node !== 'object') return;
@@ -1280,6 +1612,7 @@ function validateModuleAst(moduleAst, mode, outViolations) {
           } else {
             const numericConcat = isNumericExpr(node, numericEnvForAncestors(ancestors));
             const pieces = [];
+            const leafNodes = [];
             let unknownLeaves = 0;
             let staticLeafCount = 0;
             (function collectLeaves(current) {
@@ -1288,6 +1621,7 @@ function validateModuleAst(moduleAst, mode, outViolations) {
                 collectLeaves(current.right);
                 return;
               }
+              leafNodes.push(current);
               const values = evaluateStaticStringValues(current);
               if (values !== null) {
                 staticLeafCount += 1;
@@ -1320,8 +1654,14 @@ function validateModuleAst(moduleAst, mode, outViolations) {
                 pattern.length === pieces.length &&
                 pattern.every((value, index) => value === pieces[index]),
             );
-            if (!numericConcat && unknownLeaves > 0 && !allowedConcat) {
-              if (staticLeafCount >= 2) {
+            const pinnedHtmlRedaction = isPinnedHtmlRedactionConcat(leafNodes, ancestors);
+            if (!numericConcat && unknownLeaves > 0 && !allowedConcat && !pinnedHtmlRedaction) {
+              if (staticLeafCount === 0) {
+                add(
+                  shapeCode,
+                  'dynamic concatenation has no statically resolved pieces and is not provably numeric or an allowlisted pinned redaction expression',
+                );
+              } else if (staticLeafCount >= 2) {
                 add(
                   shapeCode,
                   'dynamic string concatenation has multiple static literal pieces and unknown parts; it is not an allowlisted pinned generated format',
@@ -1419,27 +1759,87 @@ function validateModuleAst(moduleAst, mode, outViolations) {
             'URL-named member access is not allowed in executable code outside the pinned module reference shape',
           );
         }
-        const reflectObjectName =
-          node.object?.type === 'Identifier' &&
-          (node.object.name === 'Reflect' || reflectAliases.has(node.object.name))
-            ? node.object.name
-            : null;
-        if (reflectObjectName !== null) {
-          const directReflectCall =
-            reflectObjectName === 'Reflect' &&
+        if (node.object?.type === 'Identifier' && node.object.name === 'Object') {
+          const allowedDescriptorWrapper =
+            propName === 'getOwnPropertyDescriptor' &&
             parent?.type === 'CallExpression' &&
             key === 'callee' &&
-            propName !== null &&
-            ['get', 'has', 'set'].includes(propName);
-          if (!directReflectCall) {
+            exactForwarderCall(parent, ancestors, 'Object', 'getOwnPropertyDescriptor', 2);
+          const allowedObjectBasics =
+            propName === 'prototype' ||
+            propName === 'is' ||
+            propName === 'getPrototypeOf';
+          if (!allowedDescriptorWrapper && !allowedObjectBasics) {
             add(
               shapeCode,
-              'Reflect access is allowed only as direct Reflect.get/has/set calls in the pinned static bundle shape',
+              'Object member API is outside the pinned generated shape allowlist (only prototype, is, getPrototypeOf, and exact getOwnPropertyDescriptor wrapper)',
             );
           }
         }
+        const reflectObjectName =
+          node.object?.type === 'Identifier' && isReflectAliasExpr(node.object, ancestors)
+            ? node.object.name
+            : null;
+        if (propName === 'Reflect' && isGlobalObjectRooted(node.object, ancestors)) {
+          add(
+            shapeCode,
+            'Reflect property access on a global object is not allowed in the pinned static bundle shape',
+          );
+        }
+        if (reflectObjectName !== null) {
+          if (propName === 'get' || propName === 'has' || propName === 'set') {
+            const directReflectCall =
+              reflectObjectName === 'Reflect' &&
+              parent?.type === 'CallExpression' &&
+              key === 'callee';
+            if (!directReflectCall) {
+              add(
+                shapeCode,
+                'Reflect access is allowed only as the exact generated get/has/set forwarding wrapper shape',
+              );
+            }
+          } else if (!['get', 'has', 'set'].includes(propName ?? '')) {
+            add(
+              shapeCode,
+              'Reflect access is limited to exact generated get/has/set forwarding wrapper shape',
+            );
+          }
+          if (!['get', 'has', 'set'].includes(propName ?? '')) {
+            // already reported above; avoid duplicate below
+          }
+        }
+        if (propName === 'construct' || propName === 'apply') {
+          if (propName === 'construct') {
+            let receiverDefinitelyOther = false;
+            if (node.object?.type === 'Identifier') {
+              const objectKind = aliasKindAtIdentifier(node.object, ancestors);
+              receiverDefinitelyOther =
+                objectKind.size > 0 && [...objectKind].every((kind) => kind === 'other');
+            } else if (node.object?.type === 'ObjectExpression' || node.object?.type === 'ArrayExpression') {
+              receiverDefinitelyOther = true;
+            }
+            if (!receiverDefinitelyOther) {
+              add(
+                shapeCode,
+                'construct property access is rejected unless the receiver is a statically known non-Reflect object',
+              );
+            }
+          }
+          if (propName === 'apply') {
+            const allowedApply =
+              parent?.type === 'CallExpression' &&
+              key === 'callee' &&
+              isHandleErrorApplyCall(parent, ancestors);
+            if (!allowedApply) {
+              add(
+                shapeCode,
+                'apply property access is rejected outside the pinned handleError forwarding pattern',
+              );
+            }
+          }
+        }
         if (node.computed) {
-          const objectIsGlobal = isGlobalObjectRooted(node.object);
+          const objectIsGlobal = isGlobalObjectRooted(node.object, ancestors);
           if (objectIsGlobal) {
             add(
               shapeCode,
@@ -1488,44 +1888,102 @@ function validateModuleAst(moduleAst, mode, outViolations) {
       case 'CallExpression': {
         const callee = node.callee;
         if (callee?.type === 'MemberExpression') {
-          const objectName =
-            callee.object?.type === 'Identifier' ? callee.object.name : null;
-          if (objectName !== null && (objectName === 'Reflect' || reflectAliases.has(objectName))) {
-            const method = memberStaticPropName(callee);
+          const method = memberStaticPropName(callee);
+          const objectNode = callee.object;
+          if (isReflectAliasExpr(objectNode, ancestors)) {
+            if (method === 'get' || method === 'has' || method === 'set') {
+              const arity = method === 'set' ? 3 : 2;
+              if (!exactForwarderCall(node, ancestors, 'Reflect', method, arity)) {
+                add(
+                  shapeCode,
+                  'Reflect get/has/set is allowed only in the exact generated forwarding wrapper shape (arg0,arg1[,arg2]) returning the result',
+                );
+              }
+            } else {
+              add(
+                shapeCode,
+                'Reflect access is limited to exact generated get/has/set forwarding wrappers',
+              );
+            }
+          }
+          if (
+            objectNode?.type === 'Identifier' &&
+            objectNode.name === 'Object' &&
+            (method === 'getOwnPropertyDescriptor' || method === 'getOwnPropertyDescriptors')
+          ) {
             if (
-              objectName !== 'Reflect' ||
-              method === null ||
-              !['get', 'has', 'set'].includes(method)
+              method !== 'getOwnPropertyDescriptor' ||
+              !exactForwarderCall(node, ancestors, 'Object', 'getOwnPropertyDescriptor', 2)
             ) {
               add(
                 shapeCode,
-                'Reflect method is not allowed in the pinned static bundle shape (only direct Reflect.get/has/set)',
+                'Object descriptor access is allowed only in the exact generated getOwnPropertyDescriptor forwarding wrapper shape',
               );
-            } else if (node.arguments.length > 0 && isGlobalObjectRooted(node.arguments[0])) {
-              add(
-                shapeCode,
-                'Reflect property access on a global object is not allowed in the pinned static bundle shape',
-              );
-            } else {
-              const maybePropertyArg = method === 'get' || method === 'has' ? node.arguments[1] : null;
-              if (maybePropertyArg) {
-                const staticProps = evaluateStaticStringValues(maybePropertyArg);
-                if (
-                  staticProps !== null &&
-                  [...staticProps].some((value) => value === 'URL' || DANGEROUS_IDENTIFIERS.has(value))
-                ) {
-                  add(
-                    shapeCode,
-                    'Reflect property access resolves to a dangerous or URL property name',
-                  );
-                }
-              }
             }
           }
+          if (
+            objectNode?.type === 'Identifier' &&
+            objectNode.name === 'Object' &&
+            (method === 'defineProperty' || method === 'defineProperties')
+          ) {
+            add(
+              shapeCode,
+              'Object property definition is not supported in the pinned static bundle shape',
+            );
+          }
+          if (method !== null && isGeneratedForwarderName(method)) {
+            add(
+              shapeCode,
+              'invoking generated reflection wrapper outside the wasm import table is not supported',
+            );
+          }
+          if (method === 'call' || method === 'construct' || method === 'apply') {
+            // direct call/construct/apply on a function receiver: only the
+            // pinned handleError apply is allowed; other generic uses are
+            // rejected when their object alias is not statically non-Reflect.
+            if (method === 'apply' && !isHandleErrorApplyCall(node, ancestors)) {
+              // Already reported in MemberExpression; no duplicate needed.
+            } else if (method === 'construct') {
+              // MemberExpression handler reports receiver-dependent policy.
+            }
+          }
+        } else if (callee?.type === 'Identifier' && isGeneratedForwarderName(callee.name)) {
+          add(
+            shapeCode,
+            'invoking generated reflection wrapper outside the wasm import table is not supported',
+          );
+        } else if (
+          callee?.type === 'Identifier' &&
+          ['getOwnPropertyDescriptor', 'getOwnPropertyDescriptors', 'getOwnPropertyNames',
+            'getOwnPropertySymbols', 'defineProperty', 'defineProperties'].includes(callee.name)
+        ) {
+          add(
+            shapeCode,
+            'bare descriptor/property-definition helpers are not supported in the pinned static bundle shape',
+          );
         }
         break;
       }
       case 'Identifier': {
+        if (isGeneratedForwarderName(node.name)) {
+          const grandParent = ancestors.length >= 2 ? ancestors[ancestors.length - 2] : null;
+          const parentPropertyKey =
+            parent?.type === 'Property' &&
+            key === 'key' &&
+            parent.key === node &&
+            !parent.computed &&
+            grandParent?.type === 'ObjectExpression' &&
+            parent.value?.type === 'FunctionExpression';
+          const fnDeclId =
+            parent?.type === 'FunctionDeclaration' &&
+            parent.id === node;
+          if (!parentPropertyKey && !fnDeclId) {
+            add(
+              shapeCode,
+              'generated reflection wrapper name may only appear as its function declaration or generated import-table property key',
+            );
+          }
+        }
         if (node.name === 'URL') {
           const accepted =
             acceptedUrlCallees.has(node) ||

@@ -400,9 +400,14 @@ node tools/cloudflare-pages/check-size.mjs \
     values per name and 512 fixpoint iterations); names with compound/update/
     parameter/destructuring writes are treated as unknown. Global-object
     aliases (`globalThis`/`window`/`self`/`global`/`top`/`parent`/`frames`) and
-    `Reflect` aliases are closed transitively with bounded queues (100-level
-    alias chains are tested without stack overflow). This deliberately
-    over-approximates shadowing/mutation rather than assuming a variable safe.
+    `Reflect` aliases are tracked with per-scope ordered assignment/declaration
+    events: unconditional plain assignments overwrite, assignments inside
+    conditional/loop constructs merge (union) conservatively, parameters and
+    unknown writes poison the binding, and explicit later clear
+    (`let R=Reflect; R={}; R.construct(...)`) clears the Reflect alias. 100-level
+    alias/string chains are bounded and tested without stack overflow. This
+    deliberately over-approximates shadowing/mutation rather than assuming a
+    variable safe.
   - Computed member access is allowed only for: a statically numeric index
     (numeric literal, bitwise/arithmetic numeric expression, or a function-
     scoped identifier proven numeric across all its declarations/writes, with
@@ -411,21 +416,50 @@ node tools/cloudflare-pages/check-size.mjs \
     `__wbindgen_enum_*` string-array index. Any computed property resolving to
     a non-numeric static name or an unverifiable dynamic string is rejected;
     computed access on global-object aliases or `Reflect` is rejected.
-  - `Reflect` use is limited to direct `Reflect.get`/`Reflect.has`/`Reflect.set`
-    calls matching the pinned glue; `Reflect.construct`, `Reflect.apply`,
-    computed/aliased Reflect calls and property access on a global object are
-    rejected. `new` expressions remain limited to the pinned constructor
-    allowlist, so dynamic constructor recovery cannot be instantiated.
+  - `Reflect` use is even narrower than a generic reflection ban: only exact
+    generated forwarding wrappers are allowed (`Reflect.get(arg0,arg1)`,
+    `Reflect.has(arg0,arg1)`, `Reflect.set(arg0,arg1,arg2)` inside the pinned
+    generated handler shape returning the result, with no result invocation,
+    wrapper-name extraction/call, aliases, computed calls, `Reflect.construct`
+    or `Reflect.apply`). The exact allowed wrapper forms are: simple
+    `function __wbg_get/has/set/getOwnPropertyDescriptor(arg0[,arg1[,arg2]]) {
+    return Reflect.*(arg0[,arg1[,arg2]]); }` declarations, and the pinned
+    generated `const import0 = { __wbg_*_<16hex>: function() { return
+    handleError(function(arg0,arg1[,arg2]) { const ret = ...; return ret; },
+    arguments); }, ... }` shape. Generated wrapper names may appear only as
+    those declarations/import-table property keys, never as extracted values
+    or call names. Any other `Reflect.get`/`has`/`set` call, including
+    sequence expressions `(0,"constructor")`, array-bound keys, constant/
+    mutated/object properties, logical expressions, helper functions and
+    assignment aliases (`let R; R=Reflect; R.construct(...)`), fails with a
+    generic typed shape error. `Object.getOwnPropertyDescriptor` is allowed
+    only in the exact generated forwarding wrapper; bare/other descriptor
+    helpers (`getOwnPropertyDescriptor`, `getOwnPropertyNames`,
+    `defineProperty`, etc.) and all non-allowlisted `Object` members fail
+    closed. The `Object` member allowlist is exactly `prototype`, `is`,
+    `getPrototypeOf` and the exact `getOwnPropertyDescriptor` wrapper. Arbitrary `.construct` property access is rejected unless the receiver
+    is provably a statically known non-Reflect object (e.g. after an explicit
+    `R={}` clear); `.apply` is allowed only in the pinned `handleError`
+    forwarding pattern. `new` expressions remain limited to the pinned
+    constructor allowlist, so dynamic constructor recovery cannot be
+    instantiated.
   - Dynamic template literals are accepted only when statically folded or when
     their quasi pattern is one of the bounded pinned generated formats (or all
     substitutions are numeric); other dynamic templates are rejected.
     Non-numeric dynamic string concatenations with unknown parts are accepted
     only for the bounded static-piece allowlist observed in the pinned
-    generated page/glue (HTML: `[]`, `["="]`, `["<redacted-path>"]`,
-    `["=","<redacted-path>"]`, `["..."]`, `[" ... "]`; glue: `[]`, `["["]`,
-    `["[","]"]`, `["Object("]`, `["Object(",")"]`); all literal/concatenated
-    wasm fragments or `URL` static assemblies are rejected. This is a bounded
-    pinned-shape policy, not a general JavaScript substitution detector.
+    generated page/glue (HTML: `["="]`, `["<redacted-path>"]`,
+    `["=","<redacted-path>"]`, `["..."]`, `[" ... "]`; glue: `["["]`,
+    `["[","]"]`, `["Object("]`, `["Object(",")"]`), for provably numeric
+    generated helper expressions (pinned getter/passString length helpers and
+    numeric `indexOf`/`charCodeAt`/`search` results), or the exact pinned
+    `redactPathLikeTokens` redaction expression over
+    `quote`/`content`/`redacted`. Empty static-piece sets never act as a
+    fallback: unknown `+` unknown (including helper functions `j(x,y){return
+    x+y}` and mutated `a+=''` variables) fails closed. All literal/split wasm
+    fragments or `URL` static assemblies are rejected. This is an explicit
+    bounded pinned-shape policy, not a general JavaScript substitution
+    detector or sandbox.
   - 100-level global alias and string constant chains were added to verify
     bounded behaviour; diagnostic messages remain structural/generic.
 - **No code execution:** the checker never executes, imports or
@@ -569,7 +603,7 @@ node --test tools/cloudflare-pages/check-size.test.mjs \
 ```
 
 The `node:test` suites cover the original 23 tests (17 checker, 6 build
-script) plus all correction/re-review regressions (44 checker, 31 build = 75
+script) plus all correction/re-review regressions (45 checker, 31 build = 76
 tests in this worktree; optional generated-glue test runs when ignored
 generated output is present).
 
@@ -675,6 +709,20 @@ generated output is present).
   rejection; all mirrored for inline HTML module scripts; and behavior checks
   that actual pinned HTML/generated glue remain within the allowlist.
 
+- Fresh Kimi/DeepSeek Reflect/alias regressions: sequence property
+  `Reflect.get(Object,(0,"constructor"))` with post-result invocation, array
+  `keys[0]`, `Reflect.set` string/sequence constructor, 2-level/3-level/100-level
+  global aliases and split strings, assignment aliases (`let R; R=Reflect;
+  R.construct(...)`, `let R={}; R=Reflect; R.construct(...)`), explicit clear
+  positive (`let R=Reflect; R={}; R.construct(...)` accepted), Reflect helper
+  `g(k)`/`k||""`/mutated `k+=""`/object property `o.a`, bare and
+  Object.getOwnPropertyDescriptor/Names recovery via `getPrototypeOf(...)` or
+  `.value`, `Object.getOwnPropertyDescriptor` wrapper positive, wrapper
+  extraction/alias invocation rejection, arrow/call/member/conditional
+  construct receivers, and unknown `+` unknown mutated/helper concatenations;
+  mirrored for inline HTML modules. All actual pinned HTML and generated glue
+  pass unchanged.
+
 ## Observed evidence (this worktree, local only)
 
 Measured on macOS 26.6.2 arm64 (Darwin), using this worktree at base commit
@@ -768,11 +816,12 @@ Measured on macOS 26.6.2 arm64 (Darwin), using this worktree at base commit
   results above (CANVAS 1280x577, sprites 291, floor cells 289, typed 404
   without pack mount; session/servers closed).
 - **Tests/checks run:** `node --test tools/cloudflare-pages/check-size.test.mjs
-  tools/cloudflare-pages/build.test.mjs` — **73/73 pass** in this worktree
-  (42 checker incl. real generated glue, pinned HTML, absolute-URL/constructor
-  regressions and parser/redaction/FIFO/ancestor cases; 31 build/publisher incl.
-  Python/parser preflight, external stage refusal, ancestor redirect and
-  rollback cases); all original 23 tests remain and pass. `node tools/asset-check/check-assets.mjs` — `asset-policy
+  tools/cloudflare-pages/build.test.mjs` — **76/76 pass** in this worktree
+  (45 checker incl. real generated glue, pinned HTML, absolute-URL/constructor,
+  Reflect/alias-assignment and dynamic-concat regressions and
+  parser/redaction/FIFO/ancestor cases; 31 build/publisher incl. Python/parser
+  preflight, external stage refusal, ancestor redirect and rollback cases); all
+  original 23 tests remain and pass. `node tools/asset-check/check-assets.mjs` — `asset-policy
   OK (202 tracked files inspected)` (expected updated count after the new
   package/parser files are tracked in the commit). `cargo fmt --all --
   --check` pass; `git diff --check` pass; `cargo test -p d2s-web --locked
