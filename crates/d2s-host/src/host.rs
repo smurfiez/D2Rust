@@ -81,15 +81,19 @@ use crate::projectile_projection::{NormalProjectileBoundary, project_normal_worl
 /// mutates authoritative state on failure.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NormalHostError {
-    Init(GameInitError),
+    /// Boxed only as an in-memory error payload to keep the host error compact;
+    /// diagnostics, equality and public meaning are unchanged.
+    Init(Box<GameInitError>),
     WrongMode {
         found: GameModeKind,
     },
     Projection(NormalProjectionError),
     Publish(ProjectionPublishError),
     /// Paired presentation checkpoint validation, restore or cursor-resume
-    /// failure. Nothing is adopted or mutated on this error.
-    Resume(PresentationResumeError),
+    /// failure. Nothing is adopted or mutated on this error. Boxed only as an
+    /// in-memory payload for the same compactness reason; diagnostics are
+    /// unchanged.
+    Resume(Box<PresentationResumeError>),
     /// The presentation checkpoint does not describe a compatible boundary of
     /// the saved authoritative stream (session/generation/tick/UI mismatch, or
     /// inconsistent publisher/projection live presentation identity).
@@ -179,7 +183,8 @@ pub enum NormalHostError {
         tick: u64,
         ui_revision: u64,
     },
-    Save(SaveError),
+    /// Boxed only as an in-memory error payload; diagnostics are unchanged.
+    Save(Box<SaveError>),
     TickOverflow,
     Envelope(NumericError),
     MetaMismatch {
@@ -280,7 +285,7 @@ impl From<ProjectionPublishError> for NormalHostError {
 
 impl From<PresentationResumeError> for NormalHostError {
     fn from(error: PresentationResumeError) -> Self {
-        Self::Resume(error)
+        Self::Resume(Box::new(error))
     }
 }
 
@@ -317,7 +322,9 @@ impl NormalSaveBundle {
         presentation: PresentationResumeCheckpoint<DomainEntityKey>,
     ) -> Result<Self, NormalHostError> {
         validate_checkpoint_metadata(&save, &presentation.publisher)?;
-        presentation.validate().map_err(NormalHostError::Resume)?;
+        presentation
+            .validate()
+            .map_err(|error| NormalHostError::Resume(Box::new(error)))?;
         Ok(Self { save, presentation })
     }
 
@@ -356,7 +363,7 @@ impl NormalSaveBundle {
         )?;
         self.presentation
             .validate()
-            .map_err(NormalHostError::Resume)
+            .map_err(|error| NormalHostError::Resume(Box::new(error)))
     }
 
     /// The unchanged direct authoritative `Game` save (serializes to the same
@@ -407,7 +414,7 @@ impl NormalController {
         opening_manifest: &ContentManifest,
     ) -> Result<Self, NormalHostError> {
         let game = Game::new_normal(init, base_manifest, opening_manifest)
-            .map_err(NormalHostError::Init)?;
+            .map_err(|error| NormalHostError::Init(Box::new(error)))?;
         Self::from_game(game)
     }
 
@@ -481,9 +488,9 @@ impl NormalController {
         // with a missing/partial/forged live mapping.
         let (publisher, adapter) = presentation
             .restore(MAX_RETAINED_FRAMES)
-            .map_err(NormalHostError::Resume)?;
+            .map_err(|error| NormalHostError::Resume(Box::new(error)))?;
         let game = Game::load_normal_save(save, base_manifest, opening_manifest)
-            .map_err(NormalHostError::Save)?;
+            .map_err(|error| NormalHostError::Save(Box::new(error)))?;
         Self::adopt_loaded_game(
             game,
             publisher,
@@ -528,14 +535,14 @@ impl NormalController {
         let (save, presentation) = bundle.into_parts();
         let (publisher, adapter) = presentation
             .restore(MAX_RETAINED_FRAMES)
-            .map_err(NormalHostError::Resume)?;
+            .map_err(|error| NormalHostError::Resume(Box::new(error)))?;
         let game = Game::load_normal_staged_save(
             save,
             base_manifest,
             opening_manifest,
             encounter_manifest,
         )
-        .map_err(NormalHostError::Save)?;
+        .map_err(|error| NormalHostError::Save(Box::new(error)))?;
         Self::adopt_loaded_game(
             game,
             publisher,
@@ -571,7 +578,7 @@ impl NormalController {
         let host = Self::load_normal_save(bundle, base_manifest, opening_manifest)?;
         presentation
             .resume_cursor(cursor)
-            .map_err(NormalHostError::Resume)?;
+            .map_err(|error| NormalHostError::Resume(Box::new(error)))?;
         Ok(host)
     }
 
@@ -600,7 +607,7 @@ impl NormalController {
         )?;
         presentation
             .resume_cursor(cursor)
-            .map_err(NormalHostError::Resume)?;
+            .map_err(|error| NormalHostError::Resume(Box::new(error)))?;
         Ok(host)
     }
 
@@ -847,7 +854,10 @@ impl NormalController {
     /// [`NormalHostError::StaleLiveProjectileCheckpoint`].
     pub fn export_save_bundle(&self) -> Result<NormalSaveBundle, NormalHostError> {
         let (presentation, inspection) = self.export_checkpoint_with_inspection()?;
-        let save = self.game.export_save().map_err(NormalHostError::Save)?;
+        let save = self
+            .game
+            .export_save()
+            .map_err(|error| NormalHostError::Save(Box::new(error)))?;
         validate_checkpoint_metadata(&save, &presentation.publisher)?;
         validate_checkpoint_inspection(&inspection, &presentation.publisher)?;
         NormalSaveBundle::new(save, presentation)
@@ -868,7 +878,7 @@ impl NormalController {
             .ok_or(NormalHostError::PresentationNotPublished)?;
         let projection = self.adapter.checkpoint();
         let pair = PresentationResumeCheckpoint::new(publisher, projection)
-            .map_err(NormalHostError::Resume)?;
+            .map_err(|error| NormalHostError::Resume(Box::new(error)))?;
         let view = self.game.view();
         let inspection = inspect_view(&view).map_err(map_projection_error)?;
         validate_live_binding(&view, &inspection, &pair.projection, &pair.publisher)?;

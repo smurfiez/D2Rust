@@ -424,7 +424,7 @@ fn roundtrip_and_continue(
     let value: Value = serde_json::from_str(&json).unwrap();
     assert_json_safe_integers(&value);
     assert!(value["state"].get("normal_world").is_some());
-    assert_eq!(value["state"]["normal_world"]["schema_version"], json!(2));
+    assert_eq!(value["state"]["normal_world"]["schema_version"], json!(3));
     assert_eq!(
         value["state"]["normal_world"]["world"]["schema_version"],
         json!(1)
@@ -1031,7 +1031,7 @@ fn level_up_save(content: &ValidatedNormalContentBundle) -> SaveState<SimSavePay
 }
 
 #[test]
-fn pending_level_up_freezes_direct_host_and_commands_without_external_consume() {
+fn pending_level_up_opens_normal_offer_consumes_pending_at_display_and_skips_without_rng() {
     let content = bundle();
     let save = level_up_save(&content);
     let mut game = load_staged_value(&content, save.clone()).expect("level-up prep save loads");
@@ -1039,14 +1039,28 @@ fn pending_level_up_freezes_direct_host_and_commands_without_external_consume() 
     let tick2 = step_ok(&mut game);
     assert_eq!(tick2.tick, tick(2));
     // Source lifecycle after pickups: the gem's 1 XP crosses 5 -> level 2, applies +8 half
-    // life to current and max (160 -> 168), and opens the explicit unsupported non-opening
-    // offer with the pending count preserved (never consumed/duplicated/fabricated).
+    // life to current and max (160 -> 168), and the bounded Normal level-2 offer consumes its
+    // world-owned pending level at display, drawing exactly ten gameplay samples.
     let PlayState::LevelUp(level) = &tick2.post_state else {
-        panic!("pending world level-up must open the explicit unsupported offer");
+        panic!("pending world level-up must open the bounded normal offer");
     };
-    assert_eq!(level.offer, LevelUpOffer::UnsupportedNonOpeningLevelUp);
+    assert_eq!(level.offer, LevelUpOffer::NormalLevelUp);
     assert_eq!(level.offer_tick, tick(2));
     assert!(level.cards.is_empty());
+    let hand = level.hand.as_ref().expect("immutable normal hand identity");
+    assert_eq!(
+        hand.creation,
+        d2s_sim::normal_offers::OfferCreationKind::NormalLevelUp
+    );
+    assert_eq!(hand.opened_tick, tick(2));
+    assert_eq!(hand.offered_card_keys.len(), 3);
+    assert_eq!(hand.roll_raw_draws.len(), 10);
+    assert_eq!(
+        hand.offer_epoch.get(),
+        1,
+        "pinned fixture had no opening offer epoch"
+    );
+    hand.validate_structure().expect("hand roll recomputes");
     let view = game.view();
     let world = view.normal_world().unwrap();
     assert_eq!(world.hero_health().current(), 168);
@@ -1054,21 +1068,39 @@ fn pending_level_up_freezes_direct_host_and_commands_without_external_consume() 
     assert_eq!(world.level(), 2);
     assert_eq!(world.total_xp(), 5);
     assert_eq!(world.xp_into_level(), 0);
-    assert_eq!(world.pending_level_ups(), 1);
+    assert_eq!(
+        world.pending_level_ups(),
+        0,
+        "pending consumed at display/roll"
+    );
     assert_eq!(game.view().hero().xp, 5);
-    assert_eq!(game.view().hero().pending_level_ups, 1);
+    assert_eq!(game.view().hero().pending_level_ups, 0);
     assert_eq!(game.view().hero().health.current(), 84);
     assert_eq!(game.view().hero().health.max(), 84);
     assert_eq!(game.view().normal().unwrap().level, 2);
+    assert_eq!(
+        game.view()
+            .normal_offer_runtime()
+            .unwrap()
+            .next_offer_epoch
+            .get(),
+        2
+    );
+    assert_eq!(
+        game.view().normal_offer_runtime().unwrap().skip_remaining,
+        2
+    );
     let UiProjectionScreen::LevelUp(level_ui) = game.view().ui_projection().screen else {
         panic!("level-up screen expected");
     };
-    assert!(level_ui.unsupported_non_opening);
+    assert_eq!(level_ui.offer, LevelUpOffer::NormalLevelUp);
+    assert!(!level_ui.unsupported_non_opening);
     assert!(level_ui.offers.is_empty());
     let rng_after_tick2 = game.view().rng_snapshots();
     assert_eq!(
-        rng_after_tick2, before_rng,
-        "pinned Fire with no target uses no RNG"
+        rng_after_tick2[0].draws,
+        before_rng[0].draws + 10,
+        "normal offer roll consumes exactly ten gameplay draws"
     );
     let baseline = game.export_save().unwrap();
 
@@ -1097,75 +1129,137 @@ fn pending_level_up_freezes_direct_host_and_commands_without_external_consume() 
     assert!(frame2.interrupted);
     assert_eq!(frame2.tick, tick(2));
     assert!(matches!(frame2.state, PlayState::LevelUp(_)));
-    assert_eq!(fresh.view().normal_world().unwrap().pending_level_ups(), 1);
+    assert_eq!(fresh.view().normal_world().unwrap().pending_level_ups(), 0);
     assert_eq!(accumulator2.carry_seconds(), 0.0);
-    assert_eq!(fresh.export_save().unwrap(), baseline);
+    // The fresh game crossed the same tick boundary from the same seed and now carries the
+    // identical immutable hand/epoch/offer state save.
+    assert_eq!(fresh.view().offer_hand(), game.view().offer_hand());
+    assert_eq!(
+        fresh.view().normal_offer_runtime(),
+        game.view().normal_offer_runtime()
+    );
     // Subsequent host frame plans nothing.
     let frame3 = fresh.advance_host_frame(&mut accumulator2, 0.2).unwrap();
     assert_eq!(frame3.planned_ticks, 0);
     assert_eq!(frame3.ticks_executed, 0);
 
-    // Save/load preserves the explicit unsupported offer and the pending count.
+    // Save/load preserves the explicit normal offer, hand identity, epoch and remaining pending.
     let mut restored =
         load_staged_value(&content, baseline.clone()).expect("pending level-up save loads");
     assert_eq!(restored.export_save().unwrap(), baseline);
     assert_eq!(
         restored.view().normal_world().unwrap().pending_level_ups(),
-        1
+        0
     );
-    assert!(matches!(restored.view().state(), PlayState::LevelUp(_)));
-
-    // No public path consumes the unsupported pending level-up or resumes the run: ordinary
-    // commands are rejected typed, the offer stays frozen with pending count and raw progress
-    // preserved, and RNG/time/health never move.
-    let next = restored.view().next_tick().unwrap();
-    let ui = restored.view().ui_revision();
-    for (id, payload) in [
-        (700u64, ClientCommand::PickCard { index: 0 }),
-        (701, ClientCommand::move_direction(65_536, 0).unwrap()),
-        (702, ClientCommand::stop_movement()),
-    ] {
-        let env = CommandEnvelope::new(
-            CommandId::new(id).unwrap(),
-            restored.view().session_id(),
-            restored.view().generation_id(),
-            next,
-            0,
-            Some(ui.get()),
-            payload.clone(),
-        )
-        .unwrap();
-        let rejection = restored.apply_commands(vec![env]).unwrap_err();
-        assert!(
-            matches!(
-                rejection.reasons[0].kind,
-                d2s_sim::command::CommandRejectKind::StateInconsistent { .. }
-            ),
-            "payload {payload:?} must be rejected in the frozen unsupported level-up"
-        );
-        assert_eq!(restored.export_save().unwrap(), baseline);
-    }
     assert!(matches!(
-        restored.apply_between_tick_commands(),
-        Ok(outcome) if outcome.applied.is_empty() && outcome.state == baseline.state().state
+        restored.view().state(),
+        PlayState::LevelUp(level)
+            if level.offer == LevelUpOffer::NormalLevelUp
+                && level.hand.as_ref() == Some(hand)
+    ));
+
+    // Unsupported cards in the hand are never auto-picked or filtered: admission rejects a
+    // valid-index unsupported pick typed without mutating hand, queue, RNG or save bytes.
+    let current_ui = restored.view().ui_revision();
+    let next = restored.view().next_tick().unwrap();
+    let unsupported_index = (0..hand.offered_card_keys.len() as u8)
+        .find(|&i| {
+            matches!(
+                restored.view().normal_offer_card_application(i),
+                Ok(d2s_sim::normal_offers::OfferCardApplication::Unsupported(_))
+            )
+        })
+        .expect("three-card pool always has at least one unsupported non-held card");
+    let env = CommandEnvelope::new(
+        CommandId::new(700).unwrap(),
+        restored.view().session_id(),
+        restored.view().generation_id(),
+        next,
+        0,
+        Some(current_ui.get()),
+        ClientCommand::PickCard {
+            index: unsupported_index,
+        },
+    )
+    .unwrap();
+    let rejection = restored.apply_commands(vec![env]).unwrap_err();
+    assert!(matches!(
+        rejection.reasons[0].kind,
+        d2s_sim::command::CommandRejectKind::StateInconsistent {
+            command: "pick_card",
+            state: "normal_offer_card_unsupported",
+        }
     ));
     assert_eq!(restored.export_save().unwrap(), baseline);
-    let TickOutcome::NoAdvance(no) = restored.step_tick().unwrap() else {
-        panic!("frozen unsupported offer must not advance");
-    };
-    assert_eq!(no.tick, tick(2));
+    assert_eq!(restored.view().pending_command_count(), 0);
+    assert_eq!(restored.view().rng_snapshots(), rng_after_tick2);
+
+    // Movement is also rejected in the modal state without mutation.
+    let move_env = CommandEnvelope::new(
+        CommandId::new(701).unwrap(),
+        restored.view().session_id(),
+        restored.view().generation_id(),
+        next,
+        0,
+        Some(current_ui.get()),
+        ClientCommand::move_direction(65_536, 0).unwrap(),
+    )
+    .unwrap();
+    let rejection = restored.apply_commands(vec![move_env]).unwrap_err();
+    assert!(matches!(
+        rejection.reasons[0].kind,
+        d2s_sim::command::CommandRejectKind::StateInconsistent {
+            command: "move_direction",
+            state: "level_up_normal",
+        }
+    ));
     assert_eq!(restored.export_save().unwrap(), baseline);
+
+    // The bounded skip closes the hand without picking, RNG draws, time advance, cooldown reset
+    // or pending refund; the saved offer epoch and skip counter remain coherent.
+    let skip_env = CommandEnvelope::new(
+        CommandId::new(702).unwrap(),
+        restored.view().session_id(),
+        restored.view().generation_id(),
+        next,
+        0,
+        Some(current_ui.get()),
+        ClientCommand::SkipCards,
+    )
+    .unwrap();
+    restored.apply_commands(vec![skip_env]).unwrap();
+    let skipped = restored.apply_between_tick_commands().unwrap();
+    assert_eq!(skipped.tick, tick(2));
+    assert_eq!(skipped.applied.len(), 1);
+    assert!(matches!(skipped.state, PlayState::Playing));
+    assert!(skipped.events.iter().any(|event| matches!(
+        event,
+        d2s_sim::SimEvent::OfferSkipped {
+            offer_tick,
+            offer_epoch,
+            skip_remaining: 1,
+        } if *offer_tick == tick(2) && *offer_epoch == hand.offer_epoch
+    )));
+    assert_eq!(restored.view().rng_snapshots(), rng_after_tick2);
     assert_eq!(
         restored.view().normal_world().unwrap().pending_level_ups(),
+        0
+    );
+    assert_eq!(
+        restored
+            .view()
+            .normal_offer_runtime()
+            .unwrap()
+            .skip_remaining,
         1
     );
-    assert_eq!(restored.view().normal_world().unwrap().total_xp(), 5);
-    assert_eq!(restored.view().rng_snapshots(), before_rng);
-    // The frozen offer round-trips through JSON again unchanged (no hidden consume/roll).
-    let json = serde_json::to_string(&baseline).unwrap();
-    let decoded: SaveState<SimSavePayload> = serde_json::from_str(&json).unwrap();
-    let reloaded = load_staged_value(&content, decoded).expect("frozen save reloads");
-    assert_eq!(reloaded.export_save().unwrap(), baseline);
+    let after_skip = restored.export_save().unwrap();
+    let reloaded_skip = load_staged_value(&content, after_skip.clone()).unwrap();
+    assert_eq!(reloaded_skip.export_save().unwrap(), after_skip);
+    // Next tick resumes normal progression and advances the clock once.
+    let tick3 = step_ok(&mut restored);
+    assert_eq!(tick3.tick, tick(3));
+    assert!(matches!(tick3.post_state, PlayState::Playing));
 }
 
 #[test]
@@ -1296,18 +1390,24 @@ fn lethal_strike_same_tick_level_life_gain_rescues_to_eight_half() {
     assert_eq!(world.hero_health().current(), 8);
     assert_eq!(world.hero_health().max(), 168);
     assert_eq!(world.level(), 2);
-    assert_eq!(world.pending_level_ups(), 1);
+    assert_eq!(
+        world.pending_level_ups(),
+        0,
+        "pending consumed at offer display"
+    );
     assert_eq!(game.view().hero().health.current(), 4);
     assert_eq!(game.view().hero().health.max(), 84);
     assert!(matches!(
         game.view().state(),
-        PlayState::LevelUp(level) if level.offer == LevelUpOffer::UnsupportedNonOpeningLevelUp
+        PlayState::LevelUp(level)
+            if level.offer == LevelUpOffer::NormalLevelUp
+                && level.hand.is_some()
     ));
-    // No public acknowledge/consume helper exists: the alive rescue stops at the explicit
-    // unsupported offer with the pending count intact and health preserved, never advancing.
+    // The bounded normal offer freezes the rescued run without advancing ticks/time/RNG; its
+    // pending level was consumed at display and the immutable hand remains saveable.
     let frozen = game.export_save().unwrap();
     let TickOutcome::NoAdvance(no) = game.step_tick().unwrap() else {
-        panic!("unsupported offer must freeze the rescued run");
+        panic!("normal offer must freeze the rescued run");
     };
     assert_eq!(no.tick, tick(2));
     assert_eq!(game.export_save().unwrap(), frozen);
@@ -1315,10 +1415,11 @@ fn lethal_strike_same_tick_level_life_gain_rescues_to_eight_half() {
         game.view().normal_world().unwrap().hero_health().current(),
         8
     );
-    assert_eq!(game.view().normal_world().unwrap().pending_level_ups(), 1);
+    assert_eq!(game.view().normal_world().unwrap().pending_level_ups(), 0);
     assert!(matches!(
         game.view().state(),
-        PlayState::LevelUp(level) if level.offer == LevelUpOffer::UnsupportedNonOpeningLevelUp
+        PlayState::LevelUp(level)
+            if level.offer == LevelUpOffer::NormalLevelUp && level.hand.is_some()
     ));
 }
 
@@ -1494,7 +1595,7 @@ fn malicious_staged_payloads_and_wrong_bindings_are_rejected_typed() {
 
     // Unsupported embedded world schema version.
     let mut bad_schema = value.clone();
-    bad_schema["state"]["normal_world"]["schema_version"] = json!(3);
+    bad_schema["state"]["normal_world"]["schema_version"] = json!(4);
     let parsed: SaveState<SimSavePayload> = serde_json::from_value(bad_schema).unwrap();
     assert!(matches!(
         load_staged_value(&content, parsed),
@@ -1673,9 +1774,11 @@ fn late_level_curve_error_rolls_back_whole_game_world_rng_tick_ui_and_movement()
     let error = game.step_tick().unwrap_err();
     assert!(matches!(
         error,
-        SimError::NormalWorld(d2s_sim::normal_world::NormalWorldError::Pickup(
-            d2s_sim::pickups::PickupError::UnsupportedSubsequentCurve
-        ))
+        SimError::NormalWorld(ref error)
+            if matches!(
+                error.as_ref(),
+                NormalWorldError::Pickup(d2s_sim::pickups::PickupError::UnsupportedSubsequentCurve)
+            )
     ));
     assert_eq!(game.export_save().unwrap(), before);
     assert_eq!(game.view().rng_snapshots(), before_rng);
@@ -1754,11 +1857,15 @@ fn late_rng_boundary_rolls_back_world_movement_tick_ui_and_rng() {
     let is_gameplay_boundary = matches!(
         &error,
         SimError::Rng(d2s_sim::rng::RngError::CounterOutOfBounds { stream: "gameplay" })
-            | SimError::NormalWorld(NormalWorldError::Monster(
-                d2s_sim::monster::MonsterError::Rng(d2s_sim::rng::RngError::CounterOutOfBounds {
-                    stream: "gameplay"
-                },)
-            ))
+    ) || matches!(
+        &error,
+        SimError::NormalWorld(error)
+            if matches!(
+                error.as_ref(),
+                NormalWorldError::Monster(d2s_sim::monster::MonsterError::Rng(
+                    d2s_sim::rng::RngError::CounterOutOfBounds { stream: "gameplay" },)
+                )
+            )
     );
     assert!(
         is_gameplay_boundary,
@@ -2019,8 +2126,17 @@ fn signed_overkill_with_same_tick_level_life_matches_source_survival() {
     assert_eq!(alive_game.view().hero().health.max(), 84);
     assert!(matches!(
         alive_game.view().state(),
-        PlayState::LevelUp(level) if level.offer == LevelUpOffer::UnsupportedNonOpeningLevelUp
+        PlayState::LevelUp(level)
+            if level.offer == LevelUpOffer::NormalLevelUp && level.hand.is_some()
     ));
+    assert_eq!(
+        alive_game
+            .view()
+            .normal_world()
+            .unwrap()
+            .pending_level_ups(),
+        0
+    );
 }
 
 fn tampered_payload(
@@ -2091,12 +2207,12 @@ fn discriminant_rejects_stripped_null_forged_kind_across_controller_save_shapes(
     let pinned_save = pinned_fire_clean_tick1(&content, 0xAAA2)
         .export_save()
         .unwrap();
-    // Fixture 4: progressed save after a real non-opening level-up offer opened.
+    // Fixture 4: progressed save after a real bounded normal level-up offer opened.
     let mut progressed = load_staged_value(&content, level_up_save(&content)).unwrap();
     step_ok(&mut progressed);
     assert!(matches!(
         progressed.view().state(),
-        PlayState::LevelUp(level) if level.offer == LevelUpOffer::UnsupportedNonOpeningLevelUp
+        PlayState::LevelUp(level) if level.offer == LevelUpOffer::NormalLevelUp
     ));
     let progressed_save = progressed.export_save().unwrap();
 
@@ -2104,7 +2220,7 @@ fn discriminant_rejects_stripped_null_forged_kind_across_controller_save_shapes(
         ("tick0_pending_hand", &tick0_save),
         ("tick1_canonical_opening_rng3", &tick1_save),
         ("pinned_after_tick", &pinned_save),
-        ("progressed_unsupported_offer", &progressed_save),
+        ("progressed_normal_offer", &progressed_save),
     ] {
         let json = serde_json::to_string(save).unwrap();
         assert!(
@@ -2540,6 +2656,13 @@ fn stripping_both_kind_and_world_at_early_tick_is_documented_legacy_migration_li
         let state = tick0_stripped["state"].as_object_mut().unwrap();
         state.remove("normal_world");
         state.remove("normal_payload_kind");
+        // The v3 embedded-world normal substate also carries the offer runtime ledger; a
+        // genuine legacy world-less save never had it, so a byte-shape-identical legacy
+        // payload must not carry it either (a lone runtime is explicitly rejected).
+        state["normal"]
+            .as_object_mut()
+            .unwrap()
+            .remove("offer_runtime");
     }
     let parsed: SaveState<SimSavePayload> = serde_json::from_value(tick0_stripped).unwrap();
     let legacy = load_staged_value(&content, parsed).expect("legacy-shaped tick0 loads as legacy");
@@ -2556,6 +2679,10 @@ fn stripping_both_kind_and_world_at_early_tick_is_documented_legacy_migration_li
         let state = tick1_stripped["state"].as_object_mut().unwrap();
         state.remove("normal_world");
         state.remove("normal_payload_kind");
+        state["normal"]
+            .as_object_mut()
+            .unwrap()
+            .remove("offer_runtime");
     }
     let parsed: SaveState<SimSavePayload> = serde_json::from_value(tick1_stripped).unwrap();
     let legacy = load_staged_value(&content, parsed).expect("legacy-shaped tick1 loads as legacy");

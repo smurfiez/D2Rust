@@ -234,6 +234,56 @@ impl SimRandom {
         self.begun.insert(act, times);
     }
 
+    /// Exact canonical raw draws for the trailing `count` draws of this generator, reconstructed
+    /// from its saved seed and draw count **without mutating** `self`. The saved state must
+    /// equal the canonical state for `(seed, draw_count)` and the reconstructed replay must
+    /// reproduce that exact saved state/draw count; otherwise a typed error is returned so a
+    /// forged state cannot be paired with an unrelated history. Used by save validation to bind
+    /// persisted raw gameplay samples to this exact named stream position.
+    pub fn trailing_raw_draws(&self, count: usize) -> Result<Vec<u32>, RngError> {
+        const MULBERRY_STEP: u32 = 0x6d2b_79f5;
+        let required = u64::try_from(count).map_err(|_| RngError::DrawRangeOutOfBounds {
+            stream: "sim_random",
+            available: self.draws,
+            required: u64::MAX,
+        })?;
+        if required > self.draws {
+            return Err(RngError::DrawRangeOutOfBounds {
+                stream: "sim_random",
+                available: self.draws,
+                required,
+            });
+        }
+        let expected_state = self
+            .seed
+            .wrapping_add((self.draws as u32).wrapping_mul(MULBERRY_STEP));
+        if self.state != expected_state {
+            return Err(RngError::StateMismatch {
+                stream: "sim_random",
+            });
+        }
+        let start = self.draws - required;
+        let start_state = self
+            .seed
+            .wrapping_add((start as u32).wrapping_mul(MULBERRY_STEP));
+        let mut replay = SimRandom {
+            seed: self.seed,
+            state: start_state,
+            begun: BTreeMap::new(),
+            draws: start,
+        };
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            out.push(replay.next_raw()?);
+        }
+        if replay.state != self.state || replay.draws != self.draws {
+            return Err(RngError::StateMismatch {
+                stream: "sim_random",
+            });
+        }
+        Ok(out)
+    }
+
     /// A separate generator seeded from the original run seed and `salt`, without drawing from or
     /// altering this stream. Matches `SimRandom.apart(salt)` in the reference.
     pub fn apart(&self, salt: u32) -> SimRandom {
@@ -581,6 +631,16 @@ pub enum RngError {
     /// A named stream's per-act begin counter reached its bounded serialized `u32` maximum, so
     /// another `act_began` cannot be recorded. Returned before state or counter mutation.
     ActBeganCounterOutOfBounds { stream: &'static str },
+    /// The saved generator state does not equal the canonical state for its saved seed and
+    /// draw count; validation-time reconstruction refuses to derive draws from inconsistent
+    /// bookkeeping.
+    StateMismatch { stream: &'static str },
+    /// A validation-time trailing draw range asked for more draws than the generator recorded.
+    DrawRangeOutOfBounds {
+        stream: &'static str,
+        available: u64,
+        required: u64,
+    },
 }
 
 impl fmt::Display for RngError {
@@ -604,6 +664,18 @@ impl fmt::Display for RngError {
                     "RNG stream {stream} act-begin counter exceeds its bounded u32 maximum"
                 )
             }
+            RngError::StateMismatch { stream } => write!(
+                f,
+                "RNG stream {stream} saved state does not match its seed and draw count"
+            ),
+            RngError::DrawRangeOutOfBounds {
+                stream,
+                available,
+                required,
+            } => write!(
+                f,
+                "RNG stream {stream} recorded {available} draws, fewer than required {required}"
+            ),
         }
     }
 }
@@ -1117,5 +1189,57 @@ mod tests {
             assert_eq!(streams_restored, streams_before);
             assert_eq!(streams_restored.snapshots(), snapshots_before);
         }
+    }
+
+    #[test]
+    fn trailing_raw_draws_reconstructs_exact_saved_history_without_mutating() {
+        let mut rng = SimRandom::new(0x1234_5678);
+        let mut all = Vec::new();
+        for _ in 0..25 {
+            all.push(rng.next_raw().unwrap());
+        }
+        let before = rng.clone();
+        let trailing = rng.trailing_raw_draws(10).unwrap();
+        assert_eq!(trailing, all[15..].to_vec());
+        assert_eq!(
+            rng, before,
+            "validation reconstruction must not mutate the stream"
+        );
+        assert_eq!(rng.trailing_raw_draws(0).unwrap(), Vec::<u32>::new());
+        assert_eq!(
+            rng.trailing_raw_draws(26),
+            Err(RngError::DrawRangeOutOfBounds {
+                stream: "sim_random",
+                available: 25,
+                required: 26,
+            })
+        );
+        let mut forged = rng.clone();
+        forged.state = forged.state.wrapping_add(1);
+        assert_eq!(
+            forged.trailing_raw_draws(10),
+            Err(RngError::StateMismatch {
+                stream: "sim_random"
+            })
+        );
+        // The named gameplay stream exposes the same exact trailing raw draws used by the
+        // persisted Normal offer hand binding (after earlier monster/skill draws).
+        let mut streams = RngStreams::new(0xABCD).unwrap();
+        let mut expected = Vec::new();
+        for _ in 0..12 {
+            expected.push(streams.gameplay_mut().next_raw().unwrap());
+        }
+        assert_eq!(
+            streams.gameplay().trailing_raw_draws(10).unwrap(),
+            expected[2..].to_vec()
+        );
+        assert_eq!(
+            streams.gameplay().trailing_raw_draws(13),
+            Err(RngError::DrawRangeOutOfBounds {
+                stream: "sim_random",
+                available: 12,
+                required: 13,
+            })
+        );
     }
 }

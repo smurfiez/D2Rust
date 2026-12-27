@@ -26,8 +26,11 @@
 //! Load validation keeps controller semantics beyond model structure: pending target must be the
 //! next tick, pending `seq`s must be the exact contiguous suffix below the ledger cursor, pending
 //! payloads/UI revisions must be valid for the saved state, and reachable opening/action/RNG
-//! shapes are checked. The payload owns phase, rules, hero/foes, pickups, timers and named RNG
-//! streams; the header owns identities, ledger, slots, UI revision and pending commands.
+//! shapes are checked. The payload owns phase, rules, hero/foes, pickups, timers, named RNG
+//! streams, the immutable offer hand/epoch/skip runtime and bounded skill ranks; the header owns
+//! identities, ledger, slots, UI revision and pending commands. Embedded world payloads use
+//! schema v3 (v2 migrates explicitly), skill state uses schema v2 (v1 `known` maps migrate to
+//! rank 1) and immutable hands / offer runtime carry their own versioned record schemas.
 //!
 //! Scope honesty: this is a resumable save for the synthetic/verified prototype encounter. The
 //! verified slice only fixes initial Sorceress/Act I facts; it does not claim complete Act I or
@@ -50,20 +53,26 @@ use crate::command::ClientCommand;
 use crate::content::{HeroAttributes, VerifiedContent};
 use crate::cooldown::Cooldown;
 use crate::game::{
-    ActionState, Game, GameMode, HeroState, LevelUpOffer, NORMAL_MODE_SCHEMA_VERSION,
+    ActionState, Game, GameMode, HeroState, LevelUpOffer, LevelUpState, NORMAL_MODE_SCHEMA_VERSION,
     NORMAL_WORLD_SAVE_SCHEMA_VERSION, NormalFixtureOpening, NormalGameContent, NormalModeState,
     NormalProfileIdentity, PlayState, movement_intent_from_command, normal_action_from_skills,
 };
 use crate::movement::HeroMovement;
+use crate::normal_offers::{
+    NormalOfferRuntime, OfferCardApplication, OfferCreationKind, card_application,
+    opening_skill_kind,
+};
 use crate::normal_world::{
     NormalCombatWorld, NormalWorldError, NormalWorldSnapshot, OpeningSkillSelection,
     skill_kind_for_opening,
 };
-use crate::opening::{SORCERESS_OPENING_HAND, SORCERESS_TREE_COUNT, is_sorceress_opening_skill};
+use crate::opening::{
+    OpeningSkill, SORCERESS_OPENING_HAND, SORCERESS_TREE_COUNT, is_sorceress_opening_skill,
+};
 use crate::projection::UiRevision;
 use crate::projection::normal_life_shown;
 use crate::rng::{RngError, RngStreams};
-use crate::skill_casts::SkillKind;
+use crate::skill_casts::{SkillKind, SkillRank};
 use crate::synthetic::{FoeState, GameTimer, ScenarioError, SyntheticPickup, SyntheticRules};
 use crate::timers::TimerQueue;
 
@@ -193,7 +202,13 @@ pub enum NormalPayloadKind {
     StagedCombat,
 }
 
-/// Explicit versioned embedded Normal world payload (`schema_version = 2`).
+/// Explicit versioned embedded Normal world payload.
+///
+/// Current schema version is 3: the embedded world snapshot carries bounded skill ranks and
+/// the Normal controller substate carries the versioned offer runtime ledger. Legacy schema 2
+/// payloads are migrated in memory during load only when they contain no level-2 ranks, no
+/// bounded normal level-up offer and no injected runtime record; the legacy skill `known` map
+/// becomes rank 1 through `SkillCastState`'s v1 reader. Other versions fail explicitly.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NormalWorldSave {
@@ -625,6 +640,26 @@ fn validate_saved_state_shape(payload: &SimSavePayload, save_tick: Tick) -> Resu
                             reason: "opening level-up cards must be the canonical ordered Sorceress hand",
                         });
                     }
+                    level
+                        .validate_hand_contract()
+                        .map_err(|_| SaveError::InvalidPayload {
+                            reason: "opening level-up immutable hand identity is invalid",
+                        })?;
+                    let Some(hand) = level.hand.as_ref() else {
+                        return Err(SaveError::InvalidPayload {
+                            reason: "opening level-up immutable hand identity is invalid",
+                        });
+                    };
+                    if hand.offer_epoch.get() != 1 {
+                        return Err(SaveError::InvalidPayload {
+                            reason: "opening offer hand epoch must be 1 without a normal offer ledger",
+                        });
+                    }
+                }
+                LevelUpOffer::NormalLevelUp => {
+                    return Err(SaveError::InvalidPayload {
+                        reason: "normal level-up offer requires an embedded normal world",
+                    });
                 }
                 LevelUpOffer::UnsupportedNonOpeningLevelUp => {
                     if save_tick.get() < 2 {
@@ -637,6 +672,11 @@ fn validate_saved_state_shape(payload: &SimSavePayload, save_tick: Tick) -> Resu
                             reason: "unsupported non-opening level-up must have an empty hand",
                         });
                     }
+                    level
+                        .validate_hand_contract()
+                        .map_err(|_| SaveError::InvalidPayload {
+                            reason: "unsupported non-opening level-up must have an empty hand",
+                        })?;
                     let Some(action) = hero.action.as_ref() else {
                         return Err(SaveError::InvalidPayload {
                             reason: "non-opening level-up before opening action was chosen",
@@ -658,8 +698,10 @@ fn validate_saved_state_shape(payload: &SimSavePayload, save_tick: Tick) -> Resu
 ///   preserved verbatim so old saves load unchanged;
 /// - embedded bounded world (`normal_world` present, [`NORMAL_WORLD_SAVE_SCHEMA_VERSION`]):
 ///   mirrors must derive from the world snapshot, level/kills/XP/pending/cooldown no longer
-///   carry movement-only constants, and the RNG stream coherence/hand counter is checked
-///   instead of the old exact-three-draw formula.
+///   carry movement-only constants, the offer hand/epoch/skip ledger and bounded skill ranks
+///   are validated, and the RNG stream coherence/hand counter is checked instead of the old
+///   exact-three-draw formula. Legacy schema v2 world payloads migrate explicitly (see
+///   `migrate_legacy_normal_world_payload`).
 fn validate_saved_normal_state_shape(
     payload: &SimSavePayload,
     normal: &NormalModeState,
@@ -671,6 +713,11 @@ fn validate_saved_normal_state_shape(
     normal
         .validate()
         .map_err(|reason| SaveError::InvalidPayload { reason })?;
+    if normal.offer_runtime.is_some() {
+        return Err(SaveError::InvalidPayload {
+            reason: "worldless normal save must not carry an offer runtime ledger",
+        });
+    }
     // Legacy movement-only reachability constraints (split out of NormalModeState::validate so
     // an embedded progressing world is not forced back to the movement-only constants).
     if normal.level != 1 {
@@ -790,6 +837,21 @@ fn validate_saved_normal_state_shape(
                     reason: "opening level-up cards must be the canonical ordered Sorceress hand",
                 });
             }
+            level
+                .validate_hand_contract()
+                .map_err(|_| SaveError::InvalidPayload {
+                    reason: "opening level-up immutable hand identity is invalid",
+                })?;
+            let Some(hand) = level.hand.as_ref() else {
+                return Err(SaveError::InvalidPayload {
+                    reason: "opening level-up immutable hand identity is invalid",
+                });
+            };
+            if hand.offer_epoch.get() != 1 {
+                return Err(SaveError::InvalidPayload {
+                    reason: "opening offer hand epoch must be 1 without a normal offer ledger",
+                });
+            }
         }
     }
     Ok(())
@@ -869,9 +931,134 @@ fn canonical_first_tick_world_is_empty_selection(world: &NormalWorldSnapshot) ->
             .all(|kind| world.skills.cooldown(*kind).remaining_units() == 0)
 }
 
-/// Strict validation of an embedded bounded Normal world save (schema v2): snapshot structure,
-/// profile identity, every legacy/presentation mirror derived from the world, opening marker
-/// and state reachability, tick-zero pristine state and RNG coherence.
+/// Authoritative world held opener for a bounded Normal level-2 offer: exactly one known
+/// opening skill at rank 1.
+fn checked_normal_offer_world_opener(
+    world: &NormalWorldSnapshot,
+) -> Result<OpeningSkill, SaveError> {
+    let mut held = None;
+    let mut count = 0_usize;
+    for kind in SkillKind::ALL {
+        if !world.skills.is_known(kind) {
+            continue;
+        }
+        count += 1;
+        held = Some(kind);
+    }
+    if count != 1 {
+        return Err(SaveError::InvalidPayload {
+            reason: "normal level-up offer requires the selected opening skill",
+        });
+    }
+    let kind = held.expect("one known skill");
+    let opening = match kind {
+        SkillKind::FireBolt => OpeningSkill::FireBolt,
+        SkillKind::ChargedBolt => OpeningSkill::ChargedBolt,
+        SkillKind::IceBolt => OpeningSkill::IceBolt,
+    };
+    if world.skills.rank_of_skill(kind) != Some(SkillRank::LEVEL_ONE) {
+        return Err(SaveError::InvalidPayload {
+            reason: "normal level-up offer requires held opening skill at level one",
+        });
+    }
+    Ok(opening)
+}
+
+fn validate_opening_offer_ledger(
+    level: &LevelUpState,
+    runtime: &NormalOfferRuntime,
+) -> Result<(), SaveError> {
+    level
+        .validate_hand_contract()
+        .map_err(|_| SaveError::InvalidPayload {
+            reason: "opening level-up immutable hand identity is invalid",
+        })?;
+    let Some(hand) = level.hand.as_ref() else {
+        return Err(SaveError::InvalidPayload {
+            reason: "opening level-up immutable hand identity is invalid",
+        });
+    };
+    if hand.offer_epoch.get() != 1 {
+        return Err(SaveError::InvalidPayload {
+            reason: "opening offer hand epoch must be 1",
+        });
+    }
+    runtime
+        .validate_open_hand(hand)
+        .map_err(|_| SaveError::InvalidPayload {
+            reason: "opening offer hand epoch does not match offer ledger",
+        })
+}
+
+fn validate_normal_level_two_offer(
+    level: &LevelUpState,
+    world: &NormalWorldSnapshot,
+    runtime: &NormalOfferRuntime,
+    rng: &RngStreams,
+) -> Result<(), SaveError> {
+    if !level.cards.is_empty() {
+        return Err(SaveError::InvalidPayload {
+            reason: "normal level-up offer must not carry opening card entries",
+        });
+    }
+    let Some(hand) = level.hand.as_ref() else {
+        return Err(SaveError::InvalidPayload {
+            reason: "normal level-up offer is missing immutable hand identity",
+        });
+    };
+    if hand.creation != OfferCreationKind::NormalLevelUp {
+        return Err(SaveError::InvalidPayload {
+            reason: "normal level-up offer hand creation kind mismatch",
+        });
+    }
+    if hand.opened_tick != level.offer_tick {
+        return Err(SaveError::InvalidPayload {
+            reason: "normal level-up offer hand opened tick mismatch",
+        });
+    }
+    hand.validate_structure()
+        .map_err(|_| SaveError::InvalidPayload {
+            reason: "normal level-up offer hand identity is invalid",
+        })?;
+    let Some(opener) = hand.opener else {
+        return Err(SaveError::InvalidPayload {
+            reason: "normal level-up offer is missing immutable hand identity",
+        });
+    };
+    let world_opener = checked_normal_offer_world_opener(world)?;
+    if opener != world_opener {
+        return Err(SaveError::InvalidPayload {
+            reason: "normal level-up hand opener does not match embedded world selection",
+        });
+    }
+    runtime
+        .validate_open_hand(hand)
+        .map_err(|_| SaveError::InvalidPayload {
+            reason: "normal level-up offer hand epoch does not match offer ledger",
+        })?;
+    // Semantic cross-field binding: the persisted ten raw roll samples must be exactly the
+    // canonical trailing ten draws of the saved named gameplay stream at its saved counter
+    // (the offer froze the modal at the draw endpoint; no later gameplay draw is reachable).
+    // Standalone hand structure alone is never sufficient for a persisted save.
+    hand.validate_gameplay_stream_binding(rng)
+        .map_err(|_| SaveError::InvalidPayload {
+            reason: "normal level-up offer hand raw samples do not match the saved gameplay RNG stream",
+        })?;
+    if world.experience.level() < 2
+        || world.experience.pending_level_ups() + 1 > world.experience.level() - 1
+    {
+        return Err(SaveError::InvalidPayload {
+            reason: "normal level-up offer requires one consumed world pending level-up",
+        });
+    }
+    Ok(())
+}
+
+/// Strict validation of an embedded bounded Normal world save (current schema v3; legacy v2
+/// payloads are migrated first): snapshot structure, profile identity, every
+/// legacy/presentation mirror derived from the world, opening marker and state reachability,
+/// immutable offer hand/epoch/skip ledger, bounded skill ranks, tick-zero pristine state and RNG
+/// coherence.
 fn validate_saved_normal_world_shape(
     payload: &SimSavePayload,
     normal: &NormalModeState,
@@ -886,6 +1073,26 @@ fn validate_saved_normal_world_shape(
     if normal.schema_version != NORMAL_MODE_SCHEMA_VERSION {
         return Err(SaveError::InvalidPayload {
             reason: "unsupported normal mode schema version",
+        });
+    }
+    if world_save.world.skills.decoded_from_legacy_v1() {
+        return Err(SaveError::InvalidPayload {
+            reason: "normal world save schema 3 requires nested skill schema 2",
+        });
+    }
+    let Some(offer_runtime) = normal.offer_runtime.as_ref() else {
+        return Err(SaveError::InvalidPayload {
+            reason: "normal world save requires explicit offer runtime ledger",
+        });
+    };
+    offer_runtime
+        .validate()
+        .map_err(|_| SaveError::InvalidPayload {
+            reason: "normal saved offer runtime is invalid",
+        })?;
+    if save_tick == Tick::INITIAL && offer_runtime.next_offer_epoch.get() != 1 {
+        return Err(SaveError::InvalidPayload {
+            reason: "normal world tick zero must start at offer epoch 1",
         });
     }
     if payload.rules.is_some() {
@@ -1108,6 +1315,11 @@ fn validate_saved_normal_world_shape(
                             reason: "playing or paused after opening requires one chosen opening skill",
                         });
                     }
+                    if offer_runtime.next_offer_epoch.get() < 2 {
+                        return Err(SaveError::InvalidPayload {
+                            reason: "canonical first-hand save must preserve the opening offer epoch history",
+                        });
+                    }
                     if save_tick == Tick::FIRST {
                         // The pick happened between ticks: tick 1's world step ran with the
                         // explicit Empty selection, then only the typed selection transition
@@ -1145,6 +1357,20 @@ fn validate_saved_normal_world_shape(
                             reason: "opening first-pick offer must preserve the unstepped empty-selection world state",
                         });
                     }
+                    validate_opening_offer_ledger(level, offer_runtime)?;
+                }
+                PlayState::LevelUp(level) if level.offer == LevelUpOffer::NormalLevelUp => {
+                    if level.offer_tick != save_tick {
+                        return Err(SaveError::InvalidPayload {
+                            reason: "normal level-up offer tick does not match saved tick",
+                        });
+                    }
+                    validate_normal_level_two_offer(level, world, offer_runtime, &payload.rng)?;
+                    if known_count != 1 {
+                        return Err(SaveError::InvalidPayload {
+                            reason: "normal level-up offer requires the selected opening skill",
+                        });
+                    }
                 }
                 PlayState::LevelUp(level) => {
                     if save_tick == Tick::INITIAL || level.offer_tick != save_tick {
@@ -1157,6 +1383,11 @@ fn validate_saved_normal_world_shape(
                             reason: "unsupported non-opening level-up must have an empty hand",
                         });
                     }
+                    level
+                        .validate_hand_contract()
+                        .map_err(|_| SaveError::InvalidPayload {
+                            reason: "unsupported non-opening level-up must have an empty hand",
+                        })?;
                     if world.experience.pending_level_ups() == 0 {
                         return Err(SaveError::InvalidPayload {
                             reason: "non-opening level-up requires pending world level-ups",
@@ -1165,6 +1396,11 @@ fn validate_saved_normal_world_shape(
                     if known_count != 1 {
                         return Err(SaveError::InvalidPayload {
                             reason: "non-opening level-up requires the selected opening skill",
+                        });
+                    }
+                    if offer_runtime.next_offer_epoch.get() < 2 {
+                        return Err(SaveError::InvalidPayload {
+                            reason: "canonical first-hand save must preserve the opening offer epoch history",
                         });
                     }
                 }
@@ -1205,6 +1441,14 @@ fn validate_saved_normal_world_shape(
                         reason: "pinned opening fixture cannot offer the opening first pick",
                     });
                 }
+                PlayState::LevelUp(level) if level.offer == LevelUpOffer::NormalLevelUp => {
+                    if level.offer_tick != save_tick {
+                        return Err(SaveError::InvalidPayload {
+                            reason: "non-opening level-up offer tick must match saved tick",
+                        });
+                    }
+                    validate_normal_level_two_offer(level, world, offer_runtime, &payload.rng)?;
+                }
                 PlayState::LevelUp(level) => {
                     if level.offer_tick != save_tick {
                         return Err(SaveError::InvalidPayload {
@@ -1216,6 +1460,11 @@ fn validate_saved_normal_world_shape(
                             reason: "unsupported non-opening level-up must have an empty hand",
                         });
                     }
+                    level
+                        .validate_hand_contract()
+                        .map_err(|_| SaveError::InvalidPayload {
+                            reason: "unsupported non-opening level-up must have an empty hand",
+                        })?;
                     if world.experience.pending_level_ups() == 0 {
                         return Err(SaveError::InvalidPayload {
                             reason: "non-opening level-up requires pending world level-ups",
@@ -1524,15 +1773,89 @@ fn validate_payload_for_save(
                         });
                     }
                 }
+                PlayState::LevelUp(level) if level.offer == LevelUpOffer::NormalLevelUp => {
+                    let Some(hand) = level.hand.as_ref() else {
+                        return Err(SaveError::InvalidPayload {
+                            reason: "pending pick targets an invalid normal offer hand",
+                        });
+                    };
+                    if usize::from(*index) >= hand.len() {
+                        return Err(SaveError::InvalidPayload {
+                            reason: "pending pick index is outside saved offer",
+                        });
+                    }
+                    let Some(opener) = hand.opener else {
+                        return Err(SaveError::InvalidPayload {
+                            reason: "pending pick targets an invalid normal offer hand",
+                        });
+                    };
+                    let Some(normal_world) = payload.normal_world.as_ref() else {
+                        return Err(SaveError::InvalidPayload {
+                            reason: "normal level-up offer requires an embedded normal world",
+                        });
+                    };
+                    let world = &normal_world.world;
+                    if checked_normal_offer_world_opener(world).ok() != Some(opener) {
+                        return Err(SaveError::InvalidPayload {
+                            reason: "pending pick normal offer opener does not match embedded world selection",
+                        });
+                    }
+                    let held_rank = world.skills.rank_of_skill(opening_skill_kind(opener));
+                    match card_application(
+                        opener,
+                        hand.offered_card_keys[usize::from(*index)],
+                        held_rank,
+                    ) {
+                        Ok(OfferCardApplication::SupportedHeldSkillLevelTwo { .. }) => {}
+                        _ => {
+                            return Err(SaveError::InvalidPayload {
+                                reason: "pending pick targets an unsupported normal offer card",
+                            });
+                        }
+                    }
+                    pick_count += 1;
+                    if pick_count > 1 {
+                        return Err(SaveError::InvalidPayload {
+                            reason: "more than one card pick pending for the same target tick",
+                        });
+                    }
+                }
                 _ => {
                     return Err(SaveError::InvalidPayload {
                         reason: "pending pick outside opening level-up state",
                     });
                 }
             },
-            ClientCommand::RerollCards
-            | ClientCommand::SkipCards
-            | ClientCommand::BanishCard { .. } => {
+            ClientCommand::SkipCards => match &payload.state {
+                PlayState::LevelUp(level) if level.offer == LevelUpOffer::NormalLevelUp => {
+                    let Some(runtime) = payload
+                        .normal
+                        .as_ref()
+                        .and_then(|normal| normal.offer_runtime.as_ref())
+                    else {
+                        return Err(SaveError::InvalidPayload {
+                            reason: "pending skip requires an explicit offer runtime ledger",
+                        });
+                    };
+                    if runtime.skip_remaining == 0 {
+                        return Err(SaveError::InvalidPayload {
+                            reason: "pending skip with exhausted normal offer skip counter",
+                        });
+                    }
+                    pick_count += 1;
+                    if pick_count > 1 {
+                        return Err(SaveError::InvalidPayload {
+                            reason: "more than one card pick pending for the same target tick",
+                        });
+                    }
+                }
+                _ => {
+                    return Err(SaveError::InvalidPayload {
+                        reason: "unsupported command in pending save queue",
+                    });
+                }
+            },
+            ClientCommand::RerollCards | ClientCommand::BanishCard { .. } => {
                 return Err(SaveError::InvalidPayload {
                     reason: "unsupported command in pending save queue",
                 });
@@ -1704,6 +2027,110 @@ fn restore_normal_game(
     })
 }
 
+/// Migrate a legacy schema-v2 embedded Normal world payload to the current schema:
+/// - a legacy payload must not carry the new offer runtime (half-mix rejected);
+/// - it must not contain rank-2 skills or a bounded normal level-up offer;
+/// - its next offer epoch is derived deterministically from the opening history recorded by the
+///   old state (canonical first-hand save after offer -> next epoch 2; pinned/tick-0 -> 1; an
+///   open canonical opening hand -> hand epoch + 1);
+/// - the skip counter starts at the source per-run limit 2 (no prior skip command existed).
+///
+/// The legacy world snapshot's skill record is independently migrated by `SkillCastState`'s
+/// v1 reader (known -> rank 1). No state bytes are rewritten in place beyond this explicit
+/// in-memory version step; the payload is then validated with the same current-schema rules.
+fn migrate_legacy_normal_world_payload(payload: &mut SimSavePayload) -> Result<(), SaveError> {
+    let Some(world_save) = payload.normal_world.as_ref() else {
+        return Ok(());
+    };
+    match world_save.schema_version {
+        s if s == NORMAL_WORLD_SAVE_SCHEMA_VERSION => return Ok(()),
+        2 => {}
+        _ => {
+            return Err(SaveError::InvalidPayload {
+                reason: "unsupported embedded normal world save schema version",
+            });
+        }
+    }
+    if payload
+        .normal
+        .as_ref()
+        .is_some_and(|normal| normal.offer_runtime.is_some())
+    {
+        return Err(SaveError::InvalidPayload {
+            reason: "legacy normal world save must not carry offer runtime",
+        });
+    }
+    for kind in SkillKind::ALL {
+        if payload.normal_world.as_ref().is_some_and(|world_save| {
+            world_save
+                .world
+                .skills
+                .rank_of_skill(kind)
+                .is_some_and(|rank| rank.get() > 1)
+        }) {
+            return Err(SaveError::InvalidPayload {
+                reason: "legacy normal world save cannot contain level-two skill ranks",
+            });
+        }
+    }
+    let opening = payload
+        .normal_world
+        .as_ref()
+        .expect("checked world save")
+        .opening;
+    let next_epoch = match &payload.state {
+        PlayState::LevelUp(level) => {
+            if level.offer == LevelUpOffer::NormalLevelUp {
+                return Err(SaveError::InvalidPayload {
+                    reason: "legacy normal world save cannot contain a normal level-up offer",
+                });
+            }
+            if let Some(hand) = &level.hand {
+                if hand.creation != OfferCreationKind::OpeningFirstPick {
+                    return Err(SaveError::InvalidPayload {
+                        reason: "legacy normal world save cannot contain a non-opening hand",
+                    });
+                }
+                hand.offer_epoch
+                    .get()
+                    .checked_add(1)
+                    .ok_or(SaveError::InvalidPayload {
+                        reason: "legacy opening offer epoch overflow",
+                    })?
+            } else if opening == NormalFixtureOpening::CanonicalFirstHand {
+                2
+            } else {
+                1
+            }
+        }
+        PlayState::Playing | PlayState::Paused => {
+            if payload.opening_pick_pending {
+                1
+            } else if opening == NormalFixtureOpening::CanonicalFirstHand {
+                2
+            } else {
+                1
+            }
+        }
+    };
+    let runtime =
+        NormalOfferRuntime::migrated_legacy(next_epoch).map_err(|_| SaveError::InvalidPayload {
+            reason: "legacy normal world offer runtime migration failed",
+        })?;
+    let normal = payload.normal.as_mut().ok_or(SaveError::InvalidPayload {
+        reason: "normal world payload requires a normal save payload",
+    })?;
+    normal.offer_runtime = Some(runtime);
+    if let Some(world_save) = payload.normal_world.as_mut() {
+        world_save.schema_version = NORMAL_WORLD_SAVE_SCHEMA_VERSION;
+        // The legacy outer v2 payload's nested v1 skill record was migrated in memory by the
+        // standalone `SkillCastState` v1 reader; normalize it to the current schema
+        // representation so the re-emitted world save is coherent v3 + nested v2.
+        world_save.world.skills.normalize_to_current_schema();
+    }
+    Ok(())
+}
+
 /// Restore a Normal save carrying an embedded bounded combat world, rebuilding through the
 /// manifest-bound `NormalCombatWorld::restore` with host-supplied verified manifests.
 fn restore_normal_world_game(
@@ -1719,6 +2146,7 @@ fn restore_normal_world_game(
     let presentation_slots: PresentationSlotAllocator = header.presentation_slots().clone();
     let ledger: CommandLedger = header.command_ledger().clone();
     let pending: Vec<CommandEnvelope> = header.pending_commands().to_vec();
+    migrate_legacy_normal_world_payload(&mut payload)?;
     validate_payload_for_save(&header, &payload, SaveContentCheck::Normal(expected))?;
 
     let Some(normal) = payload.normal.take() else {
@@ -3130,6 +3558,7 @@ mod tests {
                 offer_tick: tick(9),
                 offer: LevelUpOffer::OpeningFirstPick,
                 cards: valid_cards.clone(),
+                hand: None,
             });
         });
         assert!(matches!(
@@ -3143,6 +3572,7 @@ mod tests {
                 offer_tick: tick(1),
                 offer: LevelUpOffer::OpeningFirstPick,
                 cards: Vec::new(),
+                hand: None,
             });
         });
         assert!(matches!(
@@ -3355,6 +3785,7 @@ mod tests {
                 offer_tick: Tick::INITIAL,
                 offer: LevelUpOffer::OpeningFirstPick,
                 cards: SORCERESS_OPENING_HAND.to_vec(),
+                hand: None,
             });
         });
         assert!(matches!(
@@ -5086,6 +5517,7 @@ mod tests {
             level: 1,
             run_gold: 0,
             kills: 0,
+            offer_runtime: None,
         };
         let session_id = session(42);
         let generation_id = generation(0);

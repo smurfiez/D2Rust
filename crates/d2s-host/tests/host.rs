@@ -311,9 +311,9 @@ fn staged_live_actor_binding_roundtrips_save_and_resume_with_continuation() {
     .unwrap_err();
     assert_eq!(
         legacy_error,
-        NormalHostError::Save(sim::SaveError::InvalidPayload {
+        NormalHostError::Save(Box::new(sim::SaveError::InvalidPayload {
             reason: "normal world save requires load_normal_staged_save with the verified encounter manifest"
-        })
+        }))
     );
     assert_eq!(snapshot_cursor(&untouched), untouched_state);
     let legacy_cursor_error = NormalController::load_normal_save_resuming_cursor(
@@ -1503,9 +1503,13 @@ fn forged_staged_live_bindings_and_foreign_content_are_rejected_before_cursor_mu
     assert!(
         matches!(
             foreign_error,
-            NormalHostError::Save(sim::SaveError::NormalWorld(
-                sim::normal_world::NormalWorldError::ContentBindingMismatch { .. }
-            ))
+            NormalHostError::Save(ref error)
+                if matches!(
+                    error.as_ref(),
+                    sim::SaveError::NormalWorld(
+                        sim::normal_world::NormalWorldError::ContentBindingMismatch { .. }
+                    )
+                )
         ),
         "unexpected foreign content error: {foreign_error:?}"
     );
@@ -1520,9 +1524,9 @@ fn forged_staged_live_bindings_and_foreign_content_are_rejected_before_cursor_mu
     let shape_error = load_staged(shape_bundle, &mut cursor).unwrap_err();
     assert_eq!(
         shape_error,
-        NormalHostError::Save(sim::SaveError::InvalidPayload {
+        NormalHostError::Save(Box::new(sim::SaveError::InvalidPayload {
             reason: "embedded normal world payload requires explicit normal_payload_kind staged_combat"
-        })
+        }))
     );
     check_unchanged(&cursor, &source, &save);
 
@@ -1533,9 +1537,9 @@ fn forged_staged_live_bindings_and_foreign_content_are_rejected_before_cursor_mu
     let stripped_error = load_staged(stripped_bundle, &mut cursor).unwrap_err();
     assert_eq!(
         stripped_error,
-        NormalHostError::Save(sim::SaveError::InvalidPayload {
+        NormalHostError::Save(Box::new(sim::SaveError::InvalidPayload {
             reason: "normal_payload_kind staged_combat requires an embedded normal world payload"
-        })
+        }))
     );
     check_unchanged(&cursor, &source, &save);
 
@@ -1550,9 +1554,9 @@ fn forged_staged_live_bindings_and_foreign_content_are_rejected_before_cursor_mu
     .unwrap_err();
     assert_eq!(
         legacy_error,
-        NormalHostError::Save(sim::SaveError::InvalidPayload {
+        NormalHostError::Save(Box::new(sim::SaveError::InvalidPayload {
             reason: "normal world save requires load_normal_staged_save with the verified encounter manifest"
-        })
+        }))
     );
     check_unchanged(&cursor, &source, &save);
 

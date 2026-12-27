@@ -74,9 +74,13 @@ use d2s_client_api::{
     TimedProjectileError, UiSchemaError, UiScreen, UiSnapshot, UiTextId, VisualId,
 };
 use d2s_sim::game::{
-    GameModeKind, NormalFixtureOpening, NormalProfileIdentity, NormalUnsupportedMechanism,
+    GameModeKind, LevelUpOffer, NormalFixtureOpening, NormalProfileIdentity,
+    NormalUnsupportedMechanism, PlayState,
 };
 use d2s_sim::monster::{AttackMode, MonsterId, MonsterKind, MonsterMode};
+use d2s_sim::normal_offers::{
+    NormalOfferError, OfferCardApplication, OfferCardKey, OfferCreationKind, OfferEpoch,
+};
 use d2s_sim::normal_world::{
     NormalWorldActorAnimation, NormalWorldActorView, NormalWorldAnimationUnavailable,
     NormalWorldScenarioKind,
@@ -140,6 +144,225 @@ pub const fn normal_actor_appearance(kind: MonsterKind) -> Option<Appearance> {
             NORMAL_ACTOR_VARIANT,
         )),
     }
+}
+
+/// One offered card in the immutable bounded Normal level-2 offer hand captured from
+/// the authoritative read-only view. Fields are private; only
+/// [`capture_normal_level_up_offer`] constructs one from real authority state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NormalLevelUpCardFacts {
+    index: u8,
+    card_key: OfferCardKey,
+    application: OfferCardApplication,
+}
+
+impl NormalLevelUpCardFacts {
+    /// Zero-based canonical index of this card in the immutable offered hand (the exact
+    /// value used by canonical `PickCard { index }`).
+    pub const fn index(&self) -> u8 {
+        self.index
+    }
+
+    /// Exact canonical catalog card identity (`skill:fireBolt`, `passive:warmth`, ...).
+    pub const fn card_key(&self) -> OfferCardKey {
+        self.card_key
+    }
+
+    /// Typed application status at the offer tick: supported held Fire/Ice rank-1 ->
+    /// rank-2 upgrade, or an explicit unsupported card application.
+    pub const fn application(&self) -> OfferCardApplication {
+        self.application
+    }
+}
+
+/// Immutable read-only facts for an actually displayed bounded Normal level-2 offer,
+/// captured from the same authoritative [`GameView`] as presentation publication.
+/// Fields are private and only [`capture_normal_level_up_offer`] builds one; a later
+/// view read can never alter these captured facts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NormalLevelUpOfferFacts {
+    offer_epoch: OfferEpoch,
+    creation: OfferCreationKind,
+    opened_tick: d2s_sim::Tick,
+    opener: OpeningSkill,
+    skip_remaining: u8,
+    cards: Vec<NormalLevelUpCardFacts>,
+}
+
+impl NormalLevelUpOfferFacts {
+    /// Monotonic immutable offer epoch allocating this hand (never reused/re-rendered).
+    pub const fn offer_epoch(&self) -> OfferEpoch {
+        self.offer_epoch
+    }
+
+    /// Explicit creation kind; always `OfferCreationKind::NormalLevelUp` here and never
+    /// an opening first pick.
+    pub const fn creation(&self) -> OfferCreationKind {
+        self.creation
+    }
+
+    /// Authoritative tick whose end opened this hand.
+    pub const fn opened_tick(&self) -> d2s_sim::Tick {
+        self.opened_tick
+    }
+
+    /// Held opening skill whose level-2 pool produced this hand.
+    pub const fn opener(&self) -> OpeningSkill {
+        self.opener
+    }
+
+    /// Bounded per-run skip count remaining in the authoritative offer runtime.
+    pub const fn skip_remaining(&self) -> u8 {
+        self.skip_remaining
+    }
+
+    /// Offered cards in immutable roll/display order (`index 0, 1, 2`).
+    pub fn cards(&self) -> &[NormalLevelUpCardFacts] {
+        &self.cards
+    }
+
+    /// Number of offered cards in the immutable hand.
+    pub fn len(&self) -> usize {
+        self.cards.len()
+    }
+
+    /// Whether the immutable hand is empty (never for a reachable normal offer).
+    pub fn is_empty(&self) -> bool {
+        self.cards.is_empty()
+    }
+
+    /// Look up one offered card by its exact zero-based index.
+    pub fn card(&self, index: u8) -> Option<&NormalLevelUpCardFacts> {
+        self.cards.iter().find(|card| card.index == index)
+    }
+}
+
+/// Immutable captured unsupported-presentation scene for a bounded Normal level-2
+/// offer: exact same-view offer facts plus frame metadata (session, generation, tick,
+/// canonical tick duration) and UI revision of the attempted publication.
+///
+/// The sealed client UI protocol (`UiScreen::LevelUp(LevelUpUi { offers })` with
+/// [`CardOfferUi`]) has no normal-offer kind, epoch or canonical card-key fields and the
+/// host owns no visual/title/description catalog for the ten level-2 card identities, so
+/// publication returns this typed unsupported presentation rather than fabricating an
+/// ambiguous empty/opening-looking frame. No frame is sealed or published.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NormalLevelUpOfferPresentation {
+    meta: NormalFrameMeta,
+    ui_revision: u64,
+    offer: NormalLevelUpOfferFacts,
+}
+
+impl NormalLevelUpOfferPresentation {
+    pub(crate) const fn new(
+        meta: NormalFrameMeta,
+        ui_revision: u64,
+        offer: NormalLevelUpOfferFacts,
+    ) -> Self {
+        Self {
+            meta,
+            ui_revision,
+            offer,
+        }
+    }
+
+    /// Exact same-view frame metadata of the unsupported publication attempt.
+    pub const fn meta(&self) -> NormalFrameMeta {
+        self.meta
+    }
+
+    /// Exact same-view session identity.
+    pub const fn session(&self) -> SessionId {
+        self.meta.session
+    }
+
+    /// Exact same-view generation identity.
+    pub const fn generation(&self) -> GenerationId {
+        self.meta.generation
+    }
+
+    /// Exact same-view authoritative tick.
+    pub const fn tick(&self) -> Tick {
+        self.meta.tick
+    }
+
+    /// Exact same-view authoritative UI revision (the revision an input event must carry).
+    pub const fn ui_revision(&self) -> u64 {
+        self.ui_revision
+    }
+
+    /// The immutable bounded Normal level-2 offer facts captured from that same view.
+    pub const fn offer(&self) -> &NormalLevelUpOfferFacts {
+        &self.offer
+    }
+}
+
+/// Capture immutable bounded Normal level-2 offer facts from one read-only
+/// authoritative [`GameView`]. Returns `Ok(None)` when any other state is displayed
+/// (HUD/playing, pause, opening first pick or the explicit unsupported non-opening
+/// level-up state). Incoherent authority hand/runtime/application state fails typed via
+/// [`NormalProjectionError::InvalidNormalLevelUpOffer`] rather than defaulting facts.
+pub fn capture_normal_level_up_offer(
+    view: &GameView<'_>,
+) -> Result<Option<NormalLevelUpOfferFacts>, NormalProjectionError> {
+    let PlayState::LevelUp(level) = view.state() else {
+        return Ok(None);
+    };
+    if level.offer != LevelUpOffer::NormalLevelUp {
+        return Ok(None);
+    }
+    level
+        .validate_hand_contract()
+        .map_err(NormalProjectionError::InvalidNormalLevelUpOffer)?;
+    let hand = level
+        .hand
+        .as_ref()
+        .ok_or(NormalProjectionError::InvalidNormalLevelUpOffer(
+            NormalOfferError::MissingHandIdentity,
+        ))?;
+    let runtime =
+        view.normal_offer_runtime()
+            .ok_or(NormalProjectionError::InvalidNormalLevelUpOffer(
+                NormalOfferError::MissingHandIdentity,
+            ))?;
+    runtime
+        .validate()
+        .map_err(NormalProjectionError::InvalidNormalLevelUpOffer)?;
+    runtime
+        .validate_open_hand(hand)
+        .map_err(NormalProjectionError::InvalidNormalLevelUpOffer)?;
+    let opener = hand
+        .opener
+        .ok_or(NormalProjectionError::InvalidNormalLevelUpOffer(
+            NormalOfferError::NormalOfferMissingOpener,
+        ))?;
+    let mut cards = Vec::with_capacity(hand.len());
+    for index in 0..hand.len() {
+        let index = u8::try_from(index).map_err(|_| {
+            NormalProjectionError::InvalidNormalLevelUpOffer(
+                NormalOfferError::HandCardCountMismatch {
+                    expected: hand.len(),
+                    found: hand.len(),
+                },
+            )
+        })?;
+        let application = view
+            .normal_offer_card_application(index)
+            .map_err(NormalProjectionError::InvalidNormalLevelUpOffer)?;
+        cards.push(NormalLevelUpCardFacts {
+            index,
+            card_key: hand.offered_card_keys[usize::from(index)],
+            application,
+        });
+    }
+    Ok(Some(NormalLevelUpOfferFacts {
+        offer_epoch: hand.offer_epoch,
+        creation: hand.creation,
+        opened_tick: hand.opened_tick,
+        opener,
+        skip_remaining: runtime.skip_remaining,
+        cards,
+    }))
 }
 
 /// Explicit typed error boundary for read-only conversion and publication
@@ -282,6 +505,15 @@ pub enum NormalProjectionError {
     ProjectileClockOutOfRange {
         tick: u64,
     },
+    /// Explicit typed unsupported presentation for a bounded Normal level-2 offer:
+    /// the sealed client UI protocol has no offer-kind/epoch/canonical card-key fields
+    /// and the host owns no visual/title/description catalog for the ten level-2 card
+    /// identities. No frame is fabricated or published; immutable same-view offer facts,
+    /// metadata and UI revision are carried here.
+    UnsupportedNormalLevelUpPresentation(Box<NormalLevelUpOfferPresentation>),
+    /// A bounded Normal level-2 offer's authoritative hand/runtime/application state was
+    /// incoherent; it is never defaulted or guessed.
+    InvalidNormalLevelUpOffer(NormalOfferError),
 }
 
 impl fmt::Display for NormalProjectionError {
@@ -382,6 +614,17 @@ impl fmt::Display for NormalProjectionError {
                 f,
                 "authoritative tick {tick} absolute clock exceeds the bounded projectile clock domain"
             ),
+            Self::UnsupportedNormalLevelUpPresentation(presentation) => write!(
+                f,
+                "normal level-2 offer presentation is explicitly unsupported at tick {} (epoch {}, {} immutable offered cards, skip remaining {}): the sealed client UI protocol has no normal-offer kind/epoch/canonical card-key mapping; no frame is fabricated or published",
+                presentation.tick().0,
+                presentation.offer().offer_epoch().get(),
+                presentation.offer().len(),
+                presentation.offer().skip_remaining()
+            ),
+            Self::InvalidNormalLevelUpOffer(error) => {
+                write!(f, "invalid normal level-up offer: {error}")
+            }
         }
     }
 }
@@ -1299,18 +1542,37 @@ fn client_ui(view: &GameView<'_>) -> Result<UiSnapshot, NormalProjectionError> {
             kills: require_ui_field(hud.kills, "kills")?,
             elapsed_ticks: hud.elapsed_ticks,
         }),
-        UiProjectionScreen::LevelUp(level) => UiScreen::LevelUp(LevelUpUi {
-            offers: level
-                .offers
-                .iter()
-                .map(|offer| CardOfferUi {
-                    visual: opening_skill_visual_id(offer.skill),
-                    variant: u16::from(offer.level),
-                    title: opening_skill_title_text_id(offer.skill),
-                    description: opening_skill_description_text_id(offer.skill),
-                })
-                .collect(),
-        }),
+        UiProjectionScreen::LevelUp(level) => {
+            if level.offer == LevelUpOffer::NormalLevelUp {
+                // No complete bounded mapping exists: the sealed Client UI LevelUp screen
+                // cannot encode the offer kind, immutable epoch or canonical card keys, and
+                // the host has no owned visual/title/description catalog for the ten level-2
+                // card identities. Return explicit typed unsupported presentation with the
+                // same-view immutable facts rather than publishing a misleading empty or
+                // opening-looking LevelUp screen.
+                let meta = frame_meta(view)?;
+                let offer = capture_normal_level_up_offer(view)?.ok_or(
+                    NormalProjectionError::InvalidNormalLevelUpOffer(
+                        NormalOfferError::NoOpenNormalOffer,
+                    ),
+                )?;
+                return Err(NormalProjectionError::UnsupportedNormalLevelUpPresentation(
+                    Box::new(NormalLevelUpOfferPresentation::new(meta, revision, offer)),
+                ));
+            }
+            UiScreen::LevelUp(LevelUpUi {
+                offers: level
+                    .offers
+                    .iter()
+                    .map(|offer| CardOfferUi {
+                        visual: opening_skill_visual_id(offer.skill),
+                        variant: u16::from(offer.level),
+                        title: opening_skill_title_text_id(offer.skill),
+                        description: opening_skill_description_text_id(offer.skill),
+                    })
+                    .collect(),
+            })
+        }
         UiProjectionScreen::Pause => UiScreen::Pause,
     };
     let snapshot = UiSnapshot::new(revision, screen);

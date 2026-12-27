@@ -840,9 +840,11 @@ fn movement_only_opt_in_fails_typed_without_state_change_and_legacy_default_work
         .expect_err("bounded window cannot run without active bounded status");
     assert!(matches!(
         error,
-        NormalSessionError::BoundedPresentation(NormalCombatPresentationError::Status(
-            NormalStatusError::NoActiveBoundedWorld
-        ))
+        NormalSessionError::BoundedPresentation(ref boxed)
+            if matches!(
+                boxed.as_ref(),
+                NormalCombatPresentationError::Status(NormalStatusError::NoActiveBoundedWorld)
+            )
     ));
     assert!(error.to_string().contains("bounded presentation"));
     assert!(std::error::Error::source(&error).is_some());

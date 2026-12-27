@@ -9,11 +9,13 @@
 use d2s_client_api as api;
 use d2s_content::normal_runtime::normal_static_content;
 use d2s_host::{
-    MAX_PENDING_NORMAL_INPUT_EVENTS, NormalCommandAction, NormalCommandInput, NormalController,
-    NormalHostError, NormalInputError, NormalInputOutcome, NormalInputRejectReason,
-    NormalMoveInput, NormalPresentationStep, NormalSession, NormalSessionAction,
-    NormalSessionActionOutcome, NormalSessionAdvance, NormalSessionError, hero_appearance,
-    normal_actor_appearance, publish_normal_presentation,
+    MAX_PENDING_NORMAL_INPUT_EVENTS, NormalCombatPresentationError, NormalCommandAction,
+    NormalCommandInput, NormalController, NormalHostError, NormalInputError, NormalInputOutcome,
+    NormalInputRejectReason, NormalLevelUpOfferPresentation, NormalMoveInput,
+    NormalOpeningOfferFacts, NormalPresentationStep, NormalProjectionError, NormalSession,
+    NormalSessionAction, NormalSessionActionOutcome, NormalSessionAdvance, NormalSessionError,
+    capture_normal_level_up_offer, hero_appearance, normal_actor_appearance,
+    publish_normal_presentation,
 };
 use d2s_sim as sim;
 use d2s_sim::game::{Game, LevelUpOffer, NormalGameInit, NormalStagedFixture, PlayState, SimError};
@@ -177,6 +179,9 @@ fn position_raw(session: &NormalSession) -> (i32, i32) {
 struct AuthorityFingerprint {
     tick: Tick,
     ui_revision: UiRevision,
+    state: PlayState,
+    offer_hand: Option<sim::normal_offers::OfferHand>,
+    offer_runtime: Option<sim::normal_offers::NormalOfferRuntime>,
     rng: [sim::StreamSnapshot; 3],
     draws: u64,
     position: (i32, i32),
@@ -190,6 +195,9 @@ fn authority_fingerprint(view: &sim::GameView<'_>) -> AuthorityFingerprint {
     AuthorityFingerprint {
         tick: view.tick(),
         ui_revision: view.ui_revision(),
+        state: view.state().clone(),
+        offer_hand: view.offer_hand().cloned(),
+        offer_runtime: view.normal_offer_runtime().cloned(),
         rng: view.rng_snapshots(),
         draws: view.gameplay_draws(),
         position: (position.x.raw(), position.y.raw()),
@@ -1266,118 +1274,701 @@ fn frame_time_validation_preserves_existing_accumulator_carry_and_interpolation(
 // ---------------------------------------------------------------------------
 
 #[test]
-fn unsupported_non_opening_offer_freezes_typed_without_opening_claim_or_grant() {
-    // Spaced Fallen layout proven by the bounded world tests to reach level 2
-    // with the same gameplay seed; the controller then enters the explicit
-    // unsupported non-opening level-up state, never an opening hand.
-    let spawns: Vec<StagedSpawnRequest> = (1..=14u64)
-        .map(|id| {
-            let x = 60 + 76 * (id as i32 - 1);
-            StagedSpawnRequest::new(
-                MonsterId::new(id as u32),
-                MonsterKind::Fallen1,
-                WorldPosition::from_units(x, 0).expect("bounded spaced spawn"),
-                WorldFacing::EAST,
-            )
-        })
-        .collect();
+fn normal_level_two_offer_is_typed_unsupported_presentation_with_same_view_facts() {
+    // Test-only staged fixture: five Fallen close to the hero so pinned Fire Bolt
+    // kills them and the pickup phase collects exactly 5 XP (level 2). The offer
+    // opens at tick 103 with immutable epoch 1, offered cards in roll order and the
+    // world-owned pending level consumed at display.
     let mut session = staged_session(
-        23,
-        NormalStagedFixture::pinned_opening(OpeningSkill::FireBolt, spawns),
+        SEED,
+        NormalStagedFixture::pinned_opening(OpeningSkill::FireBolt, natural_five_spawns()),
     );
     let mut cursor = api::FrameCursor::new();
+    let arrival = drive_to_normal_offer(&mut session, &mut cursor);
+    let presentation = &arrival.presentation;
+    assert_eq!(arrival.window_start_tick, sim_tick(102));
+    assert_eq!(session.view().tick(), sim_tick(103));
+    assert_eq!(arrival.last_published_tick, api::Tick::new(102));
+    assert_eq!(arrival.last_published_seq, cursor.snapshot().unwrap().seq);
+    assert!(matches!(cursor.ui().unwrap().screen, api::UiScreen::Hud(_)));
 
-    let mut last_seq = 0u64;
-    let mut frozen = None;
-    for _ in 0..160 {
-        match session.advance_window(0.2) {
-            Ok(advance) => {
-                if let Some(step) = advance.presentation.as_ref() {
-                    assert_eq!(step.snapshot_seq(), last_seq + 1);
-                    last_seq = step.snapshot_seq();
-                    apply_step(&mut cursor, step);
-                }
-                if matches!(
-                    session.view().state(),
-                    PlayState::LevelUp(level)
-                        if level.offer == LevelUpOffer::UnsupportedNonOpeningLevelUp
-                ) {
-                    frozen = Some(advance);
-                    break;
-                }
-            }
-            Err(error) => panic!("no publication failure expected for spaced Fallen: {error}"),
-        }
+    // Same-view metadata/facts on the typed unsupported presentation error.
+    assert_eq!(presentation.meta().tick, api::Tick::new(103));
+    assert_eq!(presentation.meta().session, api::SessionId::new(SESSION));
+    assert_eq!(presentation.meta().generation, api::GenerationId::new(0));
+    assert_eq!(
+        presentation.ui_revision(),
+        session.view().ui_revision().get()
+    );
+    let offer = presentation.offer();
+    assert_eq!(
+        offer.creation(),
+        sim::normal_offers::OfferCreationKind::NormalLevelUp
+    );
+    assert_eq!(offer.offer_epoch().get(), 1);
+    assert_eq!(offer.opened_tick(), sim_tick(103));
+    assert_eq!(offer.opener(), OpeningSkill::FireBolt);
+    assert_eq!(offer.skip_remaining(), 2);
+    assert_eq!(offer.len(), 3);
+    let hand = session.view().offer_hand().expect("immutable hand").clone();
+    assert_eq!(hand.creation, offer.creation());
+    assert_eq!(hand.offer_epoch, offer.offer_epoch());
+    assert_eq!(hand.opened_tick, offer.opened_tick());
+    for (position, card) in offer.cards().iter().enumerate() {
+        let index = position as u8;
+        assert_eq!(card.index(), index);
+        assert_eq!(card.card_key(), hand.offered_card_keys[position]);
+        assert_eq!(
+            card.application(),
+            session.view().normal_offer_card_application(index).unwrap()
+        );
     }
-    let frozen = frozen.expect("world reaches the explicit unsupported non-opening offer");
-    assert!(frozen.frame.interrupted);
-    assert!(frozen.frame.events.iter().any(|event| matches!(
-        event,
-        SimEvent::OfferOpened {
-            offer: LevelUpOffer::UnsupportedNonOpeningLevelUp,
-            cards,
-            ..
-        } if cards.is_empty()
+    assert_eq!(offer.cards()[0].card_key().canonical(), "skill:fireBolt");
+    assert!(matches!(
+        offer.cards()[0].application(),
+        sim::normal_offers::OfferCardApplication::SupportedHeldSkillLevelTwo { .. }
+    ));
+    assert!(offer.cards()[1..].iter().all(|card| matches!(
+        card.application(),
+        sim::normal_offers::OfferCardApplication::Unsupported(_)
     )));
-    // The published frame never claims an opening hand.
-    let frozen_step = frozen
+    // The public same-view capture constructor returns the identical immutable facts.
+    assert_eq!(
+        capture_normal_level_up_offer(&session.view())
+            .unwrap()
+            .as_ref(),
+        Some(offer)
+    );
+
+    // World-owned pending consumed at display, pickup XP/life already applied, and the
+    // tick's only gameplay draws are the ten canonical offer samples.
+    {
+        let view = session.view();
+        let world = view.normal_world().unwrap();
+        assert_eq!(world.level(), 2);
+        assert_eq!(world.total_xp(), 5);
+        assert_eq!(world.pending_level_ups(), 0);
+        assert_eq!(world.hero_health().max(), 168);
+        assert!(world.hero_health().current() > 0);
+        assert!(world.hero_health().is_alive());
+        assert!(
+            world
+                .actors()
+                .iter()
+                .all(|actor| !actor.health().is_alive())
+        );
+        assert_eq!(
+            view.normal_offer_runtime().unwrap().next_offer_epoch.get(),
+            2
+        );
+        assert_eq!(view.normal_offer_runtime().unwrap().skip_remaining, 2);
+        assert!(view.offer_hand().is_some());
+        assert!(view.hero().action.is_some());
+    }
+    assert_eq!(
+        session.view().gameplay_draws(),
+        arrival.draws_before_window + 10,
+        "normal offer display consumes exactly ten gameplay draws (no actors left)"
+    );
+
+    // Frozen and non-publishing: repeated windows return the identical typed
+    // unsupported presentation with no authority, RNG, clock or cursor change.
+    let frozen = fingerprint(&session);
+    let frozen_save_state = session.view().state().clone();
+    for seconds in [0.2, 0.0] {
+        let repeated = session.advance_window(seconds).unwrap_err();
+        match repeated {
+            NormalSessionError::Presentation(error) => match *error {
+                NormalHostError::Projection(
+                    NormalProjectionError::UnsupportedNormalLevelUpPresentation(repeated),
+                ) => assert_eq!(*repeated, presentation.clone()),
+                other => panic!("unexpected repeated host error {other:?}"),
+            },
+            other => panic!("unexpected repeated error {other:?}"),
+        }
+        assert_eq!(fingerprint(&session), frozen);
+        assert_eq!(session.view().state(), &frozen_save_state);
+        assert_eq!(session.clock().carry_seconds(), 0.0);
+        assert_eq!(
+            cursor.snapshot().unwrap().seq,
+            arrival.last_published_seq,
+            "no frame is published for the unsupported normal offer presentation"
+        );
+    }
+
+    // Opening-only skill picks are explicitly refused with a typed reason and no
+    // mutation; the whole queue is retained for explicit inspection/clear.
+    let displayed_revision =
+        UiRevision::new(presentation.ui_revision()).expect("bounded displayed revision");
+    session
+        .enqueue_input(pick_input(700, displayed_revision, OpeningSkill::FireBolt))
+        .expect("bounded enqueue");
+    let pick_error = session.advance_window(0.2).unwrap_err();
+    assert_eq!(
+        pick_error,
+        NormalSessionError::Input(NormalInputError::Rejected {
+            index: 0,
+            reason: NormalInputRejectReason::NormalLevelUpRequiresEpochAndCardKey,
+        })
+    );
+    assert_eq!(fingerprint(&session), frozen);
+    assert_eq!(session.pending_input_count(), 1);
+    assert_eq!(session.clear_pending_inputs().len(), 1);
+    // A stale/mismatched immutable-hand selection is refused before admission.
+    let stale_epoch =
+        sim::normal_offers::OfferEpoch::try_new(offer.offer_epoch().get() + 1).unwrap();
+    session
+        .enqueue_input(NormalCommandInput::with_ui_revision(
+            command_id(702),
+            displayed_revision,
+            NormalCommandAction::PickNormalLevelUpCard {
+                expected_offer_epoch: stale_epoch,
+                index: 0,
+                expected_card_key: hand.offered_card_keys[0],
+            },
+        ))
+        .expect("bounded enqueue");
+    let stale_error = session.advance_window(0.0).unwrap_err();
+    assert_eq!(
+        stale_error,
+        NormalSessionError::Input(NormalInputError::Rejected {
+            index: 0,
+            reason: NormalInputRejectReason::NormalOfferRejected {
+                reason: sim::normal_offers::NormalOfferError::StaleOffer {
+                    expected: stale_epoch,
+                    found: offer.offer_epoch(),
+                },
+            },
+        })
+    );
+    assert_eq!(fingerprint(&session), frozen);
+    assert_eq!(session.clear_pending_inputs().len(), 1);
+
+    // A supported held Fire rank 1 -> 2 pick resolves between ticks at the same tick;
+    // publication then succeeds with the HUD frame, without RNG or clock advance.
+    let (cooldown_before, award_rng, award_draws) = {
+        let view = session.view();
+        (
+            view.normal_world()
+                .unwrap()
+                .skills()
+                .cooldown(SkillKind::FireBolt)
+                .remaining_units(),
+            view.rng_snapshots(),
+            view.gameplay_draws(),
+        )
+    };
+    assert!(cooldown_before > 0);
+    let supported_index = 0u8;
+    let supported_key = hand.offered_card_keys[0];
+    session
+        .enqueue_input(NormalCommandInput::with_ui_revision(
+            command_id(703),
+            displayed_revision,
+            NormalCommandAction::PickNormalLevelUpCard {
+                expected_offer_epoch: offer.offer_epoch(),
+                index: supported_index,
+                expected_card_key: supported_key,
+            },
+        ))
+        .expect("bounded enqueue");
+    let pick_window = session
+        .advance_window(0.0)
+        .expect("supported pick resolves and publishes HUD");
+    let NormalInputOutcome::Commands(receipt) = &pick_window.input else {
+        panic!("expected canonical pick admission");
+    };
+    assert_eq!(receipt.admitted, vec![command_id(703)]);
+    let between = pick_window
+        .between_tick
+        .as_ref()
+        .expect("between-tick normal pick applied");
+    assert_eq!(between.tick, sim_tick(103));
+    assert_eq!(between.applied, vec![command_id(703)]);
+    assert!(matches!(between.state, PlayState::Playing));
+    assert!(between.events.iter().any(|event| matches!(
+        event,
+        SimEvent::CardPicked { card, index }
+            if *index == supported_index
+                && card.skill == OpeningSkill::FireBolt
+                && card.level == 2
+    )));
+    assert_eq!(pick_window.frame.planned_ticks, 0);
+    assert_eq!(pick_window.frame.ticks_executed, 0);
+    assert_eq!(pick_window.frame.tick, sim_tick(103));
+    assert!(matches!(pick_window.frame.state, PlayState::Playing));
+    let hud_step = pick_window
         .presentation
         .as_ref()
-        .expect("unsupported offer state change publishes a frame");
-    assert!(frozen_step.opening_choices().is_none());
+        .expect("HUD publishes after the modal pick");
+    assert_eq!(hud_step.snapshot_seq(), arrival.last_published_seq + 1);
+    assert_eq!(hud_step.tick(), api::Tick::new(103));
     assert_eq!(
-        frozen_step.fixture().expect("fixture marker").opening(),
-        sim::game::NormalFixtureOpening::PinnedOpeningSkill(OpeningSkill::FireBolt)
+        hud_step.opening_offer(),
+        &NormalOpeningOfferFacts::NotDisplayed
     );
-    let frozen_ui = cursor.ui().expect("displayed UI");
-    assert_eq!(frozen_ui.revision, session.view().ui_revision().get());
-    let api::UiScreen::LevelUp(level_ui) = &frozen_ui.screen else {
-        panic!("unsupported offer displays the explicit LevelUp screen");
-    };
-    assert!(
-        level_ui.offers.is_empty(),
-        "no cards are fabricated or offered for the unsupported offer"
-    );
+    assert!(hud_step.opening_choices().is_none());
+    apply_step(&mut cursor, hud_step);
+    assert!(matches!(cursor.ui().unwrap().screen, api::UiScreen::Hud(_)));
 
-    // Repeated windows stay frozen: no ticks, no carry, no RNG/UI progress and
-    // no new publication.
-    let frozen_fingerprint = fingerprint(&session);
-    let frozen_tick = session.view().tick();
-    let world_pending = session
+    assert_eq!(session.view().tick(), sim_tick(103));
+    assert_eq!(session.view().rng_snapshots(), award_rng);
+    assert_eq!(session.view().gameplay_draws(), award_draws);
+    {
+        let view = session.view();
+        let world = view.normal_world().unwrap();
+        assert_eq!(
+            world.skills().rank_of_skill(SkillKind::FireBolt),
+            Some(sim::skill_casts::SkillRank::LEVEL_TWO)
+        );
+        assert_eq!(
+            world
+                .skills()
+                .cooldown(SkillKind::FireBolt)
+                .remaining_units(),
+            cooldown_before,
+            "the supported upgrade preserves the existing cooldown exactly"
+        );
+        assert_eq!(world.pending_level_ups(), 0);
+        assert_eq!(world.total_xp(), 5);
+        assert_eq!(
+            view.normal_offer_runtime().unwrap().next_offer_epoch.get(),
+            2
+        );
+        assert_eq!(view.normal_offer_runtime().unwrap().skip_remaining, 2);
+        assert!(view.offer_hand().is_none());
+        assert_eq!(view.state(), &PlayState::Playing);
+    }
+    // Duplicate pick/level selection after resolution is refused locally and the
+    // canonical tick still advances normally afterwards.
+    session
+        .enqueue_input(NormalCommandInput::with_ui_revision(
+            command_id(704),
+            displayed_revision,
+            NormalCommandAction::PickNormalLevelUpCard {
+                expected_offer_epoch: offer.offer_epoch(),
+                index: supported_index,
+                expected_card_key: supported_key,
+            },
+        ))
+        .expect("bounded enqueue");
+    let after_pick_error = session.advance_window(0.0).unwrap_err();
+    assert_eq!(
+        after_pick_error,
+        NormalSessionError::Input(NormalInputError::Rejected {
+            index: 0,
+            reason: NormalInputRejectReason::NormalOfferRejected {
+                reason: sim::normal_offers::NormalOfferError::NoOpenNormalOffer,
+            },
+        })
+    );
+    assert_eq!(session.clear_pending_inputs().len(), 1);
+    let after = session
+        .advance_window(TICK_SECONDS)
+        .expect("next canonical tick");
+    assert_eq!(after.frame.ticks_executed, 1);
+    assert_eq!(after.frame.tick, sim_tick(104));
+    assert!(matches!(after.frame.state, PlayState::Playing));
+    assert!(after.presentation.is_some());
+}
+
+#[test]
+fn normal_level_two_offer_skip_uses_authoritative_counter_without_rng_clock_or_cooldown_change() {
+    let mut session = staged_session(
+        SEED,
+        NormalStagedFixture::pinned_opening(OpeningSkill::FireBolt, natural_five_spawns()),
+    );
+    let mut cursor = api::FrameCursor::new();
+    let arrival = drive_to_normal_offer(&mut session, &mut cursor);
+    let offer = arrival.presentation.offer();
+    let epoch = offer.offer_epoch();
+    let displayed_revision =
+        UiRevision::new(arrival.presentation.ui_revision()).expect("bounded displayed revision");
+    let frozen = fingerprint(&session);
+    let cooldown_before = session
         .view()
-        .normal_world_view()
-        .expect("staged world")
-        .pending_level_ups;
-    assert!(world_pending >= 1);
-    for _ in 0..5 {
-        let idle = session.advance_window(0.2).expect("frozen window");
+        .normal_world()
+        .unwrap()
+        .skills()
+        .cooldown(SkillKind::FireBolt)
+        .remaining_units();
+
+    // Stale epoch is refused locally before admission with no mutation; queue retained.
+    let stale = sim::normal_offers::OfferEpoch::try_new(epoch.get() + 1).unwrap();
+    session
+        .enqueue_input(NormalCommandInput::with_ui_revision(
+            command_id(710),
+            displayed_revision,
+            NormalCommandAction::SkipNormalLevelUp {
+                expected_offer_epoch: stale,
+            },
+        ))
+        .expect("bounded enqueue");
+    assert_eq!(
+        session.advance_window(0.0).unwrap_err(),
+        NormalSessionError::Input(NormalInputError::Rejected {
+            index: 0,
+            reason: NormalInputRejectReason::NormalOfferRejected {
+                reason: sim::normal_offers::NormalOfferError::StaleOffer {
+                    expected: stale,
+                    found: epoch,
+                },
+            },
+        })
+    );
+    assert_eq!(fingerprint(&session), frozen);
+    assert_eq!(session.pending_input_count(), 1);
+    assert_eq!(session.clear_pending_inputs().len(), 1);
+
+    // Valid skip resolves between ticks at tick 103: no tick/RNG advance, no cooldown
+    // reset, no pending refund and the per-run skip counter decrements from world runtime.
+    session
+        .enqueue_input(NormalCommandInput::with_ui_revision(
+            command_id(711),
+            displayed_revision,
+            NormalCommandAction::SkipNormalLevelUp {
+                expected_offer_epoch: epoch,
+            },
+        ))
+        .expect("bounded enqueue");
+    let skip_window = session
+        .advance_window(0.0)
+        .expect("skip resolves and publishes HUD");
+    let NormalInputOutcome::Commands(receipt) = &skip_window.input else {
+        panic!("expected canonical skip admission");
+    };
+    assert_eq!(receipt.admitted, vec![command_id(711)]);
+    let between = skip_window.between_tick.as_ref().expect("skip applied");
+    assert_eq!(between.tick, sim_tick(103));
+    assert_eq!(between.applied, vec![command_id(711)]);
+    assert!(matches!(between.state, PlayState::Playing));
+    assert!(between.events.iter().any(|event| matches!(
+        event,
+        SimEvent::OfferSkipped {
+            offer_tick,
+            offer_epoch,
+            skip_remaining: 1,
+        } if *offer_tick == sim_tick(103) && *offer_epoch == epoch
+    )));
+    assert_eq!(skip_window.frame.planned_ticks, 0);
+    assert_eq!(skip_window.frame.ticks_executed, 0);
+    assert_eq!(skip_window.frame.tick, sim_tick(103));
+    let hud_step = skip_window
+        .presentation
+        .as_ref()
+        .expect("HUD publishes after skip");
+    assert_eq!(hud_step.tick(), api::Tick::new(103));
+    assert_eq!(
+        hud_step.opening_offer(),
+        &NormalOpeningOfferFacts::NotDisplayed
+    );
+    apply_step(&mut cursor, hud_step);
+    let after_skip = fingerprint(&session);
+    assert_eq!(session.view().tick(), sim_tick(103));
+    assert_eq!(session.view().rng_snapshots(), frozen.rng);
+    assert_eq!(session.view().gameplay_draws(), frozen.draws);
+    {
+        let view = session.view();
+        let world = view.normal_world().unwrap();
+        assert_eq!(
+            world.skills().rank_of_skill(SkillKind::FireBolt),
+            Some(sim::skill_casts::SkillRank::LEVEL_ONE)
+        );
+        assert_eq!(
+            world
+                .skills()
+                .cooldown(SkillKind::FireBolt)
+                .remaining_units(),
+            cooldown_before
+        );
+        assert_eq!(world.pending_level_ups(), 0);
+        assert_eq!(world.total_xp(), 5);
+        assert_eq!(
+            view.normal_offer_runtime().unwrap().next_offer_epoch.get(),
+            2
+        );
+        assert_eq!(view.normal_offer_runtime().unwrap().skip_remaining, 1);
+        assert!(view.offer_hand().is_none());
+    }
+    // A second skip while Playing is a typed local rejection with no mutation.
+    session
+        .enqueue_input(NormalCommandInput::with_ui_revision(
+            command_id(712),
+            UiRevision::new(after_skip.ui_revision.get()).unwrap(),
+            NormalCommandAction::SkipNormalLevelUp {
+                expected_offer_epoch: epoch,
+            },
+        ))
+        .expect("bounded enqueue");
+    assert_eq!(
+        session.advance_window(0.0).unwrap_err(),
+        NormalSessionError::Input(NormalInputError::Rejected {
+            index: 0,
+            reason: NormalInputRejectReason::NormalOfferRejected {
+                reason: sim::normal_offers::NormalOfferError::OfferIsNotNormalLevelTwo,
+            },
+        })
+    );
+    assert_eq!(fingerprint(&session), after_skip);
+    assert_eq!(session.clear_pending_inputs().len(), 1);
+    // The clock resumes normally.
+    let next = session
+        .advance_window(TICK_SECONDS)
+        .expect("next canonical tick");
+    assert_eq!(next.frame.ticks_executed, 1);
+    assert_eq!(next.frame.tick, sim_tick(104));
+    assert!(matches!(next.frame.state, PlayState::Playing));
+}
+
+#[test]
+fn bounded_companion_pairs_unsupported_normal_offer_presentation_with_same_view_status() {
+    let mut session = staged_session(
+        SEED,
+        NormalStagedFixture::pinned_opening(OpeningSkill::FireBolt, natural_five_spawns()),
+    );
+    let mut error = None;
+    for _ in 0..300 {
+        match session.advance_window_bounded(0.2) {
+            Ok(advance) => {
+                if let Some(companion) = advance.combat_presentation() {
+                    assert!(matches!(
+                        companion.presentation().opening_offer(),
+                        NormalOpeningOfferFacts::NotDisplayed
+                    ));
+                }
+            }
+            Err(err) => {
+                error = Some(err);
+                break;
+            }
+        }
+    }
+    let error = error.expect("bounded unsupported normal offer presentation error");
+    let (presentation, status) = match error {
+        NormalSessionError::BoundedPresentation(error) => match *error {
+            NormalCombatPresentationError::UnsupportedNormalLevelUpPresentation {
+                presentation,
+                status,
+            } => (presentation, status),
+            other => panic!("unexpected bounded presentation error {other:?}"),
+        },
+        other => panic!("unexpected bounded error {other:?}"),
+    };
+    assert_eq!(presentation.meta().tick, api::Tick::new(103));
+    assert_eq!(presentation.offer().offer_epoch().get(), 1);
+    assert_eq!(presentation.offer().opened_tick(), sim_tick(103));
+    assert_eq!(presentation.offer().len(), 3);
+    assert_eq!(presentation.offer().skip_remaining(), 2);
+    assert_eq!(status.progress().level(), 2);
+    assert_eq!(status.progress().total_xp(), 5);
+    assert_eq!(status.progress().pending_level_ups(), 0);
+    assert_eq!(
+        *status,
+        d2s_host::normal_combat_status(&session.view()).expect("same-view status"),
+        "paired status matches the same authoritative view state"
+    );
+    assert!(matches!(session.view().state(), PlayState::LevelUp(_)));
+    let frozen = fingerprint(&session);
+    let repeat = session.advance_window_bounded(0.0).unwrap_err();
+    match repeat {
+        NormalSessionError::BoundedPresentation(error) => match *error {
+            NormalCombatPresentationError::UnsupportedNormalLevelUpPresentation {
+                presentation: repeated,
+                status: repeated_status,
+            } => {
+                assert_eq!(repeated, presentation);
+                assert_eq!(repeated_status, status);
+            }
+            other => panic!("unexpected repeated bounded presentation error {other:?}"),
+        },
+        other => panic!("unexpected repeated bounded error {other:?}"),
+    }
+    assert_eq!(fingerprint(&session), frozen);
+}
+
+#[test]
+fn sparse_fourteen_fallen_fixture_picks_fire_rank_two_then_legacy_unsupported_stays_explicit() {
+    // Spaced 14-Fallen test fixture (each 1 XP, total 14): first normal offer at tick
+    // 107 after collecting 5 XP; picking held Fire rank 2 preserves cooldown; continued
+    // kills/collection reach 14 XP (level 3) with a new pending level while the held
+    // skill is rank 2, so the world enters the explicit unsupported non-opening branch
+    // (level-3 pool unsupported) and keeps pending=1 without consuming it.
+    let mut session = staged_session(
+        3,
+        NormalStagedFixture::pinned_opening(OpeningSkill::FireBolt, spaced_fourteen_spawns()),
+    );
+    let mut cursor = api::FrameCursor::new();
+    let arrival = drive_to_normal_offer(&mut session, &mut cursor);
+    assert_eq!(session.view().tick(), sim_tick(107));
+    let offer = arrival.presentation.offer();
+    assert_eq!(offer.offer_epoch().get(), 1);
+    assert_eq!(offer.opened_tick(), sim_tick(107));
+    assert_eq!(offer.cards()[1].card_key().canonical(), "skill:fireBolt");
+    assert!(matches!(
+        offer.cards()[1].application(),
+        sim::normal_offers::OfferCardApplication::SupportedHeldSkillLevelTwo { .. }
+    ));
+    let displayed_revision =
+        UiRevision::new(arrival.presentation.ui_revision()).expect("bounded revision");
+    let cooldown_before = session
+        .view()
+        .normal_world()
+        .unwrap()
+        .skills()
+        .cooldown(SkillKind::FireBolt)
+        .remaining_units();
+    let draws_before_pick = session.view().gameplay_draws();
+    session
+        .enqueue_input(NormalCommandInput::with_ui_revision(
+            command_id(800),
+            displayed_revision,
+            NormalCommandAction::PickNormalLevelUpCard {
+                expected_offer_epoch: offer.offer_epoch(),
+                index: 1,
+                expected_card_key: offer.cards()[1].card_key(),
+            },
+        ))
+        .expect("bounded enqueue");
+    let pick_window = session.advance_window(0.0).expect("fire upgrade pick");
+    let NormalInputOutcome::Commands(receipt) = &pick_window.input else {
+        panic!("pick admission expected");
+    };
+    assert_eq!(receipt.admitted, vec![command_id(800)]);
+    assert!(pick_window.between_tick.is_some());
+    assert!(pick_window.presentation.is_some());
+    apply_advance_step(&mut cursor, &pick_window);
+    assert_eq!(session.view().gameplay_draws(), draws_before_pick);
+    {
+        let view = session.view();
+        let world = view.normal_world().unwrap();
+        assert_eq!(
+            world.skills().rank_of_skill(SkillKind::FireBolt),
+            Some(sim::skill_casts::SkillRank::LEVEL_TWO)
+        );
+        assert_eq!(
+            world
+                .skills()
+                .cooldown(SkillKind::FireBolt)
+                .remaining_units(),
+            cooldown_before
+        );
+        assert_eq!(
+            view.normal_offer_runtime().unwrap().next_offer_epoch.get(),
+            2
+        );
+        assert_eq!(view.normal_offer_runtime().unwrap().skip_remaining, 2);
+    }
+
+    // Continue until all Fallen are dead, then walk east once to collect every gem.
+    let mut moved = false;
+    let mut legacy_step: Option<(NormalSessionAdvance, NormalLevelUpOfferPresentation)> = None;
+    for _ in 0..800 {
+        if matches!(session.view().state(), PlayState::Playing) && !moved {
+            let all_dead = session
+                .view()
+                .normal_world()
+                .is_some_and(|world| world.actors().iter().all(|a| !a.health().is_alive()));
+            if all_dead {
+                let revision = UiRevision::new(session.view().ui_revision().get()).expect("rev");
+                session
+                    .enqueue_input(direction_input(801, revision, 65_536, 0))
+                    .expect("bounded movement enqueue");
+                moved = true;
+            }
+        }
+        let advance = session
+            .advance_window(0.2)
+            .expect("no normal-offer presentation failure after the pick");
+        if let Some(step) = advance.presentation.as_ref() {
+            assert!(matches!(
+                step.opening_offer(),
+                NormalOpeningOfferFacts::NotDisplayed
+                    | NormalOpeningOfferFacts::UnsupportedNonOpeningLevelUp
+            ));
+            apply_step(&mut cursor, step);
+        }
+        if matches!(
+            session.view().state(),
+            PlayState::LevelUp(level)
+                if level.offer == LevelUpOffer::UnsupportedNonOpeningLevelUp
+        ) {
+            legacy_step = Some((advance, arrival.presentation.clone()));
+            break;
+        }
+    }
+    let (advance, _) = legacy_step.expect("held rank 2 reaches explicit unsupported branch");
+    assert!(
+        moved,
+        "collecting the remaining gems required real movement"
+    );
+    assert_eq!(session.view().tick(), sim_tick(330));
+    let legacy = session.view().state().clone();
+    let PlayState::LevelUp(level) = &legacy else {
+        panic!("expected explicit unsupported level-up state");
+    };
+    assert_eq!(level.offer, LevelUpOffer::UnsupportedNonOpeningLevelUp);
+    assert_eq!(level.offer_tick, sim_tick(330));
+    assert!(level.cards.is_empty());
+    assert!(level.hand.is_none());
+    {
+        let view = session.view();
+        let world = view.normal_world().unwrap();
+        assert_eq!(world.level(), 3);
+        assert_eq!(world.total_xp(), 14);
+        assert_eq!(
+            world.pending_level_ups(),
+            1,
+            "legacy branch never consumes pending"
+        );
+        assert_eq!(
+            world.skills().rank_of_skill(SkillKind::FireBolt),
+            Some(sim::skill_casts::SkillRank::LEVEL_TWO)
+        );
+        assert_eq!(
+            view.normal_offer_runtime().unwrap().next_offer_epoch.get(),
+            2
+        );
+        assert_eq!(view.normal_offer_runtime().unwrap().skip_remaining, 2);
+        assert!(view.offer_hand().is_none());
+    }
+    let published = advance
+        .presentation
+        .as_ref()
+        .expect("legacy unsupported branch still publishes its explicit sidecar fact");
+    assert_eq!(published.tick(), api::Tick::new(330));
+    assert_eq!(
+        published.opening_offer(),
+        &NormalOpeningOfferFacts::UnsupportedNonOpeningLevelUp
+    );
+    assert!(published.opening_choices().is_none());
+    let ui = cursor.ui().expect("displayed UI");
+    assert_eq!(ui.revision, session.view().ui_revision().get());
+    let api::UiScreen::LevelUp(level_ui) = &ui.screen else {
+        panic!("legacy unsupported branch displays LevelUp");
+    };
+    assert!(level_ui.offers.is_empty());
+    assert!(moved);
+
+    // Legacy unsupported state is frozen; no pick, skip or movement can resolve or consume it.
+    let frozen = fingerprint(&session);
+    let frozen_ui_revision = UiRevision::new(session.view().ui_revision().get()).unwrap();
+    for _ in 0..3 {
+        let idle = session.advance_window(0.2).expect("frozen legacy window");
         assert_eq!(idle.frame.planned_ticks, 0);
         assert_eq!(idle.frame.ticks_executed, 0);
-        assert_eq!(idle.frame.tick, frozen_tick);
+        assert_eq!(idle.frame.tick, sim_tick(330));
         assert!(idle.presentation.is_none());
-        assert_eq!(session.clock().carry_seconds(), 0.0);
     }
-    assert_eq!(fingerprint(&session), frozen_fingerprint);
-    assert_eq!(
-        session
-            .view()
-            .normal_world_view()
-            .expect("staged world")
-            .pending_level_ups,
-        world_pending,
-        "the unsupported reward is never consumed or granted"
-    );
-
-    // A card pick is locally refused as the explicit unsupported offer reason
-    // (retained, no admission, no grant, no clock advance, no publication).
-    let frozen_revision = cursor.ui().expect("displayed UI").revision;
-    let frozen_revision = UiRevision::new(frozen_revision).expect("bounded revision");
+    assert_eq!(fingerprint(&session), frozen);
+    // Opening pick is explicitly rejected as unsupported non-opening.
     session
-        .enqueue_input(pick_input(700, frozen_revision, OpeningSkill::ChargedBolt))
+        .enqueue_input(pick_input(
+            810,
+            frozen_ui_revision,
+            OpeningSkill::ChargedBolt,
+        ))
         .expect("bounded enqueue");
-    let pick_error = session
-        .advance_window(0.2)
-        .expect_err("unsupported offer pick is refused typed");
+    let pick_error = session.advance_window(0.2).unwrap_err();
     assert_eq!(
         pick_error,
         NormalSessionError::Input(NormalInputError::Rejected {
@@ -1385,17 +1976,57 @@ fn unsupported_non_opening_offer_freezes_typed_without_opening_claim_or_grant() 
             reason: NormalInputRejectReason::UnsupportedNonOpeningOffer,
         })
     );
-    assert_eq!(fingerprint(&session), frozen_fingerprint);
-    assert_eq!(session.pending_input_count(), 1);
+    assert_eq!(fingerprint(&session), frozen);
     assert_eq!(session.clear_pending_inputs().len(), 1);
-
-    // Movement in the unsupported level-up state is admission-rejected typed.
+    // Normal-hand skip/pick are rejected typed (never mapped to the legacy branch).
     session
-        .enqueue_input(direction_input(701, frozen_revision, 65_536, 0))
+        .enqueue_input(NormalCommandInput::with_ui_revision(
+            command_id(811),
+            frozen_ui_revision,
+            NormalCommandAction::SkipNormalLevelUp {
+                expected_offer_epoch: sim::normal_offers::OfferEpoch::try_new(1).unwrap(),
+            },
+        ))
         .expect("bounded enqueue");
-    let move_error = session
-        .advance_window(0.2)
-        .expect_err("movement in unsupported offer is rejected typed");
+    let skip_error = session.advance_window(0.2).unwrap_err();
+    assert_eq!(
+        skip_error,
+        NormalSessionError::Input(NormalInputError::Rejected {
+            index: 0,
+            reason: NormalInputRejectReason::UnsupportedNonOpeningOffer,
+        })
+    );
+    assert_eq!(fingerprint(&session), frozen);
+    assert_eq!(session.clear_pending_inputs().len(), 1);
+    session
+        .enqueue_input(NormalCommandInput::with_ui_revision(
+            command_id(812),
+            frozen_ui_revision,
+            NormalCommandAction::PickNormalLevelUpCard {
+                expected_offer_epoch: sim::normal_offers::OfferEpoch::try_new(1).unwrap(),
+                index: 0,
+                expected_card_key: sim::normal_offers::OfferCardKey::parse("skill:fireBolt")
+                    .unwrap(),
+            },
+        ))
+        .expect("bounded enqueue");
+    let normal_pick_error = session.advance_window(0.2).unwrap_err();
+    assert_eq!(
+        normal_pick_error,
+        NormalSessionError::Input(NormalInputError::Rejected {
+            index: 0,
+            reason: NormalInputRejectReason::NormalOfferRejected {
+                reason: sim::normal_offers::NormalOfferError::OfferIsNotNormalLevelTwo,
+            },
+        })
+    );
+    assert_eq!(fingerprint(&session), frozen);
+    assert_eq!(session.clear_pending_inputs().len(), 1);
+    // Movement in the legacy unsupported state is admission-rejected typed.
+    session
+        .enqueue_input(direction_input(813, frozen_ui_revision, 65_536, 0))
+        .expect("bounded enqueue");
+    let move_error = session.advance_window(0.2).unwrap_err();
     assert!(matches!(
         move_error,
         NormalSessionError::Input(NormalInputError::AdmissionRejected(ref rejection))
@@ -1407,19 +2038,113 @@ fn unsupported_non_opening_offer_freezes_typed_without_opening_claim_or_grant() 
                 }
             )
     ));
-    assert_eq!(fingerprint(&session), frozen_fingerprint);
+    assert_eq!(fingerprint(&session), frozen);
     assert_eq!(session.clear_pending_inputs().len(), 1);
+    assert_eq!(
+        session.view().normal_world().unwrap().pending_level_ups(),
+        1,
+        "the legacy unsupported reward is never consumed by skip/pick/commands"
+    );
+}
 
-    // The pinned fixture still owns exactly its one opening skill: no second
-    // grant and no auto-pick happened.
-    let view = session.view();
-    let world = view.normal_world().expect("staged world");
-    let known: Vec<SkillKind> = SkillKind::ALL
-        .iter()
-        .copied()
-        .filter(|kind| world.skills().is_known(*kind))
-        .collect();
-    assert_eq!(known, vec![SkillKind::FireBolt]);
+fn natural_five_spawns() -> Vec<StagedSpawnRequest> {
+    vec![
+        StagedSpawnRequest::new(
+            MonsterId::new(1),
+            MonsterKind::Fallen1,
+            WorldPosition::from_units(45, -6).expect("bounded spawn"),
+            WorldFacing::WEST,
+        ),
+        StagedSpawnRequest::new(
+            MonsterId::new(2),
+            MonsterKind::Fallen1,
+            WorldPosition::from_units(45, 6).expect("bounded spawn"),
+            WorldFacing::WEST,
+        ),
+        StagedSpawnRequest::new(
+            MonsterId::new(3),
+            MonsterKind::Fallen1,
+            WorldPosition::from_units(52, -3).expect("bounded spawn"),
+            WorldFacing::WEST,
+        ),
+        StagedSpawnRequest::new(
+            MonsterId::new(4),
+            MonsterKind::Fallen1,
+            WorldPosition::from_units(52, 3).expect("bounded spawn"),
+            WorldFacing::WEST,
+        ),
+        StagedSpawnRequest::new(
+            MonsterId::new(5),
+            MonsterKind::Fallen1,
+            WorldPosition::from_units(60, 0).expect("bounded spawn"),
+            WorldFacing::WEST,
+        ),
+    ]
+}
+
+fn spaced_fourteen_spawns() -> Vec<StagedSpawnRequest> {
+    (1..=14u64)
+        .map(|id| {
+            let x = 60 + 76 * (id as i32 - 1);
+            StagedSpawnRequest::new(
+                MonsterId::new(id as u32),
+                MonsterKind::Fallen1,
+                WorldPosition::from_units(x, 0).expect("bounded spaced spawn"),
+                WorldFacing::EAST,
+            )
+        })
+        .collect()
+}
+
+struct NormalOfferArrival {
+    presentation: NormalLevelUpOfferPresentation,
+    last_published_seq: u64,
+    last_published_tick: api::Tick,
+    window_start_tick: sim::Tick,
+    draws_before_window: u64,
+}
+
+fn drive_to_normal_offer(
+    session: &mut NormalSession,
+    cursor: &mut api::FrameCursor,
+) -> NormalOfferArrival {
+    let mut last_seq = 0u64;
+    let mut last_tick = api::Tick::new(0);
+    for _ in 0..400 {
+        let window_start_tick = session.view().tick();
+        let draws_before_window = session.view().gameplay_draws();
+        match session.advance_window(0.2) {
+            Ok(advance) => {
+                assert!(
+                    matches!(session.view().state(), PlayState::Playing),
+                    "only Playing frames publish before the normal offer"
+                );
+                if let Some(step) = advance.presentation.as_ref() {
+                    assert_eq!(step.snapshot_seq(), last_seq + 1);
+                    assert_eq!(step.tick().0, session.view().tick().get());
+                    last_seq = step.snapshot_seq();
+                    last_tick = step.tick();
+                    apply_step(cursor, step);
+                }
+            }
+            Err(NormalSessionError::Presentation(error)) => match *error {
+                NormalHostError::Projection(
+                    NormalProjectionError::UnsupportedNormalLevelUpPresentation(presentation),
+                ) => {
+                    return NormalOfferArrival {
+                        presentation: *presentation,
+                        last_published_seq: last_seq,
+                        last_published_tick: last_tick,
+                        window_start_tick,
+                        draws_before_window,
+                    };
+                }
+                other => panic!("unexpected host session error before normal offer: {other:?}"),
+            },
+            Err(other) => panic!("unexpected session error before normal offer: {other:?}"),
+        }
+    }
+    panic!("normal level-two offer was not reached");
 }
 
 // ---------------------------------------------------------------------------

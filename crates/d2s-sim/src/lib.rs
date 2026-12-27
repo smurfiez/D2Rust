@@ -61,6 +61,7 @@ pub mod host;
 pub mod ids;
 pub mod monster;
 pub mod movement;
+pub mod normal_offers;
 pub mod normal_upgrades;
 pub mod normal_world;
 pub mod opening;

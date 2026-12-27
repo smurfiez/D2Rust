@@ -126,8 +126,9 @@ pub use crate::normal_input::{
 };
 pub use crate::normal_presentation::{
     NormalCombatPresentationError, NormalCombatPresentationStep, NormalHeroMotionFacts,
+    NormalLevelUpCardFacts, NormalLevelUpOfferFacts, NormalLevelUpOfferPresentation,
     NormalOpeningChoice, NormalOpeningChoiceFacts, NormalOpeningOfferFacts, NormalPresentationStep,
-    NormalStagedFixtureFacts, publish_normal_presentation,
+    NormalStagedFixtureFacts, capture_normal_level_up_offer, publish_normal_presentation,
     publish_normal_presentation_with_combat_status,
 };
 pub use crate::normal_projection::{

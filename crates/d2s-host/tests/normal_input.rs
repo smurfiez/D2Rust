@@ -604,10 +604,10 @@ fn pause_resume_modal_and_atomic_rejections_never_fabricate_time_or_movement() {
     // Invalid duplicate transition is rejected atomically.
     assert_eq!(
         receiver.pause(&mut host).unwrap_err(),
-        NormalInputError::TransitionRejected(SimError::InvalidStateTransition {
+        NormalInputError::TransitionRejected(Box::new(SimError::InvalidStateTransition {
             from: "paused",
             action: "pause"
-        })
+        }))
     );
     assert_eq!(host.export_save().unwrap(), paused_save);
 
@@ -1282,4 +1282,693 @@ fn synthetic_controller_is_rejected_by_existing_host_gate_before_input_bridge() 
         }
     );
     // Fresh controlled seed/generation remains explicit in the test setup.
+}
+
+// ---------------------------------------------------------------------------
+// 7. Bounded Normal level-2 offer input: immutable epoch/index/card-key
+//    validation, required UI revision, keep-goal negatives and resume fencing.
+// ---------------------------------------------------------------------------
+
+fn natural_normal_offer_spawns() -> Vec<d2s_sim::normal_world::StagedSpawnRequest> {
+    use d2s_sim::monster::{MonsterId, MonsterKind};
+    use d2s_sim::projection::WorldFacing;
+    vec![
+        (1u32, 45, -6),
+        (2, 45, 6),
+        (3, 52, -3),
+        (4, 52, 3),
+        (5, 60, 0),
+    ]
+    .into_iter()
+    .map(|(id, x, y)| {
+        d2s_sim::normal_world::StagedSpawnRequest::new(
+            MonsterId::new(id),
+            MonsterKind::Fallen1,
+            WorldPosition::from_units(x, y).expect("bounded spawn"),
+            WorldFacing::WEST,
+        )
+    })
+    .collect()
+}
+
+fn drive_host_to_normal_offer(host: &mut NormalController) -> d2s_sim::normal_offers::OfferHand {
+    for _ in 0..220 {
+        match host.step_tick().expect("tick execution") {
+            TickOutcome::Stepped(report) => {
+                if let PlayState::LevelUp(level) = &report.post_state {
+                    assert_eq!(level.offer, LevelUpOffer::NormalLevelUp);
+                    return host
+                        .view()
+                        .offer_hand()
+                        .expect("immutable normal offer hand")
+                        .clone();
+                }
+                assert!(matches!(report.post_state, PlayState::Playing));
+            }
+            TickOutcome::NoAdvance(other) => panic!("unexpected no-advance {other:?}"),
+        }
+    }
+    panic!("normal level-2 offer was not reached");
+}
+
+fn normal_offer_host() -> (NormalController, d2s_sim::normal_offers::OfferHand) {
+    let content = normal_static_content().expect("verified normal runtime bundle");
+    let game = Game::new_normal_staged(
+        NormalGameInit::fresh_start(0x1234_5678, session()),
+        content.base_manifest(),
+        content.opening_manifest(),
+        content.encounter_manifest(),
+        NormalStagedFixture::pinned_opening(OpeningSkill::FireBolt, natural_normal_offer_spawns()),
+    )
+    .expect("staged Normal game");
+    let mut host = NormalController::from_game(game).expect("fresh staged Normal host");
+    let hand = drive_host_to_normal_offer(&mut host);
+    (host, hand)
+}
+
+#[test]
+fn normal_level_two_offer_input_requires_ui_revision_epoch_and_canonical_card_key() {
+    use d2s_sim::normal_offers::{NormalOfferError, OfferEpoch};
+    let (mut host, hand) = normal_offer_host();
+    let supported_index = (0..3u8)
+        .find(|index| {
+            matches!(
+                host.view().normal_offer_card_application(*index),
+                Ok(d2s_sim::normal_offers::OfferCardApplication::SupportedHeldSkillLevelTwo { .. })
+            )
+        })
+        .expect("one supported held-skill card in the immutable hand");
+    let unsupported_index = (0..3u8)
+        .find(|index| {
+            matches!(
+                host.view().normal_offer_card_application(*index),
+                Ok(d2s_sim::normal_offers::OfferCardApplication::Unsupported(_))
+            )
+        })
+        .expect("unsupported cards remain in the hand");
+    let supported_key = hand.offered_card_keys[usize::from(supported_index)];
+    let other_key = hand
+        .offered_card_keys
+        .iter()
+        .copied()
+        .find(|key| *key != supported_key)
+        .expect("distinct offered card key");
+    let epoch = hand.offer_epoch;
+    let revision = host.view().ui_revision();
+    let previous_revision =
+        d2s_sim::UiRevision::new(revision.get() - 1).expect("previous bounded revision");
+    let baseline = host.export_save().unwrap();
+    let baseline_rng = host.view().rng_snapshots();
+    let baseline_draws = host.view().gameplay_draws();
+    let cooldown_before = host
+        .view()
+        .normal_world()
+        .unwrap()
+        .skills()
+        .cooldown(d2s_sim::skill_casts::SkillKind::FireBolt)
+        .remaining_units();
+    let mut receiver = NormalLiveInputReceiver::new();
+
+    // Missing UI revision is refused locally for both normal pick and skip (no None shortcut).
+    for (id, action) in [
+        (
+            100u64,
+            NormalCommandAction::PickNormalLevelUpCard {
+                expected_offer_epoch: epoch,
+                index: supported_index,
+                expected_card_key: supported_key,
+            },
+        ),
+        (
+            101,
+            NormalCommandAction::SkipNormalLevelUp {
+                expected_offer_epoch: epoch,
+            },
+        ),
+    ] {
+        receiver
+            .try_enqueue(NormalCommandInput::new(command_id(id), None, action))
+            .expect("queue capacity");
+        assert_eq!(
+            receiver.commit(&mut host).unwrap_err(),
+            NormalInputError::Rejected {
+                index: 0,
+                reason: NormalInputRejectReason::NormalOfferRequiresUiRevision,
+            }
+        );
+        assert_eq!(receiver.len(), 1);
+        assert_eq!(receiver.clear_pending().len(), 1);
+        assert_eq!(host.export_save().unwrap(), baseline);
+    }
+
+    // Opening-skill selection cannot select a Normal level-2 offer.
+    receiver
+        .try_enqueue(pick_input(102, revision, OpeningSkill::FireBolt))
+        .unwrap();
+    assert_eq!(
+        receiver.commit(&mut host).unwrap_err(),
+        NormalInputError::Rejected {
+            index: 0,
+            reason: NormalInputRejectReason::NormalLevelUpRequiresEpochAndCardKey,
+        }
+    );
+    assert_eq!(host.export_save().unwrap(), baseline);
+    assert_eq!(receiver.clear_pending().len(), 1);
+
+    // Wrong epoch, wrong key at the supported index, reordered key/index and an unsupported
+    // offered card all fail read-only authority validation with no mutation/admission.
+    let wrong_epoch = OfferEpoch::try_new(epoch.get() + 1).unwrap();
+    let unsupported_key = hand.offered_card_keys[usize::from(unsupported_index)];
+    // Explicit cases (clearer than a tuple table across key coincidences).
+    receiver
+        .try_enqueue(NormalCommandInput::with_ui_revision(
+            command_id(110),
+            revision,
+            NormalCommandAction::PickNormalLevelUpCard {
+                expected_offer_epoch: wrong_epoch,
+                index: supported_index,
+                expected_card_key: supported_key,
+            },
+        ))
+        .unwrap();
+    assert_eq!(
+        receiver.commit(&mut host).unwrap_err(),
+        NormalInputError::Rejected {
+            index: 0,
+            reason: NormalInputRejectReason::NormalOfferRejected {
+                reason: NormalOfferError::StaleOffer {
+                    expected: wrong_epoch,
+                    found: epoch,
+                },
+            },
+        }
+    );
+    assert_eq!(host.export_save().unwrap(), baseline);
+    assert_eq!(receiver.clear_pending().len(), 1);
+
+    receiver
+        .try_enqueue(NormalCommandInput::with_ui_revision(
+            command_id(111),
+            revision,
+            NormalCommandAction::PickNormalLevelUpCard {
+                expected_offer_epoch: epoch,
+                index: supported_index,
+                expected_card_key: other_key,
+            },
+        ))
+        .unwrap();
+    assert_eq!(
+        receiver.commit(&mut host).unwrap_err(),
+        NormalInputError::Rejected {
+            index: 0,
+            reason: NormalInputRejectReason::NormalOfferRejected {
+                reason: NormalOfferError::CardKeyMismatch {
+                    index: supported_index,
+                    expected: other_key,
+                    found: supported_key,
+                },
+            },
+        }
+    );
+    assert_eq!(host.export_save().unwrap(), baseline);
+    assert_eq!(receiver.clear_pending().len(), 1);
+
+    // Duplicate/other index mismatch: the canonical card key belongs to another index.
+    let other_index = (0..3u8)
+        .find(|index| hand.offered_card_keys[usize::from(*index)] == other_key)
+        .expect("other key index exists");
+    assert_ne!(other_index, supported_index);
+    receiver
+        .try_enqueue(NormalCommandInput::with_ui_revision(
+            command_id(112),
+            revision,
+            NormalCommandAction::PickNormalLevelUpCard {
+                expected_offer_epoch: epoch,
+                index: supported_index,
+                expected_card_key: other_key,
+            },
+        ))
+        .unwrap();
+    assert!(matches!(
+        receiver.commit(&mut host).unwrap_err(),
+        NormalInputError::Rejected {
+            index: 0,
+            reason: NormalInputRejectReason::NormalOfferRejected {
+                reason: NormalOfferError::CardKeyMismatch { .. }
+            }
+        }
+    ));
+    assert_eq!(host.export_save().unwrap(), baseline);
+    receiver.clear_pending();
+
+    // Reordered index/key pair: the supported key paired with another card's index fails typed
+    // against the immutable hand (never relabelled/found by position).
+    receiver
+        .try_enqueue(NormalCommandInput::with_ui_revision(
+            command_id(118),
+            revision,
+            NormalCommandAction::PickNormalLevelUpCard {
+                expected_offer_epoch: epoch,
+                index: other_index,
+                expected_card_key: supported_key,
+            },
+        ))
+        .unwrap();
+    assert!(matches!(
+        receiver.commit(&mut host).unwrap_err(),
+        NormalInputError::Rejected {
+            index: 0,
+            reason: NormalInputRejectReason::NormalOfferRejected {
+                reason: NormalOfferError::CardKeyMismatch { index, expected, found }
+            }
+        } if index == other_index && expected == supported_key && found == other_key
+    ));
+    assert_eq!(host.export_save().unwrap(), baseline);
+    receiver.clear_pending();
+
+    // Out-of-range index fails typed against the immutable hand with no mutation.
+    receiver
+        .try_enqueue(NormalCommandInput::with_ui_revision(
+            command_id(119),
+            revision,
+            NormalCommandAction::PickNormalLevelUpCard {
+                expected_offer_epoch: epoch,
+                index: 9,
+                expected_card_key: supported_key,
+            },
+        ))
+        .unwrap();
+    assert_eq!(
+        receiver.commit(&mut host).unwrap_err(),
+        NormalInputError::Rejected {
+            index: 0,
+            reason: NormalInputRejectReason::NormalOfferRejected {
+                reason: NormalOfferError::HandIndexOutOfRange {
+                    index: 9,
+                    offered: 3,
+                },
+            },
+        }
+    );
+    assert_eq!(host.export_save().unwrap(), baseline);
+    receiver.clear_pending();
+
+    // Unsupported offered card stays in the hand and fails typed (never filtered/no-op).
+    receiver
+        .try_enqueue(NormalCommandInput::with_ui_revision(
+            command_id(113),
+            revision,
+            NormalCommandAction::PickNormalLevelUpCard {
+                expected_offer_epoch: epoch,
+                index: unsupported_index,
+                expected_card_key: unsupported_key,
+            },
+        ))
+        .unwrap();
+    let unsupported_error = receiver.commit(&mut host).unwrap_err();
+    assert!(matches!(
+        unsupported_error,
+        NormalInputError::Rejected {
+            index: 0,
+            reason: NormalInputRejectReason::NormalOfferRejected {
+                reason: NormalOfferError::CardUnsupported { card_key, .. }
+            }
+        } if card_key == unsupported_key
+    ));
+    assert_eq!(host.export_save().unwrap(), baseline);
+    assert_eq!(receiver.clear_pending().len(), 1);
+
+    // Stale displayed UI revision is rejected atomically at canonical admission; no
+    // local epoch/key shortcut bypasses the guard.
+    receiver
+        .try_enqueue(NormalCommandInput::with_ui_revision(
+            command_id(114),
+            previous_revision,
+            NormalCommandAction::PickNormalLevelUpCard {
+                expected_offer_epoch: epoch,
+                index: supported_index,
+                expected_card_key: supported_key,
+            },
+        ))
+        .unwrap();
+    let stale_error = receiver.commit(&mut host).unwrap_err();
+    assert!(matches!(
+        stale_error,
+        NormalInputError::AdmissionRejected(ref rejection)
+            if matches!(
+                rejection.reasons[0].kind,
+                CommandRejectKind::StaleUiRevision { expected, found }
+                    if expected == revision.get() && found == previous_revision.get()
+            )
+    ));
+    assert_eq!(host.export_save().unwrap(), baseline);
+    assert_eq!(host.view().rng_snapshots(), baseline_rng);
+    assert_eq!(receiver.clear_pending().len(), 1);
+
+    // Valid normal pick: expected epoch/index/card key validated against the same authority
+    // view, canonical PickCard { index } produced with the exact UI revision, no extra RNG or
+    // time; between-tick resolution applies the held rank 1 -> 2 and preserves cooldown.
+    receiver
+        .try_enqueue(NormalCommandInput::with_ui_revision(
+            command_id(115),
+            revision,
+            NormalCommandAction::PickNormalLevelUpCard {
+                expected_offer_epoch: epoch,
+                index: supported_index,
+                expected_card_key: supported_key,
+            },
+        ))
+        .unwrap();
+    let planned = receiver.build_command_batch(&host).unwrap();
+    assert_eq!(planned.len(), 1);
+    assert_eq!(
+        planned[0].payload(),
+        &ClientCommand::PickCard {
+            index: supported_index
+        }
+    );
+    assert_eq!(planned[0].expected_ui_revision(), Some(revision.get()));
+    let NormalInputOutcome::Commands(receipt) = receiver.commit(&mut host).unwrap() else {
+        panic!("pick admission expected");
+    };
+    assert_eq!(receipt.admitted, vec![command_id(115)]);
+    assert_eq!(host.view().pending_command_count(), 1);
+    assert!(matches!(
+        host.view().state(),
+        PlayState::LevelUp(level) if level.offer == LevelUpOffer::NormalLevelUp
+    ));
+    assert_eq!(
+        host.view()
+            .normal_world()
+            .unwrap()
+            .skills()
+            .rank_of_skill(d2s_sim::skill_casts::SkillKind::FireBolt),
+        Some(d2s_sim::skill_casts::SkillRank::LEVEL_ONE)
+    );
+    assert_eq!(host.view().rng_snapshots(), baseline_rng);
+    // Admission alone does not mutate the modal/world; between-tick resolution does.
+    let between = host.apply_between_tick_commands().unwrap();
+    assert_eq!(between.applied, vec![command_id(115)]);
+    assert!(matches!(between.state, PlayState::Playing));
+    assert_eq!(host.view().rng_snapshots(), baseline_rng);
+    assert_eq!(host.view().gameplay_draws(), baseline_draws);
+    {
+        let view = host.view();
+        let world = view.normal_world().unwrap();
+        assert_eq!(
+            world
+                .skills()
+                .rank_of_skill(d2s_sim::skill_casts::SkillKind::FireBolt),
+            Some(d2s_sim::skill_casts::SkillRank::LEVEL_TWO)
+        );
+        assert_eq!(
+            world
+                .skills()
+                .cooldown(d2s_sim::skill_casts::SkillKind::FireBolt)
+                .remaining_units(),
+            cooldown_before
+        );
+        assert_eq!(world.pending_level_ups(), 0);
+        assert!(view.offer_hand().is_none());
+    }
+    let after_pick = host.export_save().unwrap();
+
+    // Duplicate/replayed normal selection after resolution is refused typed with no mutation.
+    let current_revision = host.view().ui_revision();
+    receiver
+        .try_enqueue(NormalCommandInput::with_ui_revision(
+            command_id(116),
+            current_revision,
+            NormalCommandAction::PickNormalLevelUpCard {
+                expected_offer_epoch: epoch,
+                index: supported_index,
+                expected_card_key: supported_key,
+            },
+        ))
+        .unwrap();
+    assert_eq!(
+        receiver.commit(&mut host).unwrap_err(),
+        NormalInputError::Rejected {
+            index: 0,
+            reason: NormalInputRejectReason::NormalOfferRejected {
+                reason: NormalOfferError::NoOpenNormalOffer,
+            },
+        }
+    );
+    assert_eq!(host.export_save().unwrap(), after_pick);
+    assert_eq!(receiver.clear_pending().len(), 1);
+
+    // Host save/resume of the resolved Playing state preserves rank 2, cooldown and epoch
+    // runtime; a fresh session's stale hand/UI expectations cannot mutate the resumed state.
+    host.publish_frame(&NormalAnimationFacts::new())
+        .expect("post-pick HUD publishes");
+    let bundle = host.export_save_bundle().expect("post-pick bundle");
+    let content = normal_static_content().unwrap();
+    let mut cursor = d2s_client_api::FrameCursor::new();
+    let mut resumed = NormalController::load_normal_staged_save_resuming_cursor(
+        bundle,
+        &mut cursor,
+        content.base_manifest(),
+        content.opening_manifest(),
+        content.encounter_manifest(),
+    )
+    .expect("post-pick bundle resumes");
+    assert_eq!(resumed.view().state(), &PlayState::Playing);
+    {
+        let view = resumed.view();
+        let world = view.normal_world().unwrap();
+        assert_eq!(
+            world
+                .skills()
+                .rank_of_skill(d2s_sim::skill_casts::SkillKind::FireBolt),
+            Some(d2s_sim::skill_casts::SkillRank::LEVEL_TWO)
+        );
+        assert_eq!(
+            world
+                .skills()
+                .cooldown(d2s_sim::skill_casts::SkillKind::FireBolt)
+                .remaining_units(),
+            cooldown_before
+        );
+        assert_eq!(
+            view.normal_offer_runtime().unwrap().next_offer_epoch.get(),
+            2
+        );
+        assert_eq!(view.normal_offer_runtime().unwrap().skip_remaining, 2);
+        assert_eq!(view.normal_world().unwrap().pending_level_ups(), 0);
+    }
+    let resumed_save = resumed.export_save().unwrap();
+    let mut resumed_receiver = NormalLiveInputReceiver::new();
+    for (id, payload) in [
+        (
+            120u64,
+            ClientCommand::PickCard {
+                index: supported_index,
+            },
+        ),
+        (121, ClientCommand::SkipCards),
+    ] {
+        // A stale historical hand expectation against the resumed Playing state is refused
+        // before admission by read-only authority validation.
+        resumed_receiver
+            .try_enqueue(NormalCommandInput::with_ui_revision(
+                command_id(id),
+                previous_revision,
+                if id == 120 {
+                    NormalCommandAction::PickNormalLevelUpCard {
+                        expected_offer_epoch: epoch,
+                        index: supported_index,
+                        expected_card_key: supported_key,
+                    }
+                } else {
+                    NormalCommandAction::SkipNormalLevelUp {
+                        expected_offer_epoch: epoch,
+                    }
+                },
+            ))
+            .unwrap();
+        assert!(matches!(
+            resumed_receiver.commit(&mut resumed).unwrap_err(),
+            NormalInputError::Rejected {
+                index: 0,
+                reason: NormalInputRejectReason::NormalOfferRejected { .. }
+            }
+        ));
+        assert_eq!(resumed.export_save().unwrap(), resumed_save);
+        assert_eq!(resumed_receiver.clear_pending().len(), 1);
+        // A raw canonical admission of the historical command is rejected typed as well.
+        let seq = resumed.view().next_expected_seq().unwrap();
+        let envelope = resumed
+            .command_envelope(
+                command_id(id + 10),
+                seq,
+                Some(previous_revision.get()),
+                payload,
+            )
+            .unwrap();
+        let rejection = resumed.apply_commands(vec![envelope]).unwrap_err();
+        assert!(matches!(
+            rejection.reasons[0].kind,
+            CommandRejectKind::StateInconsistent {
+                state: "playing",
+                ..
+            } | CommandRejectKind::StaleUiRevision { .. }
+        ));
+        assert_eq!(resumed.export_save().unwrap(), resumed_save);
+    }
+
+    // Skip with a stale/missing revision and wrong epoch is refused without mutation; fresh
+    // host valid skip uses the authoritative counter and emits canonical SkipCards.
+    let (mut skip_host, skip_hand) = normal_offer_host();
+    let skip_revision = skip_host.view().ui_revision();
+    let skip_baseline = skip_host.export_save().unwrap();
+    let skip_rng = skip_host.view().rng_snapshots();
+    let skip_cooldown = skip_host
+        .view()
+        .normal_world()
+        .unwrap()
+        .skills()
+        .cooldown(d2s_sim::skill_casts::SkillKind::FireBolt)
+        .remaining_units();
+    let mut skip_receiver = NormalLiveInputReceiver::new();
+    skip_receiver
+        .try_enqueue(NormalCommandInput::new(
+            command_id(130),
+            None,
+            NormalCommandAction::SkipNormalLevelUp {
+                expected_offer_epoch: skip_hand.offer_epoch,
+            },
+        ))
+        .unwrap();
+    assert_eq!(
+        skip_receiver.commit(&mut skip_host).unwrap_err(),
+        NormalInputError::Rejected {
+            index: 0,
+            reason: NormalInputRejectReason::NormalOfferRequiresUiRevision,
+        }
+    );
+    assert_eq!(skip_host.export_save().unwrap(), skip_baseline);
+    skip_receiver.clear_pending();
+    skip_receiver
+        .try_enqueue(NormalCommandInput::with_ui_revision(
+            command_id(131),
+            skip_revision,
+            NormalCommandAction::SkipNormalLevelUp {
+                expected_offer_epoch: OfferEpoch::try_new(skip_hand.offer_epoch.get() + 1).unwrap(),
+            },
+        ))
+        .unwrap();
+    assert_eq!(
+        skip_receiver.commit(&mut skip_host).unwrap_err(),
+        NormalInputError::Rejected {
+            index: 0,
+            reason: NormalInputRejectReason::NormalOfferRejected {
+                reason: NormalOfferError::StaleOffer {
+                    expected: OfferEpoch::try_new(skip_hand.offer_epoch.get() + 1).unwrap(),
+                    found: skip_hand.offer_epoch,
+                },
+            },
+        }
+    );
+    assert_eq!(skip_host.export_save().unwrap(), skip_baseline);
+    skip_receiver.clear_pending();
+    skip_receiver
+        .try_enqueue(NormalCommandInput::with_ui_revision(
+            command_id(132),
+            skip_revision,
+            NormalCommandAction::SkipNormalLevelUp {
+                expected_offer_epoch: skip_hand.offer_epoch,
+            },
+        ))
+        .unwrap();
+    let planned = skip_receiver.build_command_batch(&skip_host).unwrap();
+    assert_eq!(planned[0].payload(), &ClientCommand::SkipCards);
+    let NormalInputOutcome::Commands(receipt) = skip_receiver.commit(&mut skip_host).unwrap()
+    else {
+        panic!("skip admission expected");
+    };
+    assert_eq!(receipt.admitted, vec![command_id(132)]);
+    let between = skip_host.apply_between_tick_commands().unwrap();
+    assert!(matches!(between.state, PlayState::Playing));
+    assert_eq!(skip_host.view().rng_snapshots(), skip_rng);
+    {
+        let view = skip_host.view();
+        let world = view.normal_world().unwrap();
+        assert_eq!(
+            world
+                .skills()
+                .rank_of_skill(d2s_sim::skill_casts::SkillKind::FireBolt),
+            Some(d2s_sim::skill_casts::SkillRank::LEVEL_ONE)
+        );
+        assert_eq!(
+            world
+                .skills()
+                .cooldown(d2s_sim::skill_casts::SkillKind::FireBolt)
+                .remaining_units(),
+            skip_cooldown
+        );
+        assert_eq!(world.pending_level_ups(), 0);
+        assert_eq!(view.normal_offer_runtime().unwrap().skip_remaining, 1);
+        assert_eq!(
+            view.normal_offer_runtime().unwrap().next_offer_epoch.get(),
+            2
+        );
+    }
+
+    // A host save bundle for the still-open Normal level-2 offer state is explicitly
+    // unsupported (no frame/checkpoint can be published for it); loading a save at that
+    // offer against a valid earlier checkpoint fails typed unsupported before any cursor
+    // mutation instead of resurrecting an opening hand or stale epoch.
+    let content = normal_static_content().unwrap();
+    let open_game = Game::new_normal_staged(
+        NormalGameInit::fresh_start(0x1234_5678, session()),
+        content.base_manifest(),
+        content.opening_manifest(),
+        content.encounter_manifest(),
+        NormalStagedFixture::pinned_opening(OpeningSkill::FireBolt, natural_normal_offer_spawns()),
+    )
+    .unwrap();
+    let mut open_host = NormalController::from_game(open_game).unwrap();
+    open_host
+        .publish_frame(&NormalAnimationFacts::new())
+        .expect("tick-0 frame publishes");
+    let pre_offer_checkpoint = open_host
+        .export_presentation_checkpoint()
+        .expect("pre-offer checkpoint");
+    let _open_hand = drive_host_to_normal_offer(&mut open_host);
+    let open_save = open_host.export_save().unwrap();
+    assert!(matches!(
+        open_host.export_save_bundle().unwrap_err(),
+        NormalHostError::Projection(
+            d2s_host::NormalProjectionError::UnsupportedNormalLevelUpPresentation(_)
+        )
+    ));
+    let bundle = d2s_host::NormalSaveBundle::new(open_save, pre_offer_checkpoint)
+        .expect("early structural pairing accepts metadata");
+    let mut untouched_cursor = d2s_client_api::FrameCursor::new();
+    assert!(matches!(
+        NormalController::load_normal_staged_save_resuming_cursor(
+            bundle.clone(),
+            &mut untouched_cursor,
+            content.base_manifest(),
+            content.opening_manifest(),
+            content.encounter_manifest(),
+        ),
+        Err(NormalHostError::Projection(
+            d2s_host::NormalProjectionError::UnsupportedNormalLevelUpPresentation(_)
+        ))
+    ));
+    assert_eq!(untouched_cursor.snapshot(), None);
+    assert!(matches!(
+        NormalController::load_normal_staged_save(
+            bundle,
+            content.base_manifest(),
+            content.opening_manifest(),
+            content.encounter_manifest(),
+        ),
+        Err(NormalHostError::Projection(
+            d2s_host::NormalProjectionError::UnsupportedNormalLevelUpPresentation(_)
+        ))
+    ));
+    let _ = (planned, other_index);
 }

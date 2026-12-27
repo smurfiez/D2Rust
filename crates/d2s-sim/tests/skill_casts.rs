@@ -727,7 +727,8 @@ fn skill_cast_state_snapshot_is_strict_and_roundtrips() {
     state.validate_saved().unwrap();
     let value = serde_json::to_value(&state).unwrap();
     assert_json_integer_only(&value);
-    assert_eq!(value["schema_version"], 1);
+    assert_eq!(value["schema_version"], 2);
+    assert_eq!(value["ranks"], json!([1, 1, 0]));
     let restored: SkillCastState = serde_json::from_value(value.clone()).unwrap();
     assert_eq!(restored, state);
     let text = serde_json::to_string(&state).unwrap();
@@ -736,8 +737,83 @@ fn skill_cast_state_snapshot_is_strict_and_roundtrips() {
         state
     );
 
+    // Legacy schema v1 (known/cooldowns) migrates deterministically: known -> rank 1.
+    let legacy_v1: SkillCastState = serde_json::from_value(json!({
+        "schema_version": 1,
+        "known": [true, false, true],
+        "cooldowns": [0, 0, 0],
+    }))
+    .unwrap();
+    assert_eq!(
+        legacy_v1.rank_of_skill(SkillKind::FireBolt),
+        Some(SkillRank::LEVEL_ONE)
+    );
+    assert_eq!(legacy_v1.rank_of_skill(SkillKind::ChargedBolt), None);
+    assert_eq!(
+        legacy_v1.rank_of_skill(SkillKind::IceBolt),
+        Some(SkillRank::LEVEL_ONE)
+    );
+    // Schema v1 must not smuggle the v2 ranks field.
+    assert!(
+        serde_json::from_value::<SkillCastState>(json!({
+            "schema_version": 1,
+            "known": [true, false, false],
+            "ranks": [1, 0, 0],
+            "cooldowns": [0, 0, 0],
+        }))
+        .is_err()
+    );
+    // Schema v2 requires consistent known/ranks and rejects unknown/out-of-range ranks or
+    // unsupported Charged Bolt rank 2.
+    assert!(
+        serde_json::from_value::<SkillCastState>(json!({
+            "schema_version": 2,
+            "known": [true, false, false],
+            "ranks": [0, 0, 0],
+            "cooldowns": [0, 0, 0],
+        }))
+        .is_err()
+    );
+    let fire_rank_two: SkillCastState = serde_json::from_value(json!({
+        "schema_version": 2,
+        "known": [true, false, false],
+        "ranks": [2, 0, 0],
+        "cooldowns": [0, 0, 0],
+    }))
+    .unwrap();
+    assert_eq!(
+        fire_rank_two.rank_of_skill(SkillKind::FireBolt),
+        Some(SkillRank::LEVEL_TWO)
+    );
+    assert!(
+        serde_json::from_value::<SkillCastState>(json!({
+            "schema_version": 2,
+            "known": [false, true, false],
+            "ranks": [0, 2, 0],
+            "cooldowns": [0, 0, 0],
+        }))
+        .is_err()
+    );
+    assert!(
+        serde_json::from_value::<SkillCastState>(json!({
+            "schema_version": 2,
+            "known": [true, false, false],
+            "ranks": [3, 0, 0],
+            "cooldowns": [0, 0, 0],
+        }))
+        .is_err()
+    );
+    assert!(
+        serde_json::from_value::<SkillCastState>(json!({
+            "schema_version": 2,
+            "known": [true, false, false],
+            "ranks": [1, 0, 0],
+            "cooldowns": [0, 0, 0],
+        }))
+        .is_ok()
+    );
     let mut wrong_schema = value.clone();
-    wrong_schema["schema_version"] = json!(2);
+    wrong_schema["schema_version"] = json!(3);
     let error = serde_json::from_value::<SkillCastState>(wrong_schema).unwrap_err();
     assert!(error.to_string().contains("schema"));
     let mut unknown = value.clone();

@@ -39,6 +39,10 @@ use serde::Serialize;
 use crate::game::{ActionState, GameView, LevelUpOffer, NormalModeState, PlayState};
 use crate::ids::FoeId;
 use crate::monster::{MonsterId, MonsterKind, MonsterMode};
+use crate::normal_offers::{
+    OfferCardApplication, OfferCardKey, OfferCreationKind, OfferEpoch, card_application,
+    opening_skill_kind,
+};
 use crate::normal_world::{
     NormalCombatWorld, NormalWorldActorAnimation, NormalWorldProjectileView,
     NormalWorldScenarioKind, NormalWorldView,
@@ -526,14 +530,47 @@ impl OfferedCardProjection {
     }
 }
 
+/// One offered card identity/application in the bounded Normal level-2 offer projection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NormalLevelUpCardProjection {
+    /// Zero-based index of this card in the immutable hand / `PickCard { index }` domain.
+    pub index: u8,
+    /// Exact canonical catalog card key (`skill:fireBolt`, `passive:warmth`, ...).
+    pub card_key: OfferCardKey,
+    /// Typed application status at this tick (supported held rank upgrade or explicit
+    /// unsupported card application).
+    pub application: OfferCardApplication,
+}
+
+/// Stable typed semantic data for the immutable bounded Normal level-2 offer hand
+/// displayed at this tick: epoch, creation kind, opened tick, held opener, bounded
+/// remaining skip count and the canonical card keys in roll order with per-card
+/// application status. This is never an opening hand and fabricates no text/visual ids.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NormalLevelUpOfferProjection {
+    pub offer_epoch: OfferEpoch,
+    pub creation: OfferCreationKind,
+    pub opened_tick: Tick,
+    pub opener: OpeningSkill,
+    pub skip_remaining: u8,
+    pub cards: Vec<NormalLevelUpCardProjection>,
+}
+
 /// Level-up screen projection input.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LevelUpProjectionInput {
     pub offer: LevelUpOffer,
     pub offer_tick: Tick,
+    /// Opening first-pick cards in canonical tree order; empty for a bounded Normal
+    /// level-2 offer and for the explicit unsupported non-opening state.
     pub offers: Vec<OfferedCardProjection>,
     /// True for the explicit unsupported non-opening level-up state (empty offers).
     pub unsupported_non_opening: bool,
+    /// Immutable bounded Normal level-2 offer facts; `Some` exactly when the displayed
+    /// offer is `LevelUpOffer::NormalLevelUp` with coherent authoritative hand/runtime, so
+    /// an empty opening `offers` list is never mistaken for no hand. `None` for the opening
+    /// first pick, the unsupported non-opening state, and non-Normal/synthetic views.
+    pub normal_offer: Option<NormalLevelUpOfferProjection>,
 }
 
 /// HUD projection input.
@@ -634,6 +671,46 @@ impl UiProjectionInput {
     }
 }
 
+/// Build the immutable bounded Normal level-2 offer projection from the same authoritative
+/// controller state passed to [`project_ui_screen`]. Returns `None` outside
+/// `LevelUpOffer::NormalLevelUp` and for synthetic/legacy views without the authoritative
+/// world/runtime backbone; it never invents keys, epochs or application status.
+fn normal_level_up_offer_projection(
+    level: &crate::game::LevelUpState,
+    normal: Option<&NormalModeState>,
+    normal_world: Option<&NormalCombatWorld>,
+) -> Option<NormalLevelUpOfferProjection> {
+    if level.offer != LevelUpOffer::NormalLevelUp {
+        return None;
+    }
+    let hand = level.hand.as_ref()?;
+    let runtime = normal?.offer_runtime.as_ref()?;
+    level.validate_hand_contract().ok()?;
+    runtime.validate_open_hand(hand).ok()?;
+    let opener = hand.opener?;
+    let world = normal_world?;
+    let held_rank = world.skills().rank_of_skill(opening_skill_kind(opener));
+    let mut cards = Vec::with_capacity(hand.len());
+    for index in 0..hand.len() {
+        let index = u8::try_from(index).ok()?;
+        let card_key = hand.offered_card_keys[usize::from(index)];
+        let application = card_application(opener, card_key, held_rank).ok()?;
+        cards.push(NormalLevelUpCardProjection {
+            index,
+            card_key,
+            application,
+        });
+    }
+    Some(NormalLevelUpOfferProjection {
+        offer_epoch: hand.offer_epoch,
+        creation: hand.creation,
+        opened_tick: hand.opened_tick,
+        opener,
+        skip_remaining: runtime.skip_remaining,
+        cards,
+    })
+}
+
 /// Project the authoritative UI screen content for controller state.
 ///
 /// The controller compares this pure projection before and after every authoritative transition
@@ -671,6 +748,7 @@ pub(crate) fn project_ui_screen(
                 .map(OfferedCardProjection::from_card)
                 .collect(),
             unsupported_non_opening: level.offer == LevelUpOffer::UnsupportedNonOpeningLevelUp,
+            normal_offer: normal_level_up_offer_projection(level, normal, normal_world),
         }),
     }
 }
@@ -960,6 +1038,7 @@ mod tests {
         assert_eq!(level_up.offer, LevelUpOffer::OpeningFirstPick);
         assert_eq!(level_up.offer_tick, tick(1));
         assert!(!level_up.unsupported_non_opening);
+        assert!(level_up.normal_offer.is_none());
         assert_eq!(
             level_up
                 .offers

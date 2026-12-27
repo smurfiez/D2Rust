@@ -50,6 +50,17 @@
 //!   client-api UI frame still carries its actual `UiScreen::LevelUp` value with
 //!   the empty `offers` list because the UI protocol does not encode the offer
 //!   kind; the paired sidecar provides the explicit truth;
+//! - a bounded `LevelUpOffer::NormalLevelUp` offer is captured from the same
+//!   authoritative view as immutable [`NormalLevelUpOfferFacts`] / metadata
+//!   ([`capture_normal_level_up_offer`]) and publication fails explicitly typed
+//!   with [`NormalProjectionError::UnsupportedNormalLevelUpPresentation`]
+//!   instead of fabricating an empty/opening-looking sealed UI frame. The
+//!   sealed client UI protocol has no normal-offer kind, epoch or canonical card
+//!   key mapping and the host owns no visual/title/description catalog for the
+//!   ten level-2 identities; the bounded companion factory pairs the same-view
+//!   immutable presentation with the same-view validated
+//!   [`NormalCombatStatus`] in
+//!   [`NormalCombatPresentationError::UnsupportedNormalLevelUpPresentation`];
 //! - the fixture marker copies the actual
 //!   [`d2s_sim::projection::NormalStagedFixtureProjection`] fields
 //!   (`scenario`, `staged_fixture`, and `NormalFixtureOpening`), preserving
@@ -91,6 +102,10 @@ use d2s_sim::projection::UiProjectionScreen;
 use crate::host::{NormalController, NormalHostError};
 use crate::normal_projection::{
     NormalAnimationFacts, NormalProjectionError, frame_meta as capture_frame_meta,
+};
+pub use crate::normal_projection::{
+    NormalLevelUpCardFacts, NormalLevelUpOfferFacts, NormalLevelUpOfferPresentation,
+    capture_normal_level_up_offer,
 };
 use crate::normal_status::{NormalCombatStatus, NormalStatusError};
 
@@ -397,6 +412,14 @@ impl NormalController {
 pub enum NormalCombatPresentationError {
     Host(NormalHostError),
     Status(NormalStatusError),
+    /// Explicit typed unsupported client-UI presentation for a bounded Normal level-2
+    /// offer, paired with the immutable same-view offer presentation facts/metadata and
+    /// the validated [`NormalCombatStatus`] captured from that same view borrow. No frame
+    /// was published and authority is unchanged by publication.
+    UnsupportedNormalLevelUpPresentation {
+        presentation: Box<NormalLevelUpOfferPresentation>,
+        status: Box<NormalCombatStatus>,
+    },
 }
 
 impl fmt::Display for NormalCombatPresentationError {
@@ -407,6 +430,19 @@ impl fmt::Display for NormalCombatPresentationError {
                 f,
                 "bounded Normal presentation combat status failed: {error}"
             ),
+            Self::UnsupportedNormalLevelUpPresentation {
+                presentation,
+                status,
+            } => write!(
+                f,
+                "bounded Normal level-2 offer presentation is explicitly unsupported at tick {} (epoch {}, {} offered cards, skip remaining {}; status level {}, pending {}); no frame is fabricated or published",
+                presentation.tick().0,
+                presentation.offer().offer_epoch().get(),
+                presentation.offer().len(),
+                presentation.offer().skip_remaining(),
+                status.progress().level(),
+                status.progress().pending_level_ups()
+            ),
         }
     }
 }
@@ -416,6 +452,7 @@ impl std::error::Error for NormalCombatPresentationError {
         match self {
             Self::Host(error) => Some(error),
             Self::Status(error) => Some(error),
+            Self::UnsupportedNormalLevelUpPresentation { .. } => None,
         }
     }
 }
@@ -618,11 +655,26 @@ pub fn publish_normal_presentation_with_combat_status(
     // any publication call can change presentation history.
     let (captured, status) = {
         let view = controller.view();
-        let captured =
-            capture_presentation_facts(&view).map_err(NormalCombatPresentationError::Host)?;
+        // Capture the presentation attempt and bounded status from the exact same
+        // immutable authoritative borrow; a normal-offer unsupported presentation keeps
+        // its paired same-view status in the typed error below.
+        let captured = capture_presentation_facts(&view);
         let status =
             NormalCombatStatus::from_view(&view).map_err(NormalCombatPresentationError::Status)?;
-        (captured, status)
+        match captured {
+            Ok(captured) => (captured, status),
+            Err(NormalHostError::Projection(
+                NormalProjectionError::UnsupportedNormalLevelUpPresentation(presentation),
+            )) => {
+                return Err(
+                    NormalCombatPresentationError::UnsupportedNormalLevelUpPresentation {
+                        presentation,
+                        status: Box::new(status),
+                    },
+                );
+            }
+            Err(error) => return Err(NormalCombatPresentationError::Host(error)),
+        }
     };
     let presentation = publish_captured_presentation(controller, captured)
         .map_err(NormalCombatPresentationError::Host)?;
@@ -650,6 +702,15 @@ fn capture_presentation_facts(view: &GameView<'_>) -> Result<CapturedFacts, Norm
     });
     let ui_projection = view.ui_projection();
     let ui_revision = ui_projection.revision.get();
+    // Bounded Normal level-2 offer: capture the immutable offer facts from this same
+    // view borrow and fail publication explicitly typed (no sealed frame is fabricated
+    // because the client UI protocol has no normal-offer/card-identity mapping).
+    if let Some(offer) = capture_normal_level_up_offer(view).map_err(NormalHostError::Projection)? {
+        let presentation = NormalLevelUpOfferPresentation::new(meta, ui_revision, offer);
+        return Err(NormalHostError::Projection(
+            NormalProjectionError::UnsupportedNormalLevelUpPresentation(Box::new(presentation)),
+        ));
+    }
     let opening_offer = opening_offer_from_screen(&ui_projection.screen)?;
     Ok(CapturedFacts {
         meta,
@@ -751,6 +812,14 @@ fn opening_offer_from_screen(
         // list verbatim).
         LevelUpOffer::OpeningFirstPick | LevelUpOffer::UnsupportedNonOpeningLevelUp => {
             return Ok(NormalOpeningOfferFacts::UnsupportedNonOpeningLevelUp);
+        }
+        LevelUpOffer::NormalLevelUp => {
+            // A bounded Normal level-2 offer must have been reported as explicit
+            // typed unsupported presentation with its immutable facts above; it is
+            // never converted into opening or unsupported non-opening facts.
+            return Err(NormalHostError::MetaMismatch {
+                reason: "normal level-up offer is not an opening first-pick hand",
+            });
         }
     }
     let mut choices = Vec::with_capacity(level.offers.len());

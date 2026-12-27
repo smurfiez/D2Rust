@@ -40,7 +40,12 @@
 //!   the current authority revision and a modal screen match. A HUD is only
 //!   ready once an authoritative selected opening skill is known; an actual
 //!   matching opening hand is ready; an unsupported non-opening level-up offer
-//!   never is. The browser app adds the real GPU startup latch before
+//!   and the bounded normal level-2 offer never are. The bounded normal level-2
+//!   offer has no supported client UI projection yet (the sealed UI protocol
+//!   carries no immutable hand epoch/canonical card keys and the host refuses
+//!   to fabricate a LevelUp frame); it is surfaced as an explicit typed
+//!   unsupported/error path and never mapped to an opening first hand or an
+//!   invented card key. The browser app adds the real GPU startup latch before
 //!   reporting host readiness.
 //!
 //! Scope: this is the bounded Normal browser prototype, not full Act I, not a
@@ -456,6 +461,10 @@ pub enum NormalRuntimeError {
     },
     HeroDead,
     UnsupportedOpeningOffer,
+    /// The bounded Normal level-2 offer has no supported client UI
+    /// projection yet (the sealed UI protocol carries no immutable hand
+    /// epoch/canonical card keys); no card can be picked or skipped here.
+    UnsupportedNormalLevelUpOffer,
     ChoiceUnavailable {
         requested: usize,
         offered: usize,
@@ -514,6 +523,7 @@ impl NormalRuntimeError {
             Self::OpeningPickPending { .. } => "NORMAL_OPENING_PICK_PENDING",
             Self::HeroDead => "NORMAL_HERO_DEAD",
             Self::UnsupportedOpeningOffer => "NORMAL_UNSUPPORTED_OPENING_OFFER",
+            Self::UnsupportedNormalLevelUpOffer => "NORMAL_UNSUPPORTED_NORMAL_LEVEL_UP_OFFER",
             Self::ChoiceUnavailable { .. } => "NORMAL_CHOICE_UNAVAILABLE",
             Self::OpeningFactsMissing { .. } => "NORMAL_OPENING_FACTS_MISSING",
             Self::OpeningUiMismatch { .. } => "NORMAL_OPENING_UI_MISMATCH",
@@ -541,6 +551,7 @@ impl NormalRuntimeError {
                 | Self::OpeningPickPending { .. }
                 | Self::HeroDead
                 | Self::UnsupportedOpeningOffer
+                | Self::UnsupportedNormalLevelUpOffer
                 | Self::ChoiceUnavailable { .. }
                 | Self::OpeningFactsMissing { .. }
                 | Self::OpeningUiMismatch { .. }
@@ -634,6 +645,9 @@ impl std::fmt::Display for NormalRuntimeError {
             }
             Self::UnsupportedOpeningOffer => f.write_str(
                 "the displayed non-opening level-up offer is unsupported; no card can be granted",
+            ),
+            Self::UnsupportedNormalLevelUpOffer => f.write_str(
+                "the bounded normal level-2 offer has no supported client UI projection until a versioned immutable hand/card contract exists; no card can be picked or skipped",
             ),
             Self::ChoiceUnavailable { requested, offered } => write!(
                 f,
@@ -857,8 +871,15 @@ impl Default for InputState {
 pub(crate) enum AuthorityModal {
     Playing,
     Paused,
-    OpeningFirstPick { cards: Vec<(OpeningSkill, u8)> },
+    OpeningFirstPick {
+        cards: Vec<(OpeningSkill, u8)>,
+    },
     UnsupportedOpeningOffer,
+    /// The bounded Normal level-2 offer (immutable hand/epoch owned by
+    /// authority). The host cannot publish a client UI frame for it yet because
+    /// the sealed UI protocol cannot carry the offer kind/epoch/canonical card
+    /// keys; it is never interpreted as an opening first hand and never ready.
+    UnsupportedNormalLevelUpOffer,
 }
 
 #[derive(Clone, Debug)]
@@ -887,6 +908,7 @@ impl AuthoritySnapshot {
                 LevelUpOffer::UnsupportedNonOpeningLevelUp => {
                     AuthorityModal::UnsupportedOpeningOffer
                 }
+                LevelUpOffer::NormalLevelUp => AuthorityModal::UnsupportedNormalLevelUpOffer,
             },
         };
         Self {
@@ -1585,6 +1607,14 @@ impl NormalRuntime {
                     }
                     AuthorityModal::UnsupportedOpeningOffer => {
                         (LevelUpOffer::UnsupportedNonOpeningLevelUp, Vec::new())
+                    }
+                    // The bounded normal level-2 offer is explicitly unsupported
+                    // presentation: it is never mapped to an opening hand and
+                    // never accepts a row/index pick through the opening bridge.
+                    AuthorityModal::UnsupportedNormalLevelUpOffer => {
+                        return Err(
+                            self.input_error(NormalRuntimeError::UnsupportedNormalLevelUpOffer)
+                        );
                     }
                     _ => return Err(deferred(self)),
                 };
@@ -2666,7 +2696,10 @@ mod tests {
 
     impl DirectHarness {
         fn new() -> Self {
-            let mut runtime = NormalRuntime::new().expect("fresh Normal runtime");
+            Self::with_runtime(NormalRuntime::new().expect("fresh Normal runtime"))
+        }
+
+        fn with_runtime(mut runtime: NormalRuntime) -> Self {
             let source = runtime
                 .take_presentation_frame_source()
                 .expect("single presentation source");
@@ -2775,6 +2808,193 @@ mod tests {
 
     fn authority_snapshot(runtime: &NormalRuntime) -> AuthoritySnapshot {
         AuthoritySnapshot::capture(&runtime.session)
+    }
+
+    fn natural_normal_offer_spawns() -> Vec<StagedSpawnRequest> {
+        [
+            (1u32, 45, -6),
+            (2, 45, 6),
+            (3, 52, -3),
+            (4, 52, 3),
+            (5, 60, 0),
+        ]
+        .into_iter()
+        .map(|(id, x, y)| {
+            StagedSpawnRequest::new(
+                MonsterId::new(id),
+                MonsterKind::Fallen1,
+                WorldPosition::from_units(x, y).expect("bounded spawn"),
+                WorldFacing::WEST,
+            )
+        })
+        .collect()
+    }
+
+    fn normal_offer_authority_modal() -> AuthoritySnapshot {
+        let content = normal_static_content().expect("verified normal runtime bundle");
+        let session = NormalSession::new_staged(
+            NormalGameInit::fresh_start(
+                NORMAL_PROTOTYPE_SEED,
+                SessionId::new(NORMAL_SESSION_ID).expect("safe session id"),
+            ),
+            content.base_manifest(),
+            content.opening_manifest(),
+            content.encounter_manifest(),
+            NormalStagedFixture::pinned_opening(
+                OpeningSkill::FireBolt,
+                natural_normal_offer_spawns(),
+            ),
+        )
+        .expect("five-Fallen staged Normal session");
+        let mut session = session;
+        for _ in 0..220 {
+            match session.advance_window(0.2) {
+                Ok(_) => {}
+                Err(NormalSessionError::Presentation(error))
+                    if matches!(
+                        error.as_ref(),
+                        NormalHostError::Projection(
+                            d2s_host::NormalProjectionError::UnsupportedNormalLevelUpPresentation(
+                                _
+                            )
+                        )
+                    ) =>
+                {
+                    break;
+                }
+                Err(other) => panic!("unexpected error before normal level-2 offer: {other:?}"),
+            }
+        }
+        assert_eq!(session.view().tick().get(), 103);
+        let authority = AuthoritySnapshot::capture(&session);
+        assert_eq!(
+            authority.modal,
+            AuthorityModal::UnsupportedNormalLevelUpOffer
+        );
+        assert_eq!(authority.state_name, "level_up_normal");
+        authority
+    }
+
+    #[test]
+    fn normal_level_two_offer_modal_is_explicit_and_never_ready_or_an_opening_hand() {
+        let authority = normal_offer_authority_modal();
+        let level_screen = UiScreenSemanticView::LevelUp { offers: Vec::new() };
+        assert!(!authority.matches_semantic(&level_screen));
+        assert!(!semantic_supports_ready(&level_screen, None, &authority));
+        assert!(!semantic_supports_ready(
+            &level_screen,
+            Some(&NormalOpeningOfferFacts::UnsupportedNonOpeningLevelUp),
+            &authority
+        ));
+        assert!(!semantic_supports_ready(
+            &level_screen,
+            Some(&NormalOpeningOfferFacts::NotDisplayed),
+            &authority
+        ));
+        let hud = UiScreenSemanticView::Hud(d2s_bevy::HudUiView {
+            life: 80,
+            max_life: 80,
+            mana: 35,
+            max_mana: 35,
+            level: 2,
+            experience: 5,
+            experience_to_next: 9,
+            gold: 0,
+            kills: 5,
+            elapsed_ticks: 103,
+        });
+        assert!(!semantic_supports_ready(&hud, None, &authority));
+
+        // The bounded normal offer input rejection is an explicit typed
+        // non-fatal diagnostic, never the legacy unsupported-opening reason.
+        let error = NormalRuntimeError::UnsupportedNormalLevelUpOffer;
+        assert_eq!(error.code(), "NORMAL_UNSUPPORTED_NORMAL_LEVEL_UP_OFFER");
+        assert_ne!(
+            error.code(),
+            NormalRuntimeError::UnsupportedOpeningOffer.code()
+        );
+        assert_ne!(
+            NormalRuntimeError::UnsupportedOpeningOffer,
+            NormalRuntimeError::UnsupportedNormalLevelUpOffer
+        );
+        assert!(error.is_non_fatal_input());
+        assert!(error.to_string().contains("normal level-2 offer"));
+        assert!(
+            NormalRuntimeError::UnsupportedOpeningOffer
+                .to_string()
+                .contains("non-opening level-up offer")
+        );
+    }
+
+    #[test]
+    fn normal_level_two_offer_window_fails_explicitly_without_publishing_or_ready_claim() {
+        let mut runtime =
+            NormalRuntime::new_with_fixture_for_test(NormalStagedFixture::pinned_opening(
+                OpeningSkill::FireBolt,
+                natural_normal_offer_spawns(),
+            ))
+            .expect("five-Fallen browser runtime fixture");
+        let source = runtime
+            .take_presentation_frame_source()
+            .expect("single presentation source");
+        let motion = runtime.motion_source();
+        let mut h = DirectHarness {
+            runtime,
+            source,
+            motion,
+            live: ClassicLiveRuntimeStatus::default(),
+        };
+        h.advance(0.0).expect("tick 0 window publishes");
+        assert_eq!(h.runtime.session_play_state_name(), "playing");
+        let mut error = None;
+        for _ in 0..220 {
+            match h.advance(0.2) {
+                Ok(_) => {}
+                Err(actual) => {
+                    error = Some(actual);
+                    break;
+                }
+            }
+        }
+        let error = error.expect("bounded normal offer presentation is explicitly unsupported");
+        match &error {
+            NormalRuntimeError::Session(NormalSessionError::Presentation(host)) => {
+                assert!(matches!(
+                    host.as_ref(),
+                    NormalHostError::Projection(
+                        d2s_host::NormalProjectionError::UnsupportedNormalLevelUpPresentation(_)
+                    )
+                ));
+            }
+            other => panic!("unexpected normal offer window error {other:?}"),
+        }
+        assert!(matches!(
+            h.runtime.fatal_error(),
+            Some(NormalRuntimeError::Session(
+                NormalSessionError::Presentation(_)
+            ))
+        ));
+        let model = h.runtime.ui_model(&h.live);
+        assert!(!model.ready);
+        assert_eq!(model.error_code, Some("NORMAL_SESSION_ERROR"));
+        assert!(model.hud_text.contains("NORMAL_SESSION_ERROR"));
+        assert!(model.hud_text.contains("normal level-2 offer presentation"));
+        assert_eq!(h.runtime.session_play_state_name(), "level_up_normal");
+        assert_eq!(
+            authority_snapshot(&h.runtime).modal,
+            AuthorityModal::UnsupportedNormalLevelUpOffer
+        );
+        // The last accepted frame remains the playing HUD; no LevelUp screen or
+        // fabricated normal hand was ever published/accepted.
+        let last_ui = h
+            .runtime
+            .adapter_status()
+            .last_ui
+            .expect("last accepted UI remains the playing HUD");
+        assert!(matches!(
+            last_ui.semantic,
+            Some(UiScreenSemanticView::Hud(_))
+        ));
     }
 
     #[test]

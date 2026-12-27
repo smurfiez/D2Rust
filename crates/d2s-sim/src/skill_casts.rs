@@ -1,5 +1,13 @@
 //! Source-backed Sorceress opening-skill targeting, cooldowns and cast spawning.
 //!
+//! # Bounded skill ranks
+//!
+//! [`SkillCastState`] stores explicit bounded ranks (`0` unknown, `1`, `2`) separately from the
+//! character experience level, while serialized schema v2 keeps a validated legacy `known`
+//! mirror and migrates v1 `known` maps deterministically to rank 1. The only supported rank-2
+//! effect is the held Fire Bolt / Ice Bolt level-2 card (exact catalog damage/recharge, existing
+//! cooldown preserved); Charged Bolt's seventh-root recharge stays explicitly unsupported.
+//!
 //! # Evidence
 //!
 //! Pinned build `20261224.1` (`b9cdbd537`), read-only modules
@@ -112,11 +120,11 @@ use d2s_content::{
     SimulationStream, SkillTree, SorceressOpeningContent, TargetRangeComparison,
 };
 use d2s_model::geometry::{GeometryError, Turn, WorldCoord, WorldPoint, turn_from_vector};
-use serde::de::Error as DeError;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::cooldown::{Cooldown, CooldownError};
 use crate::ids::{FoeId, MAX_SAFE_INTEGER, TIME_UNITS_PER_SECOND, TIME_UNITS_PER_TICK};
+use crate::normal_upgrades::{CardEffect, RechargeEffect, UpgradeSkillId, level_two_pool};
 use crate::projectiles::{
     CHARGED_BOLT_FAN_HALF_TURN, CHARGED_BOLT_JITTER, CHARGED_BOLT_JITTER_RESET_UNITS,
     CHARGED_BOLT_PIERCE_COUNT, CHARGED_BOLT_VEER_HALF_TURN, FIRE_BOLT_CHILL_UNITS,
@@ -137,7 +145,15 @@ pub const NORMAL_CAST_SHARE: u32 = 1;
 pub const NORMAL_MANA_COST: u32 = 0;
 
 /// Schema version of the serialized [`SkillCastState`] snapshot.
-pub const SKILL_CAST_SCHEMA_VERSION: u32 = 1;
+///
+/// Version 2 adds explicit bounded skill ranks while keeping the legacy `known` mirror so a
+/// reader can verify legacy maps; version 1 snapshots migrate deterministically (known -> rank
+/// 1, unknown -> rank 0). Higher/unknown ranks fail typed, never silently clamp.
+///
+/// Rank 2 is supported only for the held Fire Bolt / Ice Bolt level-2 upgrade (exact catalog
+/// damage/recharge; existing cooldown preserved). Charged Bolt's level-2 seventh-root recharge
+/// is not an exact integer time-unit value and stays explicitly unsupported.
+pub const SKILL_CAST_SCHEMA_VERSION: u32 = 2;
 
 /// Full turn positions (matches `d2s_model::geometry::TURN_FULL`).
 const TURN_FULL: i64 = 65_536;
@@ -350,6 +366,14 @@ pub enum SkillCastError {
     Schema { expected: u32, found: u32 },
     /// Serialized snapshot violated an invariant.
     InvalidSnapshot(String),
+    /// Skill rank outside the bounded `{1, 2}` domain.
+    InvalidSkillRank(u8),
+    /// A skill rank/cast rule outside the supported bounded ranks.
+    UnsupportedSkillRank { kind: SkillKind, rank: u8 },
+    /// An upgrade was requested for a skill that is not currently known.
+    SkillNotKnown { kind: SkillKind },
+    /// The bounded level-two upgrade only applies while the held skill is at level 1.
+    SkillRankNotLevelOne { kind: SkillKind, found: u8 },
 }
 
 impl fmt::Display for SkillCastError {
@@ -379,6 +403,23 @@ impl fmt::Display for SkillCastError {
             SkillCastError::InvalidSnapshot(detail) => {
                 write!(f, "invalid skill cast snapshot: {detail}")
             }
+            SkillCastError::InvalidSkillRank(rank) => {
+                write!(
+                    f,
+                    "unsupported skill rank {rank}; expected bounded rank 1 or 2"
+                )
+            }
+            SkillCastError::UnsupportedSkillRank { kind, rank } => write!(
+                f,
+                "skill {kind:?} rank {rank} is outside the supported bounded level-two upgrade rule"
+            ),
+            SkillCastError::SkillNotKnown { kind } => {
+                write!(f, "skill {kind:?} is not known")
+            }
+            SkillCastError::SkillRankNotLevelOne { kind, found } => write!(
+                f,
+                "skill {kind:?} is at rank {found}; the bounded upgrade requires level-one rank"
+            ),
         }
     }
 }
@@ -648,6 +689,31 @@ pub fn cast_eligible_nearest(
     }))
 }
 
+/// Bounded skill rank (`1` or `2`; unknown is represented by `Option::None` on the state).
+///
+/// This is distinct from the player character's experience level: an upgrade changes only the
+/// held skill's rank/effect, never the character level, XP, maximum life or pending count.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SkillRank(u8);
+
+impl SkillRank {
+    pub const LEVEL_ONE: SkillRank = SkillRank(1);
+    pub const LEVEL_TWO: SkillRank = SkillRank(2);
+
+    /// Construct a bounded supported rank; 0, 3+ and all other values fail typed.
+    pub fn try_new(raw: u8) -> Result<SkillRank, SkillCastError> {
+        match raw {
+            1 => Ok(SkillRank::LEVEL_ONE),
+            2 => Ok(SkillRank::LEVEL_TWO),
+            other => Err(SkillCastError::InvalidSkillRank(other)),
+        }
+    }
+
+    pub const fn get(self) -> u8 {
+        self.0
+    }
+}
+
 /// Build values for one opening skill, converted from its verified content
 /// record. Fields are private; only [`SkillRules`] constructors create them.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -842,6 +908,91 @@ impl SkillRules {
 
     pub fn skill(&self, kind: SkillKind) -> &SkillRule {
         &self.skills[kind.index()]
+    }
+
+    /// Effective cast rule for a held skill at its bounded rank.
+    ///
+    /// Rank 1 is exactly the verified opening-manifest rule. Rank 2 is derived from the published
+    /// `normal_upgrades` catalog/effect evidence (Fire Bolt: damage 25, recharge 23_460 units;
+    /// Ice Bolt: damage 21, recharge 33_480 units, pierce 1) while keeping every other field
+    /// verified equal to the level-1 rule. Charged Bolt's level-2 recharge is a seventh-root
+    /// source expression with no exact integral time-unit value, so rank 2 fails typed instead of
+    /// guessing a truncation; ranks outside `{1,2}` also fail typed.
+    pub fn rule_for_rank(
+        &self,
+        kind: SkillKind,
+        rank: SkillRank,
+    ) -> Result<SkillRule, SkillCastError> {
+        let base = self.skill(kind);
+        match rank.get() {
+            1 => Ok(base.clone()),
+            2 => {
+                let upgrade = match kind {
+                    SkillKind::FireBolt => UpgradeSkillId::FireBolt,
+                    SkillKind::IceBolt => UpgradeSkillId::IceBolt,
+                    SkillKind::ChargedBolt => {
+                        return Err(SkillCastError::UnsupportedSkillRank { kind, rank: 2 });
+                    }
+                };
+                let opener = match kind {
+                    SkillKind::FireBolt => crate::opening::OpeningSkill::FireBolt,
+                    SkillKind::IceBolt => crate::opening::OpeningSkill::IceBolt,
+                    SkillKind::ChargedBolt => unreachable!("handled above"),
+                };
+                let Some(card) = level_two_pool(opener)
+                    .iter()
+                    .find(|card| card.key == crate::normal_upgrades::CardKey::Skill(upgrade))
+                else {
+                    return Err(SkillCastError::UnsupportedContent {
+                        detail: format!("published catalog has no rank-two {kind:?} card"),
+                    });
+                };
+                let effect = match card.effect {
+                    CardEffect::ProjectileSkill(effect) => effect,
+                    _ => {
+                        return Err(SkillCastError::UnsupportedContent {
+                            detail: format!(
+                                "published rank-two {kind:?} card is not a projectile effect"
+                            ),
+                        });
+                    }
+                };
+                let recharge_units = match effect.recharge {
+                    RechargeEffect::ExactUnits(units) => units,
+                    RechargeEffect::UnsupportedExactFormula(_) => {
+                        return Err(SkillCastError::UnsupportedSkillRank { kind, rank: 2 });
+                    }
+                };
+                let radius =
+                    WorldCoord::from_units(i32::try_from(effect.radius_units).map_err(|_| {
+                        SkillCastError::Bounds {
+                            field: "rank_two_radius_units",
+                            detail: "rank-two radius does not fit i32".to_owned(),
+                        }
+                    })?)
+                    .map_err(SkillCastError::Math)?;
+                if effect.projectile_count != base.projectile_count
+                    || effect.pierce_count != base.pierce_count
+                    || effect.chill_units != base.chill_units
+                    || effect.lifetime_units != base.lifetime_units
+                    || radius != base.radius
+                    || effect.speed_units_per_second != base.speed_units_per_second
+                    || effect.fan_half_angle_radians.is_some()
+                {
+                    return Err(SkillCastError::UnsupportedContent {
+                        detail: format!(
+                            "published rank-two {kind:?} effect differs from the verified level-one non-damage/non-recharge rule fields"
+                        ),
+                    });
+                }
+                let mut rule = base.clone();
+                rule.damage = effect.damage_per_projectile;
+                rule.recharge_units = recharge_units;
+                validate_rule_invariants(&rule)?;
+                Ok(rule)
+            }
+            other => Err(SkillCastError::UnsupportedSkillRank { kind, rank: other }),
+        }
     }
 
     pub fn fire_bolt(&self) -> &SkillRule {
@@ -1181,46 +1332,110 @@ fn validate_rule_invariants(rule: &SkillRule) -> Result<(), SkillCastError> {
     Ok(())
 }
 
-/// Per-skill cooldown/known state for the three opening skills.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Per-skill bounded rank/cooldown state for the three opening skills.
+///
+/// Internally stores explicit ranks (`0` = unknown, `1` = level one, `2` = level two); the
+/// legacy serialized `known` boolean map is kept as a validated compatibility mirror in schema
+/// version 2 and migrated deterministically from version 1 (known -> rank 1). Rank 2 is
+/// supported only for Fire Bolt and Ice Bolt; Charged Bolt rank 2 and all ranks outside `{1,2}`
+/// fail typed.
+#[derive(Clone, Debug)]
 pub struct SkillCastState {
-    known: [bool; 3],
+    ranks: [u8; 3],
     cooldowns: [Cooldown; 3],
+    /// Non-serialized decode provenance: true only when this state was read from a legacy
+    /// schema-1 `known` map and migrated to rank 1 in memory. Used by the enclosing Normal
+    /// world save validator so an outer current schema (v3) can reject a mixed legacy nested
+    /// skill record instead of silently downgrading rank 2. Never serialized and excluded from
+    /// semantic equality.
+    legacy_v1_source: bool,
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawSkillCastState {
-    schema_version: u32,
-    known: [bool; 3],
-    cooldowns: [Cooldown; 3],
+impl PartialEq for SkillCastState {
+    fn eq(&self, other: &Self) -> bool {
+        self.ranks == other.ranks && self.cooldowns == other.cooldowns
+    }
+}
+
+impl Eq for SkillCastState {}
+
+fn rank_to_known(ranks: [u8; 3]) -> [bool; 3] {
+    [ranks[0] != 0, ranks[1] != 0, ranks[2] != 0]
 }
 
 impl SkillCastState {
-    /// Fresh state with exactly the three ordinary opening skills known and
-    /// ready cooldowns.
+    /// Fresh state with exactly the three ordinary opening skills known at rank 1 and ready
+    /// cooldowns.
     pub const fn opening_three() -> Self {
         Self {
-            known: [true, true, true],
+            ranks: [1, 1, 1],
             cooldowns: [Cooldown::ZERO, Cooldown::ZERO, Cooldown::ZERO],
+            legacy_v1_source: false,
         }
     }
 
-    /// Fresh state with an explicit known mask in canonical
-    /// Fire Bolt / Charged Bolt / Ice Bolt order and ready cooldowns.
+    /// Fresh state with an explicit known mask in canonical Fire Bolt / Charged Bolt / Ice Bolt
+    /// order. Known entries start at rank 1 and ready cooldowns.
     pub const fn new(known: [bool; 3]) -> Self {
         Self {
-            known,
+            ranks: [
+                if known[0] { 1 } else { 0 },
+                if known[1] { 1 } else { 0 },
+                if known[2] { 1 } else { 0 },
+            ],
             cooldowns: [Cooldown::ZERO, Cooldown::ZERO, Cooldown::ZERO],
+            legacy_v1_source: false,
         }
     }
 
     pub const fn is_known(&self, kind: SkillKind) -> bool {
-        self.known[kind.index()]
+        self.ranks[kind.index()] != 0
     }
 
+    /// Bounded rank of `kind`, or `None` when the skill is unknown. Never conflates skill rank
+    /// with character experience level.
+    pub const fn rank_of_skill(&self, kind: SkillKind) -> Option<SkillRank> {
+        match self.ranks[kind.index()] {
+            1 => Some(SkillRank::LEVEL_ONE),
+            2 => Some(SkillRank::LEVEL_TWO),
+            _ => None,
+        }
+    }
+
+    /// Legacy compatibility helper: known toggles rank 0 <-> rank 1 while preserving cooldowns.
+    /// It never turns an existing rank-2 skill back into rank 1.
     pub fn set_known(&mut self, kind: SkillKind, known: bool) {
-        self.known[kind.index()] = known;
+        let index = kind.index();
+        if known {
+            if self.ranks[index] == 0 {
+                self.ranks[index] = 1;
+            }
+        } else {
+            self.ranks[index] = 0;
+        }
+    }
+
+    /// Apply the single bounded level-two rank upgrade: held Fire/Ice skill at rank 1 becomes
+    /// rank 2. The existing cooldown value is preserved exactly (source `applyChoice` preserves
+    /// the held skill's cooldown; no reset/clamp/refund). Unknown/rank-2/other-rank/Charged
+    /// requests fail typed before mutation.
+    pub fn upgrade_level_one_to_two(
+        &mut self,
+        kind: SkillKind,
+    ) -> Result<SkillRank, SkillCastError> {
+        let index = kind.index();
+        match self.ranks[index] {
+            1 => {
+                if !matches!(kind, SkillKind::FireBolt | SkillKind::IceBolt) {
+                    return Err(SkillCastError::UnsupportedSkillRank { kind, rank: 2 });
+                }
+                self.ranks[index] = 2;
+                Ok(SkillRank::LEVEL_TWO)
+            }
+            2 => Err(SkillCastError::SkillRankNotLevelOne { kind, found: 2 }),
+            0 => Err(SkillCastError::SkillNotKnown { kind }),
+            other => Err(SkillCastError::InvalidSkillRank(other)),
+        }
     }
 
     pub const fn cooldown(&self, kind: SkillKind) -> Cooldown {
@@ -1231,8 +1446,20 @@ impl SkillCastState {
         self.cooldowns
     }
 
-    /// Validate persisted bounds (cooldown values are checked by their own
-    /// deserializer; this exposes the typed save-integrity entry point).
+    /// Validate persisted bounds: cooldown values within the bounded range, ranks within
+    /// `{0,1,2}`, and rank 2 only for the supported Fire/Ice bolts.
+    /// Whether this state was decoded from a legacy schema-1 nested skill record. Used by the
+    /// enclosing save loader to reject a current-outer-schema mixed record.
+    pub(crate) const fn decoded_from_legacy_v1(&self) -> bool {
+        self.legacy_v1_source
+    }
+
+    /// Normalize an explicitly migrated legacy payload to the current schema representation
+    /// (only meaningful for outer legacy migration paths); emitted records are always v2.
+    pub(crate) fn normalize_to_current_schema(&mut self) {
+        self.legacy_v1_source = false;
+    }
+
     pub fn validate_saved(&self) -> Result<(), SkillCastError> {
         for (idx, cooldown) in self.cooldowns.iter().enumerate() {
             if cooldown.remaining_units() < crate::cooldown::MIN_COOLDOWN_UNITS
@@ -1243,8 +1470,28 @@ impl SkillCastState {
                 )));
             }
         }
+        for (ranks_index, kind) in SkillKind::ALL.iter().enumerate() {
+            let rank = self.ranks[ranks_index];
+            if rank > 2 {
+                return Err(SkillCastError::InvalidSkillRank(rank));
+            }
+            if rank == 2 && *kind == SkillKind::ChargedBolt {
+                return Err(SkillCastError::UnsupportedSkillRank {
+                    kind: *kind,
+                    rank: 2,
+                });
+            }
+        }
         Ok(())
     }
+}
+
+#[derive(Serialize)]
+struct RawSkillCastState {
+    schema_version: u32,
+    known: [bool; 3],
+    ranks: [u8; 3],
+    cooldowns: [Cooldown; 3],
 }
 
 impl Serialize for SkillCastState {
@@ -1256,7 +1503,8 @@ impl Serialize for SkillCastState {
             .map_err(<S::Error as serde::ser::Error>::custom)?;
         RawSkillCastState {
             schema_version: SKILL_CAST_SCHEMA_VERSION,
-            known: self.known,
+            known: rank_to_known(self.ranks),
+            ranks: self.ranks,
             cooldowns: self.cooldowns,
         }
         .serialize(serializer)
@@ -1268,17 +1516,110 @@ impl<'de> Deserialize<'de> for SkillCastState {
     where
         D: Deserializer<'de>,
     {
-        let raw = RawSkillCastState::deserialize(deserializer)?;
-        if raw.schema_version != SKILL_CAST_SCHEMA_VERSION {
-            return Err(D::Error::custom(SkillCastError::Schema {
-                expected: SKILL_CAST_SCHEMA_VERSION,
-                found: raw.schema_version,
-            }));
+        struct StateVisitor;
+        const FIELDS: &[&str] = &["schema_version", "known", "ranks", "cooldowns"];
+        impl<'de> serde::de::Visitor<'de> for StateVisitor {
+            type Value = SkillCastState;
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a strict skill-cast state object")
+            }
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut schema_version: Option<u32> = None;
+                let mut known: Option<[bool; 3]> = None;
+                let mut ranks: Option<[u8; 3]> = None;
+                let mut cooldowns: Option<[Cooldown; 3]> = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "schema_version" => {
+                            if schema_version.is_some() {
+                                return Err(serde::de::Error::duplicate_field("schema_version"));
+                            }
+                            schema_version = Some(map.next_value()?);
+                        }
+                        "known" => {
+                            if known.is_some() {
+                                return Err(serde::de::Error::duplicate_field("known"));
+                            }
+                            known = Some(map.next_value()?);
+                        }
+                        "ranks" => {
+                            if ranks.is_some() {
+                                return Err(serde::de::Error::duplicate_field("ranks"));
+                            }
+                            ranks = Some(map.next_value()?);
+                        }
+                        "cooldowns" => {
+                            if cooldowns.is_some() {
+                                return Err(serde::de::Error::duplicate_field("cooldowns"));
+                            }
+                            cooldowns = Some(map.next_value()?);
+                        }
+                        other => {
+                            return Err(serde::de::Error::unknown_field(other, FIELDS));
+                        }
+                    }
+                }
+                let schema_version = schema_version
+                    .ok_or_else(|| serde::de::Error::missing_field("schema_version"))?;
+                let cooldowns =
+                    cooldowns.ok_or_else(|| serde::de::Error::missing_field("cooldowns"))?;
+                let ranks = match schema_version {
+                    1 => {
+                        if ranks.is_some() {
+                            return Err(serde::de::Error::custom(SkillCastError::Schema {
+                                expected: 1,
+                                found: 2,
+                            }));
+                        }
+                        let known =
+                            known.ok_or_else(|| serde::de::Error::missing_field("known"))?;
+                        [
+                            if known[0] { 1 } else { 0 },
+                            if known[1] { 1 } else { 0 },
+                            if known[2] { 1 } else { 0 },
+                        ]
+                    }
+                    2 => {
+                        let ranks =
+                            ranks.ok_or_else(|| serde::de::Error::missing_field("ranks"))?;
+                        let known =
+                            known.ok_or_else(|| serde::de::Error::missing_field("known"))?;
+                        for (index, rank) in ranks.iter().enumerate() {
+                            if *rank > 2 {
+                                return Err(serde::de::Error::custom(
+                                    SkillCastError::InvalidSkillRank(*rank),
+                                ));
+                            }
+                            if known[index] != (*rank != 0) {
+                                return Err(serde::de::Error::custom(
+                                    SkillCastError::InvalidSnapshot(format!(
+                                        "skill {index} known mirror disagrees with rank {rank}"
+                                    )),
+                                ));
+                            }
+                        }
+                        ranks
+                    }
+                    other => {
+                        return Err(serde::de::Error::custom(SkillCastError::Schema {
+                            expected: SKILL_CAST_SCHEMA_VERSION,
+                            found: other,
+                        }));
+                    }
+                };
+                let state = SkillCastState {
+                    ranks,
+                    cooldowns,
+                    legacy_v1_source: schema_version == 1,
+                };
+                state.validate_saved().map_err(serde::de::Error::custom)?;
+                Ok(state)
+            }
         }
-        Ok(SkillCastState {
-            known: raw.known,
-            cooldowns: raw.cooldowns,
-        })
+        deserializer.deserialize_map(StateVisitor)
     }
 }
 
@@ -1341,10 +1682,15 @@ fn step_skill_casts_inner(
     let mut created = Vec::new();
     for kind in SkillKind::ALL {
         let index = kind.index();
-        if !state.known[index] {
+        if !state.is_known(kind) {
             continue;
         }
-        let rule = rules.skill(kind);
+        let Some(rank) = state.rank_of_skill(kind) else {
+            return Err(SkillCastError::InvalidSnapshot(format!(
+                "known skill {kind:?} has no valid bounded rank"
+            )));
+        };
+        let rule = rules.rule_for_rank(kind, rank)?;
         let after = state.cooldowns[index].decrement_for_tick(TIME_UNITS_PER_TICK)?;
         if after > 0 {
             continue;

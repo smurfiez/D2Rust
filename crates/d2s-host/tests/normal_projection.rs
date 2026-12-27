@@ -1566,9 +1566,9 @@ fn wrong_mode_and_unavailable_inputs_are_denied_typed() {
     let error = NormalController::load_normal_save(synthetic_bundle, base, opening).unwrap_err();
     assert_eq!(
         error,
-        NormalHostError::Save(sim::SaveError::InvalidPayload {
+        NormalHostError::Save(Box::new(sim::SaveError::InvalidPayload {
             reason: "normal save loader requires a normal save payload"
-        })
+        }))
     );
     // Rejected load did not mutate the synthetic controller.
     assert_same_save(&synthetic.export_save().unwrap(), &synthetic_before);
@@ -1599,7 +1599,7 @@ fn wrong_mode_and_unavailable_inputs_are_denied_typed() {
         NormalController::new(NormalGameInit::fresh_start(1, session(42)), base, base).unwrap_err();
     assert!(matches!(
         error,
-        NormalHostError::Init(sim::GameInitError::Content(_))
+        NormalHostError::Init(ref inner) if matches!(inner.as_ref(), sim::GameInitError::Content(_))
     ));
     let error = NormalController::new(
         NormalGameInit::fresh_start(1, session(42)),
@@ -1609,7 +1609,7 @@ fn wrong_mode_and_unavailable_inputs_are_denied_typed() {
     .unwrap_err();
     assert!(matches!(
         error,
-        NormalHostError::Init(sim::GameInitError::Content(_))
+        NormalHostError::Init(ref inner) if matches!(inner.as_ref(), sim::GameInitError::Content(_))
     ));
 
     // Movement command wrongly addressed to a synthetic controller still
@@ -2039,18 +2039,18 @@ fn save_bundle_requires_publication_and_rejects_incompatible_checkpoints() {
     broken_entity_pair.projection.presentation[0].position = api::Position::from_raw(7, 0);
     assert_eq!(
         NormalSaveBundle::new(level_save.clone(), broken_entity_pair).unwrap_err(),
-        NormalHostError::Resume(api::PresentationResumeError::Mismatch {
+        NormalHostError::Resume(Box::new(api::PresentationResumeError::Mismatch {
             reason: "projection presentation entities do not match publisher entities"
-        })
+        }))
     );
     // Paired validation failure: high-water mark disagrees with tombstones.
     let mut broken_highwater_pair = level_pair.clone();
     broken_highwater_pair.projection.next_slot = 2;
     assert_eq!(
         NormalSaveBundle::new(level_save.clone(), broken_highwater_pair).unwrap_err(),
-        NormalHostError::Resume(api::PresentationResumeError::Mismatch {
+        NormalHostError::Resume(Box::new(api::PresentationResumeError::Mismatch {
             reason: "projection slot high-water mark does not match publisher tombstone ledger"
-        })
+        }))
     );
 
     // Equal revision but different UI screen: header metadata alone passes, so
@@ -3274,9 +3274,9 @@ fn staged_normal_world_actor_frames_retract_dead_actor_and_preserve_tombstone() 
     .unwrap_err();
     assert_eq!(
         load_error,
-        NormalHostError::Save(sim::SaveError::InvalidPayload {
+        NormalHostError::Save(Box::new(sim::SaveError::InvalidPayload {
             reason: "normal world save requires load_normal_staged_save with the verified encounter manifest"
-        })
+        }))
     );
 
     // Forced keyframe never reuses the retired slot and still carries only hero.

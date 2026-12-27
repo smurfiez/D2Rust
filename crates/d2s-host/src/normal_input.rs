@@ -56,6 +56,18 @@
 //! any non-opening/unsupported level-up offer or absent offer is rejected
 //! locally as an explicit typed reason with no grant.
 //!
+//! Bounded Normal level-2 offer selection is a stricter typed path: a pick
+//! carries the displayed immutable offer epoch, zero-based index and expected
+//! canonical card key (`PickNormalLevelUpCard`), and a skip carries the expected
+//! immutable epoch (`SkipNormalLevelUp`). Both actions require an explicit
+//! displayed UI revision (the optional revision shortcut is refused typed).
+//! The bridge validates the expectation read-only against the same current
+//! authority view (`validate_normal_offer_pick` / immutable hand + runtime skip
+//! counters) immediately before canonical admission and then emits only the
+//! canonical `PickCard { index }` / `SkipCards` command. Opening-skill picks are
+//! refused for a normal hand; the explicit unsupported non-opening legacy state
+//! and unsupported card applications remain typed rejections with no mutation.
+//!
 //! Selected-skill casting scope: the canonical command surface currently has
 //! no cast/target payload (`ClientCommand` contains only card and movement
 //! commands), and the bounded Normal combat world auto-casts its one selected
@@ -82,6 +94,7 @@ use std::fmt;
 
 use d2s_sim::game::{GameModeKind, LevelUpOffer, PlayState};
 use d2s_sim::movement::{MoveIntent, MovementError};
+use d2s_sim::normal_offers::{NormalOfferError, OfferCardKey, OfferEpoch};
 use d2s_sim::opening::OpeningSkill;
 use d2s_sim::projection::{UiRevision, WorldPosition};
 use d2s_sim::skill_casts::SkillKind;
@@ -182,6 +195,20 @@ pub enum NormalCommandAction {
     Move(NormalMoveInput),
     /// Select the card for `skill` from the currently displayed opening offer.
     PickOpeningCard { skill: OpeningSkill },
+    /// Choose one card from the currently displayed bounded Normal level-2 offer by its
+    /// exact immutable offer epoch, zero-based offered index and expected canonical card
+    /// key. Read-only authority validation binds all three to the immutable hand (and the
+    /// card's supported application) before a canonical `PickCard { index }` is produced;
+    /// no name, position or spatial-slot lookup is performed.
+    PickNormalLevelUpCard {
+        expected_offer_epoch: OfferEpoch,
+        index: u8,
+        expected_card_key: OfferCardKey,
+    },
+    /// Skip the currently displayed bounded Normal level-2 offer. The expected epoch must
+    /// match the immutable hand; skip availability comes from the authoritative per-run
+    /// offer runtime, never a host-owned default.
+    SkipNormalLevelUp { expected_offer_epoch: OfferEpoch },
     /// Request a targeted cast of a known selected opening skill at a logical
     /// world position. Currently validated and refused typed because the
     /// canonical command surface has no cast/target payload; see module docs.
@@ -250,6 +277,18 @@ pub enum NormalInputRejectReason {
     /// The displayed offer is the explicit unsupported non-opening level-up
     /// state; no card may be picked or granted.
     UnsupportedNonOpeningOffer,
+    /// A bounded Normal level-2 offer selection/skip failed read-only authority
+    /// validation; carries the exact typed authority reason (stale epoch, wrong
+    /// canonical card key, out-of-range index, unsupported card application, no active
+    /// normal hand, incoherent hand/runtime or exhausted skip counter).
+    NormalOfferRejected { reason: NormalOfferError },
+    /// An opening-only `PickOpeningCard { skill }` action was requested while a bounded
+    /// Normal level-2 offer is displayed; the immutable hand requires the exact offer
+    /// epoch, index and canonical card key via `PickNormalLevelUpCard`.
+    NormalLevelUpRequiresEpochAndCardKey,
+    /// A bounded Normal level-up pick or skip omitted the displayed UI revision. The host
+    /// bridge never admits a normal hand selection without the exact displayed revision.
+    NormalOfferRequiresUiRevision,
     /// Requested opening skill is not one of the actually displayed cards.
     CardNotOffered {
         requested: OpeningSkill,
@@ -286,6 +325,15 @@ impl fmt::Display for NormalInputRejectReason {
             }
             Self::UnsupportedNonOpeningOffer => f.write_str(
                 "non-opening level-up offers are explicitly unsupported; no card can be granted",
+            ),
+            Self::NormalOfferRejected { reason } => {
+                write!(f, "normal level-up offer rejected: {reason}")
+            }
+            Self::NormalLevelUpRequiresEpochAndCardKey => f.write_str(
+                "a bounded Normal level-2 offer requires PickNormalLevelUpCard { expected_offer_epoch, index, expected_card_key }; an opening skill pick cannot select it",
+            ),
+            Self::NormalOfferRequiresUiRevision => f.write_str(
+                "a bounded Normal level-2 offer pick or skip requires an explicit displayed UI revision",
             ),
             Self::CardNotOffered { requested, offered } => write!(
                 f,
@@ -356,8 +404,10 @@ pub enum NormalInputError {
     /// Controller admission rejected the complete cohort atomically. The
     /// pending queue is retained and the controller was not mutated.
     AdmissionRejected(CommandRejection),
-    /// Host pause/resume transition failed atomically.
-    TransitionRejected(SimError),
+    /// Host pause/resume transition failed atomically. Boxed only as an
+    /// in-memory error payload so the input error stays compact; diagnostics,
+    /// equality and public meaning are unchanged.
+    TransitionRejected(Box<SimError>),
 }
 
 impl fmt::Display for NormalInputError {
@@ -399,7 +449,7 @@ impl std::error::Error for NormalInputError {
         match self {
             Self::Rejected { reason, .. } => Some(reason),
             Self::AdmissionRejected(rejection) => Some(rejection),
-            Self::TransitionRejected(error) => Some(error),
+            Self::TransitionRejected(error) => Some(error.as_ref()),
             _ => None,
         }
     }
@@ -498,6 +548,19 @@ impl NormalLiveInputReceiver {
                 index,
                 reason: NormalInputRejectReason::SequenceExhausted { target_tick },
             })?;
+            // A bounded Normal level-up pick/skip binds the displayed hand to the displayed
+            // UI revision; the optional revision shortcut is never accepted for these actions.
+            if matches!(
+                input.action,
+                NormalCommandAction::PickNormalLevelUpCard { .. }
+                    | NormalCommandAction::SkipNormalLevelUp { .. }
+            ) && input.expected_ui_revision.is_none()
+            {
+                return Err(NormalInputError::Rejected {
+                    index,
+                    reason: NormalInputRejectReason::NormalOfferRequiresUiRevision,
+                });
+            }
             let payload = resolve_action(&view, input.action)
                 .map_err(|reason| NormalInputError::Rejected { index, reason })?;
             let envelope = CommandEnvelope::new(
@@ -562,7 +625,7 @@ impl NormalLiveInputReceiver {
             NormalHostTransition::Pause => controller.pause(),
             NormalHostTransition::Resume => controller.resume(),
         };
-        result.map_err(NormalInputError::TransitionRejected)
+        result.map_err(|error| NormalInputError::TransitionRejected(Box::new(error)))
     }
 
     /// Apply a host Pause transition (requires an empty pending queue).
@@ -650,6 +713,14 @@ fn resolve_action(
                 .map_err(|error| NormalInputRejectReason::InvalidMovement { command, error })
         }
         NormalCommandAction::PickOpeningCard { skill } => resolve_opening_pick(view, skill),
+        NormalCommandAction::PickNormalLevelUpCard {
+            expected_offer_epoch,
+            index,
+            expected_card_key,
+        } => resolve_normal_level_up_pick(view, expected_offer_epoch, index, expected_card_key),
+        NormalCommandAction::SkipNormalLevelUp {
+            expected_offer_epoch,
+        } => resolve_normal_level_up_skip(view, expected_offer_epoch),
         NormalCommandAction::CastSelectedSkill { skill, target: _ } => {
             let selected = selected_opening_skill(view)?;
             if selected != skill {
@@ -683,9 +754,81 @@ fn resolve_opening_pick(
             LevelUpOffer::UnsupportedNonOpeningLevelUp => {
                 Err(NormalInputRejectReason::UnsupportedNonOpeningOffer)
             }
+            LevelUpOffer::NormalLevelUp => {
+                Err(NormalInputRejectReason::NormalLevelUpRequiresEpochAndCardKey)
+            }
         },
         other => Err(NormalInputRejectReason::NoOpeningCardOffer {
             state: other.name(),
+        }),
+    }
+}
+
+fn resolve_normal_level_up_pick(
+    view: &GameView<'_>,
+    expected_offer_epoch: OfferEpoch,
+    index: u8,
+    expected_card_key: OfferCardKey,
+) -> Result<ClientCommand, NormalInputRejectReason> {
+    // Read-only authority validation: state is the bounded Normal level-up offer, the
+    // immutable hand is coherent, the expected epoch and canonical card key match the
+    // offered card at `index`, and the card has a supported application right now. The
+    // canonical pick carries only the validated exact index.
+    view.validate_normal_offer_pick(expected_offer_epoch, index, expected_card_key)
+        .map_err(|reason| NormalInputRejectReason::NormalOfferRejected { reason })?;
+    Ok(ClientCommand::PickCard { index })
+}
+
+fn resolve_normal_level_up_skip(
+    view: &GameView<'_>,
+    expected_offer_epoch: OfferEpoch,
+) -> Result<ClientCommand, NormalInputRejectReason> {
+    match view.state() {
+        PlayState::LevelUp(level) if level.offer == LevelUpOffer::NormalLevelUp => {
+            level
+                .validate_hand_contract()
+                .map_err(|reason| NormalInputRejectReason::NormalOfferRejected { reason })?;
+            let hand = view
+                .offer_hand()
+                .ok_or(NormalInputRejectReason::NormalOfferRejected {
+                    reason: NormalOfferError::MissingHandIdentity,
+                })?;
+            if hand.offer_epoch != expected_offer_epoch {
+                return Err(NormalInputRejectReason::NormalOfferRejected {
+                    reason: NormalOfferError::StaleOffer {
+                        expected: expected_offer_epoch,
+                        found: hand.offer_epoch,
+                    },
+                });
+            }
+            let runtime = view.normal_offer_runtime().ok_or(
+                NormalInputRejectReason::NormalOfferRejected {
+                    reason: NormalOfferError::MissingHandIdentity,
+                },
+            )?;
+            runtime
+                .validate()
+                .map_err(|reason| NormalInputRejectReason::NormalOfferRejected { reason })?;
+            runtime
+                .validate_open_hand(hand)
+                .map_err(|reason| NormalInputRejectReason::NormalOfferRejected { reason })?;
+            if view.normal_world().is_none() {
+                return Err(NormalInputRejectReason::NormalOfferRejected {
+                    reason: NormalOfferError::NoOpenNormalOffer,
+                });
+            }
+            if runtime.skip_remaining == 0 {
+                return Err(NormalInputRejectReason::NormalOfferRejected {
+                    reason: NormalOfferError::SkipLimitExhausted,
+                });
+            }
+            Ok(ClientCommand::SkipCards)
+        }
+        PlayState::LevelUp(level) if level.offer == LevelUpOffer::UnsupportedNonOpeningLevelUp => {
+            Err(NormalInputRejectReason::UnsupportedNonOpeningOffer)
+        }
+        _ => Err(NormalInputRejectReason::NormalOfferRejected {
+            reason: NormalOfferError::OfferIsNotNormalLevelTwo,
         }),
     }
 }

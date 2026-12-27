@@ -44,7 +44,7 @@ use d2s_model::{
     CommandEnvelope, CommandLedger, ContentVersion, GenerationId, NumericError,
     PresentationSlotAllocator, SupportedAct, SupportedClass,
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::command::{
     ClientCommand, CommandReceipt, CommandRejectKind, CommandRejectReason, CommandRejection,
@@ -62,11 +62,18 @@ use crate::movement::{
     HeroMovement, MotionEligibility, MoveIntent, MovementError, MovementModifier,
     base_step_with_modifiers, check_supported_modifiers,
 };
+use crate::normal_offers::{
+    NormalOfferError, NormalOfferRuntime, OfferCardApplication, OfferCardKey, OfferCreationKind,
+    OfferEpoch, OfferHand, card_application, draw_level_two_roll_samples, opening_skill_kind,
+    roll_normal_level_two_offer,
+};
 use crate::normal_world::{
     NormalCombatWorld, NormalWorldError, NormalWorldStepOutcome, NormalWorldView,
     OpeningSkillSelection, StagedSpawnRequest,
 };
-use crate::opening::{Card, OpeningSkill, roll_opening_cards};
+use crate::opening::{
+    Card, OpeningSkill, SORCERESS_OPENING_HAND, SORCERESS_TREE_COUNT, roll_opening_cards,
+};
 use crate::projection::{
     DomainEntityId, DomainEntityKey, EntityProjectionInput, FoeProjectionInput,
     HeroProjectionInput, NormalLifeShown, NormalStagedFixtureProjection,
@@ -102,6 +109,7 @@ impl PlayState {
             PlayState::Paused => "paused",
             PlayState::LevelUp(level) => match level.offer {
                 LevelUpOffer::OpeningFirstPick => "level_up_opening",
+                LevelUpOffer::NormalLevelUp => "level_up_normal",
                 LevelUpOffer::UnsupportedNonOpeningLevelUp => "level_up_unsupported",
             },
         }
@@ -113,26 +121,99 @@ impl PlayState {
 pub enum LevelUpOffer {
     /// The run's first pick: one card per Sorceress tree, generated at the end of tick 1.
     OpeningFirstPick,
-    /// A later level-up card roll is outside this Gate 1 prototype. This typed state is an
-    /// explicit, visible unsupported outcome; no card mechanics are guessed.
+    /// A bounded Normal level-2 offer over the complete ten-card pool, generated only at the
+    /// end of a completed tick after the authoritative world consumed one pending level-up.
+    NormalLevelUp,
+    /// A later level-up outside the bounded flows is not implemented. This typed state is an
+    /// explicit, visible unsupported outcome; no card mechanics are guessed. Legacy synthetic
+    /// and legacy movement-only controllers plus a normal world whose held skill is already
+    /// rank 2 (requiring the unsupported level-3 pool) freeze in this state.
     UnsupportedNonOpeningLevelUp,
 }
 
-/// Typed `LevelUp` payload: the offered hand and the tick whose end opened it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Typed `LevelUp` payload: the offered hand, its immutable identity (for supported offers) and
+/// the tick whose end opened it.
+///
+/// `hand` is required for `OpeningFirstPick` and `NormalLevelUp` and is absent only on the
+/// explicit legacy `UnsupportedNonOpeningLevelUp` empty-hand state. The field is serialized as
+/// an explicit versioned [`OfferHand`] record; legacy opening saves without the field migrate
+/// deterministically only when their opening cards are the canonical hand (never converting a
+/// bad card/offer into an opening hand).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct LevelUpState {
     pub offer_tick: Tick,
     pub offer: LevelUpOffer,
+    /// Opening hand cards in canonical tree order for `OpeningFirstPick`; empty for normal and
+    /// unsupported offers (a normal hand's canonical `CardKey`s live in the immutable [`OfferHand`]).
     pub cards: Vec<Card>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hand: Option<OfferHand>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawLevelUpState {
+    offer_tick: Tick,
+    offer: LevelUpOffer,
+    cards: Vec<Card>,
+    #[serde(default)]
+    hand: Option<OfferHand>,
+}
+
+impl<'de> Deserialize<'de> for LevelUpState {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = RawLevelUpState::deserialize(deserializer)?;
+        let hand = match raw.hand {
+            Some(hand) => Some(hand),
+            None => match raw.offer {
+                // Legacy opening save migration: only the canonical three-card hand at a
+                // non-zero offer tick synthesizes the deterministic epoch-1 opening identity.
+                // Any non-canonical card list stays without a hand so save validation reports the
+                // precise reachability error rather than coercing it into an opening identity.
+                LevelUpOffer::OpeningFirstPick => {
+                    if raw.cards.len() == SORCERESS_TREE_COUNT
+                        && raw.cards.as_slice() == SORCERESS_OPENING_HAND.as_slice()
+                    {
+                        let cards = [raw.cards[0], raw.cards[1], raw.cards[2]];
+                        OfferEpoch::try_new(1).ok().and_then(|epoch| {
+                            OfferHand::opening_first_pick(epoch, raw.offer_tick, cards).ok()
+                        })
+                    } else {
+                        None
+                    }
+                }
+                LevelUpOffer::NormalLevelUp | LevelUpOffer::UnsupportedNonOpeningLevelUp => None,
+            },
+        };
+        Ok(LevelUpState {
+            offer_tick: raw.offer_tick,
+            offer: raw.offer,
+            cards: raw.cards,
+            hand,
+        })
+    }
 }
 
 impl LevelUpState {
-    fn opening(offer_tick: Tick, cards: [Card; 3]) -> LevelUpState {
+    fn opening(offer_tick: Tick, cards: [Card; 3], hand: OfferHand) -> LevelUpState {
         LevelUpState {
             offer_tick,
             offer: LevelUpOffer::OpeningFirstPick,
             cards: cards.to_vec(),
+            hand: Some(hand),
+        }
+    }
+
+    fn normal_level_up(offer_tick: Tick, hand: OfferHand) -> LevelUpState {
+        LevelUpState {
+            offer_tick,
+            offer: LevelUpOffer::NormalLevelUp,
+            cards: Vec::new(),
+            hand: Some(hand),
         }
     }
 
@@ -141,6 +222,52 @@ impl LevelUpState {
             offer_tick,
             offer: LevelUpOffer::UnsupportedNonOpeningLevelUp,
             cards: Vec::new(),
+            hand: None,
+        }
+    }
+
+    /// Validate internal immutable-hand agreement for the enclosing offer variant (schema,
+    /// creation kind, opened tick and exact recomputed roll; no world/pool binding here).
+    pub fn validate_hand_contract(&self) -> Result<(), NormalOfferError> {
+        match self.offer {
+            LevelUpOffer::OpeningFirstPick => {
+                let hand = self
+                    .hand
+                    .as_ref()
+                    .ok_or(NormalOfferError::MissingHandIdentity)?;
+                if hand.creation != OfferCreationKind::OpeningFirstPick {
+                    return Err(NormalOfferError::CreationMismatch {
+                        expected: OfferCreationKind::OpeningFirstPick,
+                        found: hand.creation,
+                    });
+                }
+                hand.validate_opened_tick(self.offer_tick)?;
+                hand.validate_structure()
+            }
+            LevelUpOffer::NormalLevelUp => {
+                let hand = self
+                    .hand
+                    .as_ref()
+                    .ok_or(NormalOfferError::MissingHandIdentity)?;
+                if hand.creation != OfferCreationKind::NormalLevelUp {
+                    return Err(NormalOfferError::CreationMismatch {
+                        expected: OfferCreationKind::NormalLevelUp,
+                        found: hand.creation,
+                    });
+                }
+                hand.validate_opened_tick(self.offer_tick)?;
+                hand.validate_structure()?;
+                if hand.opener.is_none() {
+                    return Err(NormalOfferError::NormalOfferMissingOpener);
+                }
+                Ok(())
+            }
+            LevelUpOffer::UnsupportedNonOpeningLevelUp => {
+                if self.hand.is_some() {
+                    return Err(NormalOfferError::UnexpectedHandIdentity);
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -250,6 +377,16 @@ pub enum SimEvent {
         offer_tick: Tick,
         offer: LevelUpOffer,
         cards: Vec<Card>,
+        /// Immutable hand identity for supported offers; `None` for the explicit unsupported
+        /// non-opening void.
+        hand: Option<OfferHand>,
+    },
+    /// A bounded normal level-2 offer was skipped (no pick, no RNG draw, no clock advance, no
+    /// cooldown/status reset and no pending refund).
+    OfferSkipped {
+        offer_tick: Tick,
+        offer_epoch: OfferEpoch,
+        skip_remaining: u8,
     },
     CardPicked {
         card: Card,
@@ -303,7 +440,7 @@ impl GameInit {
 pub const NORMAL_MODE_SCHEMA_VERSION: u32 = 1;
 
 /// Schema version of the explicit embedded Normal world save payload.
-pub const NORMAL_WORLD_SAVE_SCHEMA_VERSION: u32 = 2;
+pub const NORMAL_WORLD_SAVE_SCHEMA_VERSION: u32 = 3;
 
 /// Construction input for the bounded Normal-mode controller slice.
 ///
@@ -672,6 +809,10 @@ pub struct NormalModeState {
     pub level: u32,
     pub run_gold: u64,
     pub kills: u32,
+    /// Versioned Normal offer epoch/skip ledger (`Some` for a bounded staged Normal world;
+    /// omitted for legacy movement-only saves so their legacy wire bytes stay unchanged).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offer_runtime: Option<NormalOfferRuntime>,
 }
 
 impl NormalModeState {
@@ -686,6 +827,7 @@ impl NormalModeState {
             level: 1,
             run_gold: 0,
             kills: 0,
+            offer_runtime: None,
         }
     }
 
@@ -718,6 +860,11 @@ impl NormalModeState {
         }
         if self.level == 0 {
             return Err("normal saved level must be positive");
+        }
+        if let Some(runtime) = &self.offer_runtime
+            && runtime.validate().is_err()
+        {
+            return Err("normal saved offer runtime is invalid");
         }
         self.movement
             .validate()
@@ -818,7 +965,11 @@ pub enum SimError {
     /// Typed hero movement failure (modifier guard, bounds, geometry or eligibility).
     Movement(MovementError),
     /// Bounded Normal combat world failure (transaction already rolled back).
-    NormalWorld(NormalWorldError),
+    /// Boxed only as an in-memory error payload so the controller error stays
+    /// compact; diagnostics, equality and public meaning are unchanged.
+    NormalWorld(Box<NormalWorldError>),
+    /// Bounded Normal offer identity/application failure (transaction already rolled back).
+    NormalOffer(NormalOfferError),
 }
 
 impl From<NumericError> for SimError {
@@ -859,7 +1010,13 @@ impl From<MovementError> for SimError {
 
 impl From<NormalWorldError> for SimError {
     fn from(value: NormalWorldError) -> SimError {
-        SimError::NormalWorld(value)
+        SimError::NormalWorld(Box::new(value))
+    }
+}
+
+impl From<NormalOfferError> for SimError {
+    fn from(value: NormalOfferError) -> SimError {
+        SimError::NormalOffer(value)
     }
 }
 
@@ -881,7 +1038,8 @@ impl fmt::Display for SimError {
                 write!(f, "cannot {action} from state {from}")
             }
             SimError::Movement(err) => write!(f, "hero movement error: {err}"),
-            SimError::NormalWorld(err) => write!(f, "Normal world error: {err}"),
+            SimError::NormalWorld(err) => write!(f, "Normal world error: {}", err.as_ref()),
+            SimError::NormalOffer(err) => write!(f, "Normal offer error: {err}"),
         }
     }
 }
@@ -986,6 +1144,93 @@ impl GameView<'_> {
     /// Explicit fixture opening marker for an active world.
     pub fn normal_fixture_opening(&self) -> Option<NormalFixtureOpening> {
         self.game.normal_fixture
+    }
+
+    /// Immutable hand identity of the currently open level-up offer, when the offer is an
+    /// `OpeningFirstPick` or bounded `NormalLevelUp` hand (never fabricated for the explicit
+    /// unsupported empty-hand state).
+    pub fn offer_hand(&self) -> Option<&OfferHand> {
+        match &self.game.state {
+            PlayState::LevelUp(level) => level.hand.as_ref(),
+            PlayState::Playing | PlayState::Paused => None,
+        }
+    }
+
+    /// Precise Normal offer runtime ledger (monotonic next epoch, bounded skip counter).
+    pub fn normal_offer_runtime(&self) -> Option<&NormalOfferRuntime> {
+        match &self.game.mode {
+            GameMode::Normal(normal) => normal.offer_runtime.as_ref(),
+            GameMode::Synthetic => None,
+        }
+    }
+
+    /// Resolve the immutable bounded Normal level-2 offer hand and authoritative opener.
+    fn normal_offer_context(&self) -> Result<(&OfferHand, OpeningSkill), NormalOfferError> {
+        let PlayState::LevelUp(level) = &self.game.state else {
+            return Err(NormalOfferError::NoOpenNormalOffer);
+        };
+        if level.offer != LevelUpOffer::NormalLevelUp {
+            return Err(NormalOfferError::OfferIsNotNormalLevelTwo);
+        }
+        level.validate_hand_contract()?;
+        let hand = level
+            .hand
+            .as_ref()
+            .ok_or(NormalOfferError::MissingHandIdentity)?;
+        let Some(world) = self.game.normal_world.as_ref() else {
+            return Err(NormalOfferError::NoOpenNormalOffer);
+        };
+        let world_opener = world.held_level_two_offer_opener()?;
+        if hand.opener != Some(world_opener) {
+            return Err(NormalOfferError::OpenerMismatch {
+                hand_opener: hand.opener,
+                world_opener,
+            });
+        }
+        Ok((hand, world_opener))
+    }
+
+    /// Typed application status of the currently offered bounded Normal level-2 card at `index`
+    /// (held-skill rank upgrade supported, every other card explicit unsupported).
+    pub fn normal_offer_card_application(
+        &self,
+        index: u8,
+    ) -> Result<OfferCardApplication, NormalOfferError> {
+        let (hand, opener) = self.normal_offer_context()?;
+        let card_key = hand.card_key_at(index)?;
+        let world = self
+            .game
+            .normal_world
+            .as_ref()
+            .ok_or(NormalOfferError::NoOpenNormalOffer)?;
+        let held_rank = world.skills().rank_of_skill(opening_skill_kind(opener));
+        card_application(opener, card_key, held_rank)
+    }
+
+    /// Validate a typed caller expectation (epoch, index and expected canonical card key)
+    /// against the currently open immutable Normal level-2 hand and its application status.
+    /// This is read-only; mutations only occur through the canonical command ledger path.
+    pub fn validate_normal_offer_pick(
+        &self,
+        expected_epoch: OfferEpoch,
+        index: u8,
+        expected_card_key: OfferCardKey,
+    ) -> Result<OfferCardKey, NormalOfferError> {
+        let (hand, opener) = self.normal_offer_context()?;
+        let key = hand.validate_choice(expected_epoch, index, expected_card_key)?;
+        let world = self
+            .game
+            .normal_world
+            .as_ref()
+            .ok_or(NormalOfferError::NoOpenNormalOffer)?;
+        let held_rank = world.skills().rank_of_skill(opening_skill_kind(opener));
+        match card_application(opener, key, held_rank)? {
+            OfferCardApplication::SupportedHeldSkillLevelTwo { .. } => Ok(key),
+            OfferCardApplication::Unsupported(reason) => Err(NormalOfferError::CardUnsupported {
+                card_key: key,
+                reason,
+            }),
+        }
     }
 
     /// Map a bounded world [`MonsterId`] to its generation-scoped domain entity key using the
@@ -1497,7 +1742,8 @@ impl Game {
             selection,
             &fixture.spawns,
         )?;
-        let normal = NormalModeState::initial(profile.clone());
+        let mut normal = NormalModeState::initial(profile.clone());
+        normal.offer_runtime = Some(NormalOfferRuntime::initial());
         let hero_health = normal_health_shown_from_half(world.hero_health()).map_err(|detail| {
             GameInitError::NormalWorld(NormalWorldError::InvalidSnapshot {
                 detail: detail.to_owned(),
@@ -1680,9 +1926,9 @@ impl Game {
             return Ok(());
         };
         let health = normal_health_shown_from_half(world.hero_health()).map_err(|detail| {
-            SimError::NormalWorld(NormalWorldError::InvalidSnapshot {
+            SimError::NormalWorld(Box::new(NormalWorldError::InvalidSnapshot {
                 detail: detail.to_owned(),
-            })
+            }))
         })?;
         let level = world.level();
         let kills = u32::try_from(
@@ -1693,20 +1939,20 @@ impl Game {
                 .count(),
         )
         .map_err(|_| {
-            SimError::NormalWorld(NormalWorldError::InvalidSnapshot {
+            SimError::NormalWorld(Box::new(NormalWorldError::InvalidSnapshot {
                 detail: "normal kill count overflowed u32".to_owned(),
-            })
+            }))
         })?;
         let total_xp = u32::try_from(world.total_xp()).map_err(|_| {
-            SimError::NormalWorld(NormalWorldError::InvalidSnapshot {
+            SimError::NormalWorld(Box::new(NormalWorldError::InvalidSnapshot {
                 detail: "normal bounded total XP overflowed u32".to_owned(),
-            })
+            }))
         })?;
         let pending = world.pending_level_ups();
         let action = normal_action_from_skills(world.skills()).map_err(|detail| {
-            SimError::NormalWorld(NormalWorldError::InvalidSnapshot {
+            SimError::NormalWorld(Box::new(NormalWorldError::InvalidSnapshot {
                 detail: detail.to_owned(),
-            })
+            }))
         })?;
         let attributes = match &self.mode {
             GameMode::Normal(normal) => Some(normal.profile.attributes),
@@ -1787,7 +2033,10 @@ impl Game {
         let mut local_ids: BTreeSet<CommandId> = BTreeSet::new();
         let mut pick_claimed = self.commands.iter().any(|existing| {
             existing.target_tick() == next_tick
-                && matches!(existing.payload(), ClientCommand::PickCard { .. })
+                && matches!(
+                    existing.payload(),
+                    ClientCommand::PickCard { .. } | ClientCommand::SkipCards
+                )
         });
 
         for env in &batch {
@@ -1839,7 +2088,7 @@ impl Game {
             match env.payload() {
                 ClientCommand::PickCard { index } => {
                     // A dead authoritative world hero can never re-enter the reward flow: no
-                    // opening pick may be admitted (or revived into a chosen skill), even if a
+                    // pick may be admitted (or revived into a chosen skill), even if a
                     // stale/forged modal state were present. Checked against the real world
                     // half health, not the presentation mirror alone.
                     if self.normal_world_dead() {
@@ -1848,11 +2097,73 @@ impl Game {
                             state: "dead",
                         });
                     }
-                    let cards = match &self.state {
+                    match &self.state {
                         PlayState::LevelUp(level)
                             if level.offer == LevelUpOffer::OpeningFirstPick =>
                         {
-                            &level.cards
+                            if pick_claimed {
+                                return check(CommandRejectKind::DuplicatePickForTick);
+                            }
+                            let index_usize = usize::from(*index);
+                            if index_usize >= level.cards.len() {
+                                return check(CommandRejectKind::InvalidCardIndex {
+                                    index: *index,
+                                    offered: level.cards.len(),
+                                });
+                            }
+                        }
+                        PlayState::LevelUp(level) if level.offer == LevelUpOffer::NormalLevelUp => {
+                            if pick_claimed {
+                                return check(CommandRejectKind::DuplicatePickForTick);
+                            }
+                            if level.validate_hand_contract().is_err() {
+                                return check(CommandRejectKind::StateInconsistent {
+                                    command: command_name(env.payload()),
+                                    state: "normal_offer_invalid_hand",
+                                });
+                            }
+                            let Some(hand) = level.hand.as_ref() else {
+                                return check(CommandRejectKind::StateInconsistent {
+                                    command: command_name(env.payload()),
+                                    state: "normal_offer_invalid_hand",
+                                });
+                            };
+                            let index_usize = usize::from(*index);
+                            if index_usize >= hand.len() {
+                                return check(CommandRejectKind::InvalidCardIndex {
+                                    index: *index,
+                                    offered: hand.len(),
+                                });
+                            }
+                            let Some(opener) = hand.opener else {
+                                return check(CommandRejectKind::StateInconsistent {
+                                    command: command_name(env.payload()),
+                                    state: "normal_offer_invalid_hand",
+                                });
+                            };
+                            let supported = match &self.normal_world {
+                                Some(world)
+                                    if world.held_level_two_offer_opener().ok() == Some(opener) =>
+                                {
+                                    let held_rank =
+                                        world.skills().rank_of_skill(opening_skill_kind(opener));
+                                    matches!(
+                                        card_application(
+                                            opener,
+                                            hand.offered_card_keys[index_usize],
+                                            held_rank,
+                                        ),
+                                        Ok(OfferCardApplication::SupportedHeldSkillLevelTwo { .. })
+                                    )
+                                }
+                                _ => false,
+                            };
+                            if !supported {
+                                return check(CommandRejectKind::StateInconsistent {
+                                    command: command_name(env.payload()),
+                                    state: "normal_offer_card_unsupported",
+                                });
+                            }
                         }
                         _ => {
                             return check(CommandRejectKind::StateInconsistent {
@@ -1860,22 +2171,52 @@ impl Game {
                                 state: self.state.name(),
                             });
                         }
-                    };
-                    if pick_claimed {
-                        return check(CommandRejectKind::DuplicatePickForTick);
-                    }
-                    let index_usize = usize::from(*index);
-                    if index_usize >= cards.len() {
-                        return check(CommandRejectKind::InvalidCardIndex {
-                            index: *index,
-                            offered: cards.len(),
-                        });
                     }
                     pick_claimed = true;
                 }
-                ClientCommand::RerollCards
-                | ClientCommand::SkipCards
-                | ClientCommand::BanishCard { .. } => {
+                ClientCommand::SkipCards => {
+                    if self.normal_world_dead() {
+                        return check(CommandRejectKind::StateInconsistent {
+                            command: command_name(env.payload()),
+                            state: "dead",
+                        });
+                    }
+                    match &self.state {
+                        PlayState::LevelUp(level) if level.offer == LevelUpOffer::NormalLevelUp => {
+                            if pick_claimed {
+                                return check(CommandRejectKind::DuplicatePickForTick);
+                            }
+                            if level.validate_hand_contract().is_err() {
+                                return check(CommandRejectKind::StateInconsistent {
+                                    command: command_name(env.payload()),
+                                    state: "normal_offer_invalid_hand",
+                                });
+                            }
+                            let skip_available = matches!(
+                                &self.mode,
+                                GameMode::Normal(normal)
+                                    if normal
+                                        .offer_runtime
+                                        .as_ref()
+                                        .is_some_and(|runtime| runtime.validate().is_ok()
+                                            && runtime.skip_remaining > 0)
+                            );
+                            if !skip_available {
+                                return check(CommandRejectKind::StateInconsistent {
+                                    command: command_name(env.payload()),
+                                    state: "normal_offer_skip_limit_exhausted",
+                                });
+                            }
+                            pick_claimed = true;
+                        }
+                        _ => {
+                            return check(CommandRejectKind::UnsupportedCommand {
+                                command: command_name(env.payload()),
+                            });
+                        }
+                    }
+                }
+                ClientCommand::RerollCards | ClientCommand::BanishCard { .. } => {
                     return check(CommandRejectKind::UnsupportedCommand {
                         command: command_name(env.payload()),
                     });
@@ -1948,13 +2289,27 @@ impl Game {
         let before_screen = self.projected_ui_screen();
         let snapshot = self.clone();
         let result = (|| -> Result<BetweenTickOutcome, SimError> {
+            enum ModalAction {
+                OpeningPick {
+                    card: Card,
+                    index: u8,
+                },
+                NormalPick {
+                    epoch: OfferEpoch,
+                    index: u8,
+                    expected: OfferCardKey,
+                },
+                Skip {
+                    epoch: OfferEpoch,
+                },
+            }
             let mut applied = Vec::new();
             let mut events = Vec::new();
             while let Some(front) = self.commands.front() {
                 if front.target_tick() != next_tick {
                     break;
                 }
-                let (card, index) = match (&self.state, front.payload()) {
+                let action = match (&self.state, front.payload()) {
                     (PlayState::LevelUp(level), ClientCommand::PickCard { index })
                         if level.offer == LevelUpOffer::OpeningFirstPick =>
                     {
@@ -1972,12 +2327,88 @@ impl Game {
                                 reason: "admitted pick index is no longer valid",
                             });
                         };
-                        (card, *index)
+                        ModalAction::OpeningPick {
+                            card,
+                            index: *index,
+                        }
+                    }
+                    (PlayState::LevelUp(level), ClientCommand::PickCard { index })
+                        if level.offer == LevelUpOffer::NormalLevelUp =>
+                    {
+                        if self.normal_world_dead() {
+                            return Err(SimError::NormalOffer(NormalOfferError::HeroDead));
+                        }
+                        level.validate_hand_contract()?;
+                        let hand = level
+                            .hand
+                            .as_ref()
+                            .ok_or(NormalOfferError::MissingHandIdentity)?;
+                        let expected = hand.card_key_at(*index)?;
+                        let opener = hand
+                            .opener
+                            .ok_or(NormalOfferError::NormalOfferMissingOpener)?;
+                        let world = self
+                            .normal_world
+                            .as_ref()
+                            .ok_or(NormalOfferError::NoOpenNormalOffer)?;
+                        let world_opener = world.held_level_two_offer_opener()?;
+                        if world_opener != opener {
+                            return Err(NormalOfferError::OpenerMismatch {
+                                hand_opener: Some(opener),
+                                world_opener,
+                            }
+                            .into());
+                        }
+                        let held_rank = world.skills().rank_of_skill(opening_skill_kind(opener));
+                        match card_application(opener, expected, held_rank)? {
+                            OfferCardApplication::SupportedHeldSkillLevelTwo { .. } => {}
+                            OfferCardApplication::Unsupported(reason) => {
+                                return Err(NormalOfferError::CardUnsupported {
+                                    card_key: expected,
+                                    reason,
+                                }
+                                .into());
+                            }
+                        }
+                        ModalAction::NormalPick {
+                            epoch: hand.offer_epoch,
+                            index: *index,
+                            expected,
+                        }
+                    }
+                    (PlayState::LevelUp(level), ClientCommand::SkipCards)
+                        if level.offer == LevelUpOffer::NormalLevelUp =>
+                    {
+                        if self.normal_world_dead() {
+                            return Err(SimError::NormalOffer(NormalOfferError::HeroDead));
+                        }
+                        level.validate_hand_contract()?;
+                        let hand = level
+                            .hand
+                            .as_ref()
+                            .ok_or(NormalOfferError::MissingHandIdentity)?;
+                        ModalAction::Skip {
+                            epoch: hand.offer_epoch,
+                        }
                     }
                     _ => break,
                 };
                 let env = self.commands.pop_front().expect("front exists");
-                self.apply_pick(card, index, &mut events)?;
+                match action {
+                    ModalAction::OpeningPick { card, index } => {
+                        self.apply_pick(card, index, &mut events)?;
+                    }
+                    ModalAction::NormalPick {
+                        epoch,
+                        index,
+                        expected,
+                    } => {
+                        self.apply_normal_offer_pick(epoch, index, expected, &mut events)?;
+                    }
+                    ModalAction::Skip { epoch } => {
+                        self.apply_normal_offer_skip(epoch, &mut events)?;
+                    }
+                }
                 applied.push(env.id());
             }
             let ui_revision = self.bump_if_screen_changed(&before_screen)?;
@@ -1993,6 +2424,152 @@ impl Game {
             *self = snapshot;
         }
         result
+    }
+
+    /// Apply one supported bounded Normal level-2 card pick between ticks: only the held
+    /// Fire/Ice rank-1 upgrade is supported. Mutates only the held skill rank (preserving the
+    /// exact existing cooldown) and returns to Playing without advancing time or consuming RNG.
+    fn apply_normal_offer_pick(
+        &mut self,
+        expected_epoch: OfferEpoch,
+        index: u8,
+        expected_key: OfferCardKey,
+        events: &mut Vec<SimEvent>,
+    ) -> Result<(), SimError> {
+        let hand = match &self.state {
+            PlayState::LevelUp(level) if level.offer == LevelUpOffer::NormalLevelUp => {
+                level.validate_hand_contract()?;
+                let hand = level
+                    .hand
+                    .clone()
+                    .ok_or(NormalOfferError::MissingHandIdentity)?;
+                hand.validate_choice(expected_epoch, index, expected_key)?;
+                hand
+            }
+            other => {
+                return Err(SimError::InvalidStateTransition {
+                    from: other.name(),
+                    action: "normal_offer_pick",
+                });
+            }
+        };
+        if self.normal_world_dead() {
+            return Err(NormalOfferError::HeroDead.into());
+        }
+        match &self.mode {
+            GameMode::Normal(normal) => {
+                let runtime = normal
+                    .offer_runtime
+                    .as_ref()
+                    .ok_or(NormalOfferError::MissingHandIdentity)?;
+                runtime.validate_open_hand(&hand)?;
+            }
+            GameMode::Synthetic => return Err(NormalOfferError::NoOpenNormalOffer.into()),
+        }
+        let opener = hand
+            .opener
+            .ok_or(NormalOfferError::NormalOfferMissingOpener)?;
+        let world_opener = self
+            .normal_world
+            .as_ref()
+            .ok_or(NormalOfferError::NoOpenNormalOffer)?
+            .held_level_two_offer_opener()?;
+        if world_opener != opener {
+            return Err(NormalOfferError::OpenerMismatch {
+                hand_opener: Some(opener),
+                world_opener,
+            }
+            .into());
+        }
+        let application = {
+            let world = self
+                .normal_world
+                .as_ref()
+                .expect("checked normal world presence");
+            let held_rank = world.skills().rank_of_skill(opening_skill_kind(opener));
+            card_application(opener, expected_key, held_rank)?
+        };
+        let (skill, to_level) = match application {
+            OfferCardApplication::SupportedHeldSkillLevelTwo { skill, to_rank, .. } => {
+                (skill, to_rank.get())
+            }
+            OfferCardApplication::Unsupported(reason) => {
+                return Err(NormalOfferError::CardUnsupported {
+                    card_key: expected_key,
+                    reason,
+                }
+                .into());
+            }
+        };
+        self.normal_world
+            .as_mut()
+            .expect("checked normal world presence")
+            .apply_level_two_rank_upgrade(skill)?;
+        self.sync_normal_from_world()?;
+        self.state = PlayState::Playing;
+        events.push(SimEvent::CardPicked {
+            card: Card {
+                skill: opener,
+                level: to_level,
+            },
+            index,
+        });
+        Ok(())
+    }
+
+    /// Skip the current bounded Normal level-2 hand: consume one bounded per-run skip, return
+    /// to Playing without time/RNG/cooldown/status changes and without refunding the pending
+    /// level consumed when the hand was displayed.
+    fn apply_normal_offer_skip(
+        &mut self,
+        expected_epoch: OfferEpoch,
+        events: &mut Vec<SimEvent>,
+    ) -> Result<(), SimError> {
+        let (offer_tick, hand) = match &self.state {
+            PlayState::LevelUp(level) if level.offer == LevelUpOffer::NormalLevelUp => {
+                level.validate_hand_contract()?;
+                let hand = level
+                    .hand
+                    .as_ref()
+                    .ok_or(NormalOfferError::MissingHandIdentity)?
+                    .clone();
+                if hand.offer_epoch != expected_epoch {
+                    return Err(NormalOfferError::StaleOffer {
+                        expected: expected_epoch,
+                        found: hand.offer_epoch,
+                    }
+                    .into());
+                }
+                (level.offer_tick, hand)
+            }
+            other => {
+                return Err(SimError::InvalidStateTransition {
+                    from: other.name(),
+                    action: "normal_offer_skip",
+                });
+            }
+        };
+        if self.normal_world_dead() {
+            return Err(NormalOfferError::HeroDead.into());
+        }
+        let skip_remaining = match &mut self.mode {
+            GameMode::Normal(normal) => {
+                let runtime = normal
+                    .offer_runtime
+                    .as_mut()
+                    .ok_or(NormalOfferError::MissingHandIdentity)?;
+                runtime.validate_open_hand(&hand)?;
+                runtime.consume_skip()?
+            }
+            GameMode::Synthetic => return Err(NormalOfferError::NoOpenNormalOffer.into()),
+        };
+        self.state = PlayState::Playing;
+        events.push(SimEvent::OfferSkipped {
+            offer_tick,
+            offer_epoch: expected_epoch,
+            skip_remaining,
+        });
+        Ok(())
     }
 
     fn apply_pick(
@@ -2060,7 +2637,7 @@ impl Game {
                 &content.opening,
                 &content.encounter,
             )
-            .map_err(SimError::NormalWorld)?;
+            .map_err(|error| SimError::NormalWorld(Box::new(error)))?;
             self.normal_world = Some(restored);
             self.sync_normal_from_world()?;
         } else {
@@ -2280,7 +2857,7 @@ impl Game {
                     Ok(outcome) => outcome,
                     Err(error) => {
                         self.normal_world = Some(world);
-                        return Err(SimError::NormalWorld(error));
+                        return Err(SimError::NormalWorld(Box::new(error)));
                     }
                 };
                 self.normal_world = Some(world);
@@ -2505,58 +3082,146 @@ impl Game {
 
     fn offer_phase(&mut self, now_tick: Tick, events: &mut Vec<SimEvent>) -> Result<(), SimError> {
         // Defensive invariant: a dead authoritative world hero is offered no modal at all
-        // (neither the opening first hand nor an unsupported non-opening offer), even if a
-        // caller reached this phase with a dead world state.
+        // (neither the opening first hand nor a normal level-up offer), even if a caller
+        // reached this phase with a dead world state.
         if self.normal_world_dead() {
             return Ok(());
         }
         if self.opening_pick_pending {
             self.opening_pick_pending = false;
             let cards = roll_opening_cards(self.rng.gameplay_mut())?;
-            self.state = PlayState::LevelUp(LevelUpState::opening(now_tick, cards));
+            // The canonical first pick is always epoch 1 unless an active embedded bounded
+            // world owns a validated offer runtime ledger. A world-less/legacy/synthetic
+            // controller never consults a mutable stored runtime for opening identity.
+            let epoch = if self.normal_world.is_some() {
+                match &mut self.mode {
+                    GameMode::Normal(normal) => match &mut normal.offer_runtime {
+                        Some(runtime) => runtime.allocate_epoch().map_err(SimError::NormalOffer)?,
+                        None => OfferEpoch::try_new(1).map_err(SimError::NormalOffer)?,
+                    },
+                    GameMode::Synthetic => OfferEpoch::try_new(1).map_err(SimError::NormalOffer)?,
+                }
+            } else {
+                OfferEpoch::try_new(1).map_err(SimError::NormalOffer)?
+            };
+            let hand = OfferHand::opening_first_pick(epoch, now_tick, cards)
+                .map_err(SimError::NormalOffer)?;
+            self.state = PlayState::LevelUp(LevelUpState::opening(now_tick, cards, hand.clone()));
             events.push(SimEvent::OfferOpened {
                 offer_tick: now_tick,
                 offer: LevelUpOffer::OpeningFirstPick,
                 cards: cards.to_vec(),
+                hand: Some(hand),
             });
             return Ok(());
         }
-        if let Some(world) = self.normal_world.as_ref() {
-            // Bounded Normal world active: real pending level-ups come from the world's
-            // ExperienceProgress. Non-opening card rolls are outside this module: enter the
-            // explicit typed unsupported offer without consuming or mutating the world's
-            // pending count or raw progress (never fabricate cards or auto-pick). There is no
-            // public consume/acknowledge helper: the run stays explicitly frozen at this
-            // unsupported offer until full card-offer mechanics exist, so no path can consume
-            // an unsupported reward and resume.
-            if world.pending_level_ups() > 0 {
-                let has_offer = matches!(
-                    &self.state,
-                    PlayState::LevelUp(level)
-                        if level.offer == LevelUpOffer::UnsupportedNonOpeningLevelUp
-                );
-                if !has_offer {
+        if self
+            .normal_world
+            .as_ref()
+            .is_some_and(|world| world.pending_level_ups() > 0)
+        {
+            // Bounded Normal world active and its authoritative ExperienceProgress owns a
+            // pending level-up. Only the complete level-2 pool of a held rank-1 opening skill
+            // is within this flow; a held rank-2 skill would need the unsupported level-3 pool
+            // and freezes in the explicit typed unsupported offer without consuming pending.
+            let opener_result = self
+                .normal_world
+                .as_ref()
+                .expect("checked pending world presence")
+                .held_level_two_offer_opener();
+            match opener_result {
+                Err(NormalOfferError::HeldSkillRankUnsupported { .. }) => {
+                    let has_offer = matches!(
+                        &self.state,
+                        PlayState::LevelUp(level)
+                            if level.offer == LevelUpOffer::UnsupportedNonOpeningLevelUp
+                    );
+                    if !has_offer {
+                        self.state =
+                            PlayState::LevelUp(LevelUpState::unsupported_non_opening(now_tick));
+                        events.push(SimEvent::OfferOpened {
+                            offer_tick: now_tick,
+                            offer: LevelUpOffer::UnsupportedNonOpeningLevelUp,
+                            cards: Vec::new(),
+                            hand: None,
+                        });
+                    }
+                    return Ok(());
+                }
+                Err(error) => return Err(SimError::NormalOffer(error)),
+                Ok(opener) => {
+                    let mut staged_runtime = match &self.mode {
+                        GameMode::Normal(normal) => normal
+                            .offer_runtime
+                            .clone()
+                            .ok_or(SimError::NormalOffer(NormalOfferError::MissingHandIdentity))?,
+                        GameMode::Synthetic => {
+                            return Err(SimError::NormalOffer(NormalOfferError::NoOpenNormalOffer));
+                        }
+                    };
+                    let epoch = staged_runtime
+                        .allocate_epoch()
+                        .map_err(SimError::NormalOffer)?;
+                    // Stage the ten canonical gameplay draws on a clone and commit only after
+                    // the roll, immutable hand and world-owned pending consume all succeed.
+                    let mut staged_rng = self.rng.clone();
+                    let samples = draw_level_two_roll_samples(&mut staged_rng)
+                        .map_err(SimError::NormalOffer)?;
+                    let outcome = roll_normal_level_two_offer(
+                        opener,
+                        &samples,
+                        Some(RunSeed::new(self.rng.run_seed())),
+                    )
+                    .map_err(SimError::NormalOffer)?;
+                    let hand =
+                        OfferHand::normal_level_up(epoch, now_tick, opener, &outcome, samples)
+                            .map_err(SimError::NormalOffer)?;
+                    let consumed_opener = self
+                        .normal_world
+                        .as_mut()
+                        .expect("checked pending world presence")
+                        .consume_pending_level_up_for_level_two_offer()
+                        .map_err(|error| SimError::NormalWorld(Box::new(error)))?;
+                    if consumed_opener != opener {
+                        return Err(SimError::NormalOffer(NormalOfferError::OpenerMismatch {
+                            hand_opener: Some(opener),
+                            world_opener: consumed_opener,
+                        }));
+                    }
+                    self.rng = staged_rng;
+                    if let GameMode::Normal(normal) = &mut self.mode {
+                        normal.offer_runtime = Some(staged_runtime);
+                    }
+                    self.sync_normal_from_world()?;
                     self.state =
-                        PlayState::LevelUp(LevelUpState::unsupported_non_opening(now_tick));
+                        PlayState::LevelUp(LevelUpState::normal_level_up(now_tick, hand.clone()));
                     events.push(SimEvent::OfferOpened {
                         offer_tick: now_tick,
-                        offer: LevelUpOffer::UnsupportedNonOpeningLevelUp,
+                        offer: LevelUpOffer::NormalLevelUp,
                         cards: Vec::new(),
+                        hand: Some(hand),
                     });
+                    return Ok(());
                 }
             }
+        }
+        if self.normal_world.is_some() {
+            // Normal world pending count was zero (or was consumed/frozen above): never fall
+            // through to the synthetic/legacy hero mirror branch.
             return Ok(());
         }
         if self.hero.pending_level_ups > 0 {
             // Reference offerLevelUp decrements pendingLevelUps when no slot pick is queued, then
-            // rolls normal level-up cards. The normal roll is explicitly unsupported in Gate 1's
-            // prototype; expose a visible typed LevelUp state rather than fabricating cards.
+            // rolls normal level-up cards. The non-world synthetic/legacy path remains the
+            // explicit unsupported Gate 1 outcome; expose a visible typed LevelUp state rather
+            // than fabricating cards.
             self.hero.pending_level_ups -= 1;
             self.state = PlayState::LevelUp(LevelUpState::unsupported_non_opening(now_tick));
             events.push(SimEvent::OfferOpened {
                 offer_tick: now_tick,
                 offer: LevelUpOffer::UnsupportedNonOpeningLevelUp,
                 cards: Vec::new(),
+                hand: None,
             });
         }
         Ok(())

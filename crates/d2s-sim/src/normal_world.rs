@@ -135,9 +135,14 @@
 //!   decisions (death state, level-up offer scheduling). Do not re-apply their damage, gem
 //!   spawns, XP or cooldowns.
 //! - `pending_level_ups` (and [`NormalCombatWorld::experience`]) is surfaced for the parent's
-//!   card-offer phase. Choosing/applying a non-opening upgrade card is outside this world and is
-//!   explicitly unsupported ([`NormalWorldUnsupported::FullLevelUpUpgrades`]); the world never
-//!   consumes pending level-ups or mutates level progress on its own.
+//!   card-offer phase. The parent consumes one pending level through
+//!   [`NormalCombatWorld::consume_pending_level_up_for_level_two_offer`] (atomic world-owned
+//!   experience operation; no pending consume happens at pick) and applies only the bounded
+//!   held Fire/Ice rank 1 -> 2 upgrade through
+//!   [`NormalCombatWorld::apply_level_two_rank_upgrade`] (cooldown preserved exactly). Other
+//!   cards, full level-3+ offers and meta-run progression remain explicit unsupported work
+//!   ([`NormalWorldUnsupported::FullLevelUpUpgrades`]); the world never consumes pending on its
+//!   own outside that single operation.
 //! - On `Err(_)` nothing changed: surface the typed error and do not commit partial outcomes.
 //! - Saving/restoration: snapshot with [`NormalCombatWorld::snapshot`] and restore with
 //!   [`NormalCombatWorld::restore`] using the host-validated profile manifests. The snapshot's
@@ -159,6 +164,8 @@
 //!
 //! [`NormalWorldSnapshot`] is a distinct `schema_version = 1` envelope with strict JSON
 //! (`deny_unknown_fields`), integer-only numbers and full invariants: profile identity,
+//! nested `SkillCastState` schema version 2 (explicit bounded ranks `{0,1,2}` with the legacy
+//! `known` mirror; legacy schema-1 skill records migrate deterministically `known -> rank 1`),
 //! encounter content hash, staged scenario marker, hero half health (maximum bound to profile
 //! life, level and [`SORCERESS_LEVEL_LIFE_HALF`]; current preserved from damage history), full [`SkillCastState`]
 //! (known mask, cooldowns), full mid-flight [`ProjectileStore`] (positions, directions,
@@ -207,6 +214,7 @@ use crate::monster::{
     MonsterTickEvent, tick_monsters,
 };
 use crate::movement::{HERO_SPEED_UNITS_PER_SECOND, MotionEligibility};
+use crate::normal_offers::NormalOfferError;
 use crate::opening::OpeningSkill;
 use crate::pickups::{
     ExperienceGemStore, ExperienceProgress, GemId, HERO_PICKUP_RADIUS_UNITS, MAX_SUPPORTED_LEVEL,
@@ -219,11 +227,15 @@ use crate::projectiles::{
 };
 use crate::rng::{RngError, RngStreams};
 use crate::skill_casts::{
-    Element, PipelinePhase, SkillCastError, SkillCastState, SkillKind, SkillPhaseResult,
+    Element, PipelinePhase, SkillCastError, SkillCastState, SkillKind, SkillPhaseResult, SkillRank,
     SkillRules, TargetActor, step_skill_casts,
 };
 
 /// Schema version of the strict [`NormalWorldSnapshot`] envelope.
+///
+/// The envelope fields are unchanged from version 1; the nested `SkillCastState` record carries
+/// its own schema version 2 (bounded ranks), so legacy snapshots with skill schema 1 migrate
+/// without reinterpreting or dropping the legacy `known` map.
 pub const NORMAL_WORLD_SCHEMA_VERSION: u32 = 1;
 
 /// Checked factor converting the verified whole-life-unit skill damage into the
@@ -264,7 +276,8 @@ pub enum NormalWorldUnsupported {
     DropsAndItems,
     /// Hostile monster projectiles.
     HostileProjectiles,
-    /// Non-opening card pool, full level-up choice/upgrade effects and meta-run progression.
+    /// Level-3+ card pools, other card effect applications, full skill trees and meta-run
+    /// progression (only the bounded held Fire/Ice level-2 rank upgrade is supported).
     FullLevelUpUpgrades,
     /// Movement-speed or other status modifiers (including any hero cold modifier).
     MovementSpeedModifiers,
@@ -425,6 +438,8 @@ pub enum NormalWorldError {
         mechanism: NormalWorldUnsupported,
         detail: String,
     },
+    /// Bounded Normal upgrade-offer authority failure (hand/epoch/card application).
+    Offer(NormalOfferError),
 }
 
 impl fmt::Display for NormalWorldError {
@@ -466,6 +481,7 @@ impl fmt::Display for NormalWorldError {
                     mechanism.code()
                 )
             }
+            Self::Offer(error) => write!(f, "normal offer error: {error}"),
         }
     }
 }
@@ -493,6 +509,12 @@ impl From<MonsterError> for NormalWorldError {
 impl From<ProjectileError> for NormalWorldError {
     fn from(error: ProjectileError) -> Self {
         Self::Projectile(error)
+    }
+}
+
+impl From<NormalOfferError> for NormalWorldError {
+    fn from(error: NormalOfferError) -> Self {
+        NormalWorldError::Offer(error)
     }
 }
 
@@ -1089,6 +1111,88 @@ impl NormalCombatWorld {
     /// Pending level-ups surfaced for the parent's card-offer phase.
     pub const fn pending_level_ups(&self) -> u32 {
         self.experience.pending_level_ups()
+    }
+
+    /// Resolve the single held opening-skill opener eligible for the bounded level-2 card pool.
+    ///
+    /// Exactly one opening skill must be known and it must be at bounded rank 1. A held rank-2
+    /// skill means the next pending level would require the unsupported level-3 card pool; that
+    /// case is a typed `HeldSkillRankUnsupported` error (the parent freezes it as the explicit
+    /// unsupported non-opening offer without consuming pending). No skill or several skills are
+    /// typed errors, never a guessed default.
+    pub fn held_level_two_offer_opener(&self) -> Result<OpeningSkill, NormalOfferError> {
+        let mut held = None;
+        let mut known_count = 0_usize;
+        for kind in SkillKind::ALL {
+            if !self.skills.is_known(kind) {
+                continue;
+            }
+            known_count += 1;
+            held = Some(kind);
+        }
+        if known_count == 0 {
+            return Err(NormalOfferError::NoHeldOpeningSkill);
+        }
+        if known_count > 1 {
+            return Err(NormalOfferError::MultipleHeldOpeningSkills);
+        }
+        let kind = held.expect("one known skill exists");
+        let rank =
+            self.skills
+                .rank_of_skill(kind)
+                .ok_or(NormalOfferError::HeldSkillRankUnsupported {
+                    skill: match kind {
+                        SkillKind::FireBolt => OpeningSkill::FireBolt,
+                        SkillKind::ChargedBolt => OpeningSkill::ChargedBolt,
+                        SkillKind::IceBolt => OpeningSkill::IceBolt,
+                    },
+                    rank: 0,
+                })?;
+        let opening = match kind {
+            SkillKind::FireBolt => OpeningSkill::FireBolt,
+            SkillKind::ChargedBolt => OpeningSkill::ChargedBolt,
+            SkillKind::IceBolt => OpeningSkill::IceBolt,
+        };
+        if rank != SkillRank::LEVEL_ONE {
+            return Err(NormalOfferError::HeldSkillRankUnsupported {
+                skill: opening,
+                rank: rank.get(),
+            });
+        }
+        Ok(opening)
+    }
+
+    /// Single atomic world/experience operation for the bounded Normal level-2 offer: validate
+    /// the living world and its rank-1 held opening skill, then consume exactly one pending
+    /// level-up owned by the world's [`ExperienceProgress`] and return the held opener.
+    ///
+    /// Any failure (dead hero, no/multiple held skills, rank != 1, no pending level) leaves the
+    /// world, pending count, hero health, skills and cooldowns byte-for-byte unchanged.
+    pub fn consume_pending_level_up_for_level_two_offer(
+        &mut self,
+    ) -> Result<OpeningSkill, NormalWorldError> {
+        if !self.hero_health.is_alive() {
+            return Err(NormalWorldError::Offer(NormalOfferError::HeroDead));
+        }
+        let opener = self.held_level_two_offer_opener()?;
+        self.experience.consume_pending_level_up()?;
+        Ok(opener)
+    }
+
+    /// Apply the single supported upgrade card effect: held Fire Bolt or Ice Bolt moves from
+    /// bounded rank 1 to rank 2. The existing cooldown value is preserved exactly (source
+    /// `applyChoice` preserves it), and no other world field (health, experience level/pending,
+    /// actors, projectiles, gems, positions) is mutated. Charged Bolt rank 2 is explicitly
+    /// unsupported (seventh-root recharge has no exact integer time-unit value).
+    pub fn apply_level_two_rank_upgrade(
+        &mut self,
+        skill: SkillKind,
+    ) -> Result<SkillRank, NormalWorldError> {
+        if !self.hero_health.is_alive() {
+            return Err(NormalWorldError::Offer(NormalOfferError::HeroDead));
+        }
+        let rank = self.skills.upgrade_level_one_to_two(skill)?;
+        Ok(rank)
     }
 
     /// Deterministic read-only projection input snapshot.
@@ -1800,17 +1904,54 @@ fn validate_skill_state_reachable(
             }
             continue;
         }
-        let recharge = rules.skill(kind).recharge_units();
-        if recharge <= 0 {
+        let Some(rank) = skills.rank_of_skill(kind) else {
+            return Err(NormalWorldError::InvalidSnapshot {
+                detail: format!("selected skill {kind:?} has no bounded rank (expected 1 or 2)"),
+            });
+        };
+        let base_recharge = rules.skill(kind).recharge_units();
+        if base_recharge <= 0 {
             return Err(NormalWorldError::ContentBindingMismatch {
-                detail: format!("verified {kind:?} recharge {recharge} must be positive"),
+                detail: format!("verified {kind:?} recharge {base_recharge} must be positive"),
             });
         }
-        let step = gcd_nonnegative(recharge, TIME_UNITS_PER_TICK);
-        if cooldown < MIN_COOLDOWN_UNITS || cooldown > recharge || cooldown % step != 0 {
+        let base_step = gcd_nonnegative(base_recharge, TIME_UNITS_PER_TICK);
+        let rank_one_reachable = |value: i64| {
+            value >= MIN_COOLDOWN_UNITS && value <= base_recharge && value % base_step == 0
+        };
+        let reachable = match rank.get() {
+            1 => rank_one_reachable(cooldown),
+            2 => {
+                let rank_rule = rules
+                    .rule_for_rank(kind, rank)
+                    .map_err(NormalWorldError::SkillCast)?;
+                let recharge = rank_rule.recharge_units();
+                if recharge <= 0 {
+                    return Err(NormalWorldError::ContentBindingMismatch {
+                        detail: format!(
+                            "verified rank-two {kind:?} recharge {recharge} must be positive"
+                        ),
+                    });
+                }
+                let step = gcd_nonnegative(recharge, TIME_UNITS_PER_TICK);
+                let rank_two_reachable =
+                    cooldown >= MIN_COOLDOWN_UNITS && cooldown <= recharge && cooldown % step == 0;
+                // Source `applyChoice` preserves the held skill's existing cooldown, which may
+                // be any rank-one-reachable value (including above the new shorter recharge);
+                // subsequent ticks decrement it and future casts use the rank-two recharge.
+                rank_two_reachable || rank_one_reachable(cooldown)
+            }
+            other => {
+                return Err(NormalWorldError::InvalidSnapshot {
+                    detail: format!("selected skill {kind:?} has unsupported bounded rank {other}"),
+                });
+            }
+        };
+        if !reachable {
             return Err(NormalWorldError::InvalidSnapshot {
                 detail: format!(
-                    "selected skill {kind:?} cooldown {cooldown} is not reachable from verified recharge {recharge} with {TIME_UNITS_PER_TICK}-unit ticks (expected a multiple of {step} in [{MIN_COOLDOWN_UNITS}, {recharge}])"
+                    "selected skill {kind:?} rank {} cooldown {cooldown} is not reachable from the verified level-one/level-two recharge and {TIME_UNITS_PER_TICK}-unit tick decrement",
+                    rank.get()
                 ),
             });
         }
@@ -1856,11 +1997,38 @@ fn validate_projectiles_bound_to_rules(
                 format!("{:?}", rule.element()),
             ));
         }
-        if projectile.damage() != rule.damage() {
+        let rank = skills
+            .rank_of_skill(skill)
+            .ok_or_else(|| NormalWorldError::InvalidSnapshot {
+                detail: format!(
+                    "in-flight projectile {} has skill {skill:?}, which is not known at a bounded rank in this snapshot",
+                    projectile.id().get()
+                ),
+            })?;
+        let allowed_damage = match rank.get() {
+            1 => vec![rule.damage()],
+            2 => {
+                let rank_rule = rules
+                    .rule_for_rank(skill, rank)
+                    .map_err(NormalWorldError::SkillCast)?;
+                // Existing projectiles spawned before the between-tick rank upgrade keep their
+                // spawn-time damage; new rank-two casts use the upgraded damage.
+                vec![rule.damage(), rank_rule.damage()]
+            }
+            other => {
+                return Err(NormalWorldError::InvalidSnapshot {
+                    detail: format!(
+                        "in-flight projectile {} has skill {skill:?} at unsupported bounded rank {other}",
+                        projectile.id().get()
+                    ),
+                });
+            }
+        };
+        if !allowed_damage.contains(&projectile.damage()) {
             return Err(binding_mismatch(
                 "damage",
                 projectile.damage().to_string(),
-                rule.damage().to_string(),
+                format!("{allowed_damage:?}"),
             ));
         }
         if projectile.speed_units_per_second() != rule.speed_units_per_second() {

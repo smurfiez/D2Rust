@@ -16,12 +16,12 @@
 //!    returns the actual typed [`NormalInputError`]; the window does not
 //!    advance the clock or publish a frame after a rejected cohort.
 //! 2. **Between-tick modal resolution** — only when the authoritative state is
-//!    `LevelUp(OpeningFirstPick)` *and* the canonical command-queue front is an
-//!    admitted `PickCard` envelope does the session call
-//!    `NormalController::apply_between_tick_commands`. That resolves the real
-//!    displayed opening card choice at the same tick without advancing time,
-//!    timers or RNG. Movement-only/Playing states and the explicit unsupported
-//!    non-opening level-up state never call it.
+//!    `LevelUp(OpeningFirstPick)` with an admitted `PickCard` at the queue front, or
+//!    `LevelUp(NormalLevelUp)` with an admitted `PickCard`/`SkipCards` at the queue front,
+//!    does the session call `NormalController::apply_between_tick_commands`. That
+//!    resolves the real displayed opening choice or bounded Normal level-2 card pick/skip
+//!    at the same tick without advancing time, timers or RNG. Movement-only/Playing states
+//!    and the explicit unsupported non-opening level-up state never call it.
 //! 3. **Canonical single clock** — the session owns one existing
 //!    [`HostFrameAccumulator`] and always delegates to
 //!    `NormalController::advance_host_frame(&mut accumulator, frame_seconds)`
@@ -120,9 +120,18 @@
 //!   by calling [`NormalSession::clear_pending_inputs`] (which returns the
 //!   discarded events for inspection) and then retrying the transition. Delayed
 //!   controls are permitted; only the caller discards input.
-//! - The explicit unsupported non-opening level-up offer stays a frozen typed
-//!   state: the world does not advance, `opening_choices()` is `None` (never an
-//!   opening hand) and no card pick can be admitted or granted.
+//! - The bounded Normal level-2 offer is displayed as explicit typed unsupported
+//!   presentation: the sealed client UI protocol has no normal-offer kind/epoch/card-key
+//!   mapping, so publication returns `NormalProjectionError::UnsupportedNormalLevelUpPresentation`
+//!   carrying immutable same-view offer facts/metadata (and the paired same-view
+//!   `NormalCombatStatus` through the bounded companion factory) instead of an ambiguous
+//!   empty/opening-looking frame. Authority stays frozen at the tick boundary and the
+//!   canonical between-tick `PickCard`/`SkipCards` path resolves the supportable held
+//!   Fire/Ice rank upgrade or bounded skip.
+//! - The explicit unsupported non-opening level-up offer (legacy states and a held rank-2
+//!   skill whose next pending level would need the unsupported level-3 pool) stays a frozen
+//!   typed state: the world does not advance, `opening_choices()` is `None` (never an
+//!   opening hand) and no card pick or skip can be admitted or granted.
 //!
 //! Scope: this is a driver around the already verified bounded Normal slice,
 //! not a complete game, network session, replay service or native/web runtime
@@ -225,15 +234,21 @@ pub enum NormalSessionError {
     /// Authoritative controller state is whatever the earlier stages of this
     /// window committed; publisher history, the last sealed frame and the
     /// session presentation cursor are unchanged, and no stale step is returned.
-    Presentation(NormalHostError),
+    ///
+    /// The exact [`NormalHostError`] is boxed only as an in-memory payload so
+    /// this session stage error stays compact on every `Result` path; its
+    /// diagnostics, equality, `Clone`/`Debug` contents and public meaning are
+    /// unchanged (not a wire/save schema change).
+    Presentation(Box<NormalHostError>),
     /// Opted-in bounded combat-status presentation failed. The exact
     /// [`NormalCombatPresentationError`] is preserved distinctly: a bounded
     /// status failure (for example
     /// [`NormalStatusError::NoActiveBoundedWorld`]) is never flattened into a
     /// host error or replaced with default facts, and an existing host
     /// publication error stays wrapped in its original form inside
-    /// [`NormalCombatPresentationError::Host`].
-    BoundedPresentation(NormalCombatPresentationError),
+    /// [`NormalCombatPresentationError::Host`]. Boxed only as an in-memory
+    /// payload for the same size reason; diagnostics and meaning are unchanged.
+    BoundedPresentation(Box<NormalCombatPresentationError>),
 }
 
 impl fmt::Display for NormalSessionError {
@@ -244,10 +259,14 @@ impl fmt::Display for NormalSessionError {
                 write!(f, "normal session between-tick resolution failed: {error}")
             }
             Self::Advance(error) => write!(f, "normal session host frame failed: {error}"),
-            Self::Presentation(error) => write!(f, "normal session presentation failed: {error}"),
-            Self::BoundedPresentation(error) => {
-                write!(f, "normal session bounded presentation failed: {error}")
+            Self::Presentation(error) => {
+                write!(f, "normal session presentation failed: {}", error.as_ref())
             }
+            Self::BoundedPresentation(error) => write!(
+                f,
+                "normal session bounded presentation failed: {}",
+                error.as_ref()
+            ),
         }
     }
 }
@@ -257,8 +276,8 @@ impl std::error::Error for NormalSessionError {
         match self {
             Self::Input(error) => Some(error),
             Self::BetweenTick(error) | Self::Advance(error) => Some(error),
-            Self::Presentation(error) => Some(error),
-            Self::BoundedPresentation(error) => Some(error),
+            Self::Presentation(error) => Some(error.as_ref()),
+            Self::BoundedPresentation(error) => Some(error.as_ref()),
         }
     }
 }
@@ -271,13 +290,13 @@ impl From<NormalInputError> for NormalSessionError {
 
 impl From<NormalHostError> for NormalSessionError {
     fn from(error: NormalHostError) -> Self {
-        Self::Presentation(error)
+        Self::Presentation(Box::new(error))
     }
 }
 
 impl From<NormalCombatPresentationError> for NormalSessionError {
     fn from(error: NormalCombatPresentationError) -> Self {
-        Self::BoundedPresentation(error)
+        Self::BoundedPresentation(Box::new(error))
     }
 }
 
@@ -487,7 +506,7 @@ impl NormalSession {
             encounter_manifest,
             fixture,
         )
-        .map_err(NormalHostError::Init)?;
+        .map_err(|error| NormalHostError::Init(Box::new(error)))?;
         let controller = NormalController::from_game(game)?;
         Self::from_controller(controller)
     }
@@ -728,7 +747,9 @@ impl NormalSession {
         // mutation. The returned status is never taken from this pre-check;
         // it comes from the bounded companion at actual publication.
         normal_combat_status(&self.controller.view()).map_err(|error| {
-            NormalSessionError::BoundedPresentation(NormalCombatPresentationError::Status(error))
+            NormalSessionError::BoundedPresentation(Box::new(
+                NormalCombatPresentationError::Status(error),
+            ))
         })?;
         self.bounded_combat_status = true;
         let (input, between_tick, frame) = self.run_window_stages(frame_seconds)?;
@@ -745,8 +766,8 @@ impl NormalSession {
         normal_combat_status(&self.controller.view())
             .map(|_| ())
             .map_err(|error| {
-                NormalSessionError::BoundedPresentation(NormalCombatPresentationError::Status(
-                    error,
+                NormalSessionError::BoundedPresentation(Box::new(
+                    NormalCombatPresentationError::Status(error),
                 ))
             })
     }
@@ -781,17 +802,34 @@ impl NormalSession {
     ) -> Result<Option<BetweenTickOutcome>, NormalSessionError> {
         let applies = {
             let view = self.controller.view();
-            let opening_offer = matches!(
-                view.state(),
-                PlayState::LevelUp(level) if level.offer == LevelUpOffer::OpeningFirstPick
-            );
-            let pick_at_front = matches!(
-                view.pending_commands()
-                    .next()
-                    .map(|envelope| envelope.payload()),
-                Some(ClientCommand::PickCard { .. })
-            );
-            opening_offer && pick_at_front
+            let front = view
+                .pending_commands()
+                .next()
+                .map(|envelope| envelope.payload());
+            match (view.state(), front) {
+                // Opening first pick: only a canonical PickCard resolves.
+                (PlayState::LevelUp(level), Some(ClientCommand::PickCard { .. }))
+                    if level.offer == LevelUpOffer::OpeningFirstPick =>
+                {
+                    true
+                }
+                // Bounded Normal level-2 offer: canonical PickCard (already admission-checked
+                // against the immutable hand/application) or SkipCards (admission-checked
+                // against the authoritative per-run skip runtime) resolves between ticks.
+                (PlayState::LevelUp(level), Some(ClientCommand::PickCard { .. }))
+                    if level.offer == LevelUpOffer::NormalLevelUp =>
+                {
+                    true
+                }
+                (PlayState::LevelUp(level), Some(ClientCommand::SkipCards))
+                    if level.offer == LevelUpOffer::NormalLevelUp =>
+                {
+                    true
+                }
+                // The explicit unsupported non-opening offer (legacy or held rank-2) never
+                // resolves between ticks.
+                _ => false,
+            }
         };
         if !applies {
             return Ok(None);
@@ -816,7 +854,7 @@ impl NormalSession {
             return Ok(None);
         }
         let companion = publish_normal_presentation_with_combat_status(&mut self.controller)
-            .map_err(NormalSessionError::BoundedPresentation)?;
+            .map_err(|error| NormalSessionError::BoundedPresentation(Box::new(error)))?;
         // The bounded factory validated the paired step and status against the
         // same authoritative view and did not mutate authority; advance the
         // presentation cursor only after successful publication so failures
