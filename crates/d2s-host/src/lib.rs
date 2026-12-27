@@ -111,6 +111,7 @@
 
 mod host;
 mod normal_input;
+pub mod normal_offer_presentation;
 mod normal_presentation;
 mod normal_projection;
 mod normal_session;
